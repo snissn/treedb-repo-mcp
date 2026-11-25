@@ -38,6 +38,7 @@ type RepoFileMeta struct {
 	IndexedAt        time.Time `json:"indexed_at"`
 	SkippedReason    string    `json:"skipped_reason,omitempty"`
 	EmbedFingerprint string    `json:"embed_fingerprint,omitempty"`
+	ChunkConfig      string    `json:"chunk_config,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -337,6 +338,7 @@ func syncFileList(
 	cfg := st.Config()
 	chunkCfg := defaultChunkConfig(cfg)
 	wantEmbedFP := cfg.Embedding.Fingerprint()
+	wantChunkCfg := cfg.ChunkConfigFingerprint()
 
 	var batchParentsToReplace [][]byte
 	var batchChunks []pendingChunk
@@ -441,7 +443,8 @@ func syncFileList(
 		shaHex := hex.EncodeToString(sum[:])
 		prev, hadPrev := existingMeta[norm]
 		embedMatches := !st.HasEmbedder() || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
-		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches {
+		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
+		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches {
 			stats.FilesUnchanged++
 			continue
 		}
@@ -515,6 +518,7 @@ func syncFileList(
 			UpdatedAt:        updatedAt,
 			IndexedAt:        time.Now().UTC(),
 			EmbedFingerprint: wantEmbedFP,
+			ChunkConfig:      wantChunkCfg,
 		})
 		stats.FilesIndexed++
 

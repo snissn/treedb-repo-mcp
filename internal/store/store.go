@@ -63,23 +63,24 @@ type Store struct {
 
 // SyncStateRecord persists repo or GitHub sync watermarks inside sync_state.
 type SyncStateRecord struct {
-	SchemaVersion    int       `json:"schema_version,omitempty"`
-	GitHubRepo       string    `json:"github_repo,omitempty"`
-	RepoDir          string    `json:"repo_dir,omitempty"`
-	HeadSHA          string    `json:"head_sha,omitempty"`
-	FilesIndexed     int       `json:"files_indexed,omitempty"`
-	ChunksIndexed    int       `json:"chunks_indexed,omitempty"`
-	FilesSkipped     int       `json:"files_skipped,omitempty"`
-	IssuesCount      int       `json:"issues_count,omitempty"`
-	PRsCount         int       `json:"prs_count,omitempty"`
-	CommentsCount    int       `json:"comments_count,omitempty"`
-	LastIssueAt      time.Time `json:"last_issue_at,omitempty"`
-	LastPRAt         time.Time `json:"last_pr_at,omitempty"`
-	SyncedAt         time.Time `json:"synced_at,omitempty"`
-	EmbedProvider    string    `json:"embed_provider,omitempty"`
-	EmbedModel       string    `json:"embed_model,omitempty"`
-	EmbedDims        int       `json:"embed_dims,omitempty"`
-	EmbedFingerprint string    `json:"embed_fingerprint,omitempty"`
+	SchemaVersion        int       `json:"schema_version,omitempty"`
+	GitHubRepo           string    `json:"github_repo,omitempty"`
+	RepoDir              string    `json:"repo_dir,omitempty"`
+	HeadSHA              string    `json:"head_sha,omitempty"`
+	FilesIndexed         int       `json:"files_indexed,omitempty"`
+	ChunksIndexed        int       `json:"chunks_indexed,omitempty"`
+	FilesSkipped         int       `json:"files_skipped,omitempty"`
+	IssuesCount          int       `json:"issues_count,omitempty"`
+	PRsCount             int       `json:"prs_count,omitempty"`
+	CommentsCount        int       `json:"comments_count,omitempty"`
+	LastIssueAt          time.Time `json:"last_issue_at,omitempty"`
+	LastPRAt             time.Time `json:"last_pr_at,omitempty"`
+	SyncedAt             time.Time `json:"synced_at,omitempty"`
+	EmbedProvider        string    `json:"embed_provider,omitempty"`
+	EmbedModel           string    `json:"embed_model,omitempty"`
+	EmbedDims            int       `json:"embed_dims,omitempty"`
+	EmbedFingerprint     string    `json:"embed_fingerprint,omitempty"`
+	BotConfigFingerprint string    `json:"bot_config_fingerprint,omitempty"`
 }
 
 // MatchesEmbedding reports whether this persisted sync record was indexed with

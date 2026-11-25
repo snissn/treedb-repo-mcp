@@ -1791,3 +1791,173 @@ func TestCodexRound5Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRound6Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	makeGQLServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_CFG1", "number": 701, "title": "custom_bot_login_issue_token_701",
+									"body": "Opened by custom automation user", "state": "OPEN", "url": "https://example/issues/701",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author": map[string]any{"__typename": "User", "login": "custom-automaton"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{
+											map[string]any{
+												"id": "IC_CFG1", "body": "custom_bot_login_comment_token_701",
+												"url":       "https://example/issues/701#c1",
+												"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+												"author": map[string]any{"__typename": "User", "login": "custom-automaton"},
+											},
+											map[string]any{
+												"id": "IC_CFG2", "body": "human_comment_token_701",
+												"url":       "https://example/issues/701#c2",
+												"createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+												"author": map[string]any{"__typename": "User", "login": "alice"},
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				},
+			})
+		}))
+	}
+
+	// Regression 16 (P2): Reject mismatched --github-repo against an existing store.
+	t.Run("reject_mismatched_github_repo", func(t *testing.T) {
+		gqlSrv := makeGQLServer()
+		defer gqlSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "db")
+		repoDir := t.TempDir()
+		cfg1, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg1.DataDir = dataDir
+		cfg1.GitHubRepo = "acme/repo-one"
+
+		st1, err := store.Open(cfg1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st1, client, false); err != nil {
+			t.Fatalf("initial SyncGitHub repo-one: %v", err)
+		}
+		if err := st1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg2 := cfg1
+		cfg2.GitHubRepo = "acme/repo-two"
+		st2, err := store.Open(cfg2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st2.Close()
+		if _, err := ingest.SyncGitHub(ctx, st2, client, false); err == nil || !strings.Contains(err.Error(), "mismatch") {
+			t.Fatalf("expected repo mismatch error on live SyncGitHub, got err=%v", err)
+		}
+		if _, err := ingest.SyncGitHub(ctx, st2, client, true); err == nil || !strings.Contains(err.Error(), "mismatch") {
+			t.Fatalf("expected repo mismatch error on cache-only SyncGitHub, got err=%v", err)
+		}
+	})
+
+	// Regression 17 (P2): Reclassify persisted is_bot metadata when BotLogins changes.
+	t.Run("bot_logins_change_reclassifies_existing_discussions", func(t *testing.T) {
+		gqlSrv := makeGQLServer()
+		defer gqlSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "db")
+		repoDir := t.TempDir()
+		cfg1, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg1.DataDir = dataDir
+		cfg1.GitHubRepo = "acme/bot-reclass"
+
+		st1, err := store.Open(cfg1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st1, client, false); err != nil {
+			t.Fatalf("initial SyncGitHub: %v", err)
+		}
+		eng1 := search.NewEngine(st1)
+		r1, err := eng1.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_token_701", Scope: "comments", ExcludeBots: true})
+		if err != nil || len(r1.Hits) != 1 {
+			t.Fatalf("expected custom-automaton comment visible before adding to BotLogins, got %+v err=%v", r1.Hits, err)
+		}
+		cachePath := filepath.Join(cfg1.GitHubCacheDir(), "items.jsonl")
+		fi1, err := os.Stat(cachePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg2 := cfg1
+		cfg2.BotLogins = []string{"custom-automaton"}
+		st2, err := store.Open(cfg2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st2.Close()
+		if _, err := ingest.SyncGitHub(ctx, st2, client, false); err != nil {
+			t.Fatalf("SyncGitHub after BotLogins change: %v", err)
+		}
+		fi2, err := os.Stat(cachePath)
+		if err != nil || fi2.Size() != fi1.Size() {
+			t.Fatalf("expected unchanged snapshot not duplicated in items.jsonl (%d -> %d)", fi1.Size(), fi2.Size())
+		}
+		eng2 := search.NewEngine(st2)
+		rIssue, err := eng2.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_issue_token_701", Scope: "issues", ExcludeBots: true})
+		if err != nil || len(rIssue.Hits) != 0 {
+			t.Fatalf("expected issue excluded after adding author to BotLogins, got %+v err=%v", rIssue.Hits, err)
+		}
+		rComment, err := eng2.SearchGitHub(ctx, search.GitHubOptions{Query: "custom_bot_login_comment_token_701", Scope: "comments", ExcludeBots: true})
+		if err != nil || len(rComment.Hits) != 0 {
+			t.Fatalf("expected comment excluded after adding author to BotLogins, got %+v err=%v", rComment.Hits, err)
+		}
+		th, err := eng2.GetGitHubThread(701, true, 0, 10)
+		if err != nil || len(th.Comments) != 1 || th.Comments[0].Author != "alice" {
+			t.Fatalf("expected thread #701 with exclude_bots=true to show only alice, got %+v err=%v", th.Comments, err)
+		}
+
+		sIdle, err := ingest.SyncGitHub(ctx, st2, client, false)
+		if err != nil || sIdle.IssuesFetched != 0 || sIdle.CommentsFetched != 0 {
+			t.Fatalf("expected idle poll after reclassification to skip unchanged discussion, got %+v err=%v", sIdle, err)
+		}
+	})
+}

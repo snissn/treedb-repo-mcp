@@ -194,6 +194,7 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 		}
 		snapSHA := gitHubItemSnapshotSHA256(it)
 		wantEmbedFP := cfg.Embedding.Fingerprint()
+		wantBotFP := cfg.BotConfigFingerprint()
 		labels := make([]string, 0, len(it.Labels))
 		for _, l := range it.Labels {
 			if trimmed := strings.ToLower(strings.TrimSpace(l)); trimmed != "" {
@@ -221,23 +222,24 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 				chunking.MetaFieldOrdinal: ch.Ordinal,
 				chunking.MetaFieldKind:    chunking.KindChunk,
 				"meta": map[string]any{
-					"kind":              it.Kind,
-					"number":            int64(it.Number),
-					"state":             strings.ToLower(strings.TrimSpace(it.State)),
-					"author":            authorLower,
-					"is_bot":            isBot,
-					"url":               it.URL,
-					"labels":            labels,
-					"files_changed":     it.FilesChanged,
-					"comment_count":     len(it.Comments),
-					"chunk_count":       len(chunks),
-					"start_rune":        ch.StartOffset,
-					"end_rune":          ch.EndOffset,
-					"created_at":        it.CreatedAt.UTC().Unix(),
-					"updated_at":        it.UpdatedAt.UTC().Unix(),
-					"merged_at":         mergedUnix,
-					"snapshot_sha256":   snapSHA,
-					"embed_fingerprint": wantEmbedFP,
+					"kind":                   it.Kind,
+					"number":                 int64(it.Number),
+					"state":                  strings.ToLower(strings.TrimSpace(it.State)),
+					"author":                 authorLower,
+					"is_bot":                 isBot,
+					"url":                    it.URL,
+					"labels":                 labels,
+					"files_changed":          it.FilesChanged,
+					"comment_count":          len(it.Comments),
+					"chunk_count":            len(chunks),
+					"start_rune":             ch.StartOffset,
+					"end_rune":               ch.EndOffset,
+					"created_at":             it.CreatedAt.UTC().Unix(),
+					"updated_at":             it.UpdatedAt.UTC().Unix(),
+					"merged_at":              mergedUnix,
+					"snapshot_sha256":        snapSHA,
+					"embed_fingerprint":      wantEmbedFP,
+					"bot_config_fingerprint": wantBotFP,
 				},
 			}
 			itemChunks = append(itemChunks, pendingChunk{
@@ -348,9 +350,16 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		return GitHubSyncStats{}, nil
 	}
 	prev, hasPrev, _ := st.GetSyncState("github")
-	embedChanged := st.HasEmbedder() && hasPrev &&
-		(prev.IssuesCount > 0 || prev.PRsCount > 0 || prev.CommentsCount > 0) &&
-		!prev.MatchesEmbedding(cfg.Embedding)
+	if hasPrev && strings.TrimSpace(prev.GitHubRepo) != "" &&
+		!strings.EqualFold(strings.TrimSpace(prev.GitHubRepo), strings.TrimSpace(cfg.GitHubRepo)) {
+		return GitHubSyncStats{}, fmt.Errorf("github repo mismatch: data dir %q was indexed for %q, requested %q (use a separate --data-dir or reset the data dir to switch repositories)",
+			cfg.DataDir, prev.GitHubRepo, cfg.GitHubRepo)
+	}
+	wantBotFP := cfg.BotConfigFingerprint()
+	hasIndexedGH := hasPrev && (prev.IssuesCount > 0 || prev.PRsCount > 0 || prev.CommentsCount > 0)
+	embedChanged := st.HasEmbedder() && hasIndexedGH && !prev.MatchesEmbedding(cfg.Embedding)
+	botConfigChanged := hasIndexedGH && prev.BotConfigFingerprint != wantBotFP
+	fullReindexNeeded := embedChanged || botConfigChanged
 
 	if fromCacheOnly {
 		items, err := LoadGitHubCache(cfg.GitHubCacheDir())
@@ -380,23 +389,24 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		if _, _, err := IndexGitHubItems(ctx, st, items); err != nil {
 			return stats, err
 		}
-		if st.HasEmbedder() && embedChanged {
+		if st.HasEmbedder() && fullReindexNeeded {
 			if err := st.RebuildVectorIndexes(st.GHItems, st.GHComments); err != nil {
 				return stats, err
 			}
 		}
 		if err := st.PutSyncState("github", store.SyncStateRecord{
-			GitHubRepo:       cfg.GitHubRepo,
-			IssuesCount:      stats.IssuesFetched,
-			PRsCount:         stats.PRsFetched,
-			CommentsCount:    stats.CommentsFetched,
-			LastIssueAt:      latestIssue,
-			LastPRAt:         latestPR,
-			SyncedAt:         time.Now().UTC(),
-			EmbedProvider:    cfg.Embedding.Provider,
-			EmbedModel:       cfg.Embedding.Model,
-			EmbedDims:        cfg.Embedding.Dimensions,
-			EmbedFingerprint: cfg.Embedding.Fingerprint(),
+			GitHubRepo:           cfg.GitHubRepo,
+			IssuesCount:          stats.IssuesFetched,
+			PRsCount:             stats.PRsFetched,
+			CommentsCount:        stats.CommentsFetched,
+			LastIssueAt:          latestIssue,
+			LastPRAt:             latestPR,
+			SyncedAt:             time.Now().UTC(),
+			EmbedProvider:        cfg.Embedding.Provider,
+			EmbedModel:           cfg.Embedding.Model,
+			EmbedDims:            cfg.Embedding.Dimensions,
+			EmbedFingerprint:     cfg.Embedding.Fingerprint(),
+			BotConfigFingerprint: wantBotFP,
 		}); err != nil {
 			return stats, fmt.Errorf("save github sync state: %w", err)
 		}
@@ -413,11 +423,11 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 
 	sinceIssue := prev.LastIssueAt
 	sincePR := prev.LastPRAt
-	if embedChanged {
+	if fullReindexNeeded {
 		cached, cacheErr := LoadGitHubCache(cfg.GitHubCacheDir())
 		if cacheErr == nil && len(cached) > 0 {
 			if _, _, err := IndexGitHubItems(ctx, st, cached); err != nil {
-				return GitHubSyncStats{}, fmt.Errorf("re-embed cached github items: %w", err)
+				return GitHubSyncStats{}, fmt.Errorf("re-index cached github items: %w", err)
 			}
 		} else {
 			sinceIssue = time.Time{}
@@ -447,10 +457,11 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			totalFetchedComments += len(it.Comments)
 
 			snapSHA := gitHubItemSnapshotSHA256(it)
-			oldSnap, oldEmbedFP, exists := lookupGHItemSnapshot(st, it.Kind, it.Number)
+			oldSnap, oldEmbedFP, oldBotFP, exists := lookupGHItemSnapshot(st, it.Kind, it.Number)
 			snapChanged := !exists || oldSnap == "" || oldSnap != snapSHA
 			embedNeedsUpdate := st.HasEmbedder() && (oldEmbedFP == "" || oldEmbedFP != wantEmbedFP)
-			if !snapChanged && !embedNeedsUpdate {
+			botNeedsUpdate := oldBotFP != wantBotFP
+			if !snapChanged && !embedNeedsUpdate && !botNeedsUpdate {
 				continue
 			}
 			if snapChanged {
@@ -502,23 +513,24 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	if stats.LatestPRAt.After(latestPR) {
 		latestPR = stats.LatestPRAt
 	}
-	if st.HasEmbedder() && embedChanged {
+	if st.HasEmbedder() && fullReindexNeeded {
 		if err := st.RebuildVectorIndexes(st.GHItems, st.GHComments); err != nil {
 			return stats, err
 		}
 	}
 	rec := store.SyncStateRecord{
-		GitHubRepo:       cfg.GitHubRepo,
-		IssuesCount:      prev.IssuesCount + newIssues,
-		PRsCount:         prev.PRsCount + newPRs,
-		CommentsCount:    prev.CommentsCount,
-		LastIssueAt:      latestIssue,
-		LastPRAt:         latestPR,
-		SyncedAt:         time.Now().UTC(),
-		EmbedProvider:    cfg.Embedding.Provider,
-		EmbedModel:       cfg.Embedding.Model,
-		EmbedDims:        cfg.Embedding.Dimensions,
-		EmbedFingerprint: cfg.Embedding.Fingerprint(),
+		GitHubRepo:           cfg.GitHubRepo,
+		IssuesCount:          prev.IssuesCount + newIssues,
+		PRsCount:             prev.PRsCount + newPRs,
+		CommentsCount:        prev.CommentsCount,
+		LastIssueAt:          latestIssue,
+		LastPRAt:             latestPR,
+		SyncedAt:             time.Now().UTC(),
+		EmbedProvider:        cfg.Embedding.Provider,
+		EmbedModel:           cfg.Embedding.Model,
+		EmbedDims:            cfg.Embedding.Dimensions,
+		EmbedFingerprint:     cfg.Embedding.Fingerprint(),
+		BotConfigFingerprint: wantBotFP,
 	}
 	if sinceIssue.IsZero() && sincePR.IsZero() {
 		rec.IssuesCount = len(seenIssues)
@@ -579,20 +591,21 @@ func gitHubItemSnapshotSHA256(it GitHubItem) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func lookupGHItemSnapshot(st *store.Store, kind string, number int) (snapSHA, embedFP string, exists bool) {
+func lookupGHItemSnapshot(st *store.Store, kind string, number int) (snapSHA, embedFP, botFP string, exists bool) {
 	key := []byte(fmt.Sprintf("%s:%d#0", kind, number))
 	raw, err := st.GHItems.Get(key)
 	if err != nil || len(raw) == 0 {
-		return "", "", false
+		return "", "", "", false
 	}
 	var probe struct {
 		Meta struct {
-			SnapshotSHA256   string `json:"snapshot_sha256"`
-			EmbedFingerprint string `json:"embed_fingerprint"`
+			SnapshotSHA256       string `json:"snapshot_sha256"`
+			EmbedFingerprint     string `json:"embed_fingerprint"`
+			BotConfigFingerprint string `json:"bot_config_fingerprint"`
 		} `json:"meta"`
 	}
 	if json.Unmarshal(raw, &probe) != nil {
-		return "", "", true
+		return "", "", "", true
 	}
-	return probe.Meta.SnapshotSHA256, probe.Meta.EmbedFingerprint, true
+	return probe.Meta.SnapshotSHA256, probe.Meta.EmbedFingerprint, probe.Meta.BotConfigFingerprint, true
 }

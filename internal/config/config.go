@@ -195,6 +195,46 @@ func DefaultBotLogins() []string {
 }
 
 // IsBotLogin reports whether login represents a bot account.
+// BotConfigFingerprint returns a deterministic identifier of the configured
+// custom bot login overrides so changes invalidate persisted is_bot metadata.
+func (c Config) BotConfigFingerprint() string {
+	if len(c.BotLogins) == 0 {
+		return "v1:default"
+	}
+	seen := make(map[string]struct{}, len(c.BotLogins))
+	norm := make([]string, 0, len(c.BotLogins))
+	for _, b := range c.BotLogins {
+		l := strings.ToLower(strings.TrimSpace(b))
+		if l == "" {
+			continue
+		}
+		if _, dup := seen[l]; dup {
+			continue
+		}
+		seen[l] = struct{}{}
+		norm = append(norm, l)
+	}
+	if len(norm) == 0 {
+		return "v1:default"
+	}
+	sort.Strings(norm)
+	sum := sha256.Sum256([]byte(strings.Join(norm, "\n")))
+	return "v1:" + hex.EncodeToString(sum[:8])
+}
+
+// ChunkConfigFingerprint returns a deterministic identifier of repo chunk sizing.
+func (c Config) ChunkConfigFingerprint() string {
+	size := c.ChunkSizeRunes
+	if size <= 0 {
+		size = 3000
+	}
+	overlap := c.ChunkOverlapRunes
+	if overlap < 0 || overlap >= size {
+		overlap = size / 10
+	}
+	return fmt.Sprintf("v1:%d:%d", size, overlap)
+}
+
 func (c Config) IsBotLogin(login string) bool {
 	l := strings.ToLower(strings.TrimSpace(login))
 	if l == "" {
