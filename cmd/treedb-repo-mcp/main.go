@@ -114,7 +114,7 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	if f.dataDir != "" {
 		cfg.DataDir = f.dataDir
 		if f.socketPath == "" {
-			cfg.SocketPath = f.dataDir + "/daemon.sock"
+			cfg.SocketPath = config.DefaultSocketPath(f.dataDir, "daemon.sock", "")
 		}
 	}
 	if f.socketPath != "" {
@@ -167,6 +167,12 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 		"--repo", cfg.RepoDir,
 		"--data-dir", cfg.DataDir,
 		"--socket", cfg.SocketPath,
+		"--gh-poll", cfg.GitHubPollInterval.String(),
+		"--watch-debounce", cfg.WatchDebounce.String(),
+		"--maintain-interval", cfg.MaintainInterval.String(),
+		"--max-file-bytes", strconv.FormatInt(cfg.MaxFileBytes, 10),
+		"--chunk-size", strconv.Itoa(cfg.ChunkSizeRunes),
+		"--chunk-overlap", strconv.Itoa(cfg.ChunkOverlapRunes),
 	}
 	if cfg.GitHubRepo != "" {
 		args = append(args, "--github-repo", cfg.GitHubRepo)
@@ -180,10 +186,22 @@ func (f commonFlags) daemonAutoStartArgs(cfg config.Config) []string {
 	if cfg.DisableWatch {
 		args = append(args, "--no-watch")
 	}
+	if f.includeExt != "" {
+		args = append(args, "--include-ext", f.includeExt)
+	}
+	if f.excludeExt != "" {
+		args = append(args, "--exclude-ext", f.excludeExt)
+	}
+	if f.botLogins != "" {
+		args = append(args, "--bot-login", f.botLogins)
+	}
 	if cfg.Embedding.Enabled() {
 		args = append(args,
 			"--embed-provider", cfg.Embedding.Provider,
 			"--embed-dims", strconv.Itoa(cfg.Embedding.Dimensions),
+			"--embed-batch-size", strconv.Itoa(cfg.Embedding.BatchSize),
+			"--embed-normalize="+strconv.FormatBool(cfg.Embedding.Normalize),
+			"--embed-send-dims="+strconv.FormatBool(cfg.Embedding.SendDimensions),
 		)
 		if cfg.Embedding.BaseURL != "" {
 			args = append(args, "--embed-url", cfg.Embedding.BaseURL)
@@ -323,6 +341,9 @@ func runSync(args []string) error {
 	}
 
 	rep := daemon.BuildStatusReport(st, nil)
+	if err := st.Close(); err != nil {
+		return fmt.Errorf("close store: %w", err)
+	}
 	b, _ := json.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(b))
 	return nil
@@ -353,28 +374,18 @@ func runDaemon(args []string) error {
 		return err
 	}
 
-	if !*skipInitialSync {
-		// Run quick incremental sync if never synced yet; otherwise run asynchronously
-		// after listeners bind so clients connect immediately.
-		_, hasRepo, _ := st.GetSyncState("repo")
-		if !hasRepo {
-			log.Printf("[daemon] initial repository sync starting...")
-			if _, err := d.TriggerSync(ctx, true, !cfg.DisableGitHub && cfg.GitHubRepo != "", true); err != nil {
-				log.Printf("[daemon] initial sync finished with warnings: %v", err)
-			}
-		} else {
-			go func() {
-				if _, err := d.TriggerSync(ctx, true, !cfg.DisableGitHub && cfg.GitHubRepo != "", false); err != nil && ctx.Err() == nil {
-					log.Printf("[daemon] startup incremental catch-up warning: %v", err)
-				}
-			}()
-		}
-	}
-
 	waitBG := d.StartBackgroundSync(ctx)
+	var waitInit func()
 	srv := mcpserver.New(st, d)
-	serveErr := d.Serve(ctx, srv)
+	serveErr := d.ServeWithReady(ctx, srv, func() {
+		if !*skipInitialSync {
+			waitInit = d.StartInitialSync(ctx)
+		}
+	})
 	cancel()
+	if waitInit != nil {
+		waitInit()
+	}
 	waitBG()
 	return serveErr
 }

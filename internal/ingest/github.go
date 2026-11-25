@@ -29,6 +29,7 @@ type GitHubItem struct {
 	Body         string          `json:"body"`
 	State        string          `json:"state"` // "open", "closed", "merged"
 	Author       string          `json:"author"`
+	AuthorIsBot  bool            `json:"author_is_bot,omitempty"`
 	URL          string          `json:"url"`
 	Labels       []string        `json:"labels,omitempty"`
 	FilesChanged []string        `json:"files_changed,omitempty"`
@@ -44,6 +45,7 @@ type GitHubComment struct {
 	ID          string    `json:"id"`
 	CommentKind string    `json:"comment_kind"` // "issue_comment", "review", "review_comment"
 	Author      string    `json:"author"`
+	AuthorIsBot bool      `json:"author_is_bot,omitempty"`
 	Body        string    `json:"body"`
 	State       string    `json:"state,omitempty"`
 	ReviewPath  string    `json:"review_path,omitempty"`
@@ -211,7 +213,7 @@ query($owner: String!, $name: String!, $cursor: String) {
         url
         createdAt
         updatedAt
-        author { login }
+        author { __typename login }
         labels(first: 20) { nodes { name } }
         comments(first: 50) {
           pageInfo { hasNextPage endCursor }
@@ -221,7 +223,7 @@ query($owner: String!, $name: String!, $cursor: String) {
             url
             createdAt
             updatedAt
-            author { login }
+            author { __typename login }
           }
         }
       }
@@ -242,7 +244,7 @@ query($id: ID!, $cursor: String!) {
           url
           createdAt
           updatedAt
-          author { login }
+          author { __typename login }
         }
       }
     }
@@ -255,7 +257,7 @@ query($id: ID!, $cursor: String!) {
           url
           createdAt
           updatedAt
-          author { login }
+          author { __typename login }
         }
       }
     }
@@ -278,7 +280,7 @@ query($owner: String!, $name: String!, $cursor: String) {
         createdAt
         updatedAt
         mergedAt
-        author { login }
+        author { __typename login }
         labels(first: 20) { nodes { name } }
         files(first: 50) { nodes { path } }
         comments(first: 50) {
@@ -289,7 +291,7 @@ query($owner: String!, $name: String!, $cursor: String) {
             url
             createdAt
             updatedAt
-            author { login }
+            author { __typename login }
           }
         }
         reviews(first: 30) {
@@ -302,22 +304,24 @@ query($owner: String!, $name: String!, $cursor: String) {
             submittedAt
             createdAt
             updatedAt
-            author { login }
+            author { __typename login }
           }
         }
         reviewThreads(first: 30) {
           pageInfo { hasNextPage endCursor }
           nodes {
+            id
             path
             line
             comments(first: 20) {
+              pageInfo { hasNextPage endCursor }
               nodes {
                 id
                 body
                 url
                 createdAt
                 updatedAt
-                author { login }
+                author { __typename login }
               }
             }
           }
@@ -327,18 +331,111 @@ query($owner: String!, $name: String!, $cursor: String) {
   }
 }`
 
+const morePRReviewsQuery = `
+query($id: ID!, $cursor: String!) {
+  rateLimit { cost remaining }
+  node(id: $id) {
+    ... on PullRequest {
+      reviews(first: 50, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          body
+          state
+          url
+          submittedAt
+          createdAt
+          updatedAt
+          author { __typename login }
+        }
+      }
+    }
+  }
+}`
+
+const morePRReviewThreadsQuery = `
+query($id: ID!, $cursor: String!) {
+  rateLimit { cost remaining }
+  node(id: $id) {
+    ... on PullRequest {
+      reviewThreads(first: 50, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          path
+          line
+          comments(first: 20) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              id
+              body
+              url
+              createdAt
+              updatedAt
+              author { __typename login }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const moreReviewThreadCommentsQuery = `
+query($id: ID!, $cursor: String!) {
+  rateLimit { cost remaining }
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 50, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          body
+          url
+          createdAt
+          updatedAt
+          author { __typename login }
+        }
+      }
+    }
+  }
+}`
+
 type gqlAuthor struct {
-	Login string `json:"login"`
+	TypeName string `json:"__typename"`
+	Login    string `json:"login"`
 }
 
 func authorLogin(a *gqlAuthor) string {
-	if a == nil {
-		return "ghost"
-	}
-	if a.Login == "" {
+	if a == nil || a.Login == "" {
 		return "ghost"
 	}
 	return a.Login
+}
+
+func authorIsBot(a *gqlAuthor) bool {
+	return a != nil && a.TypeName == "Bot"
+}
+
+type gqlReviewNode struct {
+	ID          string     `json:"id"`
+	Body        string     `json:"body"`
+	State       string     `json:"state"`
+	URL         string     `json:"url"`
+	SubmittedAt *time.Time `json:"submittedAt"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	UpdatedAt   time.Time  `json:"updatedAt"`
+	Author      *gqlAuthor `json:"author"`
+}
+
+type gqlReviewThreadNode struct {
+	ID       string `json:"id"`
+	Path     string `json:"path"`
+	Line     int    `json:"line"`
+	Comments struct {
+		PageInfo gqlPageInfo      `json:"pageInfo"`
+		Nodes    []gqlCommentNode `json:"nodes"`
+	} `json:"comments"`
 }
 
 type gqlRateLimit struct {
@@ -428,7 +525,7 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 		batch := make([]GitHubItem, 0, len(resp.Repository.Issues.Nodes))
 		reachedWatermark := false
 		for _, n := range resp.Repository.Issues.Nodes {
-			if !since.IsZero() && !n.UpdatedAt.After(since) {
+			if !since.IsZero() && n.UpdatedAt.Before(since.Add(-time.Second)) {
 				reachedWatermark = true
 				break
 			}
@@ -525,27 +622,12 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 							Nodes    []gqlCommentNode `json:"nodes"`
 						} `json:"comments"`
 						Reviews struct {
-							PageInfo gqlPageInfo `json:"pageInfo"`
-							Nodes    []struct {
-								ID          string     `json:"id"`
-								Body        string     `json:"body"`
-								State       string     `json:"state"`
-								URL         string     `json:"url"`
-								SubmittedAt *time.Time `json:"submittedAt"`
-								CreatedAt   time.Time  `json:"createdAt"`
-								UpdatedAt   time.Time  `json:"updatedAt"`
-								Author      *gqlAuthor `json:"author"`
-							} `json:"nodes"`
+							PageInfo gqlPageInfo     `json:"pageInfo"`
+							Nodes    []gqlReviewNode `json:"nodes"`
 						} `json:"reviews"`
 						ReviewThreads struct {
-							PageInfo gqlPageInfo `json:"pageInfo"`
-							Nodes    []struct {
-								Path     string `json:"path"`
-								Line     int    `json:"line"`
-								Comments struct {
-									Nodes []gqlCommentNode `json:"nodes"`
-								} `json:"comments"`
-							} `json:"nodes"`
+							PageInfo gqlPageInfo           `json:"pageInfo"`
+							Nodes    []gqlReviewThreadNode `json:"nodes"`
 						} `json:"reviewThreads"`
 					} `json:"nodes"`
 				} `json:"pullRequests"`
@@ -564,7 +646,7 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 		batch := make([]GitHubItem, 0, len(resp.Repository.PullRequests.Nodes))
 		reachedWatermark := false
 		for _, n := range resp.Repository.PullRequests.Nodes {
-			if !since.IsZero() && !n.UpdatedAt.After(since) {
+			if !since.IsZero() && n.UpdatedAt.Before(since.Add(-time.Second)) {
 				reachedWatermark = true
 				break
 			}
@@ -598,42 +680,76 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 				}
 				comments = append(comments, extra...)
 			}
-			for _, rv := range n.Reviews.Nodes {
-				if strings.TrimSpace(rv.Body) == "" {
-					continue
-				}
-				ts := rv.CreatedAt
-				if rv.SubmittedAt != nil && !rv.SubmittedAt.IsZero() {
-					ts = *rv.SubmittedAt
-				}
-				upd := rv.UpdatedAt
-				if upd.IsZero() {
-					upd = ts
-				}
-				comments = append(comments, GitHubComment{
-					ID:          rv.ID,
-					CommentKind: "review",
-					Author:      authorLogin(rv.Author),
-					Body:        rv.Body,
-					State:       strings.ToLower(rv.State),
-					URL:         rv.URL,
-					CreatedAt:   ts,
-					UpdatedAt:   upd,
-				})
-			}
-			for _, th := range n.ReviewThreads.Nodes {
-				for _, cm := range th.Comments.Nodes {
+			appendReviews := func(nodes []gqlReviewNode) {
+				for _, rv := range nodes {
+					if strings.TrimSpace(rv.Body) == "" {
+						continue
+					}
+					ts := rv.CreatedAt
+					if rv.SubmittedAt != nil && !rv.SubmittedAt.IsZero() {
+						ts = *rv.SubmittedAt
+					}
+					upd := rv.UpdatedAt
+					if upd.IsZero() {
+						upd = ts
+					}
 					comments = append(comments, GitHubComment{
-						ID:          cm.ID,
-						CommentKind: "review_comment",
-						Author:      authorLogin(cm.Author),
-						Body:        cm.Body,
-						ReviewPath:  th.Path,
-						ReviewLine:  th.Line,
-						URL:         cm.URL,
-						CreatedAt:   cm.CreatedAt,
-						UpdatedAt:   cm.UpdatedAt,
+						ID:          rv.ID,
+						CommentKind: "review",
+						Author:      authorLogin(rv.Author),
+						AuthorIsBot: authorIsBot(rv.Author),
+						Body:        rv.Body,
+						State:       strings.ToLower(rv.State),
+						URL:         rv.URL,
+						CreatedAt:   ts,
+						UpdatedAt:   upd,
 					})
+				}
+			}
+			appendReviews(n.Reviews.Nodes)
+			if n.Reviews.PageInfo.HasNextPage && n.Reviews.PageInfo.EndCursor != "" {
+				extraRevs, err := c.fetchMorePRReviews(ctx, n.ID, n.Reviews.PageInfo.EndCursor, stats)
+				if err != nil {
+					return err
+				}
+				appendReviews(extraRevs)
+			}
+			appendThreads := func(threads []gqlReviewThreadNode) error {
+				for _, th := range threads {
+					for _, cm := range th.Comments.Nodes {
+						comments = append(comments, GitHubComment{
+							ID:          cm.ID,
+							CommentKind: "review_comment",
+							Author:      authorLogin(cm.Author),
+							AuthorIsBot: authorIsBot(cm.Author),
+							Body:        cm.Body,
+							ReviewPath:  th.Path,
+							ReviewLine:  th.Line,
+							URL:         cm.URL,
+							CreatedAt:   cm.CreatedAt,
+							UpdatedAt:   cm.UpdatedAt,
+						})
+					}
+					if th.Comments.PageInfo.HasNextPage && th.Comments.PageInfo.EndCursor != "" && th.ID != "" {
+						extraTC, err := c.fetchMoreReviewThreadComments(ctx, th.ID, th.Path, th.Line, th.Comments.PageInfo.EndCursor, stats)
+						if err != nil {
+							return err
+						}
+						comments = append(comments, extraTC...)
+					}
+				}
+				return nil
+			}
+			if err := appendThreads(n.ReviewThreads.Nodes); err != nil {
+				return err
+			}
+			if n.ReviewThreads.PageInfo.HasNextPage && n.ReviewThreads.PageInfo.EndCursor != "" {
+				extraThreads, err := c.fetchMorePRReviewThreads(ctx, n.ID, n.ReviewThreads.PageInfo.EndCursor, stats)
+				if err != nil {
+					return err
+				}
+				if err := appendThreads(extraThreads); err != nil {
+					return err
 				}
 			}
 			sort.Slice(comments, func(i, j int) bool {
@@ -650,6 +766,7 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 				Body:         n.Body,
 				State:        strings.ToLower(n.State),
 				Author:       authorLogin(n.Author),
+				AuthorIsBot:  authorIsBot(n.Author),
 				URL:          n.URL,
 				Labels:       labels,
 				FilesChanged: files,
@@ -702,7 +819,108 @@ func (c *GitHubClient) fetchMoreComments(ctx context.Context, nodeID, cursor str
 				ID:          cm.ID,
 				CommentKind: "issue_comment",
 				Author:      authorLogin(cm.Author),
+				AuthorIsBot: authorIsBot(cm.Author),
 				Body:        cm.Body,
+				URL:         cm.URL,
+				CreatedAt:   cm.CreatedAt,
+				UpdatedAt:   cm.UpdatedAt,
+			})
+		}
+		if !resp.Node.Comments.PageInfo.HasNextPage {
+			break
+		}
+		cursor = resp.Node.Comments.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+func (c *GitHubClient) fetchMorePRReviews(ctx context.Context, prNodeID, cursor string, stats *GitHubSyncStats) ([]gqlReviewNode, error) {
+	var out []gqlReviewNode
+	for cursor != "" {
+		var resp struct {
+			RateLimit gqlRateLimit `json:"rateLimit"`
+			Node      struct {
+				Reviews struct {
+					PageInfo gqlPageInfo     `json:"pageInfo"`
+					Nodes    []gqlReviewNode `json:"nodes"`
+				} `json:"reviews"`
+			} `json:"node"`
+		}
+		if err := c.doGraphQL(ctx, morePRReviewsQuery, map[string]any{
+			"id":     prNodeID,
+			"cursor": cursor,
+		}, &resp, stats); err != nil {
+			return nil, fmt.Errorf("fetch extra PR reviews for %s: %w", prNodeID, err)
+		}
+		stats.GraphQLCostTotal += resp.RateLimit.Cost
+		stats.RateRemaining = resp.RateLimit.Remaining
+		out = append(out, resp.Node.Reviews.Nodes...)
+		if !resp.Node.Reviews.PageInfo.HasNextPage {
+			break
+		}
+		cursor = resp.Node.Reviews.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+func (c *GitHubClient) fetchMorePRReviewThreads(ctx context.Context, prNodeID, cursor string, stats *GitHubSyncStats) ([]gqlReviewThreadNode, error) {
+	var out []gqlReviewThreadNode
+	for cursor != "" {
+		var resp struct {
+			RateLimit gqlRateLimit `json:"rateLimit"`
+			Node      struct {
+				ReviewThreads struct {
+					PageInfo gqlPageInfo           `json:"pageInfo"`
+					Nodes    []gqlReviewThreadNode `json:"nodes"`
+				} `json:"reviewThreads"`
+			} `json:"node"`
+		}
+		if err := c.doGraphQL(ctx, morePRReviewThreadsQuery, map[string]any{
+			"id":     prNodeID,
+			"cursor": cursor,
+		}, &resp, stats); err != nil {
+			return nil, fmt.Errorf("fetch extra PR reviewThreads for %s: %w", prNodeID, err)
+		}
+		stats.GraphQLCostTotal += resp.RateLimit.Cost
+		stats.RateRemaining = resp.RateLimit.Remaining
+		out = append(out, resp.Node.ReviewThreads.Nodes...)
+		if !resp.Node.ReviewThreads.PageInfo.HasNextPage {
+			break
+		}
+		cursor = resp.Node.ReviewThreads.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+func (c *GitHubClient) fetchMoreReviewThreadComments(ctx context.Context, threadNodeID, path string, line int, cursor string, stats *GitHubSyncStats) ([]GitHubComment, error) {
+	var out []GitHubComment
+	for cursor != "" {
+		var resp struct {
+			RateLimit gqlRateLimit `json:"rateLimit"`
+			Node      struct {
+				Comments struct {
+					PageInfo gqlPageInfo      `json:"pageInfo"`
+					Nodes    []gqlCommentNode `json:"nodes"`
+				} `json:"comments"`
+			} `json:"node"`
+		}
+		if err := c.doGraphQL(ctx, moreReviewThreadCommentsQuery, map[string]any{
+			"id":     threadNodeID,
+			"cursor": cursor,
+		}, &resp, stats); err != nil {
+			return nil, fmt.Errorf("fetch extra review thread comments for %s: %w", threadNodeID, err)
+		}
+		stats.GraphQLCostTotal += resp.RateLimit.Cost
+		stats.RateRemaining = resp.RateLimit.Remaining
+		for _, cm := range resp.Node.Comments.Nodes {
+			out = append(out, GitHubComment{
+				ID:          cm.ID,
+				CommentKind: "review_comment",
+				Author:      authorLogin(cm.Author),
+				AuthorIsBot: authorIsBot(cm.Author),
+				Body:        cm.Body,
+				ReviewPath:  path,
+				ReviewLine:  line,
 				URL:         cm.URL,
 				CreatedAt:   cm.CreatedAt,
 				UpdatedAt:   cm.UpdatedAt,
@@ -722,23 +940,31 @@ func AppendGitHubCache(cacheDir string, items []GitHubItem) error {
 	if len(items) == 0 || strings.TrimSpace(cacheDir) == "" {
 		return nil
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return err
 	}
 	path := filepath.Join(cacheDir, "items.jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	w := bufio.NewWriterSize(f, 64<<10)
-	enc := json.NewEncoder(w)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	for _, it := range items {
 		if err := enc.Encode(it); err != nil {
+			_ = f.Close()
 			return err
 		}
 	}
-	return w.Flush()
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // LoadGitHubCache reads the JSONL cache, deduplicating by (kind, number) with

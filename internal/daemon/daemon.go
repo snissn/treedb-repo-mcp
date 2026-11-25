@@ -63,6 +63,7 @@ type DaemonRuntimeStatus struct {
 	LastMaintain       string `json:"last_maintain,omitempty"`
 	LastRepoError      string `json:"last_repo_error,omitempty"`
 	LastGitHubError    string `json:"last_github_error,omitempty"`
+	InitialSyncing     bool   `json:"initial_syncing,omitempty"`
 }
 
 // SyncResult is returned by TriggerSync / MCP sync_now.
@@ -125,6 +126,8 @@ type Daemon struct {
 	githubPolling      bool
 	repoChangesApplied int64
 	dirtyWrites        bool
+	writeGen           uint64
+	initialSyncing     bool
 	lastRepoSync       time.Time
 	lastGitHubSync     time.Time
 	lastMaintain       time.Time
@@ -186,6 +189,7 @@ func (d *Daemon) Status() StatusReport {
 		RepoChangesApplied: d.repoChangesApplied,
 		LastRepoError:      d.lastRepoError,
 		LastGitHubError:    d.lastGitHubError,
+		InitialSyncing:     d.initialSyncing,
 	}
 	if !d.lastRepoSync.IsZero() {
 		rt.LastRepoSync = d.lastRepoSync.UTC().Format(time.RFC3339)
@@ -270,6 +274,7 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 	if changed {
 		d.repoChangesApplied++
 		d.dirtyWrites = true
+		d.writeGen++
 	}
 }
 
@@ -284,6 +289,7 @@ func (d *Daemon) setGitHubSyncResult(err error, changed bool) {
 	d.lastGitHubError = ""
 	if changed {
 		d.dirtyWrites = true
+		d.writeGen++
 	}
 }
 
@@ -301,7 +307,10 @@ func (d *Daemon) StartBackgroundSync(ctx context.Context) func() {
 		}()
 	}
 
-	if !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && d.ghClient != nil && d.cfg.GitHubPollInterval > 0 {
+	d.syncMu.Lock()
+	hasGHClient := d.ghClient != nil
+	d.syncMu.Unlock()
+	if !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && hasGHClient && d.cfg.GitHubPollInterval > 0 {
 		d.stateMu.Lock()
 		d.githubPolling = true
 		d.stateMu.Unlock()
@@ -360,6 +369,7 @@ func (d *Daemon) runMaintainLoop(ctx context.Context) {
 		case <-ticker.C:
 			d.stateMu.Lock()
 			dirty := d.dirtyWrites
+			gen := d.writeGen
 			d.stateMu.Unlock()
 			if !dirty {
 				continue
@@ -375,7 +385,9 @@ func (d *Daemon) runMaintainLoop(ctx context.Context) {
 			}
 			d.stateMu.Lock()
 			d.lastMaintain = time.Now().UTC()
-			d.dirtyWrites = false
+			if d.writeGen == gen {
+				d.dirtyWrites = false
+			}
 			d.stateMu.Unlock()
 			if mStats.IndexesRewritten > 0 || mStats.StorageCompacted {
 				d.logf("[daemon] maintenance completed: collections=%d rewritten=%d compacted=%v", mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
@@ -553,6 +565,11 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 						d.watchDegraded = true
 					}
 					d.stateMu.Unlock()
+					if deg && fallbackTicker == nil {
+						fallbackTicker = time.NewTicker(15 * time.Second)
+						defer fallbackTicker.Stop()
+						fallbackCh = fallbackTicker.C
+					}
 					needFullSync = true
 					armTimer()
 					continue
@@ -567,7 +584,9 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 				return
 			}
 			if ctx.Err() == nil {
-				d.logf("[daemon] fsnotify error: %v", wErr)
+				d.logf("[daemon] fsnotify error: %v (scheduling full resync)", wErr)
+				needFullSync = true
+				armTimer()
 			}
 		}
 	}
@@ -596,7 +615,7 @@ func (d *Daemon) runRepoFallbackPoll(ctx context.Context) {
 func shouldSkipWatchDirName(name string) bool {
 	switch name {
 	case ".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
-		".mypy_cache", ".ruff_cache", "target", "dist", "build", ".next", ".turbo", ".lake":
+		".mypy_cache", ".ruff_cache", ".next", ".turbo", ".lake":
 		return true
 	}
 	return false
@@ -642,6 +661,12 @@ func addRecursiveWatches(w *fsnotify.Watcher, root string, logf func(string, ...
 // TCP HTTP listener (if cfg.HTTPAddr != "") using mcpHandler at /mcp.
 // Blocks until ctx is canceled, then gracefully shuts down listeners.
 func (d *Daemon) Serve(ctx context.Context, mcpHandler http.Handler) error {
+	return d.ServeWithReady(ctx, mcpHandler, nil)
+}
+
+// ServeWithReady binds listeners first, invokes onReady (if non-nil) once every
+// listener is accepting connections, then blocks until ctx is canceled.
+func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, onReady func()) error {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpHandler)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -671,7 +696,11 @@ func (d *Daemon) Serve(ctx context.Context, mcpHandler http.Handler) error {
 		if err != nil {
 			return fmt.Errorf("listen unix %q: %w", d.cfg.SocketPath, err)
 		}
-		_ = os.Chmod(d.cfg.SocketPath, 0o600)
+		if chmodErr := os.Chmod(d.cfg.SocketPath, 0o600); chmodErr != nil {
+			_ = ln.Close()
+			_ = os.Remove(d.cfg.SocketPath)
+			return fmt.Errorf("chmod unix socket %q: %w", d.cfg.SocketPath, chmodErr)
+		}
 		listeners = append(listeners, ln)
 		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second}
 		servers = append(servers, srv)
@@ -705,6 +734,9 @@ func (d *Daemon) Serve(ctx context.Context, mcpHandler http.Handler) error {
 	if len(servers) == 0 {
 		return errors.New("daemon: neither socket_path nor http_addr is configured")
 	}
+	if onReady != nil {
+		onReady()
+	}
 
 	var serveErr error
 	select {
@@ -723,21 +755,55 @@ func (d *Daemon) Serve(ctx context.Context, mcpHandler http.Handler) error {
 	return serveErr
 }
 
+// StartInitialSync runs one asynchronous startup sync (initial full sync + maintain
+// if never indexed yet, or quick incremental catch-up) and returns a wait function
+// that MUST be awaited before closing the store.
+func (d *Daemon) StartInitialSync(ctx context.Context) func() {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, hasRepo, _ := d.store.GetSyncState("repo")
+		doGitHub := !d.cfg.DisableGitHub && d.cfg.GitHubRepo != ""
+		doMaintain := !hasRepo
+		d.stateMu.Lock()
+		d.initialSyncing = true
+		d.stateMu.Unlock()
+		defer func() {
+			d.stateMu.Lock()
+			d.initialSyncing = false
+			d.stateMu.Unlock()
+		}()
+		if !hasRepo {
+			d.logf("[daemon] initial repository sync starting in background...")
+		}
+		if _, err := d.TriggerSync(ctx, true, doGitHub, doMaintain); err != nil && ctx.Err() == nil {
+			d.logf("[daemon] startup sync finished with warnings: %v", err)
+		}
+	}()
+	return wg.Wait
+}
+
 func prepareUnixSocket(sockPath string) error {
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		return fmt.Errorf("create socket dir: %w", err)
 	}
-	if _, err := os.Stat(sockPath); err == nil {
+	info, err := os.Lstat(sockPath)
+	if err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("refusing to remove non-socket path %q (mode %s)", sockPath, info.Mode())
+		}
 		// Probe if an active daemon is already listening on this socket.
-		conn, dialErr := net.DialTimeout("unix", sockPath, 300*time.Millisecond)
+		conn, dialErr := net.DialTimeout("unix", sockPath, 1*time.Second)
 		if dialErr == nil {
 			_ = conn.Close()
 			return fmt.Errorf("daemon already listening on %s", sockPath)
 		}
-		// Stale socket file from a previous crash; remove it.
 		if rmErr := os.Remove(sockPath); rmErr != nil {
 			return fmt.Errorf("remove stale socket %s: %w", sockPath, rmErr)
 		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat socket %q: %w", sockPath, err)
 	}
 	return nil
 }

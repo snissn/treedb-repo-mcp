@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -82,6 +83,9 @@ type SyncStateRecord struct {
 
 // Open opens (or initializes) the TreeDB store for cfg.
 func Open(cfg config.Config, readOnly bool) (*Store, error) {
+	if err := cfg.Embedding.Validate(); err != nil {
+		return nil, err
+	}
 	dbDir := cfg.DBDir()
 	if !readOnly {
 		if err := os.MkdirAll(dbDir, 0o755); err != nil {
@@ -111,6 +115,8 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		//   column_store + column_graph vector indexes.
 		profile := treedb.ProfileNoWALFast
 		if cfg.Embedding.Enabled() {
+			profile = treedb.ProfileCommandWALDurable
+		} else if persisted, ok, err := backenddb.LoadPersistedDurabilityProfile(filepath.Join(dbDir, "maindb")); err == nil && ok && string(persisted) == string(treedb.ProfileCommandWALDurable) {
 			profile = treedb.ProfileCommandWALDurable
 		}
 		opts := treedb.OptionsFor(profile, dbDir)
@@ -500,6 +506,10 @@ func (s *Store) DiskUsageBytes() int64 {
 
 // EncodeParentID escapes "#" in repo paths so they satisfy TreeDB chunking.ValidateParentID.
 func EncodeParentID(rawPath string) string {
-	norm := filepath.ToSlash(rawPath)
-	return strings.ReplaceAll(norm, "#", "%23")
+	if !utf8.ValidString(rawPath) {
+		rawPath = strings.ToValidUTF8(rawPath, "_")
+	}
+	s := strings.ReplaceAll(rawPath, "%", "%25")
+	s = strings.ReplaceAll(s, "#", "%23")
+	return s
 }

@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -135,8 +138,8 @@ func normalizeTopK(k int) int {
 	if k <= 0 {
 		return 10
 	}
-	if k > 50 {
-		return 50
+	if k > 100 {
+		return 100
 	}
 	return k
 }
@@ -237,7 +240,7 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	}
 
 	var leaves []collections.HybridScalarFilter
-	if v := strings.TrimSpace(opts.TopDir); v != "" {
+	if v := normalizeTopDirFilter(opts.TopDir); v != "" {
 		leaves = append(leaves, collections.HybridScalarFilter{IndexName: "top_dir", Value: v})
 	}
 	if v := strings.TrimSpace(opts.SubDir); v != "" {
@@ -378,8 +381,17 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 	start := time.Now()
 	topK := normalizeTopK(opts.TopK)
 	scope := strings.ToLower(strings.TrimSpace(opts.Scope))
-	if scope == "" {
+	switch scope {
+	case "", "all":
 		scope = "all"
+	case "issue", "issues":
+		scope = "issues"
+	case "pr", "prs", "pull", "pulls":
+		scope = "prs"
+	case "comment", "comments":
+		scope = "comments"
+	default:
+		return Response{}, fmt.Errorf("unsupported github scope %q (want all, issues, prs, or comments)", opts.Scope)
 	}
 	mode, err := e.resolveSearchMode(opts.Mode)
 	if err != nil {
@@ -395,9 +407,16 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 		return Response{}, err
 	}
 
+	hasThreadOnlyFilter := strings.TrimSpace(opts.State) != "" || strings.TrimSpace(opts.Label) != ""
+	if scope == "comments" && hasThreadOnlyFilter {
+		return Response{}, errors.New(`state and label filters are only supported for issues/prs (use scope="all", "issues", or "prs")`)
+	}
 	wantItems := scope == "all" || scope == "issues" || scope == "prs"
-	wantComments := scope == "all" || scope == "comments"
+	wantComments := (scope == "all" && !hasThreadOnlyFilter) || scope == "comments"
 	if opts.CommentKind != "" {
+		if hasThreadOnlyFilter {
+			return Response{}, errors.New("comment_kind cannot be combined with thread-only state or label filters")
+		}
 		wantItems = false
 		wantComments = true
 	}
@@ -429,13 +448,13 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 			if v := strings.ToLower(strings.TrimSpace(opts.State)); v != "" {
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "state", Value: v})
 			}
-			if v := strings.TrimSpace(opts.Author); v != "" {
+			if v := strings.ToLower(strings.TrimSpace(opts.Author)); v != "" {
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "author", Value: v})
 			}
 			if opts.ExcludeBots {
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "is_bot", Value: false})
 			}
-			if v := strings.TrimSpace(opts.Label); v != "" {
+			if v := strings.ToLower(strings.TrimSpace(opts.Label)); v != "" {
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "labels", Value: v})
 			}
 			if opts.NumberMin > 0 || opts.NumberMax > 0 {
@@ -496,7 +515,7 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 		go func() {
 			defer wg.Done()
 			var leaves []collections.HybridScalarFilter
-			if v := strings.TrimSpace(opts.Author); v != "" {
+			if v := strings.ToLower(strings.TrimSpace(opts.Author)); v != "" {
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "author", Value: v})
 			}
 			if opts.ExcludeBots {
@@ -559,6 +578,11 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 		itemHits = filterGitHubHits(itemHits, opts, scope, afterUnix, hasAfter, beforeUnix, hasBefore)
 		commentHits = filterGitHubHits(commentHits, opts, scope, afterUnix, hasAfter, beforeUnix, hasBefore)
 	}
+	maxPerThread := opts.MaxPerThread
+	if maxPerThread <= 0 {
+		maxPerThread = 2
+	}
+	commentHits = collapseHitsByThread(commentHits, topK, maxPerThread)
 	merged := mergeRankedLists([][]Hit{itemHits, commentHits}, topK)
 	return Response{
 		Query:       opts.Query,
@@ -585,7 +609,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	switch colName {
 	case "repo", store.ColRepoChunks:
 		col = e.store.RepoChunks
-		if v := strings.TrimSpace(opts.TopDir); v != "" {
+		if v := normalizeTopDirFilter(opts.TopDir); v != "" {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "top_dir", Value: v})
 		}
 		if v := strings.TrimSpace(strings.TrimPrefix(opts.Ext, ".")); v != "" {
@@ -593,6 +617,11 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		}
 	case "gh_items", "issues", "prs":
 		col = e.store.GHItems
+		if colName == "issues" {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "kind", Value: "issue"})
+		} else if colName == "prs" {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "kind", Value: "pr"})
+		}
 		if opts.ExcludeBots {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "is_bot", Value: false})
 		}
@@ -629,7 +658,13 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		if err == nil {
 			resp.Explain = tResp.Explain
 			resp.TextStats = &tResp.Stats
-			resp.Hits = decodeTextResultsForCollection(col.Meta().Name, tResp.Results, opts.Phrase)
+			hits := decodeTextResultsForCollection(col.Meta().Name, tResp.Results, opts.Phrase)
+			if col == e.store.RepoChunks {
+				hits = collapseCodeHits(hits, topK, maxPerParent)
+			} else if col == e.store.GHComments {
+				hits = collapseHitsByThread(hits, topK, maxPerParent)
+			}
+			resp.Hits = hits
 			resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 			return resp, nil
 		}
@@ -715,33 +750,54 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 // SearchUnified fans out across repo code/docs, GitHub issues, PRs, and comments concurrently.
 func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Response, error) {
 	start := time.Now()
+	if strings.TrimSpace(opts.Query) == "" {
+		return Response{}, errors.New("query is required")
+	}
 	topK := normalizeTopK(opts.TopK)
 	mode, err := e.resolveSearchMode(opts.Mode)
 	if err != nil {
 		return Response{}, err
 	}
-	sources := opts.Sources
-	if len(sources) == 0 {
-		sources = []string{"repo", "issues", "prs", "comments"}
-	}
 	wantRepo, wantIssues, wantPRs, wantComments := false, false, false, false
-	for _, s := range sources {
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "repo", "code":
-			wantRepo = true
-		case "issues", "issue":
-			wantIssues = true
-		case "prs", "pr":
-			wantPRs = true
-		case "comments", "comment":
-			wantComments = true
+	if len(opts.Sources) == 0 {
+		wantRepo, wantIssues, wantPRs, wantComments = true, true, true, true
+	} else {
+		for _, src := range opts.Sources {
+			switch strings.ToLower(strings.TrimSpace(src)) {
+			case "repo", "code":
+				wantRepo = true
+			case "issue", "issues":
+				wantIssues = true
+			case "pr", "prs":
+				wantPRs = true
+			case "comment", "comments":
+				wantComments = true
+			default:
+				return Response{}, fmt.Errorf("unsupported source %q (want repo, issues, prs, or comments)", src)
+			}
 		}
+	}
+	maxPerParent := opts.MaxPerParent
+	if maxPerParent <= 0 {
+		maxPerParent = 2
 	}
 
 	var mu sync.Mutex
 	var lists [][]Hit
 	var firstErr error
 	var wg sync.WaitGroup
+
+	addList := func(hits []Hit, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil && firstErr == nil {
+			firstErr = err
+			return
+		}
+		if len(hits) > 0 {
+			lists = append(lists, hits)
+		}
+	}
 
 	if wantRepo {
 		wg.Add(1)
@@ -753,33 +809,36 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				Operator:         opts.Operator,
 				QueryMode:        opts.QueryMode,
 				TopK:             topK,
-				MaxChunksPerFile: max(1, opts.MaxPerParent),
+				MaxChunksPerFile: maxPerParent,
+				Explain:          opts.Explain,
 			})
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil && firstErr == nil {
-				firstErr = err
-				return
-			}
-			if len(r.Hits) > 0 {
-				lists = append(lists, r.Hits)
-			}
+			addList(r.Hits, err)
 		}()
 	}
 
-	if wantIssues || wantPRs || wantComments {
+	var ghScopes []string
+	switch {
+	case wantIssues && wantPRs && wantComments:
+		ghScopes = []string{"all"}
+	case wantIssues && wantPRs:
+		ghScopes = []string{"issues", "prs"}
+	case wantIssues && wantComments:
+		ghScopes = []string{"issues", "comments"}
+	case wantPRs && wantComments:
+		ghScopes = []string{"prs", "comments"}
+	case wantIssues:
+		ghScopes = []string{"issues"}
+	case wantPRs:
+		ghScopes = []string{"prs"}
+	case wantComments:
+		ghScopes = []string{"comments"}
+	}
+
+	for _, sc := range ghScopes {
+		scope := sc
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			scope := "all"
-			switch {
-			case wantIssues && !wantPRs && !wantComments:
-				scope = "issues"
-			case wantPRs && !wantIssues && !wantComments:
-				scope = "prs"
-			case wantComments && !wantIssues && !wantPRs:
-				scope = "comments"
-			}
 			r, err := e.SearchGitHub(ctx, GitHubOptions{
 				Query:        opts.Query,
 				Scope:        scope,
@@ -788,17 +847,10 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				QueryMode:    opts.QueryMode,
 				ExcludeBots:  opts.ExcludeBots,
 				TopK:         topK,
-				MaxPerThread: max(1, opts.MaxPerParent),
+				MaxPerThread: maxPerParent,
+				Explain:      opts.Explain,
 			})
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil && firstErr == nil {
-				firstErr = err
-				return
-			}
-			if len(r.Hits) > 0 {
-				lists = append(lists, r.Hits)
-			}
+			addList(r.Hits, err)
 		}()
 	}
 
@@ -806,11 +858,12 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if firstErr != nil {
 		return Response{}, firstErr
 	}
+	merged := mergeRankedLists(lists, topK)
 	return Response{
 		Query:     opts.Query,
 		Mode:      mode,
 		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
-		Hits:      mergeRankedLists(lists, topK),
+		Hits:      merged,
 	}, nil
 }
 
@@ -1004,7 +1057,10 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 	if offset >= len(page) {
 		page = []ThreadCommentView{}
 	} else {
-		end := min(offset+limit, len(page))
+		end := len(page)
+		if offset < len(page) && limit < len(page)-offset {
+			end = offset + limit
+		}
 		page = page[offset:end]
 	}
 
@@ -1095,6 +1151,8 @@ type repoChunkDoc struct {
 
 type ghItemDoc struct {
 	Title        string `json:"title"`
+	LabelsText   string `json:"labels_text"`
+	FilesChanged string `json:"files_changed"`
 	Body         string `json:"body"`
 	ChunkOrdinal int    `json:"chunk_ordinal"`
 	Meta         struct {
@@ -1130,6 +1188,7 @@ type ghCommentMeta struct {
 }
 
 type ghCommentDoc struct {
+	ReviewPath   string        `json:"review_path"`
 	ParentTitle  string        `json:"parent_title"`
 	Body         string        `json:"body"`
 	ChunkOrdinal int           `json:"chunk_ordinal"`
@@ -1387,21 +1446,76 @@ func collapseCodeHits(hits []Hit, topK, maxPerFile int) []Hit {
 	return out
 }
 
+func normalizeTopDirFilter(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "." {
+		return "(root)"
+	}
+	return strings.Trim(v, "/")
+}
+
+func collapseHitsByThread(hits []Hit, topK, maxPerThread int) []Hit {
+	if maxPerThread <= 0 {
+		return hits
+	}
+	counts := make(map[int]int)
+	out := make([]Hit, 0, min(len(hits), topK))
+	for _, h := range hits {
+		if h.Number > 0 {
+			if counts[h.Number] >= maxPerThread {
+				continue
+			}
+			counts[h.Number]++
+		}
+		h.Rank = len(out) + 1
+		out = append(out, h)
+		if len(out) >= topK {
+			break
+		}
+	}
+	return out
+}
+
 func hitMatchesCodeOpts(h Hit, opts CodeOptions) bool {
-	if opts.Path != "" && h.Path != opts.Path {
+	parts := strings.Split(strings.TrimPrefix(h.Path, "./"), "/")
+	topDir := "(root)"
+	subDir := "(root)"
+	if len(parts) >= 2 {
+		topDir = parts[0]
+		if len(parts) >= 3 {
+			subDir = parts[0] + "/" + parts[1]
+		} else {
+			subDir = parts[0]
+		}
+	}
+	if v := normalizeTopDirFilter(opts.TopDir); v != "" && topDir != v {
 		return false
 	}
-	if opts.TopDir != "" && !strings.HasPrefix(h.Path, opts.TopDir+"/") && (opts.TopDir != "(root)" || strings.Contains(h.Path, "/")) {
-		return false
-	}
-	if opts.SubDir != "" && !strings.HasPrefix(h.Path, opts.SubDir+"/") {
-		return false
-	}
-	if opts.Ext != "" {
-		ext := strings.ToLower(strings.TrimPrefix(opts.Ext, "."))
-		if !strings.HasSuffix(strings.ToLower(h.Path), "."+ext) {
+	if v := strings.Trim(strings.TrimSpace(opts.SubDir), "/"); v != "" {
+		if v == "." {
+			v = "(root)"
+		}
+		if subDir != v {
 			return false
 		}
+	}
+	if v := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), ".")); v != "" {
+		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(h.Path), "."))
+		if ext == "" {
+			ext = "none"
+		}
+		if ext != v {
+			return false
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(opts.Lang)); v != "" {
+		_, lang, _, _ := (&config.Config{}).ClassifyRepoFile(h.Path)
+		if strings.ToLower(lang) != v {
+			return false
+		}
+	}
+	if v := strings.TrimSpace(opts.Path); v != "" && h.Path != v {
+		return false
 	}
 	return true
 }
@@ -1547,24 +1661,35 @@ func filterGitHubHits(hits []Hit, opts GitHubOptions, scope string, afterUnix in
 	return out
 }
 
+var conservativeStopWordSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(store.ConservativeStopWords))
+	for _, w := range store.ConservativeStopWords {
+		m[strings.ToLower(w)] = struct{}{}
+	}
+	return m
+}()
+
 func tokenizeSimpleAlphaNum(s string) []string {
 	var out []string
-	start := -1
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		isWord := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-		if isWord {
-			if start == -1 {
-				start = i
-			}
-		} else if start != -1 {
-			out = append(out, strings.ToLower(s[start:i]))
-			start = -1
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		tok := cur.String()
+		cur.Reset()
+		if _, stop := conservativeStopWordSet[tok]; !stop {
+			out = append(out, tok)
 		}
 	}
-	if start != -1 {
-		out = append(out, strings.ToLower(s[start:]))
+	for _, r := range s {
+		if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(unicode.ToLower(r))
+		} else {
+			flush()
+		}
 	}
+	flush()
 	return out
 }
 
@@ -1576,32 +1701,22 @@ func textMatchesPhrase(text string, phraseTerms []string, slop int) bool {
 	if len(tokens) < len(phraseTerms) {
 		return false
 	}
-	first := phraseTerms[0]
-	for i := 0; i < len(tokens); i++ {
-		if tokens[i] != first {
-			continue
-		}
-		if len(phraseTerms) == 1 {
+	var matchFrom func(ti, prevPos int) bool
+	matchFrom = func(ti, prevPos int) bool {
+		if ti == len(phraseTerms) {
 			return true
 		}
-		pos := i
-		ok := true
-		for ti := 1; ti < len(phraseTerms); ti++ {
-			found := false
-			limit := min(len(tokens)-1, pos+1+slop)
-			for j := pos + 1; j <= limit; j++ {
-				if tokens[j] == phraseTerms[ti] {
-					pos = j
-					found = true
-					break
-				}
-			}
-			if !found {
-				ok = false
-				break
+		limit := min(len(tokens)-1, prevPos+1+slop)
+		for j := prevPos + 1; j <= limit; j++ {
+			if tokens[j] == phraseTerms[ti] && matchFrom(ti+1, j) {
+				return true
 			}
 		}
-		if ok {
+		return false
+	}
+	first := phraseTerms[0]
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i] == first && matchFrom(1, i) {
 			return true
 		}
 	}
@@ -1625,13 +1740,17 @@ func docMatchesPhrase(colName string, raw []byte, phraseTerms []string, slop int
 			return false
 		}
 		return textMatchesPhrase(d.Title, phraseTerms, slop) ||
+			textMatchesPhrase(d.LabelsText, phraseTerms, slop) ||
+			textMatchesPhrase(d.FilesChanged, phraseTerms, slop) ||
 			textMatchesPhrase(d.Body, phraseTerms, slop)
 	case store.ColGHComments:
 		var d ghCommentDoc
 		if json.Unmarshal(raw, &d) != nil {
 			return false
 		}
-		return textMatchesPhrase(d.Body, phraseTerms, slop)
+		return textMatchesPhrase(d.ParentTitle, phraseTerms, slop) ||
+			textMatchesPhrase(d.ReviewPath, phraseTerms, slop) ||
+			textMatchesPhrase(d.Body, phraseTerms, slop)
 	default:
 		return textMatchesPhrase(string(raw), phraseTerms, slop)
 	}

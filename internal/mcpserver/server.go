@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -106,8 +107,17 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 		return json.Marshal(resp)
 	}
 	isNotification := len(bytes.TrimSpace(req.ID)) == 0
-	if req.JSONRPC == "" {
-		req.JSONRPC = "2.0"
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		id := req.ID
+		if len(bytes.TrimSpace(id)) == 0 {
+			id = json.RawMessage("null")
+		}
+		resp := rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: -32600, Message: `invalid request: jsonrpc must be "2.0" and method is required`},
+		}
+		return json.Marshal(resp)
 	}
 
 	var result any
@@ -335,9 +345,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed; use POST /mcp with JSON-RPC 2.0", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body exceeds 4 MiB limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		resp := rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "empty request body"}}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
 	resp, err := s.HandleMessage(r.Context(), body)
@@ -412,20 +435,48 @@ func RunStdioProxy(ctx context.Context, sockPath string, autoStartArgs []string,
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		writeProxyErr := func(msg string) error {
+			var peek struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if json.Unmarshal(line, &peek) == nil && len(bytes.TrimSpace(peek.ID)) == 0 {
+				return nil // notification
+			}
+			id := peek.ID
+			if len(bytes.TrimSpace(id)) == 0 {
+				id = json.RawMessage("null")
+			}
+			b, _ := json.Marshal(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &rpcError{Code: -32000, Message: msg},
+			})
+			_, wErr := out.Write(append(b, '\n'))
+			return wErr
+		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return fmt.Errorf("proxy request to daemon %s: %w", sockPath, err)
+			if wErr := writeProxyErr(fmt.Sprintf("daemon proxy error: %v", err)); wErr != nil {
+				return wErr
+			}
+			continue
 		}
 		respBody, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return readErr
+			if wErr := writeProxyErr(fmt.Sprintf("read daemon response: %v", readErr)); wErr != nil {
+				return wErr
+			}
+			continue
 		}
 		if resp.StatusCode == http.StatusAccepted || len(bytes.TrimSpace(respBody)) == 0 {
 			continue
 		}
 		if resp.StatusCode >= 400 {
-			return fmt.Errorf("daemon returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+			if wErr := writeProxyErr(fmt.Sprintf("daemon returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))); wErr != nil {
+				return wErr
+			}
+			continue
 		}
 		trimmed := bytes.TrimSpace(respBody)
 		if _, err := out.Write(append(trimmed, '\n')); err != nil {

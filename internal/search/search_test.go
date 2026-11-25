@@ -515,3 +515,227 @@ func TestLexicalStoreMaintainSealsPostingBlocks(t *testing.T) {
 		t.Fatalf("unexpected lexical hits after maintain: %+v", res.Hits)
 	}
 }
+
+func TestCodexReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("secrets.yaml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "secrets.yaml"), []byte("api_key: super_secret_ignored_token_777\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-reg")
+	cfg.GitHubRepo = "acme/demo-repo"
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regression 1 (Codex P1): SyncRepoPaths must respect .gitignore
+	if _, err := ingest.SyncRepoPaths(ctx, st, []string{"secrets.yaml"}, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	eng := search.NewEngine(st)
+	secRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "super_secret_ignored_token_777"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secRes.Hits) != 0 {
+		t.Fatalf("expected gitignored secrets.yaml to be excluded by SyncRepoPaths, got %+v", secRes.Hits)
+	}
+
+	// Regression 2 (Codex P2): Becoming empty or binary deletes previously indexed chunks
+	if err := os.WriteFile(filepath.Join(repoDir, "src/solver.go"), []byte("   \n\t  "), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepoPaths(ctx, st, []string{"src/solver.go"}, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	emptyRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "ComputeBellCHSH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyRes.Hits) != 0 {
+		t.Fatalf("expected truncated/empty src/solver.go chunks to be deleted, got %+v", emptyRes.Hits)
+	}
+
+	if err := os.WriteFile(filepath.Join(repoDir, "proofs/bell.lean"), []byte("header\x00binary_chsh_bound"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	binRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "chsh_bound"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(binRes.Hits) != 0 {
+		t.Fatalf("expected binary-replaced proofs/bell.lean chunks to be deleted, got %+v", binRes.Hits)
+	}
+
+	// Regression 3 (Codex P2): Reconcile deleted & emptied GitHub thread comments
+	now := time.Now().UTC()
+	itemV1 := ingest.GitHubItem{
+		Kind: "issue", NodeID: "I_555", Number: 555, Title: "Reconcile test", Body: "Initial body",
+		State: "open", Author: "Alice", URL: "https://github.com/acme/demo-repo/issues/555",
+		CreatedAt: now, UpdatedAt: now,
+		Comments: []ingest.GitHubComment{
+			{ID: "C_KEEP", CommentKind: "issue_comment", Author: "Bob", Body: "surviving_comment_alpha", URL: "u1", CreatedAt: now, UpdatedAt: now},
+			{ID: "C_DEL", CommentKind: "issue_comment", Author: "Bob", Body: "deleted_comment_omega", URL: "u2", CreatedAt: now, UpdatedAt: now},
+			{ID: "C_EMPTY", CommentKind: "issue_comment", Author: "Bob", Body: "emptied_comment_sigma", URL: "u3", CreatedAt: now, UpdatedAt: now},
+		},
+	}
+	if _, _, err := ingest.IndexGitHubItems(ctx, st, []ingest.GitHubItem{itemV1}); err != nil {
+		t.Fatal(err)
+	}
+	itemV2 := itemV1
+	itemV2.Comments = []ingest.GitHubComment{
+		itemV1.Comments[0],
+		{ID: "C_EMPTY", CommentKind: "issue_comment", Author: "Bob", Body: "   ", URL: "u3", CreatedAt: now, UpdatedAt: now},
+	}
+	if _, _, err := ingest.IndexGitHubItems(ctx, st, []ingest.GitHubItem{itemV2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"deleted_comment_omega", "emptied_comment_sigma"} {
+		r, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: gone, Scope: "comments"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Hits) != 0 {
+			t.Fatalf("expected reconciled comment %q to be deleted, got %+v", gone, r.Hits)
+		}
+	}
+	thread, err := eng.GetGitHubThread(555, false, 0, 10)
+	if err != nil || thread.TotalComments != 1 || thread.Comments[0].ID != "C_KEEP" {
+		t.Fatalf("expected only C_KEEP in reconciled thread, got %+v err=%v", thread, err)
+	}
+
+	// Regression 4 (Codex P2): Paginate PR reviews, reviewThreads, and thread comments + __typename=Bot
+	pagSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(body.Query, "issues("):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit":  map[string]any{"cost": 1, "remaining": 4999},
+					"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}}},
+				},
+			})
+		case strings.Contains(body.Query, "pullRequests("):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes": []any{map[string]any{
+								"id": "PR_900", "number": 900, "title": "Paginated PR", "body": "PR body", "state": "OPEN",
+								"url": "https://github.com/acme/demo-repo/pull/900", "createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-02T00:00:00Z",
+								"author": map[string]any{"__typename": "User", "login": "Alice"},
+								"labels": map[string]any{"nodes": []any{}}, "files": map[string]any{"nodes": []any{}},
+								"comments": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"reviews": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "rev_c1"},
+									"nodes":    []any{map[string]any{"id": "R1", "body": "first_page_review", "state": "COMMENTED", "url": "r1", "submittedAt": "2026-10-01T01:00:00Z", "createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z", "author": map[string]any{"__typename": "User", "login": "bob"}}},
+								},
+								"reviewThreads": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "rt_c1"},
+									"nodes": []any{map[string]any{
+										"id": "RT1", "path": "a.go", "line": 10,
+										"comments": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "rtc_c1"},
+											"nodes":    []any{map[string]any{"id": "RTC1", "body": "thread1_page1", "url": "tc1", "createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z", "author": map[string]any{"__typename": "User", "login": "bob"}}},
+										},
+									}},
+								},
+							}},
+						},
+					},
+				},
+			})
+		case strings.Contains(body.Query, "reviews(first: 50"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4997},
+					"node": map[string]any{"reviews": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes":    []any{map[string]any{"id": "R2", "body": "second_page_review_token", "state": "APPROVED", "url": "r2", "submittedAt": "2026-10-01T03:00:00Z", "createdAt": "2026-10-01T03:00:00Z", "updatedAt": "2026-10-01T03:00:00Z", "author": map[string]any{"__typename": "Bot", "login": "custom-ci"}}},
+					}},
+				},
+			})
+		case strings.Contains(body.Query, "reviewThreads(first: 50"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4996},
+					"node": map[string]any{"reviewThreads": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes": []any{map[string]any{
+							"id": "RT2", "path": "b.go", "line": 20,
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes":    []any{map[string]any{"id": "RTC3", "body": "second_page_thread_token", "url": "tc3", "createdAt": "2026-10-01T05:00:00Z", "updatedAt": "2026-10-01T05:00:00Z", "author": map[string]any{"__typename": "User", "login": "carol"}}},
+							},
+						}},
+					}},
+				},
+			})
+		case strings.Contains(body.Query, "PullRequestReviewThread"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4995},
+					"node": map[string]any{"comments": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes":    []any{map[string]any{"id": "RTC2", "body": "thread1_page2_token", "url": "tc2", "createdAt": "2026-10-01T04:00:00Z", "updatedAt": "2026-10-01T04:00:00Z", "author": map[string]any{"__typename": "User", "login": "carol"}}},
+					}},
+				},
+			})
+		}
+	}))
+	defer pagSrv.Close()
+
+	pagClient := &ingest.GitHubClient{Endpoint: pagSrv.URL, Token: "tok", HTTPClient: pagSrv.Client()}
+	if _, err := ingest.SyncGitHub(ctx, st, pagClient, false); err != nil {
+		t.Fatalf("paginated SyncGitHub: %v", err)
+	}
+	for _, wantTok := range []string{"second_page_review_token", "thread1_page2_token", "second_page_thread_token"} {
+		r, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: wantTok, Scope: "comments"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected paginated token %q indexed, got hits=%+v err=%v", wantTok, r.Hits, err)
+		}
+	}
+	botFiltered, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: "second_page_review_token", Scope: "comments", ExcludeBots: true})
+	if err != nil || len(botFiltered.Hits) != 0 {
+		t.Fatalf("expected __typename=Bot review filtered by exclude_bots, got %+v err=%v", botFiltered.Hits, err)
+	}
+
+	// Regression 5: SanitizeIndexText handles underscores & multibyte UTF-8; EncodeParentID injective; top_dir="." works
+	if store.EncodeParentID("foo#bar.md") == store.EncodeParentID("foo%23bar.md") {
+		t.Fatalf("EncodeParentID collision between # and %%23")
+	}
+	san := config.SanitizeIndexText(strings.Repeat("a_", 120) + "éxyz")
+	if strings.Contains(san, "xyz") {
+		t.Fatalf("SanitizeIndexText leaked trailing token after elision: %q", san)
+	}
+	rootRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "Quantum Lattice", TopDir: "."})
+	if err != nil || len(rootRes.Hits) != 1 || rootRes.Hits[0].Path != "README.md" {
+		t.Fatalf("expected top_dir=\".\" to match README.md, got %+v err=%v", rootRes.Hits, err)
+	}
+}

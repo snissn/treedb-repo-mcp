@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // EmbeddingConfig selects an optional semantic embedding backend registered in
@@ -33,6 +34,14 @@ type EmbeddingConfig struct {
 // Enabled reports whether semantic vector indexing and hybrid RRF search are configured.
 func (e EmbeddingConfig) Enabled() bool {
 	return strings.TrimSpace(e.Provider) != "" && e.Dimensions > 0
+}
+
+// Validate rejects partially configured embedding settings (e.g. provider set without dimensions).
+func (e EmbeddingConfig) Validate() error {
+	if strings.TrimSpace(e.Provider) != "" && e.Dimensions <= 0 {
+		return fmt.Errorf("embedding provider %q requires positive --embed-dims", e.Provider)
+	}
+	return nil
 }
 
 // OptionsMap returns the option map passed to TreeDB embedding.Config.
@@ -106,7 +115,7 @@ func DefaultConfig(repoDir string) (Config, error) {
 		home = os.TempDir()
 	}
 	dataDir := filepath.Join(home, ".local", "share", "treedb-repo-mcp", slug+"-"+hash)
-	sockPath := filepath.Join(home, ".cache", "treedb-repo-mcp", slug+"-"+hash+".sock")
+	sockPath := DefaultSocketPath(filepath.Join(home, ".cache", "treedb-repo-mcp"), slug+"-"+hash+".sock", hash)
 
 	return Config{
 		RepoDir:            absRepo,
@@ -260,7 +269,7 @@ func (c Config) ClassifyRepoFile(relPath string) (string, string, bool, string) 
 	if strings.HasPrefix(base, "._") || base == ".ds_store" {
 		return "", "", false, "os_metadata"
 	}
-	if strings.Contains(base, ".bak-") || strings.Contains(base, ".part") {
+	if strings.Contains(base, ".bak-") || strings.HasSuffix(base, ".part") {
 		return "", "", false, "backup_or_part"
 	}
 
@@ -311,7 +320,11 @@ func normalizeExt(s string) string {
 	return s
 }
 
-var ghRemoteRE = regexp.MustCompile(`github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$`)
+var ghRemotePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^https?://(?:[^/@\s]+@)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$`),
+	regexp.MustCompile(`^git@github\.com:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$`),
+	regexp.MustCompile(`^ssh://git@(?:ssh\.)?github\.com(?::\d+)?/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$`),
+}
 
 // DetectGitHubRepo parses "owner/repo" from `git remote get-url origin`.
 func DetectGitHubRepo(repoDir string) (string, error) {
@@ -325,11 +338,25 @@ func DetectGitHubRepo(repoDir string) (string, error) {
 
 // ParseGitHubRemoteURL extracts "owner/repo" from SSH or HTTPS GitHub URLs.
 func ParseGitHubRemoteURL(remote string) (string, error) {
-	m := ghRemoteRE.FindStringSubmatch(strings.TrimSpace(remote))
-	if len(m) != 2 {
-		return "", fmt.Errorf("cannot parse GitHub owner/repo from remote %q", remote)
+	u := strings.TrimSpace(remote)
+	for _, rx := range ghRemotePatterns {
+		if m := rx.FindStringSubmatch(u); len(m) == 2 {
+			return m[1], nil
+		}
 	}
-	return m[1], nil
+	return "", fmt.Errorf("cannot parse GitHub owner/repo from remote %q", remote)
+}
+
+// DefaultSocketPath returns a socket path kept within OS Unix sun_path limits (~95 bytes).
+func DefaultSocketPath(dir, name, hash string) string {
+	candidate := filepath.Join(dir, name)
+	if len(candidate) <= 92 {
+		return candidate
+	}
+	if hash == "" {
+		hash = shortHash(candidate)
+	}
+	return filepath.Join(os.TempDir(), "treedb-mcp-"+hash+".sock")
 }
 
 func sanitizeSlug(s string) string {
@@ -362,7 +389,7 @@ func SanitizeIndexText(s string) string {
 	needsSanitize := false
 	for i := 0; i < len(s); i++ {
 		b := s[i]
-		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 0x80 {
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 {
 			run++
 			if run > MaxIndexTokenBytes {
 				needsSanitize = true
@@ -380,9 +407,12 @@ func SanitizeIndexText(s string) string {
 	tokBytes := 0
 	elided := false
 	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			rl := len(string(r))
-			if tokBytes+rl <= MaxIndexTokenBytes {
+		if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			rl := utf8.RuneLen(r)
+			if rl < 1 {
+				rl = 1
+			}
+			if !elided && tokBytes+rl <= MaxIndexTokenBytes {
 				out.WriteRune(r)
 				tokBytes += rl
 			} else if !elided {

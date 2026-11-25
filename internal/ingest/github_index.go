@@ -14,8 +14,18 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
-// IndexGitHubItems chunks and upserts GitHub issues, PRs, reviews, and comments
-// into TreeDB gh_items and gh_comments collections.
+func chunkParentPrefix(chunkID []byte) string {
+	s := string(chunkID)
+	if idx := strings.LastIndexByte(s, '#'); idx > 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+// IndexGitHubItems replaces (upsert via atomic chunk deletion + batch insert)
+// the given GitHub issues, PRs, and their comments/reviews into TreeDB.
+// Any previously indexed comments for an updated thread that were deleted or
+// emptied are reconciled and removed before inserting the surviving comments.
 func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) (int, int, error) {
 	if len(items) == 0 {
 		return 0, 0, nil
@@ -29,37 +39,64 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 		Separators: []string{"\n## ", "\n\n", "\n", ". ", " ", ""},
 	}
 
+	dedupItems := make([]GitHubItem, 0, len(items))
+	itemIdx := make(map[string]int, len(items))
+	for _, it := range items {
+		if it.Number <= 0 {
+			continue
+		}
+		key := fmt.Sprintf("%s:%d", it.Kind, it.Number)
+		if idx, exists := itemIdx[key]; exists {
+			dedupItems[idx] = it
+		} else {
+			itemIdx[key] = len(dedupItems)
+			dedupItems = append(dedupItems, it)
+		}
+	}
+
 	var itemParentsToReplace [][]byte
+	itemParentsSeen := make(map[string]struct{})
 	var itemChunks []pendingChunk
 
 	var commentParentsToReplace [][]byte
+	commentParentsSeen := make(map[string]struct{})
 	var commentChunks []pendingChunk
 
 	itemChunksWritten := 0
 	commentChunksWritten := 0
 
+	addCommentReplace := func(parentID string) {
+		if parentID == "" {
+			return
+		}
+		if _, dup := commentParentsSeen[parentID]; dup {
+			return
+		}
+		commentParentsSeen[parentID] = struct{}{}
+		commentParentsToReplace = append(commentParentsToReplace, []byte(parentID))
+	}
+
 	flushItems := func() error {
-		if len(itemParentsToReplace) > 0 {
-			if _, err := st.GHItems.DeleteChunkedDocuments(itemParentsToReplace); err != nil {
-				return fmt.Errorf("delete stale gh_items chunks: %w", err)
-			}
-		}
-		if st.HasEmbedder() && len(itemChunks) > 0 {
-			texts := make([][]byte, len(itemChunks))
-			for i := range itemChunks {
-				texts[i] = itemChunks[i].bodyText
-			}
-			vecs, err := st.EmbedTexts(ctx, texts)
-			if err != nil {
-				return fmt.Errorf("embed gh_items: %w", err)
-			}
-			for i := range itemChunks {
-				itemChunks[i].doc["embedding"] = vecs[i]
-			}
-		}
+		var ids, docs [][]byte
 		if len(itemChunks) > 0 {
-			ids := make([][]byte, len(itemChunks))
-			docs := make([][]byte, len(itemChunks))
+			if st.HasEmbedder() {
+				texts := make([][]byte, len(itemChunks))
+				for i := range itemChunks {
+					texts[i] = itemChunks[i].bodyText
+				}
+				vecs, err := st.EmbedTexts(ctx, texts)
+				if err != nil {
+					return fmt.Errorf("embed gh_items: %w", err)
+				}
+				if len(vecs) != len(itemChunks) {
+					return fmt.Errorf("embed gh_items: got %d vectors for %d chunks", len(vecs), len(itemChunks))
+				}
+				for i := range itemChunks {
+					itemChunks[i].doc["embedding"] = vecs[i]
+				}
+			}
+			ids = make([][]byte, len(itemChunks))
+			docs = make([][]byte, len(itemChunks))
 			for i := range itemChunks {
 				ids[i] = itemChunks[i].id
 				raw, err := json.Marshal(itemChunks[i].doc)
@@ -68,38 +105,45 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 				}
 				docs[i] = raw
 			}
+		}
+		if len(itemParentsToReplace) > 0 {
+			if _, err := st.GHItems.DeleteChunkedDocuments(itemParentsToReplace); err != nil {
+				return fmt.Errorf("delete stale gh_items chunks: %w", err)
+			}
+		}
+		if len(ids) > 0 {
 			if _, err := st.GHItems.InsertBatch(ids, docs); err != nil {
 				return fmt.Errorf("insert gh_items batch: %w", err)
 			}
-			itemChunksWritten += len(itemChunks)
+			itemChunksWritten += len(ids)
 		}
 		itemParentsToReplace = itemParentsToReplace[:0]
+		clear(itemParentsSeen)
 		itemChunks = itemChunks[:0]
 		return nil
 	}
 
 	flushComments := func() error {
-		if len(commentParentsToReplace) > 0 {
-			if _, err := st.GHComments.DeleteChunkedDocuments(commentParentsToReplace); err != nil {
-				return fmt.Errorf("delete stale gh_comments chunks: %w", err)
-			}
-		}
-		if st.HasEmbedder() && len(commentChunks) > 0 {
-			texts := make([][]byte, len(commentChunks))
-			for i := range commentChunks {
-				texts[i] = commentChunks[i].bodyText
-			}
-			vecs, err := st.EmbedTexts(ctx, texts)
-			if err != nil {
-				return fmt.Errorf("embed gh_comments: %w", err)
-			}
-			for i := range commentChunks {
-				commentChunks[i].doc["embedding"] = vecs[i]
-			}
-		}
+		var ids, docs [][]byte
 		if len(commentChunks) > 0 {
-			ids := make([][]byte, len(commentChunks))
-			docs := make([][]byte, len(commentChunks))
+			if st.HasEmbedder() {
+				texts := make([][]byte, len(commentChunks))
+				for i := range commentChunks {
+					texts[i] = commentChunks[i].bodyText
+				}
+				vecs, err := st.EmbedTexts(ctx, texts)
+				if err != nil {
+					return fmt.Errorf("embed gh_comments: %w", err)
+				}
+				if len(vecs) != len(commentChunks) {
+					return fmt.Errorf("embed gh_comments: got %d vectors for %d chunks", len(vecs), len(commentChunks))
+				}
+				for i := range commentChunks {
+					commentChunks[i].doc["embedding"] = vecs[i]
+				}
+			}
+			ids = make([][]byte, len(commentChunks))
+			docs = make([][]byte, len(commentChunks))
 			for i := range commentChunks {
 				ids[i] = commentChunks[i].id
 				raw, err := json.Marshal(commentChunks[i].doc)
@@ -108,38 +152,53 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 				}
 				docs[i] = raw
 			}
+		}
+		if len(commentParentsToReplace) > 0 {
+			if _, err := st.GHComments.DeleteChunkedDocuments(commentParentsToReplace); err != nil {
+				return fmt.Errorf("delete stale gh_comments chunks: %w", err)
+			}
+		}
+		if len(ids) > 0 {
 			if _, err := st.GHComments.InsertBatch(ids, docs); err != nil {
 				return fmt.Errorf("insert gh_comments batch: %w", err)
 			}
-			commentChunksWritten += len(commentChunks)
+			commentChunksWritten += len(ids)
 		}
 		commentParentsToReplace = commentParentsToReplace[:0]
+		clear(commentParentsSeen)
 		commentChunks = commentChunks[:0]
 		return nil
 	}
 
-	for _, it := range items {
+	for _, it := range dedupItems {
 		if err := ctx.Err(); err != nil {
 			return itemChunksWritten, commentChunksWritten, err
 		}
 		parentID := fmt.Sprintf("%s:%d", it.Kind, it.Number)
-		itemParentsToReplace = append(itemParentsToReplace, []byte(parentID))
+		if _, dup := itemParentsSeen[parentID]; !dup {
+			itemParentsSeen[parentID] = struct{}{}
+			itemParentsToReplace = append(itemParentsToReplace, []byte(parentID))
+		}
 
+		titleSanitized := sanitizeUTF8(it.Title)
 		body := sanitizeUTF8(it.Body)
 		if strings.TrimSpace(body) == "" {
-			body = it.Title
+			body = titleSanitized
 		}
 		chunks, err := chunking.SplitChunks(parentID, body, chunkCfg)
 		if err != nil || len(chunks) == 0 {
 			chunks = []chunking.Chunk{{ID: parentID + "#0", ParentID: parentID, Ordinal: 0, Kind: chunking.KindChunk, Text: body}}
 		}
-		labels := it.Labels
-		if labels == nil {
-			labels = []string{}
+		labels := make([]string, 0, len(it.Labels))
+		for _, l := range it.Labels {
+			if trimmed := strings.ToLower(strings.TrimSpace(l)); trimmed != "" {
+				labels = append(labels, trimmed)
+			}
 		}
-		filesStr := strings.Join(it.FilesChanged, "\n")
-		labelsStr := strings.Join(labels, " ")
-		isBot := cfg.IsBotLogin(it.Author)
+		filesStr := sanitizeUTF8(strings.Join(it.FilesChanged, "\n"))
+		labelsStr := sanitizeUTF8(strings.Join(labels, " "))
+		authorLower := strings.ToLower(strings.TrimSpace(it.Author))
+		isBot := it.AuthorIsBot || cfg.IsBotLogin(it.Author)
 		var mergedUnix int64
 		if it.MergedAt != nil {
 			mergedUnix = it.MergedAt.UTC().Unix()
@@ -149,7 +208,7 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 			doc := map[string]any{
 				"kind":                    it.Kind,
 				"number":                  it.Number,
-				"title":                   sanitizeUTF8(it.Title),
+				"title":                   titleSanitized,
 				"labels_text":             labelsStr,
 				"files_changed":           filesStr,
 				"body":                    ch.Text,
@@ -159,8 +218,8 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 				"meta": map[string]any{
 					"kind":          it.Kind,
 					"number":        int64(it.Number),
-					"state":         it.State,
-					"author":        it.Author,
+					"state":         strings.ToLower(strings.TrimSpace(it.State)),
+					"author":        authorLower,
 					"is_bot":        isBot,
 					"url":           it.URL,
 					"labels":        labels,
@@ -175,33 +234,51 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 			itemChunks = append(itemChunks, pendingChunk{
 				id:       []byte(ch.ID),
 				doc:      doc,
-				bodyText: []byte(it.Title + "\n" + ch.Text),
+				bodyText: []byte(titleSanitized + "\n" + ch.Text),
 			})
 		}
 
-		// Index all comments/reviews/review-thread comments belonging to this item.
-		// Delete prior comment chunks for this parent_number first if updating? Each
-		// comment has its own stable node ID so deleting by comment parent ID cleanly
-		// handles edits and prevents duplicates.
+		if existingChunkIDs, err := st.GHComments.FindByIndexValue("parent_number", int64(it.Number)); err == nil {
+			for _, cid := range existingChunkIDs {
+				addCommentReplace(chunkParentPrefix(cid))
+			}
+		}
+
+		dedupComments := make([]GitHubComment, 0, len(it.Comments))
+		cmIdx := make(map[string]int, len(it.Comments))
 		for _, cm := range it.Comments {
+			if strings.TrimSpace(cm.ID) == "" {
+				continue
+			}
+			if idx, exists := cmIdx[cm.ID]; exists {
+				dedupComments[idx] = cm
+			} else {
+				cmIdx[cm.ID] = len(dedupComments)
+				dedupComments = append(dedupComments, cm)
+			}
+		}
+
+		for _, cm := range dedupComments {
+			cmParentID := fmt.Sprintf("comment:%s:%d:%s", it.Kind, it.Number, store.EncodeParentID(cm.ID))
+			addCommentReplace(cmParentID)
 			cmBody := sanitizeUTF8(cm.Body)
 			if strings.TrimSpace(cmBody) == "" {
 				continue
 			}
-			cmParentID := fmt.Sprintf("comment:%s:%d:%s", it.Kind, it.Number, store.EncodeParentID(cm.ID))
-			commentParentsToReplace = append(commentParentsToReplace, []byte(cmParentID))
 			cmChunks, err := chunking.SplitChunks(cmParentID, cmBody, chunkCfg)
 			if err != nil || len(cmChunks) == 0 {
 				cmChunks = []chunking.Chunk{{ID: cmParentID + "#0", ParentID: cmParentID, Ordinal: 0, Kind: chunking.KindChunk, Text: cmBody}}
 			}
-			cmIsBot := cfg.IsBotLogin(cm.Author)
+			cmAuthorLower := strings.ToLower(strings.TrimSpace(cm.Author))
+			cmIsBot := cm.AuthorIsBot || cfg.IsBotLogin(cm.Author)
+			reviewPathSanitized := sanitizeUTF8(cm.ReviewPath)
 			for _, ch := range cmChunks {
 				doc := map[string]any{
 					"parent_kind":             it.Kind,
 					"parent_number":           it.Number,
-					"parent_title":            sanitizeUTF8(it.Title),
+					"parent_title":            titleSanitized,
 					"comment_kind":            cm.CommentKind,
-					"review_path":             cm.ReviewPath,
+					"review_path":             reviewPathSanitized,
 					"body":                    ch.Text,
 					chunking.MetaFieldParent:  ch.ParentID,
 					chunking.MetaFieldOrdinal: ch.Ordinal,
@@ -212,9 +289,9 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 						"parent_url":    it.URL,
 						"comment_id":    cm.ID,
 						"comment_kind":  cm.CommentKind,
-						"author":        cm.Author,
+						"author":        cmAuthorLower,
 						"is_bot":        cmIsBot,
-						"state":         cm.State,
+						"state":         strings.ToLower(strings.TrimSpace(cm.State)),
 						"review_path":   cm.ReviewPath,
 						"review_line":   cm.ReviewLine,
 						"url":           cm.URL,
@@ -226,7 +303,7 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 				commentChunks = append(commentChunks, pendingChunk{
 					id:       []byte(ch.ID),
 					doc:      doc,
-					bodyText: []byte(it.Title + "\n" + cm.ReviewPath + "\n" + ch.Text),
+					bodyText: []byte(titleSanitized + "\n" + ch.Text),
 				})
 			}
 		}
@@ -251,9 +328,8 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 	return itemChunksWritten, commentChunksWritten, nil
 }
 
-// SyncGitHub incrementally fetches updated issues/PRs/comments from GitHub (or
-// replays from local JSONL cache if fromCacheOnly is true), updates the local
-// cache, indexes into TreeDB, and updates the sync_state watermark.
+// SyncGitHub performs an initial full fetch or incremental updatedAt sync of all
+// issues, PRs, reviews, and comments for cfg.GitHubRepo into st.
 func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, fromCacheOnly bool) (GitHubSyncStats, error) {
 	cfg := st.Config()
 	if cfg.DisableGitHub || strings.TrimSpace(cfg.GitHubRepo) == "" {
@@ -262,38 +338,44 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	prev, _, _ := st.GetSyncState("github")
 
 	if fromCacheOnly {
-		cached, err := LoadGitHubCache(cfg.GitHubCacheDir())
+		items, err := LoadGitHubCache(cfg.GitHubCacheDir())
 		if err != nil {
-			return GitHubSyncStats{}, err
+			return GitHubSyncStats{}, fmt.Errorf("load github cache: %w", err)
 		}
 		var stats GitHubSyncStats
 		stats.FromCacheOnly = true
-		for _, it := range cached {
-			if it.Kind == "issue" {
-				stats.IssuesFetched++
-				if it.UpdatedAt.After(stats.LatestIssueAt) {
-					stats.LatestIssueAt = it.UpdatedAt
+		if len(items) == 0 {
+			return stats, nil
+		}
+		var latestIssue, latestPR time.Time
+		for _, it := range items {
+			if it.Kind == "pr" {
+				stats.PRsFetched++
+				if it.UpdatedAt.After(latestPR) {
+					latestPR = it.UpdatedAt
 				}
 			} else {
-				stats.PRsFetched++
-				if it.UpdatedAt.After(stats.LatestPRAt) {
-					stats.LatestPRAt = it.UpdatedAt
+				stats.IssuesFetched++
+				if it.UpdatedAt.After(latestIssue) {
+					latestIssue = it.UpdatedAt
 				}
 			}
 			stats.CommentsFetched += len(it.Comments)
 		}
-		if _, _, err := IndexGitHubItems(ctx, st, cached); err != nil {
+		if _, _, err := IndexGitHubItems(ctx, st, items); err != nil {
 			return stats, err
 		}
-		_ = st.PutSyncState("github", store.SyncStateRecord{
+		if err := st.PutSyncState("github", store.SyncStateRecord{
 			GitHubRepo:    cfg.GitHubRepo,
 			IssuesCount:   stats.IssuesFetched,
 			PRsCount:      stats.PRsFetched,
 			CommentsCount: stats.CommentsFetched,
-			LastIssueAt:   stats.LatestIssueAt,
-			LastPRAt:      stats.LatestPRAt,
+			LastIssueAt:   latestIssue,
+			LastPRAt:      latestPR,
 			SyncedAt:      time.Now().UTC(),
-		})
+		}); err != nil {
+			return stats, fmt.Errorf("save github sync state: %w", err)
+		}
 		return stats, nil
 	}
 
@@ -305,12 +387,23 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		}
 	}
 
+	seenIssues := make(map[int]struct{})
+	seenPRs := make(map[int]struct{})
 	stats, err := client.FetchUpdatedSince(ctx, cfg.GitHubRepo, prev.LastIssueAt, prev.LastPRAt, func(batch []GitHubItem) error {
 		if err := AppendGitHubCache(cfg.GitHubCacheDir(), batch); err != nil {
+			return fmt.Errorf("append github cache: %w", err)
+		}
+		if _, _, err := IndexGitHubItems(ctx, st, batch); err != nil {
 			return err
 		}
-		_, _, err := IndexGitHubItems(ctx, st, batch)
-		return err
+		for _, it := range batch {
+			if it.Kind == "pr" {
+				seenPRs[it.Number] = struct{}{}
+			} else {
+				seenIssues[it.Number] = struct{}{}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return stats, err
@@ -324,22 +417,23 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	if stats.LatestPRAt.After(latestPR) {
 		latestPR = stats.LatestPRAt
 	}
-	// Derive accurate cumulative counts from TreeDB storage stats or cache.
 	rec := store.SyncStateRecord{
 		GitHubRepo:    cfg.GitHubRepo,
-		IssuesCount:   prev.IssuesCount + stats.IssuesFetched,
-		PRsCount:      prev.PRsCount + stats.PRsFetched,
-		CommentsCount: prev.CommentsCount + stats.CommentsFetched,
+		IssuesCount:   prev.IssuesCount,
+		PRsCount:      prev.PRsCount,
+		CommentsCount: prev.CommentsCount,
 		LastIssueAt:   latestIssue,
 		LastPRAt:      latestPR,
 		SyncedAt:      time.Now().UTC(),
 	}
 	if prev.LastIssueAt.IsZero() && prev.LastPRAt.IsZero() {
-		rec.IssuesCount = stats.IssuesFetched
-		rec.PRsCount = stats.PRsFetched
+		rec.IssuesCount = len(seenIssues)
+		rec.PRsCount = len(seenPRs)
 		rec.CommentsCount = stats.CommentsFetched
 	}
-	_ = st.PutSyncState("github", rec)
+	if err := st.PutSyncState("github", rec); err != nil {
+		return stats, fmt.Errorf("save github sync state: %w", err)
+	}
 	return stats, nil
 }
 
