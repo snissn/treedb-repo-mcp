@@ -2116,3 +2116,88 @@ func TestCodexRound8Regressions(t *testing.T) {
 		t.Fatalf("expected retry_live.md indexed automatically after transient watcher sync failure, got %+v err=%v", r.Hits, err)
 	})
 }
+
+func TestCodexRound9Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 20 (P2): StartInitialSync retries failed startup repo sync with backoff.
+	t.Run("startup_initial_sync_retries_after_transient_failure", func(t *testing.T) {
+		var mu sync.Mutex
+		failRemaining := 1
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			shouldFail := failRemaining > 0
+			if shouldFail {
+				failRemaining--
+			}
+			mu.Unlock()
+			if shouldFail {
+				http.Error(w, "simulated startup embed outage", http.StatusServiceUnavailable)
+				return
+			}
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "startup.md"), []byte("# Startup\n\nstartup_retry_recovery_token_955\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "startup-retry-model",
+		}
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		dCtx, cancel := context.WithCancel(ctx)
+		waitInit := d.StartInitialSync(dCtx)
+		defer func() {
+			cancel()
+			waitInit()
+		}()
+
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "startup_retry_recovery_token_955", Mode: "lexical"})
+			if err == nil && len(r.Hits) == 1 && r.Hits[0].Path == "startup.md" {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "startup_retry_recovery_token_955", Mode: "lexical"})
+		t.Fatalf("expected startup.md indexed after StartInitialSync automatic retry, got %+v err=%v", r.Hits, err)
+	})
+}

@@ -824,17 +824,23 @@ func (d *Daemon) ServeWithReady(ctx context.Context, mcpHandler http.Handler, on
 	return serveErr
 }
 
-// StartInitialSync runs one asynchronous startup sync (initial full sync + maintain
-// if never indexed yet, or quick incremental catch-up) and returns a wait function
-// that MUST be awaited before closing the store.
+// StartInitialSync runs asynchronous startup synchronization (initial full sync
+// + maintain if never indexed yet, or quick incremental catch-up), retrying any
+// transient repository/maintenance failures with bounded exponential backoff,
+// and returns a wait function that MUST be awaited before closing the store.
 func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		_, hasRepo, _ := d.store.GetSyncState("repo")
-		doGitHub := !d.cfg.DisableGitHub && d.cfg.GitHubRepo != ""
-		doMaintain := !hasRepo || d.store.NeedsEmbeddingResync()
+		d.syncMu.Lock()
+		hasGHClient := d.ghClient != nil
+		d.syncMu.Unlock()
+		needRepo := true
+		needGitHub := !d.cfg.DisableGitHub && d.cfg.GitHubRepo != "" && hasGHClient
+		needMaintain := !hasRepo || d.store.NeedsEmbeddingResync()
+
 		d.stateMu.Lock()
 		d.initialSyncing = true
 		d.stateMu.Unlock()
@@ -846,8 +852,56 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 		if !hasRepo {
 			d.logf("[daemon] initial repository sync starting in background...")
 		}
-		if _, err := d.TriggerSync(ctx, true, doGitHub, doMaintain); err != nil && ctx.Err() == nil {
-			d.logf("[daemon] startup sync finished with warnings: %v", err)
+
+		baseDelay := d.cfg.WatchDebounce
+		if baseDelay < 100*time.Millisecond {
+			baseDelay = 100 * time.Millisecond
+		}
+		retryAttempt := 0
+		for ctx.Err() == nil && (needRepo || needGitHub || needMaintain) {
+			// Only run maintenance on the same pass if repo/github aren't failing first.
+			runMaintNow := needMaintain && !needRepo && !needGitHub
+			res, err := d.TriggerSync(ctx, needRepo, needGitHub, runMaintNow)
+			if needRepo && res.Repo != nil {
+				needRepo = false
+			}
+			if needGitHub && res.GitHub != nil {
+				needGitHub = false
+			} else if needGitHub && d.cfg.GitHubPollInterval > 0 {
+				// Periodic GitHub poller handles subsequent GitHub retries when enabled.
+				needGitHub = false
+			}
+			if runMaintNow && res.Maintain != nil {
+				needMaintain = false
+			}
+			if err == nil {
+				if needMaintain && !needRepo && !needGitHub {
+					// Repo/GitHub just finished cleanly; run initial maintain immediately.
+					continue
+				}
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if !needRepo && !needGitHub && !needMaintain {
+				d.logf("[daemon] startup sync finished with warnings: %v", err)
+				return
+			}
+			shift := min(retryAttempt, 6)
+			delay := baseDelay << shift
+			if delay > 30*time.Second {
+				delay = 30 * time.Second
+			}
+			retryAttempt++
+			d.logf("[daemon] startup sync error: %v (retrying in %s)", err, delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 	}()
 	return wg.Wait
