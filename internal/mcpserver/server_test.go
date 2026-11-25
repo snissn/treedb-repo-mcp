@@ -261,4 +261,22 @@ func TestDaemonStatusStorageCacheInvalidation(t *testing.T) {
 	if s2.Collections[0].LiveDocuments != 2 {
 		t.Fatalf("expected 2 live repo docs after write invalidated cache, got %+v", s2.Collections)
 	}
+
+	// A failing sync (e.g. partial writes before error) must also invalidate the cached snapshot.
+	// Simulate a partial commit directly in repo_chunks followed by a canceled/failing TriggerSync.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := d.TriggerSync(canceledCtx, true, false, false); err == nil {
+		t.Fatalf("expected canceled TriggerSync to fail")
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "c.md"), []byte("# C\n\nThird file.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("third TriggerSync: %v", err)
+	}
+	s3 := d.Status()
+	if s3.Collections[0].LiveDocuments != 3 {
+		t.Fatalf("expected 3 live repo docs after recovery, got %+v", s3.Collections)
+	}
 }

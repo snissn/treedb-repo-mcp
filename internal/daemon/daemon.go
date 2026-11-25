@@ -285,6 +285,9 @@ func (d *Daemon) TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain b
 	if doMaintain {
 		mStats, err := d.store.Maintain(ctx, true, true)
 		if err != nil {
+			d.stateMu.Lock()
+			d.storageGen++
+			d.stateMu.Unlock()
 			res.Errors = append(res.Errors, fmt.Sprintf("maintain: %v", err))
 		} else {
 			d.stateMu.Lock()
@@ -307,6 +310,7 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 	d.lastRepoSync = time.Now().UTC()
 	if err != nil {
 		d.lastRepoError = err.Error()
+		d.storageGen++
 		return
 	}
 	d.lastRepoError = ""
@@ -324,6 +328,7 @@ func (d *Daemon) setGitHubSyncResult(err error, changed bool) {
 	d.lastGitHubSync = time.Now().UTC()
 	if err != nil {
 		d.lastGitHubError = err.Error()
+		d.storageGen++
 		return
 	}
 	d.lastGitHubError = ""
@@ -419,6 +424,9 @@ func (d *Daemon) runMaintainLoop(ctx context.Context) {
 			mStats, err := d.store.Maintain(ctx, false, true)
 			d.syncMu.Unlock()
 			if err != nil {
+				d.stateMu.Lock()
+				d.storageGen++
+				d.stateMu.Unlock()
 				if ctx.Err() == nil {
 					d.logf("[daemon] maintain error: %v", err)
 				}
