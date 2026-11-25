@@ -470,10 +470,11 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 	}
 	defer timer.Stop()
 	timerArmed := false
+	retryAttempt := 0
 
-	armTimer := func() {
+	armTimerAfter := func(delay time.Duration) {
 		if !timerArmed {
-			timer.Reset(debounce)
+			timer.Reset(delay)
 			timerArmed = true
 		} else {
 			if !timer.Stop() {
@@ -482,8 +483,23 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 				default:
 				}
 			}
-			timer.Reset(debounce)
+			timer.Reset(delay)
 		}
+	}
+	armTimer := func() {
+		armTimerAfter(debounce)
+	}
+	nextRetryDelay := func() time.Duration {
+		base := debounce
+		if base < 100*time.Millisecond {
+			base = 100 * time.Millisecond
+		}
+		shift := min(retryAttempt, 6)
+		delay := base << shift
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		return delay
 	}
 
 	flush := func() {
@@ -495,12 +511,17 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 			stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
 			d.syncMu.Unlock()
 			if err != nil {
-				if ctx.Err() == nil {
-					d.logf("[daemon] repo resync error: %v", err)
-				}
 				d.setRepoSyncResult(err, false)
+				if ctx.Err() == nil {
+					needFullSync = true
+					delay := nextRetryDelay()
+					retryAttempt++
+					d.logf("[daemon] repo resync error: %v (retrying in %s)", err, delay)
+					armTimerAfter(delay)
+				}
 				return
 			}
+			retryAttempt = 0
 			changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
 			d.setRepoSyncResult(nil, changed)
 			if changed {
@@ -522,12 +543,19 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 		stats, err := ingest.SyncRepoPaths(ctx, d.store, paths, ingest.RepoSyncOptions{Logf: d.logf})
 		d.syncMu.Unlock()
 		if err != nil {
-			if ctx.Err() == nil {
-				d.logf("[daemon] incremental repo sync error: %v", err)
-			}
 			d.setRepoSyncResult(err, false)
+			if ctx.Err() == nil {
+				for _, p := range paths {
+					pendingPaths[p] = struct{}{}
+				}
+				delay := nextRetryDelay()
+				retryAttempt++
+				d.logf("[daemon] incremental repo sync error: %v (requeued %d paths, retrying in %s)", err, len(paths), delay)
+				armTimerAfter(delay)
+			}
 			return
 		}
+		retryAttempt = 0
 		changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
 		d.setRepoSyncResult(nil, changed)
 		if changed {

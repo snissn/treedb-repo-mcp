@@ -2016,3 +2016,103 @@ func TestCodexRound7Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRound8Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 19 (P2): Watcher requeues and retries failed repo syncs without requiring another file edit.
+	t.Run("watcher_requeues_failed_sync_with_retry", func(t *testing.T) {
+		var mu sync.Mutex
+		failRemaining := 1
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			for _, txt := range req.Input {
+				if strings.Contains(txt, "transient_watch_retry_token_909") {
+					mu.Lock()
+					shouldFail := failRemaining > 0
+					if shouldFail {
+						failRemaining--
+					}
+					mu.Unlock()
+					if shouldFail {
+						http.Error(w, "simulated transient embed outage", http.StatusServiceUnavailable)
+						return
+					}
+				}
+			}
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		repoDir := initTestRepo(t)
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "retry-watch-model",
+		}
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("initial SyncRepo: %v", err)
+		}
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		dCtx, cancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(dCtx)
+		defer func() {
+			cancel()
+			waitBG()
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stRep := d.Status(); stRep.Daemon != nil && stRep.Daemon.Watching {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		// Write file once; first flush fails in embedSrv, watcher must requeue and succeed on retry.
+		if err := os.WriteFile(filepath.Join(repoDir, "retry_live.md"), []byte("# Retry\n\ntransient_watch_retry_token_909\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "transient_watch_retry_token_909", Mode: "lexical"})
+			if err == nil && len(r.Hits) == 1 && r.Hits[0].Path == "retry_live.md" {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "transient_watch_retry_token_909", Mode: "lexical"})
+		t.Fatalf("expected retry_live.md indexed automatically after transient watcher sync failure, got %+v err=%v", r.Hits, err)
+	})
+}
