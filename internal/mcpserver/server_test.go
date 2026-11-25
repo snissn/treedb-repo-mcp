@@ -211,3 +211,54 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 	}
 	waitBG()
 }
+
+func TestDaemonStatusStorageCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "a.md"), []byte("# A\n\nInitial content.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("first TriggerSync: %v", err)
+	}
+	s1 := d.Status()
+	if len(s1.Collections) == 0 || s1.Collections[0].LiveDocuments != 1 {
+		t.Fatalf("expected 1 live repo doc, got %+v", s1.Collections)
+	}
+	// Mutating returned slice must not corrupt cached snapshot.
+	s1.Collections[0].LiveDocuments = 999
+	s1Again := d.Status()
+	if s1Again.Collections[0].LiveDocuments != 1 {
+		t.Fatalf("cached status slice was mutated by caller: %+v", s1Again.Collections)
+	}
+
+	// Adding a second file via TriggerSync must invalidate the storage cache.
+	if err := os.WriteFile(filepath.Join(repoDir, "b.md"), []byte("# B\n\nSecond file content.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("second TriggerSync: %v", err)
+	}
+	s2 := d.Status()
+	if s2.Collections[0].LiveDocuments != 2 {
+		t.Fatalf("expected 2 live repo docs after write invalidated cache, got %+v", s2.Collections)
+	}
+}
