@@ -28,6 +28,8 @@ type Hit struct {
 	ScoreKind    string                        `json:"score_kind"`
 	Title        string                        `json:"title,omitempty"`
 	Path         string                        `json:"path,omitempty"`
+	Ext          string                        `json:"ext,omitempty"`
+	Lang         string                        `json:"lang,omitempty"`
 	Heading      string                        `json:"heading,omitempty"`
 	StartLine    int                           `json:"start_line,omitempty"`
 	EndLine      int                           `json:"end_line,omitempty"`
@@ -243,7 +245,7 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	if v := normalizeTopDirFilter(opts.TopDir); v != "" {
 		leaves = append(leaves, collections.HybridScalarFilter{IndexName: "top_dir", Value: v})
 	}
-	if v := strings.TrimSpace(opts.SubDir); v != "" {
+	if v := normalizeTopDirFilter(opts.SubDir); v != "" {
 		leaves = append(leaves, collections.HybridScalarFilter{IndexName: "sub_dir", Value: v})
 	}
 	if v := strings.TrimSpace(strings.TrimPrefix(opts.Ext, ".")); v != "" {
@@ -348,7 +350,7 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
 				continue
 			}
-			if filter != nil && hOpts.Vector != nil && !hitMatchesCodeOpts(h, opts) {
+			if filter != nil && hOpts.Vector != nil && !hitMatchesCodeOpts(h, e.store.Config(), opts) {
 				continue
 			}
 			h.Rank = len(filtered) + 1
@@ -1245,6 +1247,8 @@ func decodeRepoHybridResults(results []collections.HybridSearchResult, query str
 			ScoreKind:    sk,
 			Title:        d.Title,
 			Path:         d.Path,
+			Ext:          d.Meta.Ext,
+			Lang:         d.Meta.Lang,
 			Heading:      d.Heading,
 			StartLine:    d.Meta.StartLine,
 			EndLine:      d.Meta.EndLine,
@@ -1278,6 +1282,8 @@ func decodeRepoTextResults(results []collections.TextSearchResult, query string)
 			ScoreKind:    string(r.ScoreKind),
 			Title:        d.Title,
 			Path:         d.Path,
+			Ext:          d.Meta.Ext,
+			Lang:         d.Meta.Lang,
 			Heading:      d.Heading,
 			StartLine:    d.Meta.StartLine,
 			EndLine:      d.Meta.EndLine,
@@ -1494,7 +1500,7 @@ func collapseHitsByThread(hits []Hit, topK, maxPerThread int) []Hit {
 	return out
 }
 
-func hitMatchesCodeOpts(h Hit, opts CodeOptions) bool {
+func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
 	parts := strings.Split(strings.TrimPrefix(h.Path, "./"), "/")
 	topDir := "(root)"
 	subDir := "(root)"
@@ -1509,26 +1515,28 @@ func hitMatchesCodeOpts(h Hit, opts CodeOptions) bool {
 	if v := normalizeTopDirFilter(opts.TopDir); v != "" && topDir != v {
 		return false
 	}
-	if v := strings.Trim(strings.TrimSpace(opts.SubDir), "/"); v != "" {
-		if v == "." {
-			v = "(root)"
-		}
-		if subDir != v {
-			return false
-		}
+	if v := normalizeTopDirFilter(opts.SubDir); v != "" && subDir != v {
+		return false
 	}
 	if v := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), ".")); v != "" {
-		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(h.Path), "."))
+		ext := strings.ToLower(strings.TrimSpace(h.Ext))
 		if ext == "" {
-			ext = "none"
+			ext = strings.ToLower(strings.TrimPrefix(filepath.Ext(h.Path), "."))
+			if ext == "" {
+				ext = "none"
+			}
 		}
 		if ext != v {
 			return false
 		}
 	}
 	if v := strings.ToLower(strings.TrimSpace(opts.Lang)); v != "" {
-		_, lang, _, _ := (&config.Config{}).ClassifyRepoFile(h.Path)
-		if strings.ToLower(lang) != v {
+		lang := strings.ToLower(strings.TrimSpace(h.Lang))
+		if lang == "" {
+			_, classifiedLang, _, _ := cfg.ClassifyRepoFile(h.Path)
+			lang = strings.ToLower(strings.TrimSpace(classifiedLang))
+		}
+		if lang != v {
 			return false
 		}
 	}

@@ -1961,3 +1961,58 @@ func TestCodexRound6Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRound7Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 18 (P2): Semantic (hybrid/vector) lang postfilter honors --include-ext language metadata.
+	t.Run("hybrid_postfilter_preserves_include_ext_lang", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "settings.json"), []byte(`{"feature":"custom_json_semantic_token_808"}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "notes.md"), []byte("# Notes\n\ncustom_json_semantic_token_808 mentioned in markdown.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.IncludeExtensions = []string{"json"}
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "hashing",
+			Dimensions: 64,
+		}
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain: %v", err)
+		}
+
+		eng := search.NewEngine(st)
+		for _, mode := range []string{"lexical", "hybrid", "vector"} {
+			r, err := eng.SearchCode(ctx, search.CodeOptions{
+				Query: "custom_json_semantic_token_808",
+				Mode:  mode,
+				Lang:  "json",
+			})
+			if err != nil {
+				t.Fatalf("SearchCode mode=%s lang=json: %v", mode, err)
+			}
+			if len(r.Hits) != 1 || r.Hits[0].Path != "settings.json" || r.Hits[0].Lang != "json" {
+				t.Fatalf("mode=%s lang=json expected settings.json hit, got %+v", mode, r.Hits)
+			}
+		}
+	})
+}
