@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -42,6 +43,37 @@ func (e EmbeddingConfig) Validate() error {
 		return fmt.Errorf("embedding provider %q requires positive --embed-dims", e.Provider)
 	}
 	return nil
+}
+
+// Fingerprint returns a deterministic identifier of all embedding parameters
+// that affect generated vector values (empty when embeddings are disabled).
+func (e EmbeddingConfig) Fingerprint() string {
+	if !e.Enabled() {
+		return ""
+	}
+	provider := strings.TrimSpace(e.Provider)
+	if provider == "hashing" {
+		return fmt.Sprintf("v1|hashing|%d", e.Dimensions)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "provider=%s\ndimensions=%d\nmodel=%s\nbase_url=%s\nnormalize=%t\nsend_dimensions=%t\n",
+		provider, e.Dimensions, strings.TrimSpace(e.Model), strings.TrimSpace(e.BaseURL), e.Normalize, e.SendDimensions)
+	if len(e.ExtraOptions) > 0 {
+		keys := make([]string, 0, len(e.ExtraOptions))
+		for k := range e.ExtraOptions {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "api_key_env", "batch_size", "timeout":
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "opt:%s=%s\n", k, e.ExtraOptions[k])
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return fmt.Sprintf("v1|%s|%s|%d|%s", provider, strings.TrimSpace(e.Model), e.Dimensions, hex.EncodeToString(sum[:8]))
 }
 
 // OptionsMap returns the option map passed to TreeDB embedding.Config.

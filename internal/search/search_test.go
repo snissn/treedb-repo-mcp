@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -738,4 +740,324 @@ func TestCodexReviewRegressions(t *testing.T) {
 	if err != nil || len(rootRes.Hits) != 1 || rootRes.Hits[0].Path != "README.md" {
 		t.Fatalf("expected top_dir=\".\" to match README.md, got %+v err=%v", rootRes.Hits, err)
 	}
+}
+
+func TestCodexRound2Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 6 (P1): Prevent ingestion from following symlinks outside or inside repo.
+	t.Run("reject_symlinks", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		secretFile := filepath.Join(outsideDir, "credentials.yaml")
+		if err := os.WriteFile(secretFile, []byte("api_key: external_symlink_secret_token_991\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		repoDir := initTestRepo(t)
+		if err := os.Symlink(secretFile, filepath.Join(repoDir, "config.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(repoDir, "linked_outside")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored_secret.md\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "ignored_secret.md"), []byte("intra_repo_ignored_secret_token_772\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(repoDir, "ignored_secret.md"), filepath.Join(repoDir, "alias.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		victimPath := filepath.Join(repoDir, "victim.md")
+		if err := os.WriteFile(victimPath, []byte("original_victim_content_551\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		if _, err := ingest.SyncRepoPaths(ctx, st, []string{
+			"config.yaml",
+			"linked_outside/credentials.yaml",
+			"alias.md",
+		}, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepoPaths symlinks: %v", err)
+		}
+
+		eng := search.NewEngine(st)
+		for _, secretTok := range []string{"external_symlink_secret_token_991", "intra_repo_ignored_secret_token_772"} {
+			r, err := eng.SearchCode(ctx, search.CodeOptions{Query: secretTok})
+			if err != nil {
+				t.Fatalf("SearchCode %q: %v", secretTok, err)
+			}
+			if len(r.Hits) != 0 {
+				t.Fatalf("symlink target leaked into index for %q: %+v", secretTok, r.Hits)
+			}
+		}
+		rBefore, err := eng.SearchCode(ctx, search.CodeOptions{Query: "original_victim_content_551"})
+		if err != nil || len(rBefore.Hits) != 1 {
+			t.Fatalf("expected victim.md indexed before symlink replacement, got %+v err=%v", rBefore.Hits, err)
+		}
+		if err := os.Remove(victimPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(secretFile, victimPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ingest.SyncRepoPaths(ctx, st, []string{"victim.md"}, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepoPaths replaced victim: %v", err)
+		}
+		rOld, err := eng.SearchCode(ctx, search.CodeOptions{Query: "original_victim_content_551"})
+		if err != nil || len(rOld.Hits) != 0 {
+			t.Fatalf("expected stale victim.md chunks purged after replacement by symlink, got %+v err=%v", rOld.Hits, err)
+		}
+		rLeak, err := eng.SearchCode(ctx, search.CodeOptions{Query: "external_symlink_secret_token_991"})
+		if err != nil || len(rLeak.Hits) != 0 {
+			t.Fatalf("expected symlink replacement target not indexed, got %+v err=%v", rLeak.Hits, err)
+		}
+	})
+
+	// Regression 7 (P2): Editing .gitignore reconciles newly ignored and newly unignored files.
+	t.Run("gitignore_watcher_reconciliation", func(t *testing.T) {
+		repoDir := initTestRepo(t)
+		secretPath := filepath.Join(repoDir, "secrets.yaml")
+		if err := os.WriteFile(secretPath, []byte("token: watch_gitignore_secret_token_883\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("initial SyncRepo: %v", err)
+		}
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		eng := d.Engine()
+		r0, err := eng.SearchCode(ctx, search.CodeOptions{Query: "watch_gitignore_secret_token_883"})
+		if err != nil || len(r0.Hits) != 1 {
+			t.Fatalf("expected secrets.yaml indexed initially, got %+v err=%v", r0.Hits, err)
+		}
+
+		dCtx, cancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(dCtx)
+		defer func() {
+			cancel()
+			waitBG()
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stRep := d.Status(); stRep.Daemon != nil && stRep.Daemon.Watching {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("secrets.yaml\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForHits := func(want int, label string) {
+			t.Helper()
+			dl := time.Now().Add(8 * time.Second)
+			for time.Now().Before(dl) {
+				r, err := eng.SearchCode(ctx, search.CodeOptions{Query: "watch_gitignore_secret_token_883"})
+				if err == nil && len(r.Hits) == want {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			r, err := eng.SearchCode(ctx, search.CodeOptions{Query: "watch_gitignore_secret_token_883"})
+			t.Fatalf("%s: expected %d hits, got %d (err=%v)", label, want, len(r.Hits), err)
+		}
+		waitForHits(0, "after ignoring secrets.yaml in .gitignore")
+
+		if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("# unignored\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitForHits(1, "after unignoring secrets.yaml in .gitignore")
+	})
+
+	// Regression 8 (P2): Changing embedding model with same dimensions invalidates unchanged files.
+	t.Run("embedding_model_change_reembeds_unchanged_files", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "alpha.md"), []byte("# Alpha\n\nAlpha document body content.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "beta.md"), []byte("# Beta\n\nBeta document body content.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		modelCalls := make(map[string]int)
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Model string   `json:"model"`
+				Input []string `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			modelCalls[req.Model] += len(req.Input)
+			mu.Unlock()
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i, txt := range req.Input {
+				low := strings.ToLower(txt)
+				vec := []float32{0, 0, 1, 0, 0, 0, 0, 0}
+				switch req.Model {
+				case "model-a":
+					if strings.Contains(low, "alpha") || strings.Contains(low, "probe") {
+						vec = []float32{1, 0, 0, 0, 0, 0, 0, 0}
+					} else if strings.Contains(low, "beta") {
+						vec = []float32{0, 1, 0, 0, 0, 0, 0, 0}
+					}
+				case "model-b":
+					if strings.Contains(low, "alpha") {
+						vec = []float32{0, 1, 0, 0, 0, 0, 0, 0}
+					} else if strings.Contains(low, "beta") || strings.Contains(low, "probe") {
+						vec = []float32{1, 0, 0, 0, 0, 0, 0, 0}
+					}
+				case "model-c":
+					if strings.Contains(low, "alpha") || strings.Contains(low, "probe") {
+						vec = []float32{0, 0, 0, 1, 0, 0, 0, 0}
+					} else if strings.Contains(low, "beta") {
+						vec = []float32{0, 0, 0, 0, 1, 0, 0, 0}
+					}
+				}
+				data[i] = item{Index: i, Embedding: vec}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "vec-db")
+		makeCfg := func(model string) config.Config {
+			cfg, err := config.DefaultConfig(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.DataDir = dataDir
+			cfg.DisableGitHub = true
+			cfg.Embedding = config.EmbeddingConfig{
+				Provider:   "openai_compat",
+				Dimensions: 8,
+				BaseURL:    embedSrv.URL + "/v1",
+				Model:      model,
+			}
+			return cfg
+		}
+
+		// Step 1: Index with model-a (probe -> alpha.md).
+		stA, err := store.Open(makeCfg("model-a"), false)
+		if err != nil {
+			t.Fatalf("open model-a: %v", err)
+		}
+		if _, err := ingest.SyncRepo(ctx, stA, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo model-a: %v", err)
+		}
+		if _, err := stA.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain model-a: %v", err)
+		}
+		rA, err := search.NewEngine(stA).SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector", TopK: 2})
+		if err != nil || len(rA.Hits) == 0 || rA.Hits[0].Path != "alpha.md" {
+			t.Fatalf("expected alpha.md #1 under model-a, got %+v err=%v", rA.Hits, err)
+		}
+		if err := stA.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 2: Reopen same store with model-b (same 8 dims).
+		stB, err := store.Open(makeCfg("model-b"), false)
+		if err != nil {
+			t.Fatalf("open model-b: %v", err)
+		}
+		engB := search.NewEngine(stB)
+		if _, err := engB.SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector"}); err == nil {
+			t.Fatalf("expected vector search to reject mismatched embedding model before re-sync")
+		}
+		if rLex, err := engB.SearchCode(ctx, search.CodeOptions{Query: "Alpha", Mode: "lexical"}); err != nil || len(rLex.Hits) != 1 {
+			t.Fatalf("expected lexical search to still work during model mismatch, got %+v err=%v", rLex.Hits, err)
+		}
+
+		statsB, err := ingest.SyncRepo(ctx, stB, ingest.RepoSyncOptions{})
+		if err != nil {
+			t.Fatalf("SyncRepo model-b: %v", err)
+		}
+		if statsB.FilesIndexed != 2 || statsB.FilesUnchanged != 0 {
+			t.Fatalf("expected all 2 unchanged files re-embedded on model change, got %+v", statsB)
+		}
+		statsB2, err := ingest.SyncRepo(ctx, stB, ingest.RepoSyncOptions{})
+		if err != nil {
+			t.Fatalf("second SyncRepo model-b: %v", err)
+		}
+		if statsB2.FilesUnchanged != 2 || statsB2.FilesIndexed != 0 {
+			t.Fatalf("expected unchanged shortcut once model-b fingerprint stored, got %+v", statsB2)
+		}
+		rB, err := engB.SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector", TopK: 2})
+		if err != nil || len(rB.Hits) == 0 || rB.Hits[0].Path != "beta.md" {
+			t.Fatalf("expected beta.md #1 after re-embedding with model-b, got %+v err=%v", rB.Hits, err)
+		}
+		if err := stB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 3: Reopen with model-c and trigger single-path watcher sync -> triggers full re-embed.
+		stC, err := store.Open(makeCfg("model-c"), false)
+		if err != nil {
+			t.Fatalf("open model-c: %v", err)
+		}
+		defer stC.Close()
+		statsC, err := ingest.SyncRepoPaths(ctx, stC, []string{"alpha.md"}, ingest.RepoSyncOptions{})
+		if err != nil {
+			t.Fatalf("SyncRepoPaths model-c: %v", err)
+		}
+		if statsC.FilesIndexed != 2 {
+			t.Fatalf("expected SyncRepoPaths on model mismatch to re-embed all 2 files, got %+v", statsC)
+		}
+		rC, err := search.NewEngine(stC).SearchCode(ctx, search.CodeOptions{Query: "probe", Mode: "vector", TopK: 2})
+		if err != nil || len(rC.Hits) == 0 || rC.Hits[0].Path != "alpha.md" {
+			t.Fatalf("expected alpha.md #1 after model-c SyncRepoPaths re-embed, got %+v err=%v", rC.Hits, err)
+		}
+		mu.Lock()
+		callsA, callsB, callsC := modelCalls["model-a"], modelCalls["model-b"], modelCalls["model-c"]
+		mu.Unlock()
+		if callsA < 3 || callsB < 3 || callsC < 3 {
+			t.Fatalf("expected embedder calls for all 3 models, got a=%d b=%d c=%d", callsA, callsB, callsC)
+		}
+	})
 }

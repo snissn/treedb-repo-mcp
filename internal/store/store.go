@@ -63,22 +63,37 @@ type Store struct {
 
 // SyncStateRecord persists repo or GitHub sync watermarks inside sync_state.
 type SyncStateRecord struct {
-	SchemaVersion int       `json:"schema_version,omitempty"`
-	GitHubRepo    string    `json:"github_repo,omitempty"`
-	RepoDir       string    `json:"repo_dir,omitempty"`
-	HeadSHA       string    `json:"head_sha,omitempty"`
-	FilesIndexed  int       `json:"files_indexed,omitempty"`
-	ChunksIndexed int       `json:"chunks_indexed,omitempty"`
-	FilesSkipped  int       `json:"files_skipped,omitempty"`
-	IssuesCount   int       `json:"issues_count,omitempty"`
-	PRsCount      int       `json:"prs_count,omitempty"`
-	CommentsCount int       `json:"comments_count,omitempty"`
-	LastIssueAt   time.Time `json:"last_issue_at,omitempty"`
-	LastPRAt      time.Time `json:"last_pr_at,omitempty"`
-	SyncedAt      time.Time `json:"synced_at,omitempty"`
-	EmbedProvider string    `json:"embed_provider,omitempty"`
-	EmbedModel    string    `json:"embed_model,omitempty"`
-	EmbedDims     int       `json:"embed_dims,omitempty"`
+	SchemaVersion    int       `json:"schema_version,omitempty"`
+	GitHubRepo       string    `json:"github_repo,omitempty"`
+	RepoDir          string    `json:"repo_dir,omitempty"`
+	HeadSHA          string    `json:"head_sha,omitempty"`
+	FilesIndexed     int       `json:"files_indexed,omitempty"`
+	ChunksIndexed    int       `json:"chunks_indexed,omitempty"`
+	FilesSkipped     int       `json:"files_skipped,omitempty"`
+	IssuesCount      int       `json:"issues_count,omitempty"`
+	PRsCount         int       `json:"prs_count,omitempty"`
+	CommentsCount    int       `json:"comments_count,omitempty"`
+	LastIssueAt      time.Time `json:"last_issue_at,omitempty"`
+	LastPRAt         time.Time `json:"last_pr_at,omitempty"`
+	SyncedAt         time.Time `json:"synced_at,omitempty"`
+	EmbedProvider    string    `json:"embed_provider,omitempty"`
+	EmbedModel       string    `json:"embed_model,omitempty"`
+	EmbedDims        int       `json:"embed_dims,omitempty"`
+	EmbedFingerprint string    `json:"embed_fingerprint,omitempty"`
+}
+
+// MatchesEmbedding reports whether this persisted sync record was indexed with
+// an embedding configuration compatible with e.
+func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
+	if !e.Enabled() {
+		return true
+	}
+	if r.EmbedFingerprint != "" {
+		return r.EmbedFingerprint == e.Fingerprint()
+	}
+	return r.EmbedProvider == strings.TrimSpace(e.Provider) &&
+		r.EmbedModel == strings.TrimSpace(e.Model) &&
+		r.EmbedDims == e.Dimensions
 }
 
 // Open opens (or initializes) the TreeDB store for cfg.
@@ -413,7 +428,81 @@ func (s *Store) ensureCollections() error {
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
 	s.SyncState = opened[ColSyncState]
+
+	if s.HasEmbedder() {
+		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
+			found := false
+			for _, vi := range col.Meta().VectorIndexes {
+				if vi.Name == VectorIndexName {
+					if vi.Dimensions != s.cfg.Embedding.Dimensions {
+						return fmt.Errorf("store: collection %q has vector dimensions %d, requested %d (rebuild data dir to change vector dimensions)", col.Meta().Name, vi.Dimensions, s.cfg.Embedding.Dimensions)
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("store: collection %q was created without vector index %q (rebuild data dir to enable embeddings)", col.Meta().Name, VectorIndexName)
+			}
+		}
+	}
 	return nil
+}
+
+// RebuildVectorIndexes flushes pending collection writes and rebuilds the
+// vector graph index on each provided collection.
+func (s *Store) RebuildVectorIndexes(cols ...*collections.Collection) error {
+	if s.readOnly || !s.HasEmbedder() {
+		return nil
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	for _, col := range cols {
+		if col != nil && len(col.Meta().VectorIndexes) > 0 {
+			if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
+				return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyEmbeddingForScope checks that indexed documents in scope ("repo" or "github")
+// were embedded with the currently configured embedding model before vector/hybrid search.
+func (s *Store) VerifyEmbeddingForScope(scope string) error {
+	if !s.HasEmbedder() {
+		return nil
+	}
+	rec, ok, err := s.GetSyncState(scope)
+	if err != nil || !ok {
+		return err
+	}
+	hasDocs := false
+	switch scope {
+	case "repo":
+		hasDocs = rec.FilesIndexed > 0 || rec.ChunksIndexed > 0
+	case "github":
+		hasDocs = rec.IssuesCount > 0 || rec.PRsCount > 0 || rec.CommentsCount > 0
+	}
+	if !hasDocs {
+		return nil
+	}
+	if !rec.MatchesEmbedding(s.cfg.Embedding) {
+		return fmt.Errorf("embedding model mismatch for %s (indexed with provider=%q model=%q dims=%d; current provider=%q model=%q dims=%d): run sync to re-embed existing corpus",
+			scope, rec.EmbedProvider, rec.EmbedModel, rec.EmbedDims,
+			s.cfg.Embedding.Provider, s.cfg.Embedding.Model, s.cfg.Embedding.Dimensions)
+	}
+	return nil
+}
+
+// NeedsEmbeddingResync reports whether any indexed scope needs re-embedding due to
+// an embedding model or configuration change.
+func (s *Store) NeedsEmbeddingResync() bool {
+	if !s.HasEmbedder() {
+		return false
+	}
+	return s.VerifyEmbeddingForScope("repo") != nil || s.VerifyEmbeddingForScope("github") != nil
 }
 
 // GetSyncState loads one named state document from sync_state ("repo" or "github").

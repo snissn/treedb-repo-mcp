@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -25,17 +26,18 @@ import (
 
 // RepoFileMeta is persisted in repo_files_meta to drive incremental SHA-256 sync.
 type RepoFileMeta struct {
-	Path          string    `json:"path"`
-	SHA256        string    `json:"sha256"`
-	SizeBytes     int64     `json:"size_bytes"`
-	ChunkCount    int       `json:"chunk_count"`
-	Ext           string    `json:"ext"`
-	Lang          string    `json:"lang"`
-	TopDir        string    `json:"top_dir"`
-	SubDir        string    `json:"sub_dir"`
-	UpdatedAt     int64     `json:"updated_at"`
-	IndexedAt     time.Time `json:"indexed_at"`
-	SkippedReason string    `json:"skipped_reason,omitempty"`
+	Path             string    `json:"path"`
+	SHA256           string    `json:"sha256"`
+	SizeBytes        int64     `json:"size_bytes"`
+	ChunkCount       int       `json:"chunk_count"`
+	Ext              string    `json:"ext"`
+	Lang             string    `json:"lang"`
+	TopDir           string    `json:"top_dir"`
+	SubDir           string    `json:"sub_dir"`
+	UpdatedAt        int64     `json:"updated_at"`
+	IndexedAt        time.Time `json:"indexed_at"`
+	SkippedReason    string    `json:"skipped_reason,omitempty"`
+	EmbedFingerprint string    `json:"embed_fingerprint,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -84,6 +86,15 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
 
+	repoRoot, err := openRepoRoot(cfg.RepoDir)
+	if err != nil {
+		return stats, fmt.Errorf("open repo root: %w", err)
+	}
+	defer repoRoot.Close()
+
+	prevSync, hasPrevSync, _ := st.GetSyncState("repo")
+	embedChanged := st.HasEmbedder() && hasPrevSync && (prevSync.FilesIndexed > 0 || prevSync.ChunksIndexed > 0) && !prevSync.MatchesEmbedding(cfg.Embedding)
+
 	files, err := listRepoFiles(cfg.RepoDir)
 	if err != nil {
 		return stats, fmt.Errorf("list repo files: %w", err)
@@ -108,9 +119,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			continue
 		}
 		seenPaths[norm] = struct{}{}
-		abs := filepath.Join(cfg.RepoDir, filepath.FromSlash(norm))
-		info, statErr := os.Stat(abs)
-		if statErr != nil || info.IsDir() {
+		if _, safeOK := lstatSafeRegularRepoFile(repoRoot, norm); !safeOK {
 			continue
 		}
 		present[norm] = struct{}{}
@@ -125,7 +134,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		changedPaths = append(changedPaths, norm)
 	}
 
-	// Delete files that disappeared or are now excluded.
+	// Delete files that disappeared, became symlinks, or are now excluded.
 	var toDelete []string
 	for path := range existingMeta {
 		if _, ok := present[path]; !ok {
@@ -140,8 +149,14 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		stats.FilesDeleted = deleted
 	}
 
-	if err := syncFileList(ctx, st, changedPaths, existingMeta, &stats, opts); err != nil {
+	if err := syncFileList(ctx, st, repoRoot, changedPaths, existingMeta, &stats, opts); err != nil {
 		return stats, err
+	}
+
+	if st.HasEmbedder() && embedChanged {
+		if err := st.RebuildVectorIndexes(st.RepoChunks); err != nil {
+			return stats, fmt.Errorf("rebuild repo vector index after embedding change: %w", err)
+		}
 	}
 
 	// Persist repo sync watermark & totals.
@@ -157,16 +172,17 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		}
 	}
 	if err := st.PutSyncState("repo", store.SyncStateRecord{
-		GitHubRepo:    cfg.GitHubRepo,
-		RepoDir:       cfg.RepoDir,
-		HeadSHA:       stats.HeadSHA,
-		FilesIndexed:  totalIndexed,
-		ChunksIndexed: totalChunks,
-		FilesSkipped:  stats.FilesSkipped,
-		SyncedAt:      time.Now().UTC(),
-		EmbedProvider: cfg.Embedding.Provider,
-		EmbedModel:    cfg.Embedding.Model,
-		EmbedDims:     cfg.Embedding.Dimensions,
+		GitHubRepo:       cfg.GitHubRepo,
+		RepoDir:          cfg.RepoDir,
+		HeadSHA:          stats.HeadSHA,
+		FilesIndexed:     totalIndexed,
+		ChunksIndexed:    totalChunks,
+		FilesSkipped:     stats.FilesSkipped,
+		SyncedAt:         time.Now().UTC(),
+		EmbedProvider:    cfg.Embedding.Provider,
+		EmbedModel:       cfg.Embedding.Model,
+		EmbedDims:        cfg.Embedding.Dimensions,
+		EmbedFingerprint: cfg.Embedding.Fingerprint(),
 	}); err != nil {
 		return stats, fmt.Errorf("save repo sync state: %w", err)
 	}
@@ -180,6 +196,22 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	if opts.BatchChunks <= 0 {
 		opts.BatchChunks = 256
 	}
+	// If the embedding model/config changed since the last repo sync, perform a
+	// full reconciliation so unchanged files are re-embedded rather than mixing
+	// incompatible vectors in the same index.
+	if st.HasEmbedder() {
+		if prevState, hasState, err := st.GetSyncState("repo"); err == nil && hasState &&
+			(prevState.FilesIndexed > 0 || prevState.ChunksIndexed > 0) && !prevState.MatchesEmbedding(cfg.Embedding) {
+			return SyncRepo(ctx, st, opts)
+		}
+	}
+
+	repoRoot, err := openRepoRoot(cfg.RepoDir)
+	if err != nil {
+		return RepoSyncStats{}, fmt.Errorf("open repo root: %w", err)
+	}
+	defer repoRoot.Close()
+
 	var stats RepoSyncStats
 	stats.HeadSHA = gitHeadSHA(cfg.RepoDir)
 
@@ -210,12 +242,10 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 				existing[norm] = m
 			}
 		}
-		abs := filepath.Join(cfg.RepoDir, filepath.FromSlash(norm))
-		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() {
+		if _, safeOK := lstatSafeRegularRepoFile(repoRoot, norm); !safeOK {
 			if _, had := existing[norm]; had {
 				toDelete = append(toDelete, norm)
-			} else if err != nil {
+			} else if linfo, statErr := repoRoot.Lstat(filepath.FromSlash(norm)); os.IsNotExist(statErr) || (statErr == nil && linfo.Mode()&os.ModeSymlink != 0) {
 				missingDirPrefixes = append(missingDirPrefixes, norm+"/")
 			}
 			continue
@@ -257,14 +287,20 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		stats.FilesDeleted = del
 	}
 	if len(toIndex) > 0 {
-		if err := syncFileList(ctx, st, toIndex, existing, &stats, opts); err != nil {
+		if err := syncFileList(ctx, st, repoRoot, toIndex, existing, &stats, opts); err != nil {
 			return stats, err
 		}
 	}
 	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {
 		prev, _, _ := st.GetSyncState("repo")
+		prev.GitHubRepo = cfg.GitHubRepo
+		prev.RepoDir = cfg.RepoDir
 		prev.HeadSHA = stats.HeadSHA
 		prev.SyncedAt = time.Now().UTC()
+		prev.EmbedProvider = cfg.Embedding.Provider
+		prev.EmbedModel = cfg.Embedding.Model
+		prev.EmbedDims = cfg.Embedding.Dimensions
+		prev.EmbedFingerprint = cfg.Embedding.Fingerprint()
 		if allMeta, err := loadAllRepoFileMeta(st); err == nil {
 			totalIndexed, totalChunks := 0, 0
 			for _, m := range allMeta {
@@ -292,6 +328,7 @@ type pendingChunk struct {
 func syncFileList(
 	ctx context.Context,
 	st *store.Store,
+	repoRoot *os.Root,
 	paths []string,
 	existingMeta map[string]RepoFileMeta,
 	stats *RepoSyncStats,
@@ -299,6 +336,7 @@ func syncFileList(
 ) error {
 	cfg := st.Config()
 	chunkCfg := defaultChunkConfig(cfg)
+	wantEmbedFP := cfg.Embedding.Fingerprint()
 
 	var batchParentsToReplace [][]byte
 	var batchChunks []pendingChunk
@@ -378,18 +416,16 @@ func syncFileList(
 			markStaleIfHadPrev(norm)
 			continue
 		}
-		abs := filepath.Join(cfg.RepoDir, filepath.FromSlash(norm))
-		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() {
+		info, raw, safeOK, tooLarge, err := readSafeRepoFile(repoRoot, norm, cfg.MaxFileBytes)
+		if !safeOK {
 			markStaleIfHadPrev(norm)
 			continue
 		}
-		if cfg.MaxFileBytes > 0 && info.Size() > cfg.MaxFileBytes {
+		if tooLarge {
 			stats.FilesSkipped++
 			markStaleIfHadPrev(norm)
 			continue
 		}
-		raw, err := os.ReadFile(abs)
 		if err != nil {
 			if os.IsNotExist(err) {
 				markStaleIfHadPrev(norm)
@@ -404,7 +440,8 @@ func syncFileList(
 		sum := sha256.Sum256(raw)
 		shaHex := hex.EncodeToString(sum[:])
 		prev, hadPrev := existingMeta[norm]
-		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 {
+		embedMatches := !st.HasEmbedder() || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches {
 			stats.FilesUnchanged++
 			continue
 		}
@@ -467,16 +504,17 @@ func syncFileList(
 		}
 
 		batchMetas = append(batchMetas, RepoFileMeta{
-			Path:       norm,
-			SHA256:     shaHex,
-			SizeBytes:  info.Size(),
-			ChunkCount: len(chunks),
-			Ext:        ext,
-			Lang:       lang,
-			TopDir:     topDir,
-			SubDir:     subDir,
-			UpdatedAt:  updatedAt,
-			IndexedAt:  time.Now().UTC(),
+			Path:             norm,
+			SHA256:           shaHex,
+			SizeBytes:        info.Size(),
+			ChunkCount:       len(chunks),
+			Ext:              ext,
+			Lang:             lang,
+			TopDir:           topDir,
+			SubDir:           subDir,
+			UpdatedAt:        updatedAt,
+			IndexedAt:        time.Now().UTC(),
+			EmbedFingerprint: wantEmbedFP,
 		})
 		stats.FilesIndexed++
 
@@ -593,6 +631,9 @@ func listRepoFiles(repoDir string) ([]string, error) {
 	var files []string
 	err = filepath.WalkDir(repoDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
@@ -728,4 +769,88 @@ func gitIgnoredPaths(repoDir string, relPaths []string) map[string]bool {
 		out[filepath.ToSlash(string(entry))] = true
 	}
 	return out
+}
+
+func openRepoRoot(repoDir string) (*os.Root, error) {
+	realRoot, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(realRoot)
+}
+
+// lstatSafeRegularRepoFile verifies that norm is a clean repository-relative
+// path with zero symlink components (neither intermediate directories nor the
+// target file itself) and points to a regular file inside repoRoot.
+func lstatSafeRegularRepoFile(repoRoot *os.Root, norm string) (os.FileInfo, bool) {
+	if repoRoot == nil || norm == "" || norm == "." || strings.HasPrefix(norm, "/") {
+		return nil, false
+	}
+	parts := strings.Split(norm, "/")
+	cur := ""
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return nil, false
+		}
+		if i == 0 {
+			cur = part
+		} else {
+			cur = cur + string(filepath.Separator) + part
+		}
+		info, err := repoRoot.Lstat(cur)
+		if err != nil {
+			return nil, false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, false
+		}
+		if i < len(parts)-1 {
+			if !info.IsDir() {
+				return nil, false
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return nil, false
+			}
+			return info, true
+		}
+	}
+	return nil, false
+}
+
+func readSafeRepoFile(repoRoot *os.Root, norm string, maxBytes int64) (os.FileInfo, []byte, bool, bool, error) {
+	linfo, ok := lstatSafeRegularRepoFile(repoRoot, norm)
+	if !ok {
+		return nil, nil, false, false, nil
+	}
+	if maxBytes > 0 && linfo.Size() > maxBytes {
+		return linfo, nil, true, true, nil
+	}
+	f, err := repoRoot.Open(filepath.FromSlash(norm))
+	if err != nil {
+		return nil, nil, true, false, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, nil, true, false, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return nil, nil, false, false, nil
+	}
+	if maxBytes > 0 && finfo.Size() > maxBytes {
+		return finfo, nil, true, true, nil
+	}
+	var r io.Reader = f
+	if maxBytes > 0 {
+		r = io.LimitReader(f, maxBytes+1)
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return finfo, nil, true, false, err
+	}
+	if maxBytes > 0 && int64(len(raw)) > maxBytes {
+		return finfo, nil, true, true, nil
+	}
+	return finfo, raw, true, false, nil
 }

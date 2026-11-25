@@ -335,7 +335,10 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	if cfg.DisableGitHub || strings.TrimSpace(cfg.GitHubRepo) == "" {
 		return GitHubSyncStats{}, nil
 	}
-	prev, _, _ := st.GetSyncState("github")
+	prev, hasPrev, _ := st.GetSyncState("github")
+	embedChanged := st.HasEmbedder() && hasPrev &&
+		(prev.IssuesCount > 0 || prev.PRsCount > 0 || prev.CommentsCount > 0) &&
+		!prev.MatchesEmbedding(cfg.Embedding)
 
 	if fromCacheOnly {
 		items, err := LoadGitHubCache(cfg.GitHubCacheDir())
@@ -365,14 +368,23 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		if _, _, err := IndexGitHubItems(ctx, st, items); err != nil {
 			return stats, err
 		}
+		if st.HasEmbedder() && embedChanged {
+			if err := st.RebuildVectorIndexes(st.GHItems, st.GHComments); err != nil {
+				return stats, err
+			}
+		}
 		if err := st.PutSyncState("github", store.SyncStateRecord{
-			GitHubRepo:    cfg.GitHubRepo,
-			IssuesCount:   stats.IssuesFetched,
-			PRsCount:      stats.PRsFetched,
-			CommentsCount: stats.CommentsFetched,
-			LastIssueAt:   latestIssue,
-			LastPRAt:      latestPR,
-			SyncedAt:      time.Now().UTC(),
+			GitHubRepo:       cfg.GitHubRepo,
+			IssuesCount:      stats.IssuesFetched,
+			PRsCount:         stats.PRsFetched,
+			CommentsCount:    stats.CommentsFetched,
+			LastIssueAt:      latestIssue,
+			LastPRAt:         latestPR,
+			SyncedAt:         time.Now().UTC(),
+			EmbedProvider:    cfg.Embedding.Provider,
+			EmbedModel:       cfg.Embedding.Model,
+			EmbedDims:        cfg.Embedding.Dimensions,
+			EmbedFingerprint: cfg.Embedding.Fingerprint(),
 		}); err != nil {
 			return stats, fmt.Errorf("save github sync state: %w", err)
 		}
@@ -387,9 +399,23 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		}
 	}
 
+	sinceIssue := prev.LastIssueAt
+	sincePR := prev.LastPRAt
+	if embedChanged {
+		cached, cacheErr := LoadGitHubCache(cfg.GitHubCacheDir())
+		if cacheErr == nil && len(cached) > 0 {
+			if _, _, err := IndexGitHubItems(ctx, st, cached); err != nil {
+				return GitHubSyncStats{}, fmt.Errorf("re-embed cached github items: %w", err)
+			}
+		} else {
+			sinceIssue = time.Time{}
+			sincePR = time.Time{}
+		}
+	}
+
 	seenIssues := make(map[int]struct{})
 	seenPRs := make(map[int]struct{})
-	stats, err := client.FetchUpdatedSince(ctx, cfg.GitHubRepo, prev.LastIssueAt, prev.LastPRAt, func(batch []GitHubItem) error {
+	stats, err := client.FetchUpdatedSince(ctx, cfg.GitHubRepo, sinceIssue, sincePR, func(batch []GitHubItem) error {
 		if err := AppendGitHubCache(cfg.GitHubCacheDir(), batch); err != nil {
 			return fmt.Errorf("append github cache: %w", err)
 		}
@@ -417,16 +443,25 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	if stats.LatestPRAt.After(latestPR) {
 		latestPR = stats.LatestPRAt
 	}
-	rec := store.SyncStateRecord{
-		GitHubRepo:    cfg.GitHubRepo,
-		IssuesCount:   prev.IssuesCount,
-		PRsCount:      prev.PRsCount,
-		CommentsCount: prev.CommentsCount,
-		LastIssueAt:   latestIssue,
-		LastPRAt:      latestPR,
-		SyncedAt:      time.Now().UTC(),
+	if st.HasEmbedder() && embedChanged {
+		if err := st.RebuildVectorIndexes(st.GHItems, st.GHComments); err != nil {
+			return stats, err
+		}
 	}
-	if prev.LastIssueAt.IsZero() && prev.LastPRAt.IsZero() {
+	rec := store.SyncStateRecord{
+		GitHubRepo:       cfg.GitHubRepo,
+		IssuesCount:      prev.IssuesCount,
+		PRsCount:         prev.PRsCount,
+		CommentsCount:    prev.CommentsCount,
+		LastIssueAt:      latestIssue,
+		LastPRAt:         latestPR,
+		SyncedAt:         time.Now().UTC(),
+		EmbedProvider:    cfg.Embedding.Provider,
+		EmbedModel:       cfg.Embedding.Model,
+		EmbedDims:        cfg.Embedding.Dimensions,
+		EmbedFingerprint: cfg.Embedding.Fingerprint(),
+	}
+	if sinceIssue.IsZero() && sincePR.IsZero() {
 		rec.IssuesCount = len(seenIssues)
 		rec.PRsCount = len(seenPRs)
 		rec.CommentsCount = stats.CommentsFetched

@@ -409,16 +409,23 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 	defer watcher.Close()
 
 	watched, degraded := addRecursiveWatches(watcher, d.cfg.RepoDir, d.logf)
-	// Also watch .git and .git/refs/heads so branch switches / commits trigger incremental full sync.
+	// Also watch .git, .git/info (exclude), and .git/refs/heads so branch switches,
+	// commits, and local ignore-rule updates trigger full reconciliation.
 	gitDir := filepath.Join(d.cfg.RepoDir, ".git")
-	if info, err := os.Stat(gitDir); err == nil && info.IsDir() {
+	if info, err := os.Lstat(gitDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 		if err := watcher.Add(gitDir); err == nil {
 			watched++
 		}
+		gitInfoDir := filepath.Join(gitDir, "info")
+		if ii, err := os.Lstat(gitInfoDir); err == nil && ii.Mode()&os.ModeSymlink == 0 && ii.IsDir() {
+			if err := watcher.Add(gitInfoDir); err == nil {
+				watched++
+			}
+		}
 		refsHeads := filepath.Join(gitDir, "refs", "heads")
-		if ri, err := os.Stat(refsHeads); err == nil && ri.IsDir() {
+		if ri, err := os.Lstat(refsHeads); err == nil && ri.Mode()&os.ModeSymlink == 0 && ri.IsDir() {
 			_ = filepath.WalkDir(refsHeads, func(path string, entry fs.DirEntry, walkErr error) error {
-				if walkErr == nil && entry.IsDir() {
+				if walkErr == nil && entry.Type()&fs.ModeSymlink == 0 && entry.IsDir() {
 					if err := watcher.Add(path); err == nil {
 						watched++
 					}
@@ -545,7 +552,19 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 			if rel == "." || rel == "" {
 				continue
 			}
-			if rel == ".git/HEAD" || rel == ".git/index" || strings.HasPrefix(rel, ".git/refs/heads") {
+			if rel == ".git/info" && ev.Op&fsnotify.Create != 0 {
+				if info, statErr := os.Lstat(ev.Name); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+					if err := watcher.Add(ev.Name); err == nil {
+						d.stateMu.Lock()
+						d.watchedDirs++
+						d.stateMu.Unlock()
+					}
+					needFullSync = true
+					armTimer()
+				}
+				continue
+			}
+			if rel == ".git/HEAD" || rel == ".git/index" || rel == ".git/info/exclude" || strings.HasPrefix(rel, ".git/refs/heads") {
 				needFullSync = true
 				armTimer()
 				continue
@@ -556,8 +575,13 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 			if shouldSkipWatchPath(rel) {
 				continue
 			}
+			if isRepoIgnoreFile(rel) && ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
+				needFullSync = true
+				armTimer()
+				continue
+			}
 			if ev.Op&fsnotify.Create != 0 {
-				if info, statErr := os.Stat(ev.Name); statErr == nil && info.IsDir() {
+				if info, statErr := os.Lstat(ev.Name); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 					added, deg := addRecursiveWatches(watcher, ev.Name, d.logf)
 					d.stateMu.Lock()
 					d.watchedDirs += added
@@ -631,14 +655,27 @@ func shouldSkipWatchPath(rel string) bool {
 	return false
 }
 
+func isRepoIgnoreFile(rel string) bool {
+	return rel == ".gitignore" || strings.HasSuffix(rel, "/.gitignore") || rel == ".git/info/exclude"
+}
+
 func addRecursiveWatches(w *fsnotify.Watcher, root string, logf func(string, ...any)) (int, bool) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return 0, false
+	}
+	info, err := os.Stat(realRoot)
+	if err != nil || !info.IsDir() {
+		return 0, false
+	}
+	root = realRoot
 	added := 0
 	degraded := false
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if !d.IsDir() {
+		if d.Type()&fs.ModeSymlink != 0 || !d.IsDir() {
 			return nil
 		}
 		if path != root && shouldSkipWatchDirName(d.Name()) {
@@ -765,7 +802,7 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 		defer wg.Done()
 		_, hasRepo, _ := d.store.GetSyncState("repo")
 		doGitHub := !d.cfg.DisableGitHub && d.cfg.GitHubRepo != ""
-		doMaintain := !hasRepo
+		doMaintain := !hasRepo || d.store.NeedsEmbeddingResync()
 		d.stateMu.Lock()
 		d.initialSyncing = true
 		d.stateMu.Unlock()

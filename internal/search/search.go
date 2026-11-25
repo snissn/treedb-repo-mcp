@@ -308,6 +308,9 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 		}
 	}
 	if mode == "vector" || mode == "hybrid" {
+		if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
+			return resp, err
+		}
 		qVec, err := e.embedQuery(ctx, opts.Query)
 		if err != nil {
 			return resp, err
@@ -423,6 +426,9 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 
 	var qVec []float32
 	if mode == "vector" || mode == "hybrid" {
+		if err := e.store.VerifyEmbeddingForScope("github"); err != nil {
+			return Response{}, err
+		}
 		qVec, err = e.embedQuery(ctx, opts.Query)
 		if err != nil {
 			return Response{}, err
