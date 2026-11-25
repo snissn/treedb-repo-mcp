@@ -1,0 +1,517 @@
+package search_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("README.md", "# Quantum Lattice Atlas\n\nOverview of local measurement-dependent Bell inequality witness.\n")
+	mustWrite("docs/theory.md", "# Theory\n\n## Elastic Electron\n\nThe elastic electron carrier satisfies reciprocal dynamics and produces durable records.\n\n"+strings.Repeat("Appendix note on reciprocal field dynamics and phase transport. \n", 120))
+	mustWrite("src/solver.go", "package solver\n\n// ComputeBellCHSH computes the CHSH correlation witness.\nfunc ComputeBellCHSH(a, b float64) float64 { return a + b }\n")
+	mustWrite("proofs/bell.lean", "theorem chsh_bound : True := by\n  -- elastic electron formal lemma\n  trivial\n")
+	mustWrite("src/embedded_blob.py", "# Helper with embedded base64 fixture\nBLOB = \""+strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5", 220)+"\"\ndef decode_fixture():\n    return BLOB\n")
+	// Files that MUST be excluded by default:
+	mustWrite("data/results.json", `{"elastic_electron_json_only": 12345}`)
+	mustWrite("data/metrics.csv", "col1,col2\nelastic_electron_csv_only,42\n")
+	mustWrite("data/weights.npz", "PK\x03\x04\x00\x00binary_payload_elastic_electron")
+
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-q")
+	runGit("remote", "add", "origin", "https://github.com/acme/demo-repo.git")
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "initial commit")
+	return dir
+}
+
+func mockGitHubGraphQLServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(body.Query, "issues(") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []any{
+								map[string]any{
+									"id":        "I_101",
+									"number":    101,
+									"title":     "Investigate elastic electron CHSH witness",
+									"body":      "We observed local measurement-dependent correlations approaching 2 sqrt(2). " + strings.Repeat("Detailed derivation paragraph for bell inequality witness. ", 150),
+									"state":     "OPEN",
+									"url":       "https://github.com/acme/demo-repo/issues/101",
+									"createdAt": "2026-10-01T10:00:00Z",
+									"updatedAt": "2026-10-05T12:00:00Z",
+									"author":    map[string]any{"login": "alice"},
+									"labels":    map[string]any{"nodes": []any{map[string]any{"name": "physics"}, map[string]any{"name": "bell"}}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes": []any{
+											map[string]any{
+												"id":        "IC_1",
+												"body":      "Automated summary: elastic electron CI check passed.",
+												"url":       "https://github.com/acme/demo-repo/issues/101#issuecomment-1",
+												"createdAt": "2026-10-02T08:00:00Z",
+												"updatedAt": "2026-10-02T08:00:00Z",
+												"author":    map[string]any{"login": "github-actions[bot]"},
+											},
+											map[string]any{
+												"id":        "IC_2",
+												"body":      "Human analysis of elastic electron phase drift and CHSH witness.",
+												"url":       "https://github.com/acme/demo-repo/issues/101#issuecomment-2",
+												"createdAt": "2026-10-03T09:00:00Z",
+												"updatedAt": "2026-10-03T09:00:00Z",
+												"author":    map[string]any{"login": "bob"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		if strings.Contains(body.Query, "pullRequests(") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []any{
+								map[string]any{
+									"id":        "PR_202",
+									"number":    202,
+									"title":     "Implement ComputeBellCHSH solver",
+									"body":      "Adds CHSH correlation witness helper in Go.",
+									"state":     "MERGED",
+									"url":       "https://github.com/acme/demo-repo/pull/202",
+									"createdAt": "2026-10-04T10:00:00Z",
+									"updatedAt": "2026-10-06T12:00:00Z",
+									"mergedAt":  "2026-10-06T12:00:00Z",
+									"author":    map[string]any{"login": "alice"},
+									"labels":    map[string]any{"nodes": []any{map[string]any{"name": "solver"}}},
+									"files":     map[string]any{"nodes": []any{map[string]any{"path": "src/solver.go"}}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes":    []any{},
+									},
+									"reviews": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes": []any{
+											map[string]any{
+												"id":          "PRR_1",
+												"body":        "LGTM on the CHSH solver implementation.",
+												"state":       "APPROVED",
+												"url":         "https://github.com/acme/demo-repo/pull/202#pullrequestreview-1",
+												"submittedAt": "2026-10-06T11:00:00Z",
+												"author":      map[string]any{"login": "carol"},
+											},
+										},
+									},
+									"reviewThreads": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+										"nodes": []any{
+											map[string]any{
+												"path": "src/solver.go",
+												"line": 4,
+												"comments": map[string]any{
+													"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+													"nodes": []any{
+														map[string]any{
+															"id":        "PRRC_1",
+															"body":      "Bot nit: check floating point normalization in CHSH.",
+															"url":       "https://github.com/acme/demo-repo/pull/202#discussion_r1",
+															"createdAt": "2026-10-05T15:00:00Z",
+															"updatedAt": "2026-10-05T15:00:00Z",
+															"author":    map[string]any{"login": "chatgpt-codex-connector"},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.Error(w, "unexpected graphql query", http.StatusBadRequest)
+	}))
+}
+
+func mockOpenAIEmbedServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i, text := range req.Input {
+			lower := strings.ToLower(text)
+			vec := []float32{0.1, 0.1, 0.1, 0.1}
+			if strings.Contains(lower, "elastic") || strings.Contains(lower, "electron") {
+				vec[0] = 0.95
+			}
+			if strings.Contains(lower, "chsh") || strings.Contains(lower, "bell") {
+				vec[1] = 0.95
+			}
+			if strings.Contains(lower, "lean") || strings.Contains(lower, "theorem") {
+				vec[2] = 0.95
+			}
+			if strings.Contains(lower, "solver") || strings.Contains(lower, "go") {
+				vec[3] = 0.95
+			}
+			data[i] = map[string]any{"index": i, "embedding": vec}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+}
+
+func TestEndToEndIngestSearchFiltersHybridAndReopen(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	ghSrv := mockGitHubGraphQLServer(t)
+	defer ghSrv.Close()
+	embSrv := mockOpenAIEmbedServer(t)
+	defer embSrv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.GitHubRepo = "acme/demo-repo"
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    embSrv.URL,
+		Model:      "test-embed-4d",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	// 1. Ingest repo files (verify JSON/CSV/NPZ excluded)
+	rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync repo: %v", err)
+	}
+	if rStats.FilesIndexed != 5 {
+		t.Fatalf("expected 4 prose/code files indexed, got %+v", rStats)
+	}
+	if rStats.FilesSkipped < 3 {
+		t.Fatalf("expected json/csv/npz skipped, got %+v", rStats)
+	}
+
+	// Second sync should be zero-work unchanged.
+	rStats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("second sync repo: %v", err)
+	}
+	if rStats2.FilesIndexed != 0 || rStats2.FilesUnchanged != 5 {
+		t.Fatalf("expected unchanged on second sync, got %+v", rStats2)
+	}
+
+	// 2. Ingest GitHub issues/PRs/comments/reviews via mock GraphQL server
+	ghClient := &ingest.GitHubClient{
+		Endpoint:   ghSrv.URL,
+		Token:      "test-token",
+		HTTPClient: ghSrv.Client(),
+	}
+	gStats, err := ingest.SyncGitHub(ctx, st, ghClient, false)
+	if err != nil {
+		t.Fatalf("sync github: %v", err)
+	}
+	if gStats.IssuesFetched != 1 || gStats.PRsFetched != 1 || gStats.CommentsFetched != 4 {
+		t.Fatalf("unexpected github stats: %+v", gStats)
+	}
+
+	// 3. Run TreeDB maintenance to seal text-v2 posting blocks
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		t.Fatalf("maintain: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 4. Verify excluded files never appear in search_code
+	exRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "elastic_electron_json_only", Mode: "lexical"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exRes.Hits) != 0 {
+		t.Fatalf("expected excluded json content to return 0 hits, got %+v", exRes.Hits)
+	}
+
+	// 5. Code search with ext/top_dir filters + explain
+	leanRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:   "elastic electron",
+		Mode:    "lexical",
+		Ext:     "lean",
+		TopDir:  "proofs",
+		Explain: true,
+	})
+	if err != nil {
+		t.Fatalf("search_code lean: %v", err)
+	}
+	if len(leanRes.Hits) != 1 || leanRes.Hits[0].Path != "proofs/bell.lean" {
+		t.Fatalf("unexpected lean hits: %+v", leanRes.Hits)
+	}
+	if leanRes.HybridStats != nil && leanRes.HybridStats.FullDocumentScanFallbacks != 0 {
+		t.Fatalf("expected zero full document scan fallbacks, got %+v", leanRes.HybridStats)
+	}
+
+	// 6. GitHub search with exclude_bots=false vs exclude_bots=true
+	allComments, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+		Query:       "elastic electron",
+		Scope:       "comments",
+		Mode:        "lexical",
+		ExcludeBots: false,
+	})
+	if err != nil {
+		t.Fatalf("search_github all comments: %v", err)
+	}
+	if len(allComments.Hits) != 2 {
+		t.Fatalf("expected 2 comments (1 bot + 1 human), got %d: %+v", len(allComments.Hits), allComments.Hits)
+	}
+	humanComments, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+		Query:       "elastic electron",
+		Scope:       "comments",
+		Mode:        "lexical",
+		ExcludeBots: true,
+		Explain:     true,
+	})
+	if err != nil {
+		t.Fatalf("search_github human comments: %v", err)
+	}
+	if len(humanComments.Hits) != 1 || humanComments.Hits[0].Author != "bob" || humanComments.Hits[0].IsBot {
+		t.Fatalf("expected only bob human comment, got %+v", humanComments.Hits)
+	}
+
+	// 7. GitHub label + state + number range filters
+	prRes, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+		Query:     "CHSH",
+		Scope:     "prs",
+		Mode:      "lexical",
+		State:     "merged",
+		Label:     "solver",
+		NumberMin: 200,
+		NumberMax: 250,
+	})
+	if err != nil {
+		t.Fatalf("search_github prs: %v", err)
+	}
+	if len(prRes.Hits) != 1 || prRes.Hits[0].Number != 202 {
+		t.Fatalf("expected PR #202, got %+v", prRes.Hits)
+	}
+
+	// 8. Phrase search with slop=0 and scalar filter
+	phRes, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase:       "elastic electron",
+		Slop:         0,
+		Collection:   "repo",
+		Ext:          "md",
+		MaxPerParent: 1,
+	})
+	if err != nil {
+		t.Fatalf("phrase_search: %v", err)
+	}
+	if len(phRes.Hits) != 1 || phRes.Hits[0].Path != "docs/theory.md" {
+		t.Fatalf("expected docs/theory.md phrase hit, got %+v", phRes.Hits)
+	}
+
+	// 9. Hybrid BM25F + Vector RRF search via openai_compat embedder!
+	hybRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "elastic electron carrier",
+		Mode:  "hybrid",
+		Ext:   "md",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("hybrid search_code: %v", err)
+	}
+	if len(hybRes.Hits) == 0 || hybRes.Mode != "hybrid" {
+		t.Fatalf("expected hybrid results, got %+v", hybRes)
+	}
+
+	// 10. Unified search across repo + issues + prs + comments
+	uniRes, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:       "CHSH witness",
+		ExcludeBots: true,
+		TopK:        10,
+	})
+	if err != nil {
+		t.Fatalf("search_unified: %v", err)
+	}
+	if len(uniRes.Hits) < 3 {
+		t.Fatalf("expected unified hits across repo & github, got %+v", uniRes.Hits)
+	}
+
+	// 11. GetFileContext & GetGitHubThread (with bot filtering)
+	chunks, err := eng.GetFileContext("docs/theory.md", 0, 0, 0)
+	if err != nil || len(chunks) == 0 || !strings.Contains(chunks[0].Body, "elastic electron") {
+		t.Fatalf("unexpected GetFileContext: chunks=%+v err=%v", chunks, err)
+	}
+	threadAll, err := eng.GetGitHubThread(101, false, 0, 10)
+	if err != nil || threadAll.TotalComments != 2 {
+		t.Fatalf("unexpected threadAll: %+v err=%v", threadAll, err)
+	}
+	threadHuman, err := eng.GetGitHubThread(101, true, 0, 10)
+	if err != nil || threadHuman.TotalComments != 1 || threadHuman.Comments[0].Author != "bob" {
+		t.Fatalf("unexpected threadHuman: %+v err=%v", threadHuman, err)
+	}
+
+	// 12. Incremental file edit + delete removes stale chunks atomically
+	if err := os.WriteFile(filepath.Join(repoDir, "docs/theory.md"), []byte("# Theory\n\nReplaced with superconductivity vortex model.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repoDir, "proofs/bell.lean")); err != nil {
+		t.Fatal(err)
+	}
+	delta, err := ingest.SyncRepoPaths(ctx, st, []string{"docs/theory.md", "proofs/bell.lean"}, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths: %v", err)
+	}
+	if delta.FilesIndexed != 1 || delta.FilesDeleted != 1 {
+		t.Fatalf("unexpected incremental delta: %+v", delta)
+	}
+	staleRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "elastic electron", Mode: "lexical"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(staleRes.Hits) != 0 {
+		t.Fatalf("expected old elastic electron chunks deleted, got %+v", staleRes.Hits)
+	}
+	newRes, err := eng.SearchCode(ctx, search.CodeOptions{Query: "superconductivity vortex", Mode: "lexical"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(newRes.Hits) != 1 || newRes.Hits[0].Path != "docs/theory.md" {
+		t.Fatalf("expected updated docs/theory.md hit, got %+v", newRes.Hits)
+	}
+
+	// 13. Close RW store and reopen ReadOnly to prove full persistence parity
+	if err := st.Close(); err != nil {
+		t.Fatalf("close RW store: %v", err)
+	}
+	roCfg := cfg
+	roCfg.Embedding = config.EmbeddingConfig{}
+	roSt, err := store.Open(roCfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO store: %v", err)
+	}
+	defer roSt.Close()
+	roEng := search.NewEngine(roSt)
+	roRes, err := roEng.SearchCode(ctx, search.CodeOptions{Query: "superconductivity vortex"})
+	if err != nil || len(roRes.Hits) != 1 {
+		t.Fatalf("RO reopen parity failed: res=%+v err=%v", roRes, err)
+	}
+	_ = fmt.Sprintf("verified %d hits at %s", len(roRes.Hits), time.Now().UTC().Format(time.RFC3339))
+}
+
+func TestLexicalStoreMaintainSealsPostingBlocks(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-lex")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open lexical store: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("sync repo: %v", err)
+	}
+	mStats, err := st.Maintain(ctx, true, true)
+	if err != nil {
+		t.Fatalf("lexical maintain failed: %v", err)
+	}
+	if mStats.IndexesRewritten == 0 {
+		t.Fatalf("expected lexical MaintainTextIndexes to rewrite/seal text-v2 index, got %+v", mStats)
+	}
+	summaries, err := st.StorageSummaries()
+	if err != nil || len(summaries) == 0 {
+		t.Fatalf("StorageSummaries: %+v err=%v", summaries, err)
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "elastic electron",
+		Ext:              "md",
+		MaxChunksPerFile: 1,
+		Explain:          true,
+	})
+	if err != nil {
+		t.Fatalf("lexical search after maintain: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Path != "docs/theory.md" {
+		t.Fatalf("unexpected lexical hits after maintain: %+v", res.Hits)
+	}
+}
