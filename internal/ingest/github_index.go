@@ -319,21 +319,22 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 			}
 		}
 
-		if len(itemChunks) >= 256 {
+		if len(itemChunks) >= 256 || len(commentChunks) >= 512 {
+			// Always persist comments BEFORE items so item snapshot_sha256 /
+			// embed_fingerprint markers are never published unless all comments
+			// for those discussions have been indexed successfully.
+			if err := flushComments(); err != nil {
+				return itemChunksWritten, commentChunksWritten, err
+			}
 			if err := flushItems(); err != nil {
 				return itemChunksWritten, commentChunksWritten, err
 			}
 		}
-		if len(commentChunks) >= 512 {
-			if err := flushComments(); err != nil {
-				return itemChunksWritten, commentChunksWritten, err
-			}
-		}
-	}
-	if err := flushItems(); err != nil {
-		return itemChunksWritten, commentChunksWritten, err
 	}
 	if err := flushComments(); err != nil {
+		return itemChunksWritten, commentChunksWritten, err
+	}
+	if err := flushItems(); err != nil {
 		return itemChunksWritten, commentChunksWritten, err
 	}
 	return itemChunksWritten, commentChunksWritten, nil
@@ -469,14 +470,14 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			}
 			appliedComments += len(it.Comments)
 		}
-		if len(toCache) > 0 {
-			if err := AppendGitHubCache(cfg.GitHubCacheDir(), toCache); err != nil {
-				return fmt.Errorf("append github cache: %w", err)
-			}
-		}
 		if len(toIndex) > 0 {
 			if _, _, err := IndexGitHubItems(ctx, st, toIndex); err != nil {
 				return err
+			}
+		}
+		if len(toCache) > 0 {
+			if err := AppendGitHubCache(cfg.GitHubCacheDir(), toCache); err != nil {
+				return fmt.Errorf("append github cache: %w", err)
 			}
 		}
 		return nil

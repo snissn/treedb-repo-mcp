@@ -1408,3 +1408,235 @@ func TestCodexRound3Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRound4Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 12 (P2): Do not publish snapshot fingerprint if comment indexing/embedding fails.
+	t.Run("snapshot_fingerprint_not_published_on_comment_embed_failure", func(t *testing.T) {
+		var mu sync.Mutex
+		failCommentEmbed := true
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			shouldFail := failCommentEmbed
+			mu.Unlock()
+			for _, txt := range req.Input {
+				if shouldFail && strings.Contains(txt, "failing_comment_token_771") {
+					http.Error(w, "simulated transient comment embed failure", http.StatusInternalServerError)
+					return
+				}
+			}
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_FAIL1", "number": 401, "title": "Transient Embed Failure Issue",
+									"body": "Issue body ok", "state": "OPEN", "url": "https://example/issues/401",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author": map[string]any{"__typename": "User", "login": "alice"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{map[string]any{
+											"id": "IC_FAIL1", "body": "failing_comment_token_771",
+											"url":       "https://example/issues/401#c1",
+											"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+											"author": map[string]any{"__typename": "User", "login": "bob"},
+										}},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes":    []any{},
+						},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/retry-test"
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "retry-model",
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err == nil {
+			t.Fatalf("expected SyncGitHub to fail when comment embedding fails")
+		}
+
+		// Retry after transient embedding failure clears: must NOT skip the discussion!
+		mu.Lock()
+		failCommentEmbed = false
+		mu.Unlock()
+		s2, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil {
+			t.Fatalf("retry SyncGitHub: %v", err)
+		}
+		if s2.IssuesFetched != 1 || s2.CommentsFetched != 1 {
+			t.Fatalf("expected retry to index issue and comment rather than skipping, got %+v", s2)
+		}
+		r, err := search.NewEngine(st).SearchGitHub(ctx, search.GitHubOptions{Query: "failing_comment_token_771", Scope: "comments", Mode: "lexical"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected recovered comment searchable after retry, got %+v err=%v", r.Hits, err)
+		}
+	})
+
+	// Regression 13 (P2): Paginate PR changed files and labels beyond the first GraphQL page.
+	t.Run("pr_files_and_labels_pagination", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/files-pag"
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(body.Query, "issues(first: 50"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "pullRequests(first: 30"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+						"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "PR_PAG501", "number": 501, "title": "Large Multi-File PR",
+									"body": "Touches many files", "state": "MERGED", "url": "https://example/pull/501",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+									"author": map[string]any{"__typename": "User", "login": "alice"},
+									"labels": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "lbl_c1"},
+										"nodes":    []any{map[string]any{"name": "page1-label"}},
+									},
+									"files": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "files_c1"},
+										"nodes":    []any{map[string]any{"path": "pkg/first_page_file.go"}},
+									},
+									"comments":      map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+									"reviews":       map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+									"reviewThreads": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								}},
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "files(first: 100"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4997},
+						"node": map[string]any{
+							"files": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes":    []any{map[string]any{"path": "pkg/second_page_changed_file.go"}},
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "labels(first: 100"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4996},
+						"node": map[string]any{
+							"labels": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes":    []any{map[string]any{"name": "second-page-label"}},
+							},
+						},
+					},
+				})
+			}
+		}))
+		defer gqlSrv.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err != nil {
+			t.Fatalf("SyncGitHub: %v", err)
+		}
+		eng := search.NewEngine(st)
+		rFile, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: "second_page_changed_file", Scope: "prs", Label: "second-page-label"})
+		if err != nil || len(rFile.Hits) != 1 || rFile.Hits[0].Number != 501 {
+			t.Fatalf("expected PR #501 found via paginated file & label, got %+v err=%v", rFile.Hits, err)
+		}
+		th, err := eng.GetGitHubThread(501, false, 0, 10)
+		if err != nil {
+			t.Fatalf("GetGitHubThread: %v", err)
+		}
+		if len(th.FilesChanged) != 2 || th.FilesChanged[1] != "pkg/second_page_changed_file.go" {
+			t.Fatalf("expected 2 paginated changed files, got %+v", th.FilesChanged)
+		}
+		if len(th.Labels) != 2 || th.Labels[1] != "second-page-label" {
+			t.Fatalf("expected 2 paginated labels, got %+v", th.Labels)
+		}
+	})
+}

@@ -214,7 +214,7 @@ query($owner: String!, $name: String!, $cursor: String) {
         createdAt
         updatedAt
         author { __typename login }
-        labels(first: 20) { nodes { name } }
+        labels(first: 50) { pageInfo { hasNextPage endCursor } nodes { name } }
         comments(first: 50) {
           pageInfo { hasNextPage endCursor }
           nodes {
@@ -281,8 +281,8 @@ query($owner: String!, $name: String!, $cursor: String) {
         updatedAt
         mergedAt
         author { __typename login }
-        labels(first: 20) { nodes { name } }
-        files(first: 50) { nodes { path } }
+        labels(first: 50) { pageInfo { hasNextPage endCursor } nodes { name } }
+        files(first: 50) { pageInfo { hasNextPage endCursor } nodes { path } }
         comments(first: 50) {
           pageInfo { hasNextPage endCursor }
           nodes {
@@ -326,6 +326,38 @@ query($owner: String!, $name: String!, $cursor: String) {
             }
           }
         }
+      }
+    }
+  }
+}`
+
+const morePRFilesQuery = `
+query($id: ID!, $cursor: String!) {
+  rateLimit { cost remaining }
+  node(id: $id) {
+    ... on PullRequest {
+      files(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { path }
+      }
+    }
+  }
+}`
+
+const moreLabelsQuery = `
+query($id: ID!, $cursor: String!) {
+  rateLimit { cost remaining }
+  node(id: $id) {
+    ... on Issue {
+      labels(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { name }
+      }
+    }
+    ... on PullRequest {
+      labels(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { name }
       }
     }
   }
@@ -500,7 +532,8 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 						UpdatedAt time.Time  `json:"updatedAt"`
 						Author    *gqlAuthor `json:"author"`
 						Labels    struct {
-							Nodes []struct {
+							PageInfo gqlPageInfo `json:"pageInfo"`
+							Nodes    []struct {
 								Name string `json:"name"`
 							} `json:"nodes"`
 						} `json:"labels"`
@@ -535,6 +568,13 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 			labels := make([]string, 0, len(n.Labels.Nodes))
 			for _, l := range n.Labels.Nodes {
 				labels = append(labels, l.Name)
+			}
+			if n.Labels.PageInfo.HasNextPage && n.Labels.PageInfo.EndCursor != "" {
+				extraLabels, err := c.fetchMoreLabels(ctx, n.ID, n.Labels.PageInfo.EndCursor, stats)
+				if err != nil {
+					return err
+				}
+				labels = append(labels, extraLabels...)
 			}
 			comments := make([]GitHubComment, 0, len(n.Comments.Nodes))
 			for _, cm := range n.Comments.Nodes {
@@ -610,12 +650,14 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 						MergedAt  *time.Time `json:"mergedAt"`
 						Author    *gqlAuthor `json:"author"`
 						Labels    struct {
-							Nodes []struct {
+							PageInfo gqlPageInfo `json:"pageInfo"`
+							Nodes    []struct {
 								Name string `json:"name"`
 							} `json:"nodes"`
 						} `json:"labels"`
 						Files struct {
-							Nodes []struct {
+							PageInfo gqlPageInfo `json:"pageInfo"`
+							Nodes    []struct {
 								Path string `json:"path"`
 							} `json:"nodes"`
 						} `json:"files"`
@@ -659,9 +701,23 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 			for _, l := range n.Labels.Nodes {
 				labels = append(labels, l.Name)
 			}
+			if n.Labels.PageInfo.HasNextPage && n.Labels.PageInfo.EndCursor != "" {
+				extraLabels, err := c.fetchMoreLabels(ctx, n.ID, n.Labels.PageInfo.EndCursor, stats)
+				if err != nil {
+					return err
+				}
+				labels = append(labels, extraLabels...)
+			}
 			files := make([]string, 0, len(n.Files.Nodes))
 			for _, f := range n.Files.Nodes {
 				files = append(files, f.Path)
+			}
+			if n.Files.PageInfo.HasNextPage && n.Files.PageInfo.EndCursor != "" {
+				extraFiles, err := c.fetchMorePRFiles(ctx, n.ID, n.Files.PageInfo.EndCursor, stats)
+				if err != nil {
+					return err
+				}
+				files = append(files, extraFiles...)
 			}
 			comments := make([]GitHubComment, 0, len(n.Comments.Nodes)+len(n.Reviews.Nodes)+len(n.ReviewThreads.Nodes))
 			for _, cm := range n.Comments.Nodes {
@@ -833,6 +889,76 @@ func (c *GitHubClient) fetchMoreComments(ctx context.Context, nodeID, cursor str
 			break
 		}
 		cursor = resp.Node.Comments.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+func (c *GitHubClient) fetchMorePRFiles(ctx context.Context, prNodeID, cursor string, stats *GitHubSyncStats) ([]string, error) {
+	var out []string
+	for cursor != "" {
+		var resp struct {
+			RateLimit gqlRateLimit `json:"rateLimit"`
+			Node      struct {
+				Files struct {
+					PageInfo gqlPageInfo `json:"pageInfo"`
+					Nodes    []struct {
+						Path string `json:"path"`
+					} `json:"nodes"`
+				} `json:"files"`
+			} `json:"node"`
+		}
+		if err := c.doGraphQL(ctx, morePRFilesQuery, map[string]any{
+			"id":     prNodeID,
+			"cursor": cursor,
+		}, &resp, stats); err != nil {
+			return nil, fmt.Errorf("fetch extra PR files for %s: %w", prNodeID, err)
+		}
+		stats.GraphQLCostTotal += resp.RateLimit.Cost
+		stats.RateRemaining = resp.RateLimit.Remaining
+		for _, f := range resp.Node.Files.Nodes {
+			if f.Path != "" {
+				out = append(out, f.Path)
+			}
+		}
+		if !resp.Node.Files.PageInfo.HasNextPage {
+			break
+		}
+		cursor = resp.Node.Files.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+func (c *GitHubClient) fetchMoreLabels(ctx context.Context, nodeID, cursor string, stats *GitHubSyncStats) ([]string, error) {
+	var out []string
+	for cursor != "" {
+		var resp struct {
+			RateLimit gqlRateLimit `json:"rateLimit"`
+			Node      struct {
+				Labels struct {
+					PageInfo gqlPageInfo `json:"pageInfo"`
+					Nodes    []struct {
+						Name string `json:"name"`
+					} `json:"nodes"`
+				} `json:"labels"`
+			} `json:"node"`
+		}
+		if err := c.doGraphQL(ctx, moreLabelsQuery, map[string]any{
+			"id":     nodeID,
+			"cursor": cursor,
+		}, &resp, stats); err != nil {
+			return nil, fmt.Errorf("fetch extra labels for %s: %w", nodeID, err)
+		}
+		stats.GraphQLCostTotal += resp.RateLimit.Cost
+		stats.RateRemaining = resp.RateLimit.Remaining
+		for _, l := range resp.Node.Labels.Nodes {
+			if l.Name != "" {
+				out = append(out, l.Name)
+			}
+		}
+		if !resp.Node.Labels.PageInfo.HasNextPage {
+			break
+		}
+		cursor = resp.Node.Labels.PageInfo.EndCursor
 	}
 	return out, nil
 }
