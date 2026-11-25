@@ -542,6 +542,7 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 					ID:          cm.ID,
 					CommentKind: "issue_comment",
 					Author:      authorLogin(cm.Author),
+					AuthorIsBot: authorIsBot(cm.Author),
 					Body:        cm.Body,
 					URL:         cm.URL,
 					CreatedAt:   cm.CreatedAt,
@@ -556,18 +557,19 @@ func (c *GitHubClient) fetchIssues(ctx context.Context, owner, name string, sinc
 				comments = append(comments, extra...)
 			}
 			batch = append(batch, GitHubItem{
-				Kind:      "issue",
-				NodeID:    n.ID,
-				Number:    n.Number,
-				Title:     n.Title,
-				Body:      n.Body,
-				State:     strings.ToLower(n.State),
-				Author:    authorLogin(n.Author),
-				URL:       n.URL,
-				Labels:    labels,
-				CreatedAt: n.CreatedAt,
-				UpdatedAt: n.UpdatedAt,
-				Comments:  comments,
+				Kind:        "issue",
+				NodeID:      n.ID,
+				Number:      n.Number,
+				Title:       n.Title,
+				Body:        n.Body,
+				State:       strings.ToLower(n.State),
+				Author:      authorLogin(n.Author),
+				AuthorIsBot: authorIsBot(n.Author),
+				URL:         n.URL,
+				Labels:      labels,
+				CreatedAt:   n.CreatedAt,
+				UpdatedAt:   n.UpdatedAt,
+				Comments:    comments,
 			})
 			stats.IssuesFetched++
 			stats.CommentsFetched += len(comments)
@@ -667,6 +669,7 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 					ID:          cm.ID,
 					CommentKind: "issue_comment",
 					Author:      authorLogin(cm.Author),
+					AuthorIsBot: authorIsBot(cm.Author),
 					Body:        cm.Body,
 					URL:         cm.URL,
 					CreatedAt:   cm.CreatedAt,

@@ -993,10 +993,16 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 		return ThreadView{}, fmt.Errorf("github issue/PR #%d unreadable", number)
 	}
 	sort.Slice(itemDocs, func(i, j int) bool { return itemDocs[i].ChunkOrdinal < itemDocs[j].ChunkOrdinal })
-	var bodyParts []string
-	for _, d := range itemDocs {
-		bodyParts = append(bodyParts, d.Body)
+	itemSpans := make([]textChunkSpan, len(itemDocs))
+	for i, d := range itemDocs {
+		itemSpans[i] = textChunkSpan{
+			ordinal:   d.ChunkOrdinal,
+			body:      d.Body,
+			startRune: d.Meta.StartRune,
+			endRune:   d.Meta.EndRune,
+		}
 	}
+	reconstructedBody := reconstructChunkedText(itemSpans)
 	head := itemDocs[0]
 
 	// Load all comments belonging to this issue/PR via scalar index parent_number.
@@ -1031,12 +1037,14 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 	allComments := make([]ThreadCommentView, 0, len(byCM))
 	for _, g := range byCM {
 		sort.Slice(g.chunks, func(i, j int) bool { return g.chunks[i].ChunkOrdinal < g.chunks[j].ChunkOrdinal })
-		var sb strings.Builder
+		cmSpans := make([]textChunkSpan, len(g.chunks))
 		for i, ch := range g.chunks {
-			if i > 0 {
-				sb.WriteString("\n")
+			cmSpans[i] = textChunkSpan{
+				ordinal:   ch.ChunkOrdinal,
+				body:      ch.Body,
+				startRune: ch.Meta.StartRune,
+				endRune:   ch.Meta.EndRune,
 			}
-			sb.WriteString(ch.Body)
 		}
 		allComments = append(allComments, ThreadCommentView{
 			ID:          g.meta.CommentID,
@@ -1048,7 +1056,7 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 			ReviewLine:  g.meta.ReviewLine,
 			URL:         g.meta.URL,
 			CreatedAt:   time.Unix(g.meta.CreatedAt, 0).UTC().Format(time.RFC3339),
-			Body:        sb.String(),
+			Body:        reconstructChunkedText(cmSpans),
 		})
 	}
 	sort.Slice(allComments, func(i, j int) bool {
@@ -1081,7 +1089,7 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 		FilesChanged:  head.Meta.FilesChanged,
 		CreatedAt:     time.Unix(head.Meta.CreatedAt, 0).UTC().Format(time.RFC3339),
 		UpdatedAt:     time.Unix(head.Meta.UpdatedAt, 0).UTC().Format(time.RFC3339),
-		Body:          strings.Join(bodyParts, "\n"),
+		Body:          reconstructedBody,
 		TotalComments: total,
 		Offset:        offset,
 		Comments:      page,
@@ -1171,6 +1179,8 @@ type ghItemDoc struct {
 		Labels       []string `json:"labels"`
 		FilesChanged []string `json:"files_changed"`
 		ChunkCount   int      `json:"chunk_count"`
+		StartRune    int      `json:"start_rune"`
+		EndRune      int      `json:"end_rune"`
 		CreatedAt    int64    `json:"created_at"`
 		UpdatedAt    int64    `json:"updated_at"`
 	} `json:"meta"`
@@ -1189,6 +1199,8 @@ type ghCommentMeta struct {
 	ReviewLine   int    `json:"review_line"`
 	URL          string `json:"url"`
 	ChunkCount   int    `json:"chunk_count"`
+	StartRune    int    `json:"start_rune"`
+	EndRune      int    `json:"end_rune"`
 	CreatedAt    int64  `json:"created_at"`
 	UpdatedAt    int64  `json:"updated_at"`
 }
@@ -1760,4 +1772,65 @@ func docMatchesPhrase(colName string, raw []byte, phraseTerms []string, slop int
 	default:
 		return textMatchesPhrase(string(raw), phraseTerms, slop)
 	}
+}
+
+type textChunkSpan struct {
+	ordinal   int
+	body      string
+	startRune int
+	endRune   int
+}
+
+func reconstructChunkedText(chunks []textChunkSpan) string {
+	if len(chunks) == 0 {
+		return ""
+	}
+	if len(chunks) == 1 {
+		return chunks[0].body
+	}
+	sort.Slice(chunks, func(i, j int) bool { return chunks[i].ordinal < chunks[j].ordinal })
+	hasOffsets := false
+	for _, ch := range chunks {
+		if ch.endRune > 0 || ch.startRune > 0 {
+			hasOffsets = true
+			break
+		}
+	}
+	var sb strings.Builder
+	if !hasOffsets {
+		for i, ch := range chunks {
+			if i > 0 {
+				sb.WriteString("\n")
+			}
+			sb.WriteString(ch.body)
+		}
+		return sb.String()
+	}
+	emitted := 0
+	for i, ch := range chunks {
+		runes := []rune(ch.body)
+		if i == 0 {
+			sb.WriteString(ch.body)
+			emitted = ch.startRune + len(runes)
+			if ch.endRune > emitted {
+				emitted = ch.endRune
+			}
+			continue
+		}
+		if ch.startRune < emitted {
+			skip := emitted - ch.startRune
+			if skip >= len(runes) {
+				continue
+			}
+			sb.WriteString(string(runes[skip:]))
+			emitted = ch.startRune + len(runes)
+		} else {
+			sb.WriteString(ch.body)
+			emitted = ch.startRune + len(runes)
+		}
+		if ch.endRune > emitted {
+			emitted = ch.endRune
+		}
+	}
+	return sb.String()
 }

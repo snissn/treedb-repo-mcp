@@ -1061,3 +1061,350 @@ func TestCodexRound2Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRound3Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 9 (P2): Preserve GitHub __typename=="Bot" for issue authors and first-page issue/PR comments.
+	t.Run("first_page_bot_metadata", func(t *testing.T) {
+		repoDir := t.TempDir()
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/bot-test"
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_BOT1", "number": 101, "title": "first_page_issue_bot_author_token",
+									"body": "Automated triage issue body", "state": "OPEN", "url": "https://example/issues/101",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author": map[string]any{"__typename": "Bot", "login": "custom-triage"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{
+											map[string]any{
+												"id": "IC_BOT1", "body": "first_page_issue_comment_bot_token",
+												"url":       "https://example/issues/101#c1",
+												"createdAt": "2026-10-01T01:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+												"author": map[string]any{"__typename": "Bot", "login": "custom-responder"},
+											},
+											map[string]any{
+												"id": "IC_HUM1", "body": "first_page_issue_comment_human_token",
+												"url":       "https://example/issues/101#c2",
+												"createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+												"author": map[string]any{"__typename": "User", "login": "alice"},
+											},
+										},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes": []any{map[string]any{
+								"id": "PR_BOT2", "number": 102, "title": "PR with first-page bot comment",
+								"body": "Human PR body", "state": "OPEN", "url": "https://example/pull/102",
+								"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+								"author": map[string]any{"__typename": "User", "login": "bob"},
+								"labels": map[string]any{"nodes": []any{}},
+								"files":  map[string]any{"nodes": []any{}},
+								"comments": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": false},
+									"nodes": []any{map[string]any{
+										"id": "PRC_BOT1", "body": "first_page_pr_comment_bot_token",
+										"url":       "https://example/pull/102#c1",
+										"createdAt": "2026-10-01T02:00:00Z", "updatedAt": "2026-10-01T02:00:00Z",
+										"author": map[string]any{"__typename": "Bot", "login": "custom-pr-helper"},
+									}},
+								},
+								"reviews":       map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"reviewThreads": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							}},
+						},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err != nil {
+			t.Fatalf("SyncGitHub: %v", err)
+		}
+		eng := search.NewEngine(st)
+
+		// Without exclude_bots, all 3 bot tokens are found.
+		for _, tc := range []struct{ scope, tok string }{
+			{"issues", "first_page_issue_bot_author_token"},
+			{"comments", "first_page_issue_comment_bot_token"},
+			{"comments", "first_page_pr_comment_bot_token"},
+		} {
+			rAll, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: tc.tok, Scope: tc.scope, ExcludeBots: false})
+			if err != nil || len(rAll.Hits) != 1 {
+				t.Fatalf("expected 1 hit with exclude_bots=false for %s/%s, got %+v err=%v", tc.scope, tc.tok, rAll.Hits, err)
+			}
+			rNoBot, err := eng.SearchGitHub(ctx, search.GitHubOptions{Query: tc.tok, Scope: tc.scope, ExcludeBots: true})
+			if err != nil || len(rNoBot.Hits) != 0 {
+				t.Fatalf("expected 0 hits with exclude_bots=true for %s/%s, got %+v err=%v", tc.scope, tc.tok, rNoBot.Hits, err)
+			}
+		}
+		// Thread view also hides first-page bot comment while retaining human comment.
+		th, err := eng.GetGitHubThread(101, true, 0, 10)
+		if err != nil || len(th.Comments) != 1 || th.Comments[0].Author != "alice" {
+			t.Fatalf("expected only human comment in thread #101 with exclude_bots=true, got %+v err=%v", th.Comments, err)
+		}
+	})
+
+	// Regression 10 (P2): Skip unchanged GitHub snapshots on watermark overlap before caching & re-embedding.
+	t.Run("skip_unchanged_github_snapshots", func(t *testing.T) {
+		var mu sync.Mutex
+		embedCalls := 0
+		embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			embedCalls += len(req.Input)
+			mu.Unlock()
+			type item struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			}
+			data := make([]item, len(req.Input))
+			for i := range req.Input {
+				data[i] = item{Index: i, Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+		defer embedSrv.Close()
+
+		commentBody := "initial_unchanged_snapshot_body"
+		updatedAt := "2026-10-01T10:00:00Z"
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			cb := commentBody
+			ua := updatedAt
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_SNAP1", "number": 201, "title": "Snapshot Test Issue",
+									"body": "Issue body", "state": "OPEN", "url": "https://example/issues/201",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": ua,
+									"author": map[string]any{"__typename": "User", "login": "alice"},
+									"labels": map[string]any{"nodes": []any{}},
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": false},
+										"nodes": []any{map[string]any{
+											"id": "IC_SNAP1", "body": cb, "url": "https://example/issues/201#c1",
+											"createdAt": "2026-10-01T01:00:00Z", "updatedAt": ua,
+											"author": map[string]any{"__typename": "User", "login": "bob"},
+										}},
+									},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false},
+							"nodes":    []any{},
+						},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/snap-test"
+		cfg.Embedding = config.EmbeddingConfig{
+			Provider:   "openai_compat",
+			Dimensions: 8,
+			BaseURL:    embedSrv.URL + "/v1",
+			Model:      "snap-model",
+		}
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		s1, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil || s1.IssuesFetched != 1 {
+			t.Fatalf("first SyncGitHub: stats=%+v err=%v", s1, err)
+		}
+		cachePath := filepath.Join(cfg.GitHubCacheDir(), "items.jsonl")
+		fi1, err := os.Stat(cachePath)
+		if err != nil || fi1.Size() == 0 {
+			t.Fatalf("expected non-empty cache after first sync: err=%v", err)
+		}
+		mu.Lock()
+		callsAfterFirst := embedCalls
+		mu.Unlock()
+		if callsAfterFirst == 0 {
+			t.Fatalf("expected embeddings generated on first sync")
+		}
+
+		// Second poll with identical snapshot at watermark overlap must NOT grow items.jsonl or call embedder!
+		s2, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil {
+			t.Fatalf("second SyncGitHub: %v", err)
+		}
+		if s2.IssuesFetched != 0 || s2.PRsFetched != 0 || s2.CommentsFetched != 0 {
+			t.Fatalf("expected 0 applied items on unchanged overlap poll, got %+v", s2)
+		}
+		fi2, err := os.Stat(cachePath)
+		if err != nil || fi2.Size() != fi1.Size() {
+			t.Fatalf("expected items.jsonl size unchanged (%d -> %d) on idle poll", fi1.Size(), fi2.Size())
+		}
+		mu.Lock()
+		callsAfterSecond := embedCalls
+		mu.Unlock()
+		if callsAfterSecond != callsAfterFirst {
+			t.Fatalf("expected 0 extra embedder calls on unchanged poll (%d -> %d)", callsAfterFirst, callsAfterSecond)
+		}
+
+		// Third poll with genuinely edited comment must append cache and re-index/re-embed.
+		mu.Lock()
+		commentBody = "edited_snapshot_token_442"
+		updatedAt = "2026-10-01T10:05:00Z"
+		mu.Unlock()
+		s3, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil || s3.IssuesFetched != 1 {
+			t.Fatalf("third SyncGitHub after edit: stats=%+v err=%v", s3, err)
+		}
+		fi3, err := os.Stat(cachePath)
+		if err != nil || fi3.Size() <= fi2.Size() {
+			t.Fatalf("expected items.jsonl to grow after real edit (%d -> %d)", fi2.Size(), fi3.Size())
+		}
+		r, err := search.NewEngine(st).SearchGitHub(ctx, search.GitHubOptions{Query: "edited_snapshot_token_442", Scope: "comments", Mode: "lexical"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected updated comment searchable, got %+v err=%v", r.Hits, err)
+		}
+	})
+
+	// Regression 11 (P2): Reconstruct multi-chunk GitHub issue bodies and comments without overlap duplication.
+	t.Run("reconstruct_chunked_github_discussion_without_overlap", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var bodyBuilder strings.Builder
+		for i := 0; i < 80; i++ {
+			fmt.Fprintf(&bodyBuilder, "IssueParagraph_%03d: The reciprocal elastic field obeys deterministic conservation across sector %d.\n\n", i, i)
+		}
+		longBody := bodyBuilder.String()
+
+		var cmBuilder strings.Builder
+		for i := 0; i < 80; i++ {
+			fmt.Fprintf(&cmBuilder, "CommentParagraph_%03d: Detailed verification log entry number %d without duplicated boundaries.\n\n", i, i)
+		}
+		longComment := cmBuilder.String()
+
+		now := time.Now().UTC().Truncate(time.Second)
+		itemChunks, cmChunks, err := ingest.IndexGitHubItems(ctx, st, []ingest.GitHubItem{{
+			Kind:      "issue",
+			NodeID:    "I_LONG1",
+			Number:    301,
+			Title:     "Long multi-chunk discussion",
+			Body:      longBody,
+			State:     "open",
+			Author:    "alice",
+			URL:       "https://example/issues/301",
+			CreatedAt: now,
+			UpdatedAt: now,
+			Comments: []ingest.GitHubComment{{
+				ID:          "IC_LONG1",
+				CommentKind: "issue_comment",
+				Author:      "bob",
+				Body:        longComment,
+				URL:         "https://example/issues/301#c1",
+				CreatedAt:   now.Add(time.Minute),
+				UpdatedAt:   now.Add(time.Minute),
+			}},
+		}})
+		if err != nil {
+			t.Fatalf("IndexGitHubItems: %v", err)
+		}
+		if itemChunks < 2 || cmChunks < 2 {
+			t.Fatalf("expected multi-chunk split for both body and comment, got itemChunks=%d cmChunks=%d", itemChunks, cmChunks)
+		}
+
+		th, err := search.NewEngine(st).GetGitHubThread(301, false, 0, 10)
+		if err != nil {
+			t.Fatalf("GetGitHubThread: %v", err)
+		}
+		if th.Body != longBody {
+			t.Fatalf("reconstructed issue body mismatch (got len=%d want len=%d)", len(th.Body), len(longBody))
+		}
+		if len(th.Comments) != 1 || th.Comments[0].Body != longComment {
+			gotLen := 0
+			if len(th.Comments) == 1 {
+				gotLen = len(th.Comments[0].Body)
+			}
+			t.Fatalf("reconstructed comment body mismatch (got len=%d want len=%d)", gotLen, len(longComment))
+		}
+	})
+}
