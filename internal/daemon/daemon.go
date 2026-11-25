@@ -408,10 +408,14 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 	}
 	defer watcher.Close()
 
-	watched, degraded := addRecursiveWatches(watcher, d.cfg.RepoDir, d.logf)
+	watchRoot := d.cfg.RepoDir
+	if realRoot, err := filepath.EvalSymlinks(d.cfg.RepoDir); err == nil && realRoot != "" {
+		watchRoot = realRoot
+	}
+	watched, degraded := addRecursiveWatches(watcher, watchRoot, d.logf)
 	// Also watch .git, .git/info (exclude), and .git/refs/heads so branch switches,
 	// commits, and local ignore-rule updates trigger full reconciliation.
-	gitDir := filepath.Join(d.cfg.RepoDir, ".git")
+	gitDir := filepath.Join(watchRoot, ".git")
 	if info, err := os.Lstat(gitDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 		if err := watcher.Add(gitDir); err == nil {
 			watched++
@@ -544,12 +548,12 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 			if !ok {
 				return
 			}
-			rel, err := filepath.Rel(d.cfg.RepoDir, ev.Name)
+			rel, err := filepath.Rel(watchRoot, ev.Name)
 			if err != nil {
 				continue
 			}
 			rel = filepath.ToSlash(rel)
-			if rel == "." || rel == "" {
+			if rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, "../") {
 				continue
 			}
 			if rel == ".git/info" && ev.Op&fsnotify.Create != 0 {

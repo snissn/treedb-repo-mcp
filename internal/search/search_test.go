@@ -1640,3 +1640,154 @@ func TestCodexRound4Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexRound5Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 14 (P2): Watcher resolves symlinked repo root consistently when relativizing events.
+	t.Run("symlinked_repo_root_live_watcher", func(t *testing.T) {
+		realRepo := initTestRepo(t)
+		linkParent := t.TempDir()
+		linkRepo := filepath.Join(linkParent, "repo-symlink")
+		if err := os.Symlink(realRepo, linkRepo); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg, err := config.DefaultConfig(linkRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.DisableGitHub = true
+		cfg.WatchDebounce = 100 * time.Millisecond
+		cfg.MaintainInterval = 0
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("initial SyncRepo via symlinked root: %v", err)
+		}
+		d, err := daemon.New(st, daemon.Options{Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+		dCtx, cancel := context.WithCancel(ctx)
+		waitBG := d.StartBackgroundSync(dCtx)
+		defer func() {
+			cancel()
+			waitBG()
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if stRep := d.Status(); stRep.Daemon != nil && stRep.Daemon.Watching {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		// Create a new file inside the repo; watcher receives canonical realRepo path
+		// and must relativize it against canonical watchRoot (not unresolved linkRepo).
+		if err := os.WriteFile(filepath.Join(linkRepo, "live_symlink_root.md"), []byte("# Live\n\nsymlink_root_live_watch_token_609\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "symlink_root_live_watch_token_609"})
+			if err == nil && len(r.Hits) == 1 && r.Hits[0].Path == "live_symlink_root.md" {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		r, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "symlink_root_live_watch_token_609"})
+		t.Fatalf("expected live_symlink_root.md indexed via symlinked repo root watcher, got %+v err=%v", r.Hits, err)
+	})
+
+	// Regression 15 (P2): Cache persistence failure prevents snapshot markers from skipping cache repair on retry.
+	t.Run("github_cache_failure_repairs_on_retry", func(t *testing.T) {
+		gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(body.Query, "issues(first: 50") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"rateLimit": map[string]any{"cost": 1, "remaining": 4999},
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false},
+								"nodes": []any{map[string]any{
+									"id": "I_CACHE1", "number": 601, "title": "Cache Retry Issue",
+									"body": "cache_retry_recovery_token_612", "state": "OPEN", "url": "https://example/issues/601",
+									"createdAt": "2026-10-01T00:00:00Z", "updatedAt": "2026-10-01T01:00:00Z",
+									"author":   map[string]any{"__typename": "User", "login": "alice"},
+									"labels":   map[string]any{"nodes": []any{}},
+									"comments": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"rateLimit": map[string]any{"cost": 1, "remaining": 4998},
+					"repository": map[string]any{
+						"pullRequests": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				},
+			})
+		}))
+		defer gqlSrv.Close()
+
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db")
+		cfg.GitHubRepo = "acme/cache-retry"
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		// Block items.jsonl by creating a directory at that exact path so AppendGitHubCache fails.
+		blockingPath := filepath.Join(cfg.GitHubCacheDir(), "items.jsonl")
+		if err := os.MkdirAll(blockingPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &ingest.GitHubClient{Endpoint: gqlSrv.URL, Token: "tok", HTTPClient: gqlSrv.Client()}
+		if _, err := ingest.SyncGitHub(ctx, st, client, false); err == nil {
+			t.Fatalf("expected SyncGitHub to fail when items.jsonl cannot be written")
+		}
+
+		// Remove the blocking directory and retry: both cache persistence and indexing must succeed!
+		if err := os.Remove(blockingPath); err != nil {
+			t.Fatal(err)
+		}
+		s2, err := ingest.SyncGitHub(ctx, st, client, false)
+		if err != nil {
+			t.Fatalf("retry SyncGitHub: %v", err)
+		}
+		if s2.IssuesFetched != 1 {
+			t.Fatalf("expected retry to persist cache and index issue #601, got %+v", s2)
+		}
+		cached, err := ingest.LoadGitHubCache(cfg.GitHubCacheDir())
+		if err != nil || len(cached) != 1 || cached[0].Number != 601 {
+			t.Fatalf("expected issue #601 persisted in items.jsonl after retry, got %+v err=%v", cached, err)
+		}
+		r, err := search.NewEngine(st).SearchGitHub(ctx, search.GitHubOptions{Query: "cache_retry_recovery_token_612", Scope: "issues"})
+		if err != nil || len(r.Hits) != 1 {
+			t.Fatalf("expected issue #601 searchable after retry, got %+v err=%v", r.Hits, err)
+		}
+	})
+}

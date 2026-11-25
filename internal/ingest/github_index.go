@@ -470,14 +470,18 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 			}
 			appliedComments += len(it.Comments)
 		}
-		if len(toIndex) > 0 {
-			if _, _, err := IndexGitHubItems(ctx, st, toIndex); err != nil {
-				return err
-			}
-		}
+		// Persist cache BEFORE indexing so TreeDB snapshot_sha256 markers are
+		// published only after cache persistence and comment indexing have both
+		// succeeded; if either cache write or later indexing fails, retries repair
+		// the unfinished work without losing cache entries.
 		if len(toCache) > 0 {
 			if err := AppendGitHubCache(cfg.GitHubCacheDir(), toCache); err != nil {
 				return fmt.Errorf("append github cache: %w", err)
+			}
+		}
+		if len(toIndex) > 0 {
+			if _, _, err := IndexGitHubItems(ctx, st, toIndex); err != nil {
+				return err
 			}
 		}
 		return nil
