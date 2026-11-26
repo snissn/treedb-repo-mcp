@@ -232,7 +232,9 @@ def main() -> int:
             env = json.loads(raw.decode("utf-8"))
             if ns.raw:
                 print(json.dumps(env, indent=2))
-                return 0 if "error" not in env else 1
+                res = env.get("result")
+                is_err = isinstance(res, dict) and bool(res.get("isError"))
+                return 0 if ("error" not in env and not is_err) else 1
             if "error" in env:
                 print(json.dumps(env["error"], indent=2), file=sys.stderr)
                 return 1

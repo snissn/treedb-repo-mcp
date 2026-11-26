@@ -96,8 +96,7 @@ ExecStart=/path/to/bin/treedb-repo-mcp daemon \
   --repo /path/to/repos/%i \
   --data-dir /path/to/data/%i-db \
   --socket /path/to/data/%i.sock \
-  --http 127.0.0.1:7337 \
-  --skip-initial-sync
+  --http 127.0.0.1:7337
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20
@@ -123,7 +122,6 @@ WantedBy=default.target
     <string>--data-dir</string><string>/path/to/repo-db</string>
     <string>--socket</string><string>/path/to/repo.sock</string>
     <string>--http</string><string>127.0.0.1:7337</string>
-    <string>--skip-initial-sync</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
