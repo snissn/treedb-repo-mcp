@@ -221,15 +221,13 @@ func (d *Daemon) currentStorageGen() uint64 {
 	return gen
 }
 
-func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
-	cols, _ := d.store.StorageSummaries()
-
+func (d *Daemon) cachedDiskUsageBytes() int64 {
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 
 	genBefore := d.currentStorageGen()
 	if d.storageCacheValid && d.storageCacheGen == genBefore {
-		return cols, d.storageCacheDisk
+		return d.storageCacheDisk
 	}
 	diskBytes := d.store.DiskUsageBytes()
 	genAfter := d.currentStorageGen()
@@ -237,6 +235,15 @@ func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
 		d.storageCacheValid = true
 		d.storageCacheGen = genAfter
 		d.storageCacheDisk = diskBytes
+	}
+	return diskBytes
+}
+
+func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
+	diskBytes := d.cachedDiskUsageBytes()
+	cols, err := d.store.StorageSummaries()
+	if err != nil {
+		d.logf("[daemon] storage summaries error: %v", err)
 	}
 	return cols, diskBytes
 }

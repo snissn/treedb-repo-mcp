@@ -2364,7 +2364,7 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 	}
 	defer st.Close()
 
-	const distractorCount = 1600
+	const distractorCount = 4300
 	const batchSize = 256
 	ids := make([][]byte, 0, batchSize)
 	docs := make([][]byte, 0, batchSize)
@@ -2410,7 +2410,7 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 		}
 	}
 
-	// Insert >1,500 docs containing BOTH "elastic" and "electron" separated (non-phrase distractors).
+	// Insert >4,096 docs containing BOTH "elastic" and "electron" separated (non-phrase distractors), exceeding CandidateLimit=4096.
 	for i := 0; i < distractorCount; i++ {
 		appendDoc(
 			fmt.Sprintf("docs/distractor_%04d.md", i),
@@ -2505,6 +2505,15 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 		t.Fatalf("PhraseSearch unfiltered (Explain=false): %v", err)
 	}
 	checkHits("unfiltered_hybrid", rHybrid, wantAll)
+	if rHybrid.HybridStats == nil {
+		t.Fatalf("expected non-nil HybridStats on unfiltered hybrid phrase search")
+	}
+	if rHybrid.HybridStats.TextBlockMaxFallbacks != 0 || rHybrid.HybridStats.FullDocumentScanFallbacks != 0 {
+		t.Fatalf("expected zero Block-Max/full-scan fallbacks on unfiltered hybrid phrase search, got %+v", rHybrid.HybridStats)
+	}
+	if rHybrid.HybridStats.TextPostingBlocksVisited == 0 || rHybrid.HybridStats.TextPhraseCandidatesChecked <= 4096 || rHybrid.HybridStats.TextPhraseCandidatesMatched != uint64(len(wantAll)) {
+		t.Fatalf("expected streaming Block-Max phrase search to check >4096 candidates and match %d, got %+v", len(wantAll), rHybrid.HybridStats)
+	}
 
 	// 2. Unfiltered SearchText phrase path (Explain: true)
 	rExplain, err := eng.PhraseSearch(ctx, search.PhraseOptions{
@@ -2518,10 +2527,19 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PhraseSearch unfiltered (Explain=true): %v", err)
 	}
-	if rExplain.Explain == nil {
-		t.Fatalf("expected non-nil Explain payload when Explain=true")
+	if rExplain.Explain == nil || rExplain.TextStats == nil {
+		t.Fatalf("expected non-nil Explain and TextStats payload when Explain=true")
 	}
 	checkHits("unfiltered_explain", rExplain, wantAll)
+	if !rExplain.Explain.Serving.BlockMaxEnabled || rExplain.Explain.Serving.BlockMaxFallbacks != 0 || rExplain.Explain.Serving.PostingBlocksVisited == 0 {
+		t.Fatalf("expected Block-Max enabled with zero fallbacks and visited blocks in Explain.Serving, got %+v", rExplain.Explain.Serving)
+	}
+	if rExplain.TextStats.TextBlockMaxFallbacks != 0 || rExplain.TextStats.FullDocumentScanFallbacks != 0 || rExplain.TextStats.TextPostingBlocksVisited == 0 {
+		t.Fatalf("expected zero fallbacks and visited posting blocks in TextStats, got %+v", rExplain.TextStats)
+	}
+	if rExplain.TextStats.TextPhraseCandidatesChecked <= 4096 || rExplain.TextStats.TextPhraseCandidatesMatched != uint64(len(wantAll)) {
+		t.Fatalf("expected streaming Block-Max SearchText phrase search to check >4096 candidates and match %d, got %+v", len(wantAll), rExplain.TextStats)
+	}
 
 	// 3. Scalar-filtered SearchHybrid phrase path (Ext: "md", TopDir: "docs")
 	rMD, err := eng.PhraseSearch(ctx, search.PhraseOptions{
@@ -2537,6 +2555,9 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 		t.Fatalf("PhraseSearch filtered md: %v", err)
 	}
 	checkHits("filtered_md", rMD, wantMD)
+	if rMD.HybridStats == nil || rMD.HybridStats.TextBlockMaxFallbacks != 0 || rMD.HybridStats.FullDocumentScanFallbacks != 0 || rMD.HybridStats.TextPostingBlocksVisited == 0 {
+		t.Fatalf("expected Block-Max execution with zero fallbacks on filtered md phrase search, got %+v", rMD.HybridStats)
+	}
 
 	// 4. Scalar-filtered SearchHybrid phrase path (Ext: "go")
 	rGo, err := eng.PhraseSearch(ctx, search.PhraseOptions{
@@ -2551,4 +2572,7 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 		t.Fatalf("PhraseSearch filtered go: %v", err)
 	}
 	checkHits("filtered_go", rGo, wantGo)
+	if rGo.HybridStats == nil || rGo.HybridStats.TextBlockMaxFallbacks != 0 || rGo.HybridStats.FullDocumentScanFallbacks != 0 || rGo.HybridStats.TextPostingBlocksVisited == 0 {
+		t.Fatalf("expected Block-Max execution with zero fallbacks on filtered go phrase search, got %+v", rGo.HybridStats)
+	}
 }

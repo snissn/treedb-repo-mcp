@@ -68,6 +68,11 @@ func TestStorageSummariesO1Parity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
 
 	cols := []*collections.Collection{st.RepoChunks, st.GHItems, st.GHComments}
 	checkAll := func(label string) []store.IndexStorageSummary {
@@ -179,7 +184,9 @@ func TestStorageSummariesO1Parity(t *testing.T) {
 	}
 
 	// 5. Reopen read-only and verify O(1) StorageSummaries parity persists on disk
-	if err := st.Close(); err != nil {
+	err = st.Close()
+	st = nil
+	if err != nil {
 		t.Fatalf("close RW store: %v", err)
 	}
 	roSt, err := store.Open(cfg, true)
@@ -235,6 +242,11 @@ func TestMaintainCommandWALWithEmbeddings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open CommandWAL store with embeddings: %v", err)
 	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
 
 	persisted, ok, err := backenddb.LoadPersistedDurabilityProfile(filepath.Join(cfg.DBDir(), "maindb"))
 	if err != nil || !ok || string(persisted) != string(treedb.ProfileCommandWALDurable) {
@@ -311,7 +323,9 @@ func TestMaintainCommandWALWithEmbeddings(t *testing.T) {
 	verifySearches("before_reopen", st)
 
 	// Close and reopen RW and RO to verify durability & recovery under CommandWAL
-	if err := st.Close(); err != nil {
+	err = st.Close()
+	st = nil
+	if err != nil {
 		t.Fatalf("close store: %v", err)
 	}
 
@@ -319,6 +333,11 @@ func TestMaintainCommandWALWithEmbeddings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen RW CommandWAL store: %v", err)
 	}
+	defer func() {
+		if rwReopen != nil {
+			_ = rwReopen.Close()
+		}
+	}()
 	verifySearches("after_rw_reopen", rwReopen)
 	rwSummaries, err := rwReopen.StorageSummaries()
 	if err != nil {
@@ -327,7 +346,9 @@ func TestMaintainCommandWALWithEmbeddings(t *testing.T) {
 	if got := findSummary(t, rwSummaries, store.ColRepoChunks); got.MicroPostingBlocks != 0 || got.SealedPostingBlocks == 0 {
 		t.Fatalf("expected sealed blocks preserved after RW reopen, got %+v", got)
 	}
-	if err := rwReopen.Close(); err != nil {
+	err = rwReopen.Close()
+	rwReopen = nil
+	if err != nil {
 		t.Fatalf("close RW reopen store: %v", err)
 	}
 

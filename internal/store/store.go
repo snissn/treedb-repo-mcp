@@ -565,6 +565,9 @@ func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
 		if err != nil {
 			return nil, fmt.Errorf("text index status %s: %w", col.Meta().Name, err)
 		}
+		if !st.Ready || st.FailClosed {
+			return nil, fmt.Errorf("text index status %s unavailable (ready=%v fail_closed=%v reason=%q)", col.Meta().Name, st.Ready, st.FailClosed, st.FailClosedReason)
+		}
 		out = append(out, IndexStorageSummary{
 			Collection:          col.Meta().Name,
 			LiveDocuments:       st.LiveDocuments,
