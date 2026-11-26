@@ -82,6 +82,8 @@ Pass `--no-autostart` in `args` when the daemon is managed externally (for examp
 
 ### Linux `systemd` User Unit (`~/.config/systemd/user/treedb-repo-mcp@.service`)
 
+Create a `chmod 600` env file at `~/.config/treedb-repo-mcp/env` containing `GITHUB_TOKEN=ghp_...` (and any `TREEDB_MCP_EMBED_*` / API key variables when embeddings are enabled) and load it via `EnvironmentFile=`:
+
 ```ini
 [Unit]
 Description=TreeDB Repo MCP Daemon (%i)
@@ -89,7 +91,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-Environment=GITHUB_TOKEN=%E/treedb-repo-mcp/github-token
+EnvironmentFile=%h/.config/treedb-repo-mcp/env
 ExecStart=/path/to/bin/treedb-repo-mcp daemon \
   --repo /path/to/repos/%i \
   --data-dir /path/to/data/%i-db \
@@ -133,6 +135,8 @@ WantedBy=default.target
 
 ## Atomic Upgrade & Regeneration Script Pattern
 
+If semantic embeddings are enabled, export `TREEDB_MCP_EMBED_*` (plus your provider API key env var) before running this script, or append the exact same `--embed-*` flags to `EXTRA_FLAGS` below so `sync` and `daemon` share identical embedding configuration.
+
 ```sh
 set -euo pipefail
 BIN_DIR=/path/to/bin
@@ -141,6 +145,7 @@ DB_DIR=/path/to/repo-db
 SOCK=/path/to/repo.sock
 HTTP_ADDR=127.0.0.1:7337
 LOG=/path/to/daemon.log
+EXTRA_FLAGS=() # e.g. (--embed-provider openai_compat --embed-dims 1536 ...)
 
 # 1. Seed GitHub JSONL cache without touching live DB
 rm -rf "${DB_DIR}.new"
@@ -150,25 +155,60 @@ if [ -f "${DB_DIR}/gh-cache/items.jsonl" ]; then
 fi
 
 # 2. Build fresh DB from cache + live incremental catch-up
-"${BIN_DIR}/treedb-repo-mcp.new" sync --repo "$REPO_DIR" --data-dir "${DB_DIR}.new" --gh-from-cache
-"${BIN_DIR}/treedb-repo-mcp.new" sync --repo "$REPO_DIR" --data-dir "${DB_DIR}.new"
+"${BIN_DIR}/treedb-repo-mcp.new" sync --repo "$REPO_DIR" --data-dir "${DB_DIR}.new" "${EXTRA_FLAGS[@]}" --gh-from-cache
+"${BIN_DIR}/treedb-repo-mcp.new" sync --repo "$REPO_DIR" --data-dir "${DB_DIR}.new" "${EXTRA_FLAGS[@]}"
 
 # 3. Verify cold status before swapping
 "${BIN_DIR}/treedb-repo-mcp.new" status --repo "$REPO_DIR" --data-dir "${DB_DIR}.new"
 
-# 4. Graceful stop (exact process name only!) and atomic swap
-OLD_PID=$(pgrep -x treedb-repo-mcp || true)
-if [ -n "$OLD_PID" ]; then
-  kill -TERM $OLD_PID
+# 4. Gracefully stop ONLY the daemon serving $DB_DIR (preserve daemons for other repos!)
+OLD_PIDS=$(python3 - "$DB_DIR" <<'PY'
+import os, shlex, subprocess, sys
+want_db = os.path.realpath(sys.argv[1])
+def match_argv(argv):
+    if not argv or os.path.basename(argv[0]) != "treedb-repo-mcp" or "daemon" not in argv[1:3]:
+        return False
+    for i, arg in enumerate(argv):
+        if arg == "--data-dir" and i + 1 < len(argv) and os.path.realpath(argv[i + 1]) == want_db:
+            return True
+        if arg.startswith("--data-dir=") and os.path.realpath(arg.split("=", 1)[1]) == want_db:
+            return True
+    return False
+if os.path.isdir("/proc"):
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if match_argv([a for a in argv if a]):
+            print(pid)
+else:
+    out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True)
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        try:
+            argv = shlex.split(parts[1])
+        except ValueError:
+            continue
+        if match_argv(argv):
+            print(parts[0])
+PY
+)
+for pid in $OLD_PIDS; do
+  kill -TERM "$pid"
   for _ in $(seq 1 30); do
-    kill -0 $OLD_PID 2>/dev/null || break
+    kill -0 "$pid" 2>/dev/null || break
     sleep 0.5
   done
-  if kill -0 $OLD_PID 2>/dev/null; then
-    echo "ERROR: daemon did not stop cleanly" >&2
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "ERROR: daemon PID $pid did not stop cleanly" >&2
     exit 1
   fi
-fi
+done
 
 rm -rf "${DB_DIR}.bak" "${BIN_DIR}/treedb-repo-mcp.bak"
 mv "${BIN_DIR}/treedb-repo-mcp" "${BIN_DIR}/treedb-repo-mcp.bak"
@@ -183,6 +223,7 @@ nohup setsid "${BIN_DIR}/treedb-repo-mcp" daemon \
   --socket "$SOCK" \
   --http "$HTTP_ADDR" \
   --skip-initial-sync \
+  "${EXTRA_FLAGS[@]}" \
   </dev/null >>"$LOG" 2>&1 &
 ```
 

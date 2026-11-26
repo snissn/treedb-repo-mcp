@@ -71,6 +71,7 @@ nohup setsid /path/to/bin/treedb-repo-mcp daemon \
   </dev/null >>/path/to/daemon.log 2>&1 &
 ```
 
+- **Carry embedding config across every command**: `treedb-repo-mcp` reads `EmbeddingConfig` strictly from the current invocation's `--embed-*` flags or `TREEDB_MCP_EMBED_*` environment variables (it does not reload embedder URL/model/API-key settings from disk). If embeddings were enabled in Step 2, pass the exact same `--embed-*` flags (or export `TREEDB_MCP_EMBED_*` plus your API key env var) to `daemon`, `sync`, and `mcp`.
 - **Network safety**: bind `--http 127.0.0.1:7337` by default; bind `0.0.0.0:7337` only on a trusted LAN or behind authentication, since `/mcp` exposes repository contents and `sync_now` without built-in auth.
 - **Socket path length**: keep `--socket` under 92 bytes (Unix `sun_path` limit).
 - **Client wiring & service units**: see [references/deployment-and-maintenance.md](references/deployment-and-maintenance.md) for Antigravity, Claude Code/Desktop, Codex, Cursor, `systemd`, and `launchd` templates.
@@ -115,12 +116,12 @@ Never overwrite a live `--data-dir` in place or delete `<data-dir>/gh-cache/item
    <bin>/treedb-repo-mcp.new query --repo <repo> --data-dir <db>.new --target phrase --collection repo --top-k 5 --explain "<known phrase>"
    ```
    Confirm `0` micro/delta/stale postings and `TextBlockMaxFallbacks: 0`.
-6. **Gracefully stop old daemon and swap**:
-   - Match the process by exact executable name (`pgrep -x treedb-repo-mcp`), NEVER `pgrep -f` (which can match your own SSH shell command line).
-   - Send `SIGTERM` and wait for clean exit before touching files.
+6. **Gracefully stop ONLY the target daemon and swap**:
+   - Match the process by BOTH exact binary name (`treedb-repo-mcp`) AND the exact target `--data-dir <db>` argument (see [references/deployment-and-maintenance.md](references/deployment-and-maintenance.md)). Never use bare `pgrep -f` (which can match your own SSH shell command) or bare `pgrep -x treedb-repo-mcp` (which would stop daemons serving other repositories on the same host).
+   - Send `SIGTERM` to that target PID and wait for clean exit before touching files.
    - `mv <bin>/treedb-repo-mcp <bin>/treedb-repo-mcp.bak && mv <bin>/treedb-repo-mcp.new <bin>/treedb-repo-mcp`
    - `mv <db> <db>.bak && mv <db>.new <db>`
-   - Remove any stale socket file and start the fresh daemon.
+   - Remove any stale socket file and start the fresh daemon (passing the same `--embed-*` flags or `TREEDB_MCP_EMBED_*` environment variables if embeddings are enabled).
 7. **Post-swap live verification** (only delete `<db>.bak` and `<bin>.bak` AFTER every check passes):
    - `GET /health` returns `200 OK`;
    - Cold MCP `status` completes in `< 100 ms` with exact counts and `stale_postings: 0`;
