@@ -190,8 +190,13 @@ func validateGitRefArg(field, value string) error {
 	if strings.HasPrefix(v, "-") {
 		return fmt.Errorf("%s %q must not start with '-'", field, value)
 	}
-	if strings.ContainsAny(v, " \t\r\n") {
-		return fmt.Errorf("%s %q must not contain whitespace", field, value)
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("%s %q must not contain whitespace or control characters", field, value)
+		}
+		if r == ':' {
+			return fmt.Errorf("%s %q must not contain ':'", field, value)
+		}
 	}
 	return nil
 }

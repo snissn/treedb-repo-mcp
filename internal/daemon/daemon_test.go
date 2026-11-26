@@ -253,3 +253,69 @@ func TestDaemonTriggerSyncPullsWhenEnabledAndSkipsWhenDisabled(t *testing.T) {
 		t.Fatalf("HEAD changed despite GitPollInterval=0: got %s want %s", got, oldHead2)
 	}
 }
+
+func TestDaemonGitPollWithFSNotifyWatcherIndexesNewDirectories(t *testing.T) {
+	authorDir, mirrorDir := setupDaemonMirror(t)
+	cfg, err := config.DefaultConfig(mirrorDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = false
+	cfg.WatchDebounce = 100 * time.Millisecond
+	cfg.MaintainInterval = 0
+	cfg.GitPollInterval = 100 * time.Millisecond
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	d, err := daemon.New(st, daemon.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waitBG := d.StartBackgroundSync(ctx)
+	defer func() {
+		cancel()
+		waitBG()
+	}()
+
+	waitForCondition(t, 5*time.Second, "watcher active", func() bool {
+		st := d.Status()
+		return st.Daemon != nil && st.Daemon.Watching && st.Daemon.GitPolling
+	})
+
+	// Push a commit creating a new nested directory and file.
+	nested := filepath.Join(authorDir, "newdir", "nested", "report.md")
+	if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("# Nested\n\nWatcher+GitPoll marker nested_dir_token_44201.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, authorDir, "add", "newdir/nested/report.md")
+	runGit(t, authorDir, "commit", "-q", "-m", "add nested dir")
+	runGit(t, authorDir, "push", "-q", "origin", "main")
+
+	waitForCondition(t, 10*time.Second, "new directory file indexed by git poll + watcher", func() bool {
+		resp, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "nested_dir_token_44201"})
+		return err == nil && len(resp.Hits) > 0
+	})
+
+	// Verify local edit inside the newly created directory is also picked up by fsnotify.
+	localEdit := filepath.Join(mirrorDir, "newdir", "nested", "local_followup.md")
+	if err := os.WriteFile(localEdit, []byte("# Followup\n\nLocal edit marker local_watch_token_99312.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 10*time.Second, "local edit in FF-created dir indexed by fsnotify", func() bool {
+		resp, err := d.Engine().SearchCode(ctx, search.CodeOptions{Query: "local_watch_token_99312"})
+		return err == nil && len(resp.Hits) > 0
+	})
+}

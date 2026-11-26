@@ -119,11 +119,12 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 // realtime filesystem watching + periodic GitHub polling + TreeDB maintenance,
 // and exposes MCP and health HTTP endpoints over a Unix socket and optional TCP addr.
 type Daemon struct {
-	cfg      config.Config
-	store    *store.Store
-	engine   *search.Engine
-	ghClient *ingest.GitHubClient
-	logf     func(format string, args ...any)
+	cfg        config.Config
+	store      *store.Store
+	engine     *search.Engine
+	ghClient   *ingest.GitHubClient
+	logf       func(format string, args ...any)
+	syncRepoFn func(context.Context, *store.Store, ingest.RepoSyncOptions) (ingest.RepoSyncStats, error)
 
 	gitPollMu sync.Mutex
 	syncMu    sync.Mutex
@@ -135,6 +136,7 @@ type Daemon struct {
 	watchedDirs        int
 	gitPolling         bool
 	gitPullsApplied    int64
+	gitSyncPending     bool
 	githubPolling      bool
 	repoChangesApplied int64
 	dirtyWrites        bool
@@ -186,12 +188,13 @@ func New(st *store.Store, opts Options) (*Daemon, error) {
 		}
 	}
 	return &Daemon{
-		cfg:       cfg,
-		store:     st,
-		engine:    search.NewEngine(st),
-		ghClient:  ghClient,
-		logf:      logf,
-		startedAt: time.Now().UTC(),
+		cfg:        cfg,
+		store:      st,
+		engine:     search.NewEngine(st),
+		ghClient:   ghClient,
+		logf:       logf,
+		syncRepoFn: ingest.SyncRepo,
+		startedAt:  time.Now().UTC(),
 	}, nil
 }
 
@@ -271,8 +274,12 @@ func (d *Daemon) cachedStorageSnapshot() ([]store.IndexStorageSummary, int64) {
 // When --git-poll is enabled and doRepo is true, it first fetches and safely
 // fast-forwards a clean mirror checkout before indexing local repository files.
 func (d *Daemon) TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain bool) (SyncResult, error) {
+	return d.triggerSync(ctx, doRepo, doGitHub, doMaintain, true)
+}
+
+func (d *Daemon) triggerSync(ctx context.Context, doRepo, doGitHub, doMaintain, pollGit bool) (SyncResult, error) {
 	var res SyncResult
-	if doRepo && d.cfg.GitPollInterval > 0 {
+	if doRepo && pollGit && d.cfg.GitPollInterval > 0 {
 		pullRes, repoStats, gitErr, repoErr := d.pollGitAndSync(ctx, true)
 		res.GitPull = pullRes
 		if gitErr != nil {
@@ -297,13 +304,10 @@ func (d *Daemon) TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain b
 	defer d.syncMu.Unlock()
 
 	if doRepo {
-		stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+		stats, err := d.syncRepoLocked(ctx)
 		if err != nil {
-			d.setRepoSyncResult(err, false)
 			res.Errors = append(res.Errors, fmt.Sprintf("repo sync: %v", err))
 		} else {
-			changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
-			d.setRepoSyncResult(nil, changed)
 			res.Repo = &stats
 		}
 	}
@@ -350,6 +354,44 @@ func (d *Daemon) TriggerSync(ctx context.Context, doRepo, doGitHub, doMaintain b
 		return res, errors.New(strings.Join(res.Errors, "; "))
 	}
 	return res, nil
+}
+
+// syncRepoLocked runs a full incremental SyncRepo while holding d.syncMu.
+func (d *Daemon) syncRepoLocked(ctx context.Context) (ingest.RepoSyncStats, error) {
+	fn := d.syncRepoFn
+	if fn == nil {
+		fn = ingest.SyncRepo
+	}
+	stats, err := fn(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+	if err != nil {
+		d.setRepoSyncResult(err, false)
+		return stats, err
+	}
+	changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
+	d.setRepoSyncResult(nil, changed)
+	d.setGitSyncPending(false)
+	return stats, nil
+}
+
+func (d *Daemon) setGitSyncPending(pending bool) {
+	d.stateMu.Lock()
+	d.gitSyncPending = pending
+	d.stateMu.Unlock()
+}
+
+func (d *Daemon) isGitSyncPending() bool {
+	d.stateMu.Lock()
+	pending := d.gitSyncPending
+	d.stateMu.Unlock()
+	return pending
+}
+
+func (d *Daemon) repoIndexedHeadMismatch(currentHead string) bool {
+	if currentHead == "" {
+		return false
+	}
+	rec, ok, err := d.store.GetSyncState("repo")
+	return err == nil && ok && rec.HeadSHA != "" && rec.HeadSHA != currentHead
 }
 
 func (d *Daemon) setRepoSyncResult(err error, changed bool) {
@@ -419,60 +461,91 @@ func (d *Daemon) setGitPollResult(err error, res ingest.GitPullResult) (prevStat
 	return prevStatus, curStatus
 }
 
+func (d *Daemon) recordGitPollStatus(err error, res ingest.GitPullResult) {
+	prevStatus, curStatus := d.setGitPollResult(err, res)
+	switch {
+	case err != nil:
+		if curStatus != prevStatus {
+			d.logf("[daemon] git poll error: %v", err)
+		}
+	case res.Skipped != "":
+		if curStatus != prevStatus {
+			d.logf("[daemon] git poll skipped (%s): %s", res.Skipped, res.Reason)
+		}
+	case prevStatus != "":
+		d.logf("[daemon] git poll active again")
+	}
+}
+
 // pollGitAndSync serializes remote fetches via gitPollMu, runs network fetch
-// outside syncMu, then acquires syncMu only for the fast-forward merge and
-// immediate incremental SyncRepo. Lock ordering is always gitPollMu -> syncMu.
+// outside syncMu, then acquires syncMu only when a fast-forward merge or
+// incremental SyncRepo is needed. Lock ordering is always gitPollMu -> syncMu.
 func (d *Daemon) pollGitAndSync(ctx context.Context, syncEvenIfUnchanged bool) (*ingest.GitPullResult, *ingest.RepoSyncStats, error, error) {
 	d.gitPollMu.Lock()
 	defer d.gitPollMu.Unlock()
 
 	plan, fetchErr := ingest.FetchRepoForFastForward(ctx, d.cfg.RepoDir, d.cfg.GitRemote, d.cfg.GitBranch)
 	if fetchErr != nil {
-		prevStatus, curStatus := d.setGitPollResult(fetchErr, ingest.GitPullResult{})
-		if ctx.Err() == nil && curStatus != prevStatus {
-			d.logf("[daemon] git poll error: %v", fetchErr)
+		if ctx.Err() == nil {
+			d.recordGitPollStatus(fetchErr, ingest.GitPullResult{})
 		}
-		if !syncEvenIfUnchanged {
+		if !syncEvenIfUnchanged && !d.isGitSyncPending() {
 			return nil, nil, fetchErr, nil
 		}
 		d.syncMu.Lock()
-		stats, repoErr := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+		stats, repoErr := d.syncRepoLocked(ctx)
 		d.syncMu.Unlock()
 		if repoErr != nil {
-			d.setRepoSyncResult(repoErr, false)
 			return nil, nil, fetchErr, repoErr
 		}
-		d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
 		return nil, &stats, fetchErr, nil
+	}
+
+	if plan.Skipped != "" || !plan.NeedsMerge {
+		pullRes := ingest.GitPullResult{
+			Remote:       plan.Remote,
+			Branch:       plan.Branch,
+			RemoteBranch: plan.RemoteBranch,
+			OldHeadSHA:   plan.OldHeadSHA,
+			NewHeadSHA:   plan.OldHeadSHA,
+			Skipped:      plan.Skipped,
+			Reason:       plan.Reason,
+		}
+		if ctx.Err() == nil {
+			d.recordGitPollStatus(nil, pullRes)
+		}
+		needSync := syncEvenIfUnchanged || d.isGitSyncPending() || d.repoIndexedHeadMismatch(plan.OldHeadSHA)
+		if !needSync {
+			return &pullRes, nil, nil, nil
+		}
+		d.syncMu.Lock()
+		stats, repoErr := d.syncRepoLocked(ctx)
+		d.syncMu.Unlock()
+		if repoErr != nil {
+			return &pullRes, nil, nil, repoErr
+		}
+		return &pullRes, &stats, nil, nil
 	}
 
 	d.syncMu.Lock()
 	defer d.syncMu.Unlock()
 
 	pullRes, mergeErr := ingest.ApplyRepoFastForward(ctx, d.cfg.RepoDir, plan)
-	prevStatus, curStatus := d.setGitPollResult(mergeErr, pullRes)
-	if mergeErr != nil {
-		if ctx.Err() == nil && curStatus != prevStatus {
-			d.logf("[daemon] git poll error: %v", mergeErr)
-		}
-	} else if pullRes.Skipped != "" {
-		if ctx.Err() == nil && curStatus != prevStatus {
-			d.logf("[daemon] git poll skipped (%s): %s", pullRes.Skipped, pullRes.Reason)
-		}
-	} else if prevStatus != "" {
-		d.logf("[daemon] git poll active again")
+	if ctx.Err() == nil {
+		d.recordGitPollStatus(mergeErr, pullRes)
 	}
 
 	var repoStats *ingest.RepoSyncStats
 	var repoErr error
-	if pullRes.Updated || syncEvenIfUnchanged {
-		stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+	needSync := pullRes.Updated || syncEvenIfUnchanged || d.isGitSyncPending() || d.repoIndexedHeadMismatch(pullRes.NewHeadSHA)
+	if needSync {
+		stats, err := d.syncRepoLocked(ctx)
 		if err != nil {
-			d.setRepoSyncResult(err, false)
+			if pullRes.Updated {
+				d.setGitSyncPending(true)
+			}
 			repoErr = err
 		} else {
-			changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
-			d.setRepoSyncResult(nil, changed)
 			repoStats = &stats
 		}
 	}
@@ -747,10 +820,9 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 			needFullSync = false
 			clear(pendingPaths)
 			d.syncMu.Lock()
-			stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+			stats, err := d.syncRepoLocked(ctx)
 			d.syncMu.Unlock()
 			if err != nil {
-				d.setRepoSyncResult(err, false)
 				if ctx.Err() == nil {
 					needFullSync = true
 					delay := nextRetryDelay()
@@ -762,7 +834,6 @@ func (d *Daemon) runRepoWatcher(ctx context.Context) {
 			}
 			retryAttempt = 0
 			changed := stats.FilesIndexed > 0 || stats.FilesDeleted > 0
-			d.setRepoSyncResult(nil, changed)
 			if changed {
 				d.logf("[daemon] repo resync applied: indexed=%d deleted=%d chunks=%d", stats.FilesIndexed, stats.FilesDeleted, stats.ChunksWritten)
 			}
@@ -896,13 +967,8 @@ func (d *Daemon) runRepoFallbackPoll(ctx context.Context) {
 			return
 		case <-ticker.C:
 			d.syncMu.Lock()
-			stats, err := ingest.SyncRepo(ctx, d.store, ingest.RepoSyncOptions{Logf: d.logf})
+			_, _ = d.syncRepoLocked(ctx)
 			d.syncMu.Unlock()
-			if err != nil {
-				d.setRepoSyncResult(err, false)
-				continue
-			}
-			d.setRepoSyncResult(nil, stats.FilesIndexed > 0 || stats.FilesDeleted > 0)
 		}
 	}
 }
@@ -1098,8 +1164,11 @@ func (d *Daemon) StartInitialSync(ctx context.Context) func() {
 		retryAttempt := 0
 		for ctx.Err() == nil && (needRepo || needGitHub || needMaintain) {
 			// Only run maintenance on the same pass if repo/github aren't failing first.
+			// Local startup indexing is intentionally decoupled from remote git polling
+			// (runGitPoller handles asynchronous remote catch-up) so offline/slow remotes
+			// never stall initial local searchability or trigger duplicate fetches.
 			runMaintNow := needMaintain && !needRepo && !needGitHub
-			res, err := d.TriggerSync(ctx, needRepo, needGitHub, runMaintNow)
+			res, err := d.triggerSync(ctx, needRepo, needGitHub, runMaintNow, false)
 			if needRepo && res.Repo != nil {
 				needRepo = false
 			}

@@ -59,6 +59,9 @@ func TestDefaultConfigEnablesGitPollAndValidatesArgs(t *testing.T) {
 		{GitPollInterval: time.Minute, GitBranch: "-main"},
 		{GitPollInterval: time.Minute, GitRemote: "origin extra"},
 		{GitPollInterval: time.Minute, GitBranch: "main\nextra"},
+		{GitPollInterval: time.Minute, GitRemote: "ext::sh"},
+		{GitPollInterval: time.Minute, GitBranch: "main:refs/heads/other"},
+		{GitPollInterval: time.Minute, GitBranch: "main\x00bad"},
 	}
 	for i, tc := range badCases {
 		if err := tc.ValidateGitPoll(); err == nil {
