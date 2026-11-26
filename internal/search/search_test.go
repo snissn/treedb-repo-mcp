@@ -2201,3 +2201,354 @@ func TestCodexRound9Regressions(t *testing.T) {
 		t.Fatalf("expected startup.md indexed after StartInitialSync automatic retry, got %+v err=%v", r.Hits, err)
 	})
 }
+
+func TestOversizedTokenIndexesAndPreservesPhraseGap(t *testing.T) {
+	ctx := context.Background()
+	oversizedBody := "alpha " + strings.Repeat("a", 65536) + " beta"
+
+	t.Run("raw_collection_document", func(t *testing.T) {
+		cfg, err := config.DefaultConfig(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db-raw-oversized")
+		cfg.DisableGitHub = true
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		raw, err := json.Marshal(map[string]any{
+			"path":          "docs/oversized.md",
+			"title":         "Oversized Token Fixture",
+			"heading":       "Fixture",
+			"body":          oversizedBody,
+			"chunk_parent":  "docs/oversized.md",
+			"chunk_ordinal": 0,
+			"meta": map[string]any{
+				"top_dir":     "docs",
+				"sub_dir":     "docs",
+				"ext":         "md",
+				"lang":        "markdown",
+				"start_line":  1,
+				"end_line":    3,
+				"chunk_count": 1,
+				"updated_at":  int64(1700000001),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RepoChunks.Insert([]byte("docs/oversized.md#0"), raw); err != nil {
+			t.Fatalf("insert oversized token document: %v", err)
+		}
+
+		eng := search.NewEngine(st)
+		verify := func(stage string) {
+			t.Helper()
+			for _, term := range []string{"alpha", "beta"} {
+				r, err := eng.SearchCode(ctx, search.CodeOptions{Query: term, Mode: "lexical"})
+				if err != nil {
+					t.Fatalf("%s: SearchCode(%q): %v", stage, term, err)
+				}
+				if len(r.Hits) != 1 || r.Hits[0].Path != "docs/oversized.md" {
+					t.Fatalf("%s: expected 1 hit for %q, got %+v", stage, term, r.Hits)
+				}
+			}
+			for _, explain := range []bool{false, true} {
+				exact, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+					Phrase:  "alpha beta",
+					Slop:    0,
+					Explain: explain,
+				})
+				if err != nil {
+					t.Fatalf("%s: PhraseSearch(slop=0, explain=%v): %v", stage, explain, err)
+				}
+				if len(exact.Hits) != 0 {
+					t.Fatalf("%s: expected 0 hits for exact phrase \"alpha beta\" (slop=0, explain=%v) across 64KiB gap, got %+v", stage, explain, exact.Hits)
+				}
+				if len(exact.Notes) != 0 {
+					t.Fatalf("%s: expected zero fallback notes, got %+v", stage, exact.Notes)
+				}
+
+				prox, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+					Phrase:  "alpha beta",
+					Slop:    1,
+					Explain: explain,
+				})
+				if err != nil {
+					t.Fatalf("%s: PhraseSearch(slop=1, explain=%v): %v", stage, explain, err)
+				}
+				if len(prox.Hits) != 1 || prox.Hits[0].Path != "docs/oversized.md" {
+					t.Fatalf("%s: expected 1 hit for proximity phrase \"alpha beta\" (slop=1, explain=%v), got %+v", stage, explain, prox.Hits)
+				}
+				if len(prox.Notes) != 0 {
+					t.Fatalf("%s: expected zero fallback notes, got %+v", stage, prox.Notes)
+				}
+			}
+		}
+
+		verify("before_maintain")
+		if _, err := st.Maintain(ctx, true, false); err != nil {
+			t.Fatalf("Maintain: %v", err)
+		}
+		verify("after_maintain")
+	})
+
+	t.Run("repo_sync_oversized_file", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "blob.md"), []byte("# Blob\n\n"+oversizedBody+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "single_chunk.md"), []byte("# Single\n\ngamma "+strings.Repeat("b", 512)+" delta\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(t.TempDir(), "db-sync-oversized")
+		cfg.DisableGitHub = true
+
+		st, err := store.Open(cfg, false)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer st.Close()
+
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		eng := search.NewEngine(st)
+		for _, term := range []string{"alpha", "beta"} {
+			r, err := eng.SearchCode(ctx, search.CodeOptions{Query: term, Mode: "lexical"})
+			if err != nil || len(r.Hits) != 1 || r.Hits[0].Path != "blob.md" {
+				t.Fatalf("SearchCode(%q): hits=%+v err=%v", term, r.Hits, err)
+			}
+		}
+		exact, err := eng.PhraseSearch(ctx, search.PhraseOptions{Phrase: "alpha beta", Slop: 0})
+		if err != nil || len(exact.Hits) != 0 {
+			t.Fatalf("expected 0 exact phrase hits on synced oversized file, got hits=%+v err=%v", exact.Hits, err)
+		}
+		for _, term := range []string{"gamma", "delta"} {
+			r, err := eng.SearchCode(ctx, search.CodeOptions{Query: term, Mode: "lexical"})
+			if err != nil || len(r.Hits) != 1 || r.Hits[0].Path != "single_chunk.md" {
+				t.Fatalf("SearchCode(%q): hits=%+v err=%v", term, r.Hits, err)
+			}
+		}
+		exactSC, err := eng.PhraseSearch(ctx, search.PhraseOptions{Phrase: "gamma delta", Slop: 0})
+		if err != nil || len(exactSC.Hits) != 0 {
+			t.Fatalf("expected 0 exact phrase hits on single_chunk.md, got hits=%+v err=%v", exactSC.Hits, err)
+		}
+		proxSC, err := eng.PhraseSearch(ctx, search.PhraseOptions{Phrase: "gamma delta", Slop: 1})
+		if err != nil || len(proxSC.Hits) != 1 || proxSC.Hits[0].Path != "single_chunk.md" {
+			t.Fatalf("expected 1 slop=1 phrase hit on single_chunk.md, got hits=%+v err=%v", proxSC.Hits, err)
+		}
+	})
+}
+
+func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-highdf")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	const distractorCount = 1600
+	const batchSize = 256
+	ids := make([][]byte, 0, batchSize)
+	docs := make([][]byte, 0, batchSize)
+	flush := func() {
+		t.Helper()
+		if len(ids) == 0 {
+			return
+		}
+		if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		ids = ids[:0]
+		docs = docs[:0]
+	}
+
+	appendDoc := func(path, topDir, ext, lang, body string, updated int64) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"path":          path,
+			"title":         path,
+			"heading":       "Section",
+			"body":          body,
+			"chunk_parent":  path,
+			"chunk_ordinal": 0,
+			"meta": map[string]any{
+				"top_dir":     topDir,
+				"sub_dir":     topDir,
+				"ext":         ext,
+				"lang":        lang,
+				"start_line":  1,
+				"end_line":    10,
+				"chunk_count": 1,
+				"updated_at":  updated,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, []byte(path+"#0"))
+		docs = append(docs, raw)
+		if len(ids) >= batchSize {
+			flush()
+		}
+	}
+
+	// Insert >1,500 docs containing BOTH "elastic" and "electron" separated (non-phrase distractors).
+	for i := 0; i < distractorCount; i++ {
+		appendDoc(
+			fmt.Sprintf("docs/distractor_%04d.md", i),
+			"docs",
+			"md",
+			"markdown",
+			fmt.Sprintf("The elastic medium supports lattice modes while an electron wavepacket propagates separately in sector_%04d.", i),
+			int64(1700000000+i),
+		)
+	}
+
+	wantAll := map[string]bool{
+		"docs/target_1.md": true,
+		"docs/target_2.md": true,
+		"docs/target_3.md": true,
+		"src/target_4.go":  true,
+		"src/target_5.go":  true,
+	}
+	wantMD := map[string]bool{
+		"docs/target_1.md": true,
+		"docs/target_2.md": true,
+		"docs/target_3.md": true,
+	}
+	wantGo := map[string]bool{
+		"src/target_4.go": true,
+		"src/target_5.go": true,
+	}
+
+	for i := 1; i <= 3; i++ {
+		appendDoc(
+			fmt.Sprintf("docs/target_%d.md", i),
+			"docs",
+			"md",
+			"markdown",
+			fmt.Sprintf("Exact phrase witness %d: elastic electron carrier satisfies reciprocal dynamics.", i),
+			int64(1700010000+i),
+		)
+	}
+	for i := 4; i <= 5; i++ {
+		appendDoc(
+			fmt.Sprintf("src/target_%d.go", i),
+			"src",
+			"go",
+			"go",
+			fmt.Sprintf("// Witness %d: elastic electron solver implementation\npackage target\n", i),
+			int64(1700010000+i),
+		)
+	}
+	flush()
+
+	// Seal posting blocks so Block-Max WAND executes over sealed posting blocks.
+	mStats, err := st.Maintain(ctx, true, false)
+	if err != nil {
+		t.Fatalf("Maintain: %v", err)
+	}
+	if mStats.IndexesRewritten == 0 {
+		t.Fatalf("expected Maintain to seal posting blocks, got %+v", mStats)
+	}
+
+	eng := search.NewEngine(st)
+
+	checkHits := func(label string, resp search.Response, want map[string]bool) {
+		t.Helper()
+		if len(resp.Notes) != 0 {
+			t.Fatalf("%s: expected zero fallback notes (native streaming phrase search), got Notes=%+v", label, resp.Notes)
+		}
+		if len(resp.Hits) != len(want) {
+			t.Fatalf("%s: expected %d exact phrase hits, got %d: %+v", label, len(want), len(resp.Hits), resp.Hits)
+		}
+		seen := make(map[string]bool, len(resp.Hits))
+		for _, h := range resp.Hits {
+			if !want[h.Path] {
+				t.Fatalf("%s: unexpected non-target hit %q in %+v", label, h.Path, resp.Hits)
+			}
+			if seen[h.Path] {
+				t.Fatalf("%s: duplicate hit %q", label, h.Path)
+			}
+			seen[h.Path] = true
+		}
+	}
+
+	// 1. Unfiltered SearchHybrid phrase path (Explain: false)
+	rHybrid, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase:       "elastic electron",
+		Slop:         0,
+		Collection:   "repo",
+		TopK:         10,
+		MaxPerParent: 2,
+		Explain:      false,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch unfiltered (Explain=false): %v", err)
+	}
+	checkHits("unfiltered_hybrid", rHybrid, wantAll)
+
+	// 2. Unfiltered SearchText phrase path (Explain: true)
+	rExplain, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase:       "elastic electron",
+		Slop:         0,
+		Collection:   "repo",
+		TopK:         10,
+		MaxPerParent: 2,
+		Explain:      true,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch unfiltered (Explain=true): %v", err)
+	}
+	if rExplain.Explain == nil {
+		t.Fatalf("expected non-nil Explain payload when Explain=true")
+	}
+	checkHits("unfiltered_explain", rExplain, wantAll)
+
+	// 3. Scalar-filtered SearchHybrid phrase path (Ext: "md", TopDir: "docs")
+	rMD, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase:       "elastic electron",
+		Slop:         0,
+		Collection:   "repo",
+		TopDir:       "docs",
+		Ext:          "md",
+		TopK:         10,
+		MaxPerParent: 2,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch filtered md: %v", err)
+	}
+	checkHits("filtered_md", rMD, wantMD)
+
+	// 4. Scalar-filtered SearchHybrid phrase path (Ext: "go")
+	rGo, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase:       "elastic electron",
+		Slop:         0,
+		Collection:   "repo",
+		Ext:          "go",
+		TopK:         10,
+		MaxPerParent: 2,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch filtered go: %v", err)
+	}
+	checkHits("filtered_go", rGo, wantGo)
+}
