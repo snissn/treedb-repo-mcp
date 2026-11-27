@@ -93,9 +93,6 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 	}
 	defer repoRoot.Close()
 
-	prevSync, hasPrevSync, _ := st.GetSyncState("repo")
-	embedChanged := st.HasEmbedder() && hasPrevSync && (prevSync.FilesIndexed > 0 || prevSync.ChunksIndexed > 0) && !prevSync.MatchesEmbedding(cfg.Embedding)
-
 	files, err := listRepoFiles(cfg.RepoDir)
 	if err != nil {
 		return stats, fmt.Errorf("list repo files: %w", err)
@@ -154,7 +151,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		return stats, err
 	}
 
-	if st.HasEmbedder() && (embedChanged || stats.FilesIndexed > 0 || stats.FilesDeleted > 0) {
+	if st.HasEmbedder() {
 		if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
 			return stats, fmt.Errorf("rebuild repo vector index: %w", err)
 		}
@@ -292,12 +289,12 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			return stats, err
 		}
 	}
-	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {
-		if st.HasEmbedder() {
-			if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
-				return stats, fmt.Errorf("rebuild repo vector index: %w", err)
-			}
+	if st.HasEmbedder() {
+		if err := st.RebuildVectorIndexesContext(ctx, st.RepoChunks); err != nil {
+			return stats, fmt.Errorf("rebuild repo vector index: %w", err)
 		}
+	}
+	if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 {
 		prev, _, _ := st.GetSyncState("repo")
 		prev.GitHubRepo = cfg.GitHubRepo
 		prev.RepoDir = cfg.RepoDir
