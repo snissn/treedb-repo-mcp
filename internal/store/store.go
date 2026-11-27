@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,8 +31,9 @@ const (
 	ColGHComments    = "gh_comments"
 	ColSyncState     = "sync_state"
 
-	TextIndexName   = "lexical"
-	VectorIndexName = "embedding_graph"
+	TextIndexName            = "lexical"
+	VectorIndexName          = "embedding_graph"
+	VectorQuantizedIndexName = "embedding_scalar_u8"
 )
 
 // ConservativeStopWords filters only ultra-high-frequency English glue words
@@ -49,11 +51,13 @@ type Store struct {
 	cfg      config.Config
 	readOnly bool
 
-	backend  *backenddb.DB
-	closeDB  func() error
-	manager  *collections.CollectionManager
-	embedder embedding.Embedder
-	embMu    sync.Mutex
+	backend       *backenddb.DB
+	closeDB       func() error
+	manager       *collections.CollectionManager
+	embedder      embedding.Embedder
+	embMu         sync.Mutex
+	queryEmbedder embedding.Embedder
+	queryEmbMu    sync.Mutex
 
 	RepoChunks    *collections.Collection
 	RepoFilesMeta *collections.Collection
@@ -174,7 +178,13 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 			_ = s.Close()
 			return nil, fmt.Errorf("create embedder %q: %w", cfg.Embedding.Provider, err)
 		}
+		qEmb, err := embedding.DefaultRegistry().Create(embCfg)
+		if err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("create query embedder %q: %w", cfg.Embedding.Provider, err)
+		}
 		s.embedder = emb
+		s.queryEmbedder = qEmb
 	}
 
 	if err := s.ensureCollections(); err != nil {
@@ -186,9 +196,9 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 
 func (s *Store) Config() config.Config { return s.cfg }
 func (s *Store) ReadOnly() bool        { return s.readOnly }
-func (s *Store) HasEmbedder() bool     { return s.embedder != nil }
+func (s *Store) HasEmbedder() bool     { return s.embedder != nil && s.queryEmbedder != nil }
 
-// EmbedTexts embeds a batch of texts using the configured TreeDB embedder.
+// EmbedTexts embeds a batch of texts using the bulk-ingest TreeDB embedder.
 func (s *Store) EmbedTexts(ctx context.Context, texts [][]byte) ([][]float32, error) {
 	if s.embedder == nil {
 		return nil, errors.New("store: embeddings are not configured")
@@ -196,6 +206,78 @@ func (s *Store) EmbedTexts(ctx context.Context, texts [][]byte) ([][]float32, er
 	s.embMu.Lock()
 	defer s.embMu.Unlock()
 	return s.embedder.EmbedBatch(ctx, texts)
+}
+
+// EmbedQuery embeds a single search query using the dedicated query embedder so
+// live searches never block behind bulk ingest EmbedTexts calls.
+func (s *Store) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
+	if s.queryEmbedder == nil {
+		return nil, errors.New("store: embeddings are not configured")
+	}
+	s.queryEmbMu.Lock()
+	defer s.queryEmbMu.Unlock()
+	vecs, err := s.queryEmbedder.EmbedBatch(ctx, [][]byte{[]byte(text)})
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != 1 {
+		return nil, fmt.Errorf("store: query embedder returned %d vectors, want 1", len(vecs))
+	}
+	return vecs[0], nil
+}
+
+// InsertBatchWithVectors writes a batch of non-vector retained JSON documents
+// (and aligned float32 vectors when embeddings are enabled) to col.
+func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retainedDocs [][]byte, vecs [][]float32) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if len(ids) != len(retainedDocs) {
+		return fmt.Errorf("store: InsertBatchWithVectors id/doc count mismatch (%d vs %d)", len(ids), len(retainedDocs))
+	}
+	if !s.HasEmbedder() {
+		_, err := col.InsertBatch(ids, retainedDocs)
+		return err
+	}
+	if len(vecs) != len(ids) {
+		return fmt.Errorf("store: InsertBatchWithVectors vector count mismatch (%d vs %d)", len(vecs), len(ids))
+	}
+	// Provisional seam until snissn/gomap#5909 lands and go.mod is bumped:
+	// inject "embedding" into a fresh JSON copy and insert via InsertBatch.
+	// Final Node A switch replaces this block with:
+	//   _, _, err := col.InsertBatchWithStatsValidatedFloat32Projection(
+	//       ids, retainedDocs, "embedding", collections.VectorMetricCosine, vecs, retainedDocs)
+	docs := make([][]byte, len(retainedDocs))
+	for i := range retainedDocs {
+		docWithVec, err := injectEmbeddingJSON(retainedDocs[i], vecs[i])
+		if err != nil {
+			return fmt.Errorf("store: prepare vector doc %d: %w", i, err)
+		}
+		docs[i] = docWithVec
+	}
+	_, err := col.InsertBatch(ids, docs)
+	return err
+}
+
+func injectEmbeddingJSON(retainedDoc []byte, vec []float32) ([]byte, error) {
+	trimmed := bytes.TrimSpace(retainedDoc)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return nil, errors.New("retained document must be a JSON object")
+	}
+	vecRaw, err := json.Marshal(vec)
+	if err != nil {
+		return nil, fmt.Errorf("marshal embedding vector: %w", err)
+	}
+	inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+	out := make([]byte, 0, len(trimmed)+len(`,"embedding":`)+len(vecRaw))
+	out = append(out, trimmed[:len(trimmed)-1]...)
+	if len(inner) > 0 {
+		out = append(out, ',')
+	}
+	out = append(out, `"embedding":`...)
+	out = append(out, vecRaw...)
+	out = append(out, '}')
+	return out, nil
 }
 
 // Close flushes, closes the collection manager, and cleanly closes TreeDB.
@@ -262,6 +344,11 @@ func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
 		Dimensions: s.cfg.Embedding.Dimensions,
 		Metric:     collections.VectorMetricCosine,
 		Strategy:   collections.VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{{
+			Name:    VectorQuantizedIndexName,
+			Codec:   collections.QuantizedVectorCodecScalarU8,
+			Version: 1,
+		}},
 	}}
 }
 
@@ -433,17 +520,27 @@ func (s *Store) ensureCollections() error {
 	if s.HasEmbedder() {
 		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
 			found := false
+			hasQuantized := false
 			for _, vi := range col.Meta().VectorIndexes {
 				if vi.Name == VectorIndexName {
 					if vi.Dimensions != s.cfg.Embedding.Dimensions {
 						return fmt.Errorf("store: collection %q has vector dimensions %d, requested %d (rebuild data dir to change vector dimensions)", col.Meta().Name, vi.Dimensions, s.cfg.Embedding.Dimensions)
 					}
 					found = true
+					for _, qi := range vi.QuantizedIndexes {
+						if qi.Name == VectorQuantizedIndexName && qi.Codec == collections.QuantizedVectorCodecScalarU8 && qi.Version == 1 {
+							hasQuantized = true
+							break
+						}
+					}
 					break
 				}
 			}
 			if !found {
 				return fmt.Errorf("store: collection %q was created without vector index %q (rebuild data dir to enable embeddings)", col.Meta().Name, VectorIndexName)
+			}
+			if !hasQuantized {
+				return fmt.Errorf("store: collection %q vector index %q is missing required quantized index %q (%s v1); rebuild data dir to upgrade schema", col.Meta().Name, VectorIndexName, VectorQuantizedIndexName, collections.QuantizedVectorCodecScalarU8)
 			}
 		}
 	}
@@ -515,6 +612,12 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, col
 	for _, col := range gcCols {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Release any superseded prepared search handles (including scalar_u8
+		// quantized mmap views) before running ColumnAssetGC so stale generation
+		// assets are not pinned against reclamation.
+		if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+			return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
 		}
 		if err := s.gcColumnAssets(ctx, col); err != nil {
 			return fmt.Errorf("column asset gc on %s: %w", col.Meta().Name, err)
