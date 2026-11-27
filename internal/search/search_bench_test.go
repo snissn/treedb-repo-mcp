@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/embedding"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -119,7 +120,7 @@ func openBenchStore1024Chunks768d(b *testing.B) (*store.Store, *search.Engine) {
 }
 
 func BenchmarkSearchHybridTop10_768d(b *testing.B) {
-	_, eng := openBenchStore1024Chunks768d(b)
+	st, eng := openBenchStore1024Chunks768d(b)
 	ctx := context.Background()
 	const query = "elastic electron photonic lattice waveguide resonance"
 
@@ -186,6 +187,27 @@ func BenchmarkSearchHybridTop10_768d(b *testing.B) {
 				b.Fatalf("expected EmbeddingOutputBytes==0, got %d", warm.HybridStats.EmbeddingOutputBytes)
 			}
 
+			// Measure actual projected TreeDB document payload bytes for these top-K hits outside timing.
+			hitIDs := make([][]byte, len(warm.Hits))
+			for i, h := range warm.Hits {
+				hitIDs[i] = []byte(h.ID)
+			}
+			view, err := st.RepoChunks.OpenCollectionReadView()
+			if err != nil {
+				b.Fatalf("OpenCollectionReadView: %v", err)
+			}
+			fetched, err := view.FetchDocumentsByID(hitIDs, collections.DocumentFetchOptions{
+				ExcludePaths: []string{"embedding"},
+			})
+			_ = view.Close()
+			if err != nil {
+				b.Fatalf("FetchDocumentsByID: %v", err)
+			}
+			var docBytesPerQuery int
+			for _, r := range fetched.Results {
+				docBytesPerQuery += len(r.Document)
+			}
+
 			b.ReportAllocs()
 			b.ResetTimer()
 			var embedBytes uint64
@@ -202,6 +224,7 @@ func BenchmarkSearchHybridTop10_768d(b *testing.B) {
 			if embedBytes != 0 {
 				b.Fatalf("expected zero embedding output bytes, got %d", embedBytes)
 			}
+			b.ReportMetric(float64(docBytesPerQuery), "doc_bytes/op")
 			b.ReportMetric(float64(embedBytes)/float64(b.N), "embed_bytes/op")
 			if tc.mode == "vector" && tc.vectorMode == config.VectorModeQuantizedRerank {
 				b.ReportMetric(recallAt10, "recall@10_vs_exact")

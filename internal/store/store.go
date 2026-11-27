@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,7 +22,7 @@ import (
 )
 
 const (
-	SchemaVersion = 1
+	SchemaVersion = 2
 
 	ColRepoChunks    = "repo_chunks"
 	ColRepoFilesMeta = "repo_files_meta"
@@ -242,42 +241,15 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 	if len(vecs) != len(ids) {
 		return fmt.Errorf("store: InsertBatchWithVectors vector count mismatch (%d vs %d)", len(vecs), len(ids))
 	}
-	// Provisional seam until snissn/gomap#5909 lands and go.mod is bumped:
-	// inject "embedding" into a fresh JSON copy and insert via InsertBatch.
-	// Final Node A switch replaces this block with:
-	//   _, _, err := col.InsertBatchWithStatsValidatedFloat32Projection(
-	//       ids, retainedDocs, "embedding", collections.VectorMetricCosine, vecs, retainedDocs)
-	docs := make([][]byte, len(retainedDocs))
-	for i := range retainedDocs {
-		docWithVec, err := injectEmbeddingJSON(retainedDocs[i], vecs[i])
-		if err != nil {
-			return fmt.Errorf("store: prepare vector doc %d: %w", i, err)
-		}
-		docs[i] = docWithVec
-	}
-	_, err := col.InsertBatch(ids, docs)
+	_, _, err := col.InsertBatchWithStatsValidatedFloat32Projection(
+		ids,
+		retainedDocs,
+		"embedding",
+		collections.VectorMetricCosine,
+		vecs,
+		retainedDocs,
+	)
 	return err
-}
-
-func injectEmbeddingJSON(retainedDoc []byte, vec []float32) ([]byte, error) {
-	trimmed := bytes.TrimSpace(retainedDoc)
-	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
-		return nil, errors.New("retained document must be a JSON object")
-	}
-	vecRaw, err := json.Marshal(vec)
-	if err != nil {
-		return nil, fmt.Errorf("marshal embedding vector: %w", err)
-	}
-	inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
-	out := make([]byte, 0, len(trimmed)+len(`,"embedding":`)+len(vecRaw))
-	out = append(out, trimmed[:len(trimmed)-1]...)
-	if len(inner) > 0 {
-		out = append(out, ',')
-	}
-	out = append(out, `"embedding":`...)
-	out = append(out, vecRaw...)
-	out = append(out, '}')
-	return out, nil
 }
 
 // Close flushes, closes the collection manager, and cleanly closes TreeDB.
@@ -352,16 +324,15 @@ func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
 	}}
 }
 
-func (s *Store) optionalColumnStore(sortPath string) *collections.ColumnStoreConfig {
+func (s *Store) optionalColumnStore() *collections.ColumnStoreConfig {
 	if !s.cfg.Embedding.Enabled() {
 		return nil
 	}
 	return &collections.ColumnStoreConfig{
 		Enabled:                 true,
-		RetainedPayload:         collections.ColumnRetainedPayloadFull,
+		RetainedPayload:         collections.ColumnRetainedPayloadNonColumn,
 		RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
 		Columns: []collections.ColumnStoreColumn{
-			{Name: "updated_at", Path: sortPath, ValueType: collections.ColumnStoreValueInt64},
 			{
 				Name:       "embedding",
 				Path:       "embedding",
@@ -370,7 +341,6 @@ func (s *Store) optionalColumnStore(sortPath string) *collections.ColumnStoreCon
 				VectorDims: s.cfg.Embedding.Dimensions,
 			},
 		},
-		SortKey: []collections.ColumnSortKey{{Column: "updated_at"}},
 	}
 }
 
@@ -382,7 +352,7 @@ func (s *Store) ensureCollections() error {
 				DocumentFormat:          collections.DocumentFormatJSON,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
+				ColumnStore:             s.optionalColumnStore(),
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "top_dir", Field: "meta.top_dir", ValueType: collections.IndexValueString},
@@ -423,7 +393,7 @@ func (s *Store) ensureCollections() error {
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
+				ColumnStore:             s.optionalColumnStore(),
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "kind", Field: "meta.kind", ValueType: collections.IndexValueString},
@@ -457,7 +427,7 @@ func (s *Store) ensureCollections() error {
 				DocumentFormat:          collections.DocumentFormatJSON,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore("meta.updated_at"),
+				ColumnStore:             s.optionalColumnStore(),
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "parent_kind", Field: "meta.parent_kind", ValueType: collections.IndexValueString},
@@ -519,6 +489,12 @@ func (s *Store) ensureCollections() error {
 
 	if s.HasEmbedder() {
 		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {
+			cs := col.Meta().Options.ColumnStore
+			if cs == nil || !cs.Enabled ||
+				cs.RetainedPayload != collections.ColumnRetainedPayloadNonColumn ||
+				len(cs.Columns) != 1 || cs.Columns[0].Name != "embedding" {
+				return fmt.Errorf("store: collection %q has incompatible legacy column_store layout (want retained_payload=%q with single \"embedding\" column); rebuild data dir to upgrade schema", col.Meta().Name, collections.ColumnRetainedPayloadNonColumn)
+			}
 			found := false
 			hasQuantized := false
 			for _, vi := range col.Meta().VectorIndexes {

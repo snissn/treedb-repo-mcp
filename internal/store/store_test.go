@@ -3,8 +3,11 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -784,7 +787,7 @@ func TestStoreRejectsMissingQuantizedIndex(t *testing.T) {
 	legacyColStore := func() *collections.ColumnStoreConfig {
 		return &collections.ColumnStoreConfig{
 			Enabled:                 true,
-			RetainedPayload:         collections.ColumnRetainedPayloadFull,
+			RetainedPayload:         collections.ColumnRetainedPayloadNonColumn,
 			RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
 			Columns: []collections.ColumnStoreColumn{
 				{Name: "embedding", Path: "embedding", Owner: collections.TypedStorageOwnerColumnPart, ValueType: collections.ColumnStoreValueFloat32Vector, VectorDims: 8},
@@ -964,4 +967,184 @@ func TestStoreInsertBatchWithVectorsReopenAndExcludeEmbedding(t *testing.T) {
 	}
 	defer roSt.Close()
 	verifyStore("ro_reopen", roSt)
+}
+
+func TestStoreRejectsLegacyRetainedFullColumnStore(t *testing.T) {
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-legacy-retained-full")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 8,
+	}
+
+	// Create a legacy DB using ColumnRetainedPayloadFull + updated_at column/SortKey.
+	dbDir := cfg.DBDir()
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dbDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open legacy backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	legacyColStore := func() *collections.ColumnStoreConfig {
+		return &collections.ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         collections.ColumnRetainedPayloadFull,
+			RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingJSON,
+			Columns: []collections.ColumnStoreColumn{
+				{Name: "updated_at", Path: "meta.updated_at", ValueType: collections.ColumnStoreValueInt64},
+				{Name: "embedding", Path: "embedding", Owner: collections.TypedStorageOwnerColumnPart, ValueType: collections.ColumnStoreValueFloat32Vector, VectorDims: 8},
+			},
+			SortKey: []collections.ColumnSortKey{{Column: "updated_at"}},
+		}
+	}
+	legacyVec := []collections.VectorIndexDefinition{{
+		Name:       store.VectorIndexName,
+		Field:      "embedding",
+		Dimensions: 8,
+		Metric:     collections.VectorMetricCosine,
+		Strategy:   collections.VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{{
+			Name:    store.VectorQuantizedIndexName,
+			Codec:   collections.QuantizedVectorCodecScalarU8,
+			Version: 1,
+		}},
+	}}
+	for _, name := range []string{store.ColRepoChunks, store.ColGHItems, store.ColGHComments} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: name,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+				ColumnStore:    legacyColStore(),
+			},
+			VectorIndexes: legacyVec,
+		}); err != nil {
+			t.Fatalf("create legacy %s: %v", name, err)
+		}
+	}
+	for _, name := range []string{store.ColRepoFilesMeta, store.ColSyncState} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create legacy %s: %v", name, err)
+		}
+	}
+	if err := mgr.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeFn(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ro := range []bool{false, true} {
+		st, err := store.Open(cfg, ro)
+		if err == nil {
+			_ = st.Close()
+			t.Fatalf("store.Open(readOnly=%v) succeeded on legacy ColumnRetainedPayloadFull DB; want fail-closed error", ro)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "rebuild data dir") {
+			t.Fatalf("store.Open(readOnly=%v) error=%q missing actionable rebuild data dir hint", ro, err.Error())
+		}
+	}
+}
+
+func TestStoreOpenAICompatBase64EncodingFormat(t *testing.T) {
+	ctx := context.Background()
+	wantVec := []float32{0.6, 0.8, 0.0, 0.0}
+	var seenBase64Requests atomic.Int32
+
+	encodeFloat32Base64 := func(vec []float32) string {
+		buf := make([]byte, len(vec)*4)
+		for i, v := range vec {
+			binary.LittleEndian.PutUint32(buf[i*4:(i+1)*4], math.Float32bits(v))
+		}
+		return base64.StdEncoding.EncodeToString(buf)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model          string   `json:"model"`
+			Input          []string `json:"input"`
+			EncodingFormat string   `json:"encoding_format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.EncodingFormat != config.EncodingFormatBase64 {
+			http.Error(w, fmt.Sprintf("expected encoding_format=base64, got %q", req.EncodingFormat), http.StatusBadRequest)
+			return
+		}
+		seenBase64Requests.Add(1)
+		encoded := encodeFloat32Base64(wantVec)
+		data := make([]map[string]any, len(req.Input))
+		for i := range req.Input {
+			data[i] = map[string]any{"index": i, "embedding": encoded}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-base64")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:       "openai_compat",
+		Dimensions:     4,
+		BaseURL:        srv.URL,
+		Model:          "test-base64-4d",
+		Normalize:      true,
+		EncodingFormat: config.EncodingFormatBase64,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store with base64 encoding_format: %v", err)
+	}
+	defer st.Close()
+
+	vecs, err := st.EmbedTexts(ctx, [][]byte{[]byte("alpha"), []byte("beta")})
+	if err != nil {
+		t.Fatalf("EmbedTexts(base64): %v", err)
+	}
+	if len(vecs) != 2 || len(vecs[0]) != 4 {
+		t.Fatalf("unexpected vecs shape: %+v", vecs)
+	}
+	for d, want := range wantVec {
+		if math.Abs(float64(vecs[0][d]-want)) > 1e-5 {
+			t.Fatalf("EmbedTexts vec[0][%d]=%v want %v", d, vecs[0][d], want)
+		}
+	}
+
+	qVec, err := st.EmbedQuery(ctx, "gamma")
+	if err != nil {
+		t.Fatalf("EmbedQuery(base64): %v", err)
+	}
+	for d, want := range wantVec {
+		if math.Abs(float64(qVec[d]-want)) > 1e-5 {
+			t.Fatalf("EmbedQuery qVec[%d]=%v want %v", d, qVec[d], want)
+		}
+	}
+	if got := seenBase64Requests.Load(); got != 2 {
+		t.Fatalf("expected 2 base64 HTTP requests (bulk + query), got %d", got)
+	}
 }
