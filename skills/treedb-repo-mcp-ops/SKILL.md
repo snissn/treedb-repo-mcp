@@ -102,7 +102,7 @@ Healthy post-maintenance indicators:
   ls -l "/proc/$PID/fd" | wc -l
   ls -l "/proc/$PID/fd" | grep -c '(deleted)' || true
   ```
-  Confirm `0` `(deleted)` FDs after maintenance/GC, bounded total FDs that do not grow across repeated maintenance cycles, and expected on-disk footprint (`index.db` + `value_vlog` + `leaf_vlog`).
+  Confirm `0` `(deleted)` FDs after maintenance/GC, bounded total FDs across both `value_vlog` and `leaf_vlog` that do not grow across repeated maintenance cycles, and expected on-disk footprint (compact internal-node-only `index.db` plus compressed `leaf_vlog` and `value_vlog` segments).
 
 Periodic maintenance runs every `--maintain-interval` (default `15m`). To force sealing/compaction immediately without restarting, invoke MCP `sync_now` with `{"repo": true, "github": true, "maintain": true}`.
 
@@ -146,7 +146,7 @@ Never overwrite a live `--data-dir` in place or delete `<data-dir>/gh-cache/item
 | --- | --- | --- |
 | `daemon.watch_degraded: true` | Linux `fs.inotify.max_user_watches` exhausted on large directory trees | Raise `fs.inotify.max_user_watches` (e.g. `524288`) via `sysctl`; daemon falls back to periodic polling until raised |
 | `daemon.last_git_skip` or `daemon.last_git_error` populated | Checkout is dirty/detached/diverged, remote unreachable, or non-fast-forward history | Clean/reconcile the mirror checkout (`git status`, `git fetch`), or disable remote polling on active developer worktrees with `--git-poll 0` |
-| Growing `(deleted)` FDs or oversized `index.db` | Older `gomap` pin or uncompacted pre-upgrade DB | Upgrade to current `main` (with bounded value-log lanes + retired-segment reconciliation + index footprint fixes) and run Step 5 atomic regeneration |
+| Growing `(deleted)` FDs or oversized `index.db` | Older `gomap` pin or pre-compressed-outer-leaf DB (`index_outer_leaves_in_vlog: false`) | Upgrade to current `main` (compressed outer leaves in `leaf_vlog` + leaf-log/value-log GC fixes) and run Step 5 atomic regeneration |
 | `status` returns fail-closed text index error | Un-migrated pre-D3 DB layout or non-ready index | Run Step 5 atomic regeneration into `<db>.new` |
 | `open treedb ... lock` error | Second read-write `sync` or `daemon` opened on active `--data-dir` | Only one RW process may hold `--data-dir`; use `sync_now` on the running daemon or `--readonly` / `query` / `status` for RO reads |
 | GitHub sync auth or rate-limit error | Missing `GITHUB_TOKEN`/`GH_TOKEN`/`gh auth` or exhausted GraphQL points | Run `gh auth status`, export `GITHUB_TOKEN`, or pass `--gh-poll 5m` / `--no-github` |
