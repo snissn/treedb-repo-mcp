@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -530,15 +531,28 @@ func isRetryableColumnAssetGCError(err error) bool {
 		errors.Is(err, backenddb.ErrReadOnly) ||
 		errors.Is(err, backenddb.ErrRecoveryRequired) ||
 		errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) {
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrClosed) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
 		return false
 	}
 	return errors.Is(err, backenddb.ErrRecoverableRootSetStale) || errors.Is(err, collections.ErrColumnAssetGCPlanStale)
 }
 
+func shouldRetryColumnAssetGC(stats collections.ColumnAssetGCStats, err error) bool {
+	return stats.SegmentsDeleted == 0 && isRetryableColumnAssetGCError(err)
+}
+
 // gcColumnAssets runs ColumnAssetGC with bounded retries on transient
 // recoverable-root churn, checkpointing before each retry and returning any
-// persistent or non-transient error without swallowing it.
+// persistent, partial-deletion, or non-transient error without swallowing it.
 func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection) error {
 	const maxAttempts = 4
 	var lastErr error
@@ -546,11 +560,11 @@ func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+		stats, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
 		if err == nil {
 			return nil
 		}
-		if !isRetryableColumnAssetGCError(err) {
+		if !shouldRetryColumnAssetGC(stats, err) {
 			return err
 		}
 		lastErr = err
