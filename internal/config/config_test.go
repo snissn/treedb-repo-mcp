@@ -115,12 +115,13 @@ func TestEmbeddingConfigValidationFingerprintAndOptionsMap(t *testing.T) {
 	}
 
 	withFloat := base
+	withFloat.ExtraOptions = map[string]string{"encoding_format": EncodingFormatBase64}
 	withFloat.EncodingFormat = EncodingFormatFloat
 	if err := withFloat.Validate(); err != nil {
 		t.Fatalf("withFloat.Validate(): %v", err)
 	}
 	if _, exists := withFloat.OptionsMap()["encoding_format"]; exists {
-		t.Fatalf("expected encoding_format omitted for float, got %+v", withFloat.OptionsMap())
+		t.Fatalf("expected explicit float encoding_format to override ExtraOptions, got %+v", withFloat.OptionsMap())
 	}
 
 	badEncoding := base

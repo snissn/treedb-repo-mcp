@@ -406,11 +406,24 @@ func chunkParentFromID(docID string) string {
 	return docID
 }
 
+func isRetryablePreparedVectorErr(err error, st collections.VectorIndexSearchStats) bool {
+	return errors.Is(err, collections.ErrVectorIndexSearchUnavailable) &&
+		(st.QuantizedAssetClosed > 0 || st.HNSWSearchPackClosed > 0 ||
+			st.QuantizedAssetStale > 0 || st.HNSWSearchPackStale > 0)
+}
+
 func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (collections.HybridSearchResponse, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return collections.HybridSearchResponse{}, err
 		}
+	}
+	// An empty collection (e.g. gh_items / gh_comments in --no-github stores that
+	// have never been synced or rebuilt) has zero lexical or vector candidates.
+	if ts, err := req.col.TextIndexStatus(store.TextIndexName); err == nil && ts.Ready && !ts.FailClosed && ts.LiveDocuments == 0 {
+		return collections.HybridSearchResponse{
+			Results: []collections.HybridSearchResult{},
+		}, nil
 	}
 
 	var (
@@ -423,25 +436,40 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	)
 
 	// Vector leg: uses TreeDB's promoted 0-alloc SearchVectorIndexWithBuffer
-	// (Production stats mode) uniformly for both quantized_rerank and exact.
+	// (Production stats mode) uniformly for both quantized_rerank and exact,
+	// with a bounded 2-attempt retry on transient prepared-cache close/stale races.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		vOpts := buildVectorSearchOptions(req.qVec, req.candLimit, req.vectorMode)
-		var buf collections.VectorIndexSearchBuffer
-		defer buf.Reset()
-		vResp, err := req.col.SearchVectorIndexWithBuffer(vOpts, &buf)
-		vStats = vResp.Stats
-		if err != nil {
+		const maxVectorAttempts = 2
+		for attempt := 0; attempt < maxVectorAttempts; attempt++ {
+			if ctx != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					vErr = ctxErr
+					return
+				}
+			}
+			var buf collections.VectorIndexSearchBuffer
+			vResp, err := req.col.SearchVectorIndexWithBuffer(vOpts, &buf)
+			vStats = vResp.Stats
+			if err == nil {
+				// Copy buffer-aliased IDs into owned strings before releasing buf.
+				vecCands = make([]ownedVectorCandidate, len(vResp.Results))
+				for i, r := range vResp.Results {
+					vecCands[i] = ownedVectorCandidate{
+						id:    string(r.ID),
+						score: r.Score,
+					}
+				}
+				buf.Reset()
+				vErr = nil
+				return
+			}
+			buf.Reset()
 			vErr = err
-			return
-		}
-		// Copy buffer-aliased IDs into owned strings before releasing buf.
-		vecCands = make([]ownedVectorCandidate, len(vResp.Results))
-		for i, r := range vResp.Results {
-			vecCands[i] = ownedVectorCandidate{
-				id:    string(r.ID),
-				score: r.Score,
+			if !isRetryablePreparedVectorErr(err, vStats) {
+				return
 			}
 		}
 	}()
@@ -615,23 +643,18 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	for i, entry := range kept {
 		fetchIDs[i] = []byte(entry.id)
 	}
-	fetched, err := fetchProjectedDocs(req.col, fetchIDs)
+	fetched, fetchStats, err := fetchProjectedDocs(ctx, req.col, fetchIDs)
 	if err != nil {
 		return collections.HybridSearchResponse{}, err
 	}
 
 	results := make([]collections.HybridSearchResult, len(kept))
-	docsFetched := 0
-	docsMissing := 0
 	for i, entry := range kept {
 		var doc []byte
 		found := false
 		if i < len(fetched) && fetched[i].Found {
 			doc = fetched[i].Document
 			found = true
-			docsFetched++
-		} else {
-			docsMissing++
 		}
 		results[i] = collections.HybridSearchResult{
 			ID:            []byte(entry.id),
@@ -679,9 +702,9 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 	stats.FusionBoth = uint64(fusionBoth)
 	stats.CollapseRejections = uint64(collapseRejections)
 	stats.CandidatesAfterFilter = uint64(len(fused))
-	stats.DocumentsFetched = uint64(docsFetched)
-	stats.DocumentsMissing = uint64(docsMissing)
-	stats.EmbeddingOutputBytes = 0
+	stats.DocumentsFetched = fetchStats.DocumentsFetched
+	stats.DocumentsMissing = fetchStats.DocumentsMissing
+	stats.EmbeddingOutputBytes = fetchStats.EmbeddingOutputBytes
 	stats.Truncated += uint64(truncatedCount)
 	if vStats.CandidateRows > uint64(len(vecCands)) {
 		stats.Truncated += vStats.CandidateRows - uint64(len(vecCands))
@@ -700,22 +723,20 @@ func excludeEmbeddingFetchOpts(ctx context.Context) collections.DocumentFetchOpt
 	}
 }
 
-func fetchProjectedDocs(col *collections.Collection, ids [][]byte) ([]collections.DocumentFetchResult, error) {
+func fetchProjectedDocs(ctx context.Context, col *collections.Collection, ids [][]byte) ([]collections.DocumentFetchResult, collections.DocumentMaterializationStats, error) {
 	if len(ids) == 0 {
-		return nil, nil
+		return nil, collections.DocumentMaterializationStats{}, nil
 	}
 	view, err := col.OpenCollectionReadView()
 	if err != nil {
-		return nil, err
+		return nil, collections.DocumentMaterializationStats{}, err
 	}
 	defer view.Close()
-	resp, err := view.FetchDocumentsByID(ids, collections.DocumentFetchOptions{
-		ExcludePaths: []string{"embedding"},
-	})
+	resp, err := view.FetchDocumentsByID(ids, excludeEmbeddingFetchOpts(ctx))
 	if err != nil {
-		return nil, err
+		return nil, resp.Stats, err
 	}
-	return resp.Results, nil
+	return resp.Results, resp.Stats, nil
 }
 
 func (e *Engine) embedQuery(ctx context.Context, query string) ([]float32, error) {
@@ -1606,7 +1627,7 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 		}
 		wantedIDs = append(wantedIDs, id)
 	}
-	fetched, err := fetchProjectedDocs(e.store.RepoChunks, wantedIDs)
+	fetched, _, err := fetchProjectedDocs(context.Background(), e.store.RepoChunks, wantedIDs)
 	if err != nil {
 		return FileContextResponse{}, err
 	}
@@ -1704,7 +1725,7 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 		return ThreadView{}, fmt.Errorf("github issue/PR #%d not found", number)
 	}
 
-	itemFetched, err := fetchProjectedDocs(e.store.GHItems, itemIDs)
+	itemFetched, _, err := fetchProjectedDocs(context.Background(), e.store.GHItems, itemIDs)
 	if err != nil {
 		return ThreadView{}, err
 	}
@@ -1739,7 +1760,7 @@ func (e *Engine) GetGitHubThread(number int, excludeBots bool, offset, limit int
 	if err != nil {
 		return ThreadView{}, err
 	}
-	cmFetched, err := fetchProjectedDocs(e.store.GHComments, cmIDs)
+	cmFetched, _, err := fetchProjectedDocs(context.Background(), e.store.GHComments, cmIDs)
 	if err != nil {
 		return ThreadView{}, err
 	}

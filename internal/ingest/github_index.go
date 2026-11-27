@@ -222,6 +222,8 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 
 	itemChunksWritten := 0
 	commentChunksWritten := 0
+	submittedBatches := 0
+	appliedBatches := 0
 
 	addCommentReplace := func(parentID string) {
 		if parentID == "" {
@@ -238,7 +240,11 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 		iw, cw, err := applyPreparedGHBatch(ctx, st, prep)
 		itemChunksWritten += iw
 		commentChunksWritten += cw
-		return err
+		if err != nil {
+			return err
+		}
+		appliedBatches++
+		return nil
 	}
 
 	submitBatch := func() error {
@@ -287,6 +293,7 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 					return err
 				}
 			case rawCh <- raw:
+				submittedBatches++
 				return nil
 			case <-pipeCtx.Done():
 				return pipeCtx.Err()
@@ -458,6 +465,12 @@ func IndexGitHubItems(ctx context.Context, st *store.Store, items []GitHubItem) 
 		if err := applyPrep(prep); err != nil {
 			return itemChunksWritten, commentChunksWritten, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return itemChunksWritten, commentChunksWritten, err
+	}
+	if appliedBatches != submittedBatches {
+		return itemChunksWritten, commentChunksWritten, fmt.Errorf("github ingest pipeline incomplete: applied %d of %d batches", appliedBatches, submittedBatches)
 	}
 	return itemChunksWritten, commentChunksWritten, nil
 }
@@ -775,21 +788,4 @@ func lookupGHItemSnapshotsBatch(st *store.Store, items []GitHubItem) []ghItemSna
 		out[i] = parseGHItemSnapshot(r.Document)
 	}
 	return out
-}
-
-func lookupGHItemSnapshot(st *store.Store, kind string, number int) (snapSHA, embedFP, botFP string, exists bool) {
-	view, err := st.GHItems.OpenCollectionReadView()
-	if err != nil {
-		return "", "", "", false
-	}
-	defer view.Close()
-	key := []byte(fmt.Sprintf("%s:%d#0", kind, number))
-	resp, err := view.FetchDocumentsByID([][]byte{key}, collections.DocumentFetchOptions{
-		ExcludePaths: []string{"embedding"},
-	})
-	if err != nil || len(resp.Results) == 0 || !resp.Results[0].Found || len(resp.Results[0].Document) == 0 {
-		return "", "", "", false
-	}
-	snap := parseGHItemSnapshot(resp.Results[0].Document)
-	return snap.snapSHA, snap.embedFP, snap.botFP, snap.exists
 }

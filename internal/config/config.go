@@ -144,8 +144,11 @@ func (e EmbeddingConfig) OptionsMap() map[string]string {
 	if e.SendDimensions {
 		opts["send_dimensions"] = "true"
 	}
-	if strings.EqualFold(strings.TrimSpace(e.EncodingFormat), EncodingFormatBase64) {
+	switch strings.ToLower(strings.TrimSpace(e.EncodingFormat)) {
+	case EncodingFormatBase64:
 		opts["encoding_format"] = EncodingFormatBase64
+	case EncodingFormatFloat:
+		delete(opts, "encoding_format")
 	}
 	return opts
 }

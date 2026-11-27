@@ -2363,7 +2363,11 @@ func TestHighDFNativePhraseSearchNoFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	defer st.Close()
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
 
 	const distractorCount = 4300
 	const batchSize = 256
@@ -2898,4 +2902,196 @@ func TestSearchExcludesEmbeddingVectorReads(t *testing.T) {
 	if err != nil || thread.Number != 101 || len(thread.Comments) != 2 {
 		t.Fatalf("GetGitHubThread failed: thread=%+v err=%v", thread, err)
 	}
+}
+
+func TestSearchConcurrentQuantizedAndExactDuringRebuildAndGC(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	docA := filepath.Join(repoDir, "waveguide.md")
+	docB := filepath.Join(repoDir, "bell.md")
+	if err := os.WriteFile(docA, []byte("# Waveguide\n\nElastic electron photonic waveguide mode v0.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(docB, []byte("# Bell\n\nCHSH Bell correlation witness stable baseline.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-concurrent-rebuild-gc")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	stopReaders := make(chan struct{})
+	var readerErrs atomic.Int32
+	var readerQueries atomic.Int64
+	var wg sync.WaitGroup
+
+	for worker := 0; worker < 4; worker++ {
+		vMode := config.VectorModeQuantizedRerank
+		mode := "hybrid"
+		if worker%2 == 1 {
+			vMode = config.VectorModeExact
+			mode = "vector"
+		}
+		wg.Add(1)
+		go func(m, vm string) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				res, err := eng.SearchCode(ctx, search.CodeOptions{
+					Query:      "elastic electron waveguide bell",
+					Mode:       m,
+					VectorMode: vm,
+					TopK:       5,
+				})
+				if err != nil {
+					// Transient rebuild-needed window between InsertBatch and RebuildVectorIndexes
+					// is expected during active sync; any other error or panic is a failure.
+					if !strings.Contains(err.Error(), "rebuild") && !strings.Contains(err.Error(), "unavailable") {
+						readerErrs.Add(1)
+						t.Errorf("unexpected concurrent search error (mode=%s vector_mode=%s): %v", m, vm, err)
+						return
+					}
+					continue
+				}
+				if res.HybridStats != nil && res.HybridStats.EmbeddingOutputBytes != 0 {
+					readerErrs.Add(1)
+					t.Errorf("concurrent search returned non-zero EmbeddingOutputBytes=%d", res.HybridStats.EmbeddingOutputBytes)
+					return
+				}
+				readerQueries.Add(1)
+			}
+		}(mode, vMode)
+	}
+
+	for cycle := 1; cycle <= 3; cycle++ {
+		if err := os.WriteFile(docA, []byte(fmt.Sprintf("# Waveguide\n\nElastic electron photonic waveguide mode v%d.\n", cycle)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+			close(stopReaders)
+			wg.Wait()
+			t.Fatalf("cycle %d SyncRepo: %v", cycle, err)
+		}
+		if _, err := st.Maintain(ctx, false, false); err != nil {
+			close(stopReaders)
+			wg.Wait()
+			t.Fatalf("cycle %d Maintain: %v", cycle, err)
+		}
+	}
+
+	close(stopReaders)
+	wg.Wait()
+
+	if readerErrs.Load() != 0 {
+		t.Fatalf("observed %d unexpected concurrent search errors", readerErrs.Load())
+	}
+	if readerQueries.Load() == 0 {
+		t.Fatalf("expected concurrent readers to complete queries")
+	}
+
+	// Post-rebuild steady state must succeed cleanly in both modes.
+	for _, vm := range []string{config.VectorModeQuantizedRerank, config.VectorModeExact} {
+		res, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:      "elastic electron waveguide",
+			Mode:       "hybrid",
+			VectorMode: vm,
+			TopK:       5,
+		})
+		if err != nil || len(res.Hits) == 0 {
+			t.Fatalf("post-rebuild SearchCode(vector_mode=%s): hits=%d err=%v", vm, len(res.Hits), err)
+		}
+	}
+}
+
+func TestSearchUnifiedHybridWithEmptyGitHub(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestRepo(t)
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-empty-gh-unified")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	// Note: GitHub collections (gh_items, gh_comments) intentionally have 0 rows
+	// and have never had SyncGitHub called (the --no-github case).
+	verifyEmptyGH := func(label string, s *store.Store) {
+		t.Helper()
+		eng := search.NewEngine(s)
+		for _, mode := range []string{"hybrid", "vector"} {
+			for _, vMode := range []string{config.VectorModeQuantizedRerank, config.VectorModeExact} {
+				res, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+					Query:      "elastic electron carrier",
+					Mode:       mode,
+					VectorMode: vMode,
+					TopK:       5,
+				})
+				if err != nil {
+					t.Fatalf("%s SearchUnified(mode=%s vector_mode=%s) with empty GitHub failed: %v", label, mode, vMode, err)
+				}
+				if len(res.Hits) == 0 {
+					t.Fatalf("%s SearchUnified(mode=%s vector_mode=%s) with empty GitHub returned 0 hits", label, mode, vMode)
+				}
+				for _, h := range res.Hits {
+					if h.Source != "repo" {
+						t.Fatalf("%s expected only repo hits when GitHub is empty, got %+v", label, h)
+					}
+				}
+			}
+		}
+	}
+	verifyEmptyGH("rw", st)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st = nil
+	roSt, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO: %v", err)
+	}
+	defer roSt.Close()
+	verifyEmptyGH("ro", roSt)
 }

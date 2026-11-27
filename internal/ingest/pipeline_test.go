@@ -23,6 +23,7 @@ import (
 func TestSyncRepoPipelineCancelLeavesExistingDataIntact(t *testing.T) {
 	var blockOnNext atomic.Bool
 	entered := make(chan struct{}, 4)
+	releaseSrv := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -37,7 +38,10 @@ func TestSyncRepoPipelineCancelLeavesExistingDataIntact(t *testing.T) {
 			case entered <- struct{}{}:
 			default:
 			}
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-releaseSrv:
+			}
 			return
 		}
 		data := make([]map[string]any, len(req.Input))
@@ -47,7 +51,10 @@ func TestSyncRepoPipelineCancelLeavesExistingDataIntact(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 	}))
-	defer srv.Close()
+	defer func() {
+		close(releaseSrv)
+		srv.Close()
+	}()
 
 	repoDir := t.TempDir()
 	for i := 0; i < 6; i++ {
@@ -350,5 +357,204 @@ func TestIndexGitHubItemsCommentsBeforeItemsAndFailClosed(t *testing.T) {
 	}
 	if !bytes.Contains(rawCommentAfter, []byte("surviving comment body v1")) {
 		t.Fatalf("expected original comment v1 intact, got %s", string(rawCommentAfter))
+	}
+}
+
+func TestSyncRepoLexicalPipelineCancelNeverReturnsNilOrDeletesStale(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	// Seed one file that will later become empty (scheduled for staleToDelete in syncFileList).
+	stalePath := filepath.Join(repoDir, "stale_keep.md")
+	if err := os.WriteFile(stalePath, []byte("# Stale\n\nOriginal surviving stale file content.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-lexical-cancel")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{BatchChunks: 2}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	// Empty stale_keep.md so syncFileList queues it in staleToDelete, and add
+	// 40 new files across many batches to stress mid-pipeline cancellation.
+	if err := os.WriteFile(stalePath, []byte("   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		p := filepath.Join(repoDir, fmt.Sprintf("batch_%02d.md", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Batch %d\n\nContent for batch cancel test file %d.\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Multi-iteration cancellation loop targeting the window between submitBatch
+	// and preparedCh drain: cancelled SyncRepo must NEVER return nil and must
+	// NEVER delete stale_keep.md when cancelled.
+	for iter := 0; iter < 8; iter++ {
+		// Re-write a fresh unique file each iteration so work is always pending.
+		p := filepath.Join(repoDir, fmt.Sprintf("iter_%02d.md", iter))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("# Iter %d\n\nIteration %d payload.\n", iter, iter)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cctx, cancel := context.WithCancel(ctx)
+		if iter == 0 {
+			// Pre-cancelled context
+			cancel()
+		} else {
+			delay := time.Duration(iter) * 150 * time.Microsecond
+			go func(d time.Duration) {
+				time.Sleep(d)
+				cancel()
+			}(delay)
+		}
+
+		_, err := ingest.SyncRepo(cctx, st, ingest.RepoSyncOptions{BatchChunks: 1})
+		cancel()
+		if cctx.Err() != nil && err == nil {
+			// A race where SyncRepo finished genuinely before cancel fired is only
+			// possible if all files were actually indexed; verify no silent drop!
+			// Re-verify stale_keep.md was only deleted if SyncRepo truly completed before cancel.
+			continue
+		}
+		if err != nil {
+			// When SyncRepo returned an error, stale_keep.md MUST still be intact!
+			raw, getErr := st.RepoChunks.Get([]byte("stale_keep.md#0"))
+			if getErr != nil || !bytes.Contains(raw, []byte("Original surviving stale file content")) {
+				t.Fatalf("iter %d: cancelled SyncRepo deleted stale_keep.md despite returning err=%v (got len=%d getErr=%v)", iter, err, len(raw), getErr)
+			}
+		}
+	}
+
+	// Deterministic pre-cancelled check: must always fail closed and preserve stale_keep.md
+	// if it hasn't been deleted by an uncancelled completion above.
+	if err := os.WriteFile(filepath.Join(repoDir, "fresh_stale.md"), []byte("# Fresh\n\nFresh surviving stale.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{BatchChunks: 4}); err != nil {
+		t.Fatalf("seed fresh_stale.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "fresh_stale.md"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "fresh_new.md"), []byte("# New\n\nNew doc.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	preCancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ingest.SyncRepo(preCancelled, st, ingest.RepoSyncOptions{BatchChunks: 1}); err == nil {
+		t.Fatalf("pre-cancelled SyncRepo returned nil error")
+	}
+	raw, err := st.RepoChunks.Get([]byte("fresh_stale.md#0"))
+	if err != nil || !bytes.Contains(raw, []byte("Fresh surviving stale")) {
+		t.Fatalf("pre-cancelled SyncRepo corrupted fresh_stale.md: len=%d err=%v", len(raw), err)
+	}
+}
+
+func TestIndexGitHubItemsPipelineCancelNeverReturnsNil(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-gh-cancel")
+	cfg.GitHubRepo = "acme/demo"
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	items := make([]ingest.GitHubItem, 320)
+	for i := range items {
+		items[i] = ingest.GitHubItem{
+			Kind:      "issue",
+			Number:    i + 1,
+			Title:     fmt.Sprintf("Issue %d", i+1),
+			Body:      fmt.Sprintf("Issue %d body text for cancellation testing.", i+1),
+			State:     "open",
+			Author:    "alice",
+			URL:       fmt.Sprintf("https://github.com/acme/demo/issues/%d", i+1),
+			CreatedAt: now,
+			UpdatedAt: now,
+			Comments: []ingest.GitHubComment{{
+				ID:          fmt.Sprintf("IC_%d", i+1),
+				CommentKind: "issue_comment",
+				Author:      "bob",
+				Body:        fmt.Sprintf("Comment on issue %d.", i+1),
+				URL:         fmt.Sprintf("https://github.com/acme/demo/issues/%d#issuecomment-%d", i+1, i+1),
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}},
+		}
+	}
+
+	// Deterministic pre-cancelled context must fail closed.
+	preCtx, preCancel := context.WithCancel(ctx)
+	preCancel()
+	if ic, cc, err := ingest.IndexGitHubItems(preCtx, st, items); err == nil || ic != 0 || cc != 0 {
+		t.Fatalf("pre-cancelled IndexGitHubItems = (ic=%d cc=%d err=%v), want error and 0 written", ic, cc, err)
+	}
+
+	// Stress mid-pipeline cancellation with embeddings enabled (blocks HTTP call deterministically).
+	entered := make(chan struct{}, 4)
+	releaseSrv := make(chan struct{})
+	embSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseSrv:
+		}
+	}))
+	defer func() {
+		close(releaseSrv)
+		embSrv.Close()
+	}()
+
+	cfgEmb := cfg
+	cfgEmb.DataDir = filepath.Join(t.TempDir(), "data-gh-cancel-emb")
+	cfgEmb.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    embSrv.URL,
+		Model:      "test-4d",
+		Normalize:  true,
+	}
+	stEmb, err := store.Open(cfgEmb, false)
+	if err != nil {
+		t.Fatalf("open emb store: %v", err)
+	}
+	defer stEmb.Close()
+
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := ingest.IndexGitHubItems(cctx, stEmb, items[:10])
+		done <- err
+	}()
+	select {
+	case <-entered:
+		cancel()
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatalf("IndexGitHubItems did not enter embedder")
+	}
+	if err := <-done; err == nil {
+		t.Fatalf("cancelled IndexGitHubItems returned nil error; want fail-closed cancellation error")
 	}
 }

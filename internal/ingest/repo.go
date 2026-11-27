@@ -478,11 +478,14 @@ func syncFileList(
 	var batchChunks []pendingChunk
 	var batchMetas []RepoFileMeta
 	lastLogFiles := stats.FilesIndexed
+	submittedBatches := 0
+	appliedBatches := 0
 
 	applyPrep := func(prep repoPreparedBatch) error {
 		if err := applyPreparedRepoBatch(ctx, st, existingMeta, stats, prep); err != nil {
 			return err
 		}
+		appliedBatches++
 		if opts.Logf != nil && stats.FilesIndexed-lastLogFiles >= 2000 {
 			lastLogFiles = stats.FilesIndexed
 			opts.Logf("repo sync: indexed=%d unchanged=%d skipped=%d chunks=%d", stats.FilesIndexed, stats.FilesUnchanged, stats.FilesSkipped, stats.ChunksWritten)
@@ -531,6 +534,7 @@ func syncFileList(
 					return err
 				}
 			case rawCh <- raw:
+				submittedBatches++
 				return nil
 			case <-pipeCtx.Done():
 				return pipeCtx.Err()
@@ -673,6 +677,12 @@ func syncFileList(
 		if err := applyPrep(prep); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if appliedBatches != submittedBatches {
+		return fmt.Errorf("repo ingest pipeline incomplete: applied %d of %d batches", appliedBatches, submittedBatches)
 	}
 	if len(staleToDelete) > 0 {
 		del, err := deleteRepoFiles(st, staleToDelete)
