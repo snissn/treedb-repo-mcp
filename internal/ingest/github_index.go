@@ -389,8 +389,8 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 		if _, _, err := IndexGitHubItems(ctx, st, items); err != nil {
 			return stats, err
 		}
-		if st.HasEmbedder() && fullReindexNeeded {
-			if err := st.RebuildVectorIndexes(st.GHItems, st.GHComments); err != nil {
+		if st.HasEmbedder() && (fullReindexNeeded || len(items) > 0) {
+			if err := st.RebuildVectorIndexesContext(ctx, st.GHItems, st.GHComments); err != nil {
 				return stats, err
 			}
 		}
@@ -513,8 +513,8 @@ func SyncGitHub(ctx context.Context, st *store.Store, client *GitHubClient, from
 	if stats.LatestPRAt.After(latestPR) {
 		latestPR = stats.LatestPRAt
 	}
-	if st.HasEmbedder() && fullReindexNeeded {
-		if err := st.RebuildVectorIndexes(st.GHItems, st.GHComments); err != nil {
+	if st.HasEmbedder() && (fullReindexNeeded || appliedIssues > 0 || appliedPRs > 0 || appliedComments > 0) {
+		if err := st.RebuildVectorIndexesContext(ctx, st.GHItems, st.GHComments); err != nil {
 			return stats, err
 		}
 	}
