@@ -212,7 +212,6 @@ func countUniqueParents(hits []Hit) int {
 
 func buildResultStats(
 	hits []Hit,
-	topK int,
 	candidatesEvaluated int,
 	omittedByParentCap int,
 	omittedByPostFilter int,
@@ -229,6 +228,37 @@ func buildResultStats(
 		Truncated:                truncated,
 		CandidateBudgetExhausted: budgetExhausted,
 	}
+}
+
+func hybridStatsCandidatesAndBudget(st *collections.HybridSearchStats, candLimit int) (evaluated int, afterFilter int, collapseRej int, budgetHit bool) {
+	if st == nil {
+		return 0, 0, 0, false
+	}
+	evaluated = int(st.TextCandidatesScored)
+	if evaluated == 0 {
+		evaluated = int(st.TextCandidatesReturned)
+	}
+	if evaluated == 0 {
+		evaluated = int(st.VectorCandidatesExamined)
+	}
+	if evaluated == 0 {
+		evaluated = int(st.VectorCandidatesReturned)
+	}
+	afterFilter = int(st.CandidatesAfterFilter)
+	collapseRej = int(st.CollapseRejections)
+	if st.CollapseExhaustions > 0 {
+		budgetHit = true
+	}
+	if st.TextCandidateBudgetEffective > 0 && st.TextCandidatesReturned >= st.TextCandidateBudgetEffective && st.TextCandidatesScored > st.TextCandidatesReturned {
+		budgetHit = true
+	}
+	if st.VectorCandidateBudgetEffective > 0 && st.VectorCandidatesReturned >= st.VectorCandidateBudgetEffective && st.VectorCandidatesExamined > st.VectorCandidatesReturned {
+		budgetHit = true
+	}
+	if candLimit > 0 && (int(st.TextCandidatesReturned) >= candLimit || int(st.VectorCandidatesReturned) >= candLimit) {
+		budgetHit = true
+	}
+	return evaluated, afterFilter, collapseRej, budgetHit
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
@@ -405,7 +435,7 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 			cands = len(decoded)
 		}
 		budgetHit := tResp.Stats.Truncated || (candLimit > 0 && int(tResp.Stats.TextCandidatesReturned) >= candLimit)
-		resp.Stats = buildResultStats(resp.Hits, topK, cands, omittedCap, 0, moreAfterTopK || (int(tResp.Stats.TextCandidatesReturned) > len(resp.Hits)+omittedCap), budgetHit)
+		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, 0, moreAfterTopK || (int(tResp.Stats.TextCandidatesReturned) > len(decoded)), budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
@@ -491,19 +521,17 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 		hits = filtered
 	}
 	resp.Hits = hits
-	cands := int(hResp.Stats.TextCandidatesScored)
-	if cands == 0 {
-		cands = int(hResp.Stats.TextCandidatesReturned)
-	}
+	cands, afterFilter, collapseRej, budgetHit := hybridStatsCandidatesAndBudget(&hResp.Stats, candLimit)
 	if cands == 0 {
 		cands = len(hResp.Results)
 	}
-	budgetHit := (hResp.Stats.TextCandidateBudgetEffective > 0 && hResp.Stats.TextCandidatesReturned >= hResp.Stats.TextCandidateBudgetEffective) ||
-		(candLimit > 0 && int(hResp.Stats.TextCandidatesReturned) >= candLimit)
-	if !moreAfterTopK && len(resp.Hits) >= topK && int(hResp.Stats.TextCandidatesReturned) > len(resp.Hits)+omittedPost {
+	if !moreAfterTopK && afterFilter > len(hResp.Results)+collapseRej {
 		moreAfterTopK = true
 	}
-	resp.Stats = buildResultStats(resp.Hits, topK, cands, 0, omittedPost, moreAfterTopK, budgetHit)
+	if !moreAfterTopK && (pathPrefix != "" || (filter != nil && hOpts.Vector != nil)) && len(hResp.Results) >= hOpts.TopK {
+		moreAfterTopK = true
+	}
+	resp.Stats = buildResultStats(resp.Hits, cands, collapseRej, omittedPost, moreAfterTopK, budgetHit)
 	if opts.Explain && mode == "lexical" {
 		// Also attach lexical explain for the query terms/path diagnostics.
 		if exResp, exErr := e.store.RepoChunks.SearchText(collections.TextSearchOptions{
@@ -721,6 +749,7 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 		return Response{}, commentErr
 	}
 
+	rawItemStats, rawCommentStats := itemStats, commentStats
 	if itemStats == nil {
 		itemStats = commentStats
 	}
@@ -740,30 +769,27 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 	commentHits, omittedCap, moreComments = collapseHitsByThreadDetailed(commentHits, topK, maxPerThread)
 	merged, moreMerged := mergeRankedListsDetailed([][]Hit{itemHits, commentHits}, topK)
 	cands := 0
+	totalAfterFilter := 0
+	totalCollapseRej := 0
 	budgetHit := false
-	for _, st := range []*collections.HybridSearchStats{itemStats, commentStats} {
-		if st == nil {
-			continue
-		}
-		if st.TextCandidatesScored > 0 {
-			cands += int(st.TextCandidatesScored)
-		} else {
-			cands += int(st.TextCandidatesReturned)
-		}
-		if st.TextCandidateBudgetEffective > 0 && st.TextCandidatesReturned >= st.TextCandidateBudgetEffective {
-			budgetHit = true
-		}
+	for _, st := range []*collections.HybridSearchStats{rawItemStats, rawCommentStats} {
+		ev, af, cr, bh := hybridStatsCandidatesAndBudget(st, 0)
+		cands += ev
+		totalAfterFilter += af
+		totalCollapseRej += cr
+		budgetHit = budgetHit || bh
 	}
+	totalOmittedCap := omittedCap + totalCollapseRej
 	if cands == 0 {
 		cands = len(itemHits) + len(commentHits) + omittedCap + omittedPost
 	}
-	moreAfterTopK := moreComments || moreMerged || (len(merged) >= topK && cands > len(merged)+omittedCap+omittedPost)
+	moreAfterTopK := moreComments || moreMerged || (totalAfterFilter > len(merged)+totalOmittedCap+omittedPost)
 	return Response{
 		Query:       opts.Query,
 		Mode:        mode,
 		ElapsedMs:   float64(time.Since(start).Microseconds()) / 1000.0,
 		Snapshot:    e.currentSnapshot(),
-		Stats:       buildResultStats(merged, topK, cands, omittedCap, omittedPost, moreAfterTopK, budgetHit),
+		Stats:       buildResultStats(merged, cands, totalOmittedCap, omittedPost, moreAfterTopK, budgetHit),
 		Hits:        merged,
 		Explain:     itemExplain,
 		HybridStats: itemStats,
@@ -834,10 +860,11 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	const phraseMaxPostings = 262144
 
 	if opts.Explain && len(leaves) == 0 {
+		fetchTopK := max(reqTopK, topK*maxPerParent)
 		tResp, err := col.SearchText(collections.TextSearchOptions{
 			IndexName:          store.TextIndexName,
 			Phrase:             phraseQ,
-			TopK:               max(reqTopK, topK*maxPerParent),
+			TopK:               fetchTopK,
 			CandidateLimit:     phraseCandLimit,
 			MaxPostingsScanned: phraseMaxPostings,
 			IncludeDocuments:   true,
@@ -848,17 +875,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		}
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		hits, omittedPost := decodePhraseTextResultsForCollection(col.Meta().Name, tResp.Results, opts, effSlop)
-		var omittedCap int
-		var moreAfterTopK bool
-		if col == e.store.RepoChunks {
-			hits, omittedCap, moreAfterTopK = collapseCodeHitsDetailed(hits, topK, maxPerParent)
-		} else if col == e.store.GHComments {
-			hits, omittedCap, moreAfterTopK = collapseHitsByThreadDetailed(hits, topK, maxPerParent)
-		} else if len(hits) > topK {
-			hits = hits[:topK]
-			moreAfterTopK = true
-		}
+		hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseTextResultsForCollection(col.Meta().Name, tResp.Results, opts, effSlop, topK, maxPerParent)
 		resp.Hits = hits
 		cands := int(tResp.Stats.TextPhraseCandidatesChecked)
 		if cands == 0 {
@@ -870,10 +887,12 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		budgetHit := tResp.Stats.Truncated ||
 			tResp.Stats.TextPostingsScanned >= phraseMaxPostings ||
 			tResp.Stats.TextCandidatesReturned >= phraseCandLimit
-		if !moreAfterTopK && len(resp.Hits) >= topK && int(tResp.Stats.TextPhraseCandidatesMatched) > len(resp.Hits)+omittedCap+omittedPost {
-			moreAfterTopK = true
-		}
-		resp.Stats = buildResultStats(resp.Hits, topK, cands, omittedCap, omittedPost, moreAfterTopK, budgetHit)
+		// Detect retrieval window truncation independently of final hit count so
+		// post-filters that underfill topK never report an incomplete scan as exhaustive.
+		retrievalTruncated := int(tResp.Stats.TextPhraseCandidatesMatched) > len(tResp.Results) ||
+			int(tResp.Stats.TextCandidatesReturned) > len(tResp.Results) ||
+			(needsPostFilter && len(tResp.Results) >= fetchTopK)
+		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
@@ -905,19 +924,11 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		return resp, err
 	}
 	resp.HybridStats = &hResp.Stats
-	hits, omittedPost := decodePhraseHybridResultsForCollection(col.Meta().Name, hResp.Results, opts, effSlop)
-	var omittedCap int
-	var moreAfterTopK bool
+	applyParentCap := 0
 	if needsPostFilter {
-		if col == e.store.RepoChunks {
-			hits, omittedCap, moreAfterTopK = collapseCodeHitsDetailed(hits, topK, maxPerParent)
-		} else if col == e.store.GHComments {
-			hits, omittedCap, moreAfterTopK = collapseHitsByThreadDetailed(hits, topK, maxPerParent)
-		} else if len(hits) > topK {
-			hits = hits[:topK]
-			moreAfterTopK = true
-		}
+		applyParentCap = maxPerParent
 	}
+	hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseHybridResultsForCollection(col.Meta().Name, hResp.Results, opts, effSlop, topK, applyParentCap)
 	resp.Hits = hits
 	cands := int(hResp.Stats.TextPhraseCandidatesChecked)
 	if cands == 0 {
@@ -926,13 +937,15 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if cands == 0 {
 		cands = len(hResp.Results)
 	}
+	collapseRej := int(hResp.Stats.CollapseRejections)
+	totalOmittedCap := omittedCap + collapseRej
 	budgetHit := hResp.Stats.TextPostingsScanned >= phraseMaxPostings ||
 		hResp.Stats.TextCandidatesReturned >= phraseCandLimit ||
 		(hResp.Stats.TextCandidateBudgetEffective > 0 && hResp.Stats.TextCandidatesReturned >= hResp.Stats.TextCandidateBudgetEffective)
-	if !moreAfterTopK && len(resp.Hits) >= topK && int(hResp.Stats.TextPhraseCandidatesMatched) > len(resp.Hits)+omittedCap+omittedPost {
-		moreAfterTopK = true
-	}
-	resp.Stats = buildResultStats(resp.Hits, topK, cands, omittedCap, omittedPost, moreAfterTopK, budgetHit)
+	retrievalTruncated := int(hResp.Stats.CandidatesAfterFilter) > len(hResp.Results)+collapseRej ||
+		(len(leaves) == 0 && int(hResp.Stats.TextPhraseCandidatesMatched) > len(hResp.Results)+collapseRej) ||
+		(needsPostFilter && len(hResp.Results) >= reqTopK)
+	resp.Stats = buildResultStats(resp.Hits, cands, totalOmittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return resp, nil
 }
@@ -1063,7 +1076,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		Mode:      mode,
 		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
 		Snapshot:  e.currentSnapshot(),
-		Stats:     buildResultStats(merged, topK, totalCands, totalOmittedCap, totalOmittedPost, moreMerged || anySubTruncated, anyBudgetHit),
+		Stats:     buildResultStats(merged, totalCands, totalOmittedCap, totalOmittedPost, moreMerged || anySubTruncated, anyBudgetHit),
 		Hits:      merged,
 	}, nil
 }
@@ -1100,15 +1113,25 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 		Snapshot: e.currentSnapshot(),
 		Chunks:   []FileChunkView{},
 	}
-	parentID := store.EncodeParentID(trimmed)
+	lookupPath := trimmed
+	if norm, ok := normalizeSafeRelPath(trimmed); ok {
+		lookupPath = norm
+	}
+	parentID := store.EncodeParentID(lookupPath)
 	ids, err := e.store.RepoChunks.ChunkChildren([]byte(parentID))
 	if err != nil {
 		return FileContextResponse{}, err
+	}
+	if len(ids) == 0 && lookupPath != trimmed {
+		if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
+			ids = rawIDs
+		}
 	}
 	if len(ids) == 0 {
 		resp.Status, resp.SkipReason, resp.Detail = classifyUnindexedFile(e.store.Config(), trimmed)
 		return resp, nil
 	}
+	resp.Path = lookupPath
 	resp.Status = "indexed"
 	out := make([]FileChunkView, 0, len(ids))
 	for idx, id := range ids {
@@ -1682,73 +1705,83 @@ func decodeTextResultsForCollection(colName string, results []collections.TextSe
 	}
 }
 
-func decodePhraseHybridResultsForCollection(colName string, results []collections.HybridSearchResult, opts PhraseOptions, effSlop int) ([]Hit, int) {
-	out := make([]Hit, 0, len(results))
-	omitted := 0
-	seenBodies := make(map[string]int)
-	for _, r := range results {
-		if !r.DocumentFound || len(r.Document) == 0 {
-			continue
-		}
-		h, body, fields, startLine, ok := decodeOneHybridPhraseDoc(colName, r, opts.Phrase)
-		if !ok {
-			continue
-		}
-		if !applyPhraseProvenanceAndFilters(&h, body, fields, startLine, opts, effSlop, seenBodies, out) {
-			omitted++
-			continue
-		}
-		h.Rank = len(out) + 1
-		if opts.DedupeContent && h.Source == "repo" && strings.TrimSpace(body) != "" {
-			seenBodies[contentBodyHash(body)] = len(out)
-		}
-		out = append(out, h)
+func phraseParentKey(h Hit) string {
+	if h.Source == "repo" {
+		return "repo:" + h.Path
 	}
-	return out, omitted
+	if h.Number > 0 {
+		return fmt.Sprintf("gh:%d", h.Number)
+	}
+	return h.Source + ":" + h.ID
 }
 
-func decodePhraseTextResultsForCollection(colName string, results []collections.TextSearchResult, opts PhraseOptions, effSlop int) ([]Hit, int) {
-	out := make([]Hit, 0, len(results))
-	omitted := 0
-	seenBodies := make(map[string]int)
-	for _, r := range results {
-		if len(r.Document) == 0 {
-			continue
-		}
-		h, body, fields, startLine, ok := decodeOneTextPhraseDoc(colName, r, opts.Phrase)
-		if !ok {
-			continue
-		}
-		if !applyPhraseProvenanceAndFilters(&h, body, fields, startLine, opts, effSlop, seenBodies, out) {
-			omitted++
-			continue
-		}
-		h.Rank = len(out) + 1
-		if opts.DedupeContent && h.Source == "repo" && strings.TrimSpace(body) != "" {
-			seenBodies[contentBodyHash(body)] = len(out)
-		}
-		out = append(out, h)
-	}
-	return out, omitted
+type phraseCollector struct {
+	opts          PhraseOptions
+	effSlop       int
+	topK          int
+	maxPerParent  int
+	out           []Hit
+	seenBodies    map[string]int
+	parentCounts  map[string]int
+	omittedCap    int
+	omittedPost   int
+	moreAfterTopK bool
 }
 
-func applyPhraseProvenanceAndFilters(
-	h *Hit,
-	body string,
-	fields []struct{ name, text string },
-	startLine int,
-	opts PhraseOptions,
-	effSlop int,
-	seenBodies map[string]int,
-	out []Hit,
-) bool {
-	info := analyzePhraseMatch(fields, startLine, opts.Phrase, effSlop, opts.ExactLiteral)
-	if opts.ExactLiteral && !info.matched {
-		return false
+func newPhraseCollector(opts PhraseOptions, effSlop, topK, maxPerParent int) *phraseCollector {
+	return &phraseCollector{
+		opts:         opts,
+		effSlop:      effSlop,
+		topK:         topK,
+		maxPerParent: maxPerParent,
+		out:          make([]Hit, 0, topK),
+		seenBodies:   make(map[string]int),
+		parentCounts: make(map[string]int),
 	}
-	if opts.BodyOnly && !info.bodyMatched {
-		return false
+}
+
+// add processes one decoded phrase candidate in a single pass: exact_literal &
+// body_only checks, dedupe_content against already-accepted hits, max_per_parent
+// enforcement (across repo, gh_items, and gh_comments), and topK capping.
+func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text string }, startLine int) {
+	info := analyzePhraseMatch(fields, startLine, c.opts.Phrase, c.effSlop, c.opts.ExactLiteral)
+	if c.opts.ExactLiteral && !info.matched {
+		c.omittedPost++
+		return
 	}
+	if c.opts.BodyOnly && !info.bodyMatched {
+		c.omittedPost++
+		return
+	}
+
+	var bodyHash string
+	if c.opts.DedupeContent && h.Source == "repo" && strings.TrimSpace(body) != "" {
+		bodyHash = contentBodyHash(body)
+		if prevIdx, exists := c.seenBodies[bodyHash]; exists {
+			if h.Path != "" && c.out[prevIdx].Path != h.Path {
+				c.out[prevIdx].DuplicatePaths = appendUniqueString(c.out[prevIdx].DuplicatePaths, h.Path)
+			}
+			c.omittedPost++
+			return
+		}
+	}
+
+	if c.maxPerParent > 0 {
+		pkey := phraseParentKey(h)
+		if c.parentCounts[pkey] >= c.maxPerParent {
+			c.omittedCap++
+			return
+		}
+		if len(c.out) >= c.topK {
+			c.moreAfterTopK = true
+			return
+		}
+		c.parentCounts[pkey]++
+	} else if len(c.out) >= c.topK {
+		c.moreAfterTopK = true
+		return
+	}
+
 	if len(info.matchFields) > 0 {
 		h.MatchFields = info.matchFields
 	}
@@ -1761,17 +1794,48 @@ func applyPhraseProvenanceAndFilters(
 	}
 	if info.snippet != "" {
 		h.Snippet = info.snippet
-	}
-	if opts.DedupeContent && h.Source == "repo" && strings.TrimSpace(body) != "" {
-		hash := contentBodyHash(body)
-		if prevIdx, exists := seenBodies[hash]; exists {
-			if h.Path != "" && out[prevIdx].Path != h.Path {
-				out[prevIdx].DuplicatePaths = appendUniqueString(out[prevIdx].DuplicatePaths, h.Path)
-			}
-			return false
+	} else {
+		snip, terms := extractSnippet(body, c.opts.Phrase)
+		h.Snippet = snip
+		if len(h.MatchedTerms) == 0 {
+			h.MatchedTerms = terms
 		}
 	}
-	return true
+	h.Rank = len(c.out) + 1
+	if bodyHash != "" {
+		c.seenBodies[bodyHash] = len(c.out)
+	}
+	c.out = append(c.out, h)
+}
+
+func decodePhraseHybridResultsForCollection(colName string, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(opts, effSlop, topK, maxPerParent)
+	for _, r := range results {
+		if !r.DocumentFound || len(r.Document) == 0 {
+			continue
+		}
+		h, body, fields, startLine, ok := decodeOneHybridPhraseDoc(colName, r)
+		if !ok {
+			continue
+		}
+		c.add(h, body, fields, startLine)
+	}
+	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
+}
+
+func decodePhraseTextResultsForCollection(colName string, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(opts, effSlop, topK, maxPerParent)
+	for _, r := range results {
+		if len(r.Document) == 0 {
+			continue
+		}
+		h, body, fields, startLine, ok := decodeOneTextPhraseDoc(colName, r)
+		if !ok {
+			continue
+		}
+		c.add(h, body, fields, startLine)
+	}
+	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
 }
 
 func appendUniqueString(slice []string, v string) []string {
@@ -1783,14 +1847,13 @@ func appendUniqueString(slice []string, v string) []string {
 	return append(slice, v)
 }
 
-func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult, query string) (Hit, string, []struct{ name, text string }, int, bool) {
+func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult) (Hit, string, []struct{ name, text string }, int, bool) {
 	switch colName {
 	case store.ColRepoChunks:
 		var d repoChunkDoc
 		if json.Unmarshal(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
-		snip, terms := extractSnippet(d.Body, query)
 		sk, tm := firstScoreKind(r.Sources)
 		fields := []struct{ name, text string }{
 			{name: "body", text: d.Body},
@@ -1814,8 +1877,6 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult, 
 			ChunkOrdinal: d.ChunkOrdinal,
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
-			Snippet:      snip,
-			MatchedTerms: terms,
 			TextMatches:  tm,
 		}, d.Body, fields, d.Meta.StartLine, true
 	case store.ColGHItems:
@@ -1823,7 +1884,6 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult, 
 		if json.Unmarshal(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
-		snip, terms := extractSnippet(d.Body, query)
 		sk, tm := firstScoreKind(r.Sources)
 		fields := []struct{ name, text string }{
 			{name: "body", text: d.Body},
@@ -1847,8 +1907,6 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult, 
 			ChunkOrdinal: d.ChunkOrdinal,
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
-			Snippet:      snip,
-			MatchedTerms: terms,
 			TextMatches:  tm,
 		}, d.Body, fields, 0, true
 	case store.ColGHComments:
@@ -1856,7 +1914,6 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult, 
 		if json.Unmarshal(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
-		snip, terms := extractSnippet(d.Body, query)
 		sk, tm := firstScoreKind(r.Sources)
 		fields := []struct{ name, text string }{
 			{name: "body", text: d.Body},
@@ -1880,8 +1937,6 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult, 
 			ChunkOrdinal: d.ChunkOrdinal,
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
-			Snippet:      snip,
-			MatchedTerms: terms,
 			TextMatches:  tm,
 		}, d.Body, fields, 0, true
 	default:
@@ -1889,16 +1944,12 @@ func decodeOneHybridPhraseDoc(colName string, r collections.HybridSearchResult, 
 	}
 }
 
-func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult, query string) (Hit, string, []struct{ name, text string }, int, bool) {
+func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult) (Hit, string, []struct{ name, text string }, int, bool) {
 	switch colName {
 	case store.ColRepoChunks:
 		var d repoChunkDoc
 		if json.Unmarshal(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
-		}
-		snip, terms := extractSnippet(d.Body, query)
-		if len(terms) == 0 {
-			terms = r.MatchedTerms
 		}
 		fields := []struct{ name, text string }{
 			{name: "body", text: d.Body},
@@ -1922,15 +1973,13 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult, quer
 			ChunkOrdinal: d.ChunkOrdinal,
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
-			Snippet:      snip,
-			MatchedTerms: terms,
+			MatchedTerms: r.MatchedTerms,
 		}, d.Body, fields, d.Meta.StartLine, true
 	case store.ColGHItems:
 		var d ghItemDoc
 		if json.Unmarshal(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
-		snip, terms := extractSnippet(d.Body, query)
 		fields := []struct{ name, text string }{
 			{name: "body", text: d.Body},
 			{name: "title", text: d.Title},
@@ -1953,15 +2002,13 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult, quer
 			ChunkOrdinal: d.ChunkOrdinal,
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
-			Snippet:      snip,
-			MatchedTerms: terms,
+			MatchedTerms: r.MatchedTerms,
 		}, d.Body, fields, 0, true
 	case store.ColGHComments:
 		var d ghCommentDoc
 		if json.Unmarshal(r.Document, &d) != nil {
 			return Hit{}, "", nil, 0, false
 		}
-		snip, terms := extractSnippet(d.Body, query)
 		fields := []struct{ name, text string }{
 			{name: "body", text: d.Body},
 			{name: "title", text: d.ParentTitle},
@@ -1984,8 +2031,7 @@ func decodeOneTextPhraseDoc(colName string, r collections.TextSearchResult, quer
 			ChunkOrdinal: d.ChunkOrdinal,
 			ChunkCount:   d.Meta.ChunkCount,
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
-			Snippet:      snip,
-			MatchedTerms: terms,
+			MatchedTerms: r.MatchedTerms,
 		}, d.Body, fields, 0, true
 	default:
 		return Hit{}, "", nil, 0, false

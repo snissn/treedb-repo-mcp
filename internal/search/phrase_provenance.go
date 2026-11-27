@@ -8,173 +8,79 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode"
 	"unicode/utf8"
+
+	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
-type tokenSpan struct {
-	text      string
-	pos       int
-	startByte int
-	endByte   int
-}
-
-const phraseMaxTokenBytes = 256
-
-var phraseStopWords = func() map[string]struct{} {
-	m := make(map[string]struct{}, len(store.ConservativeStopWords))
-	for _, w := range store.ConservativeStopWords {
-		m[strings.ToLower(strings.TrimSpace(w))] = struct{}{}
-	}
-	return m
-}()
-
-// tokenizeWithSpans approximates TreeDB's TextAnalyzerSimple with camelCase /
-// snake_case splitting, MaxTokenBytes=256 position-gap preservation, and the
-// store's conservative stop-word list so verified phrase spans map directly
-// back to exact byte offsets and 1-based file line numbers.
-func tokenizeWithSpans(text string) []tokenSpan {
-	if text == "" {
-		return nil
-	}
-	var out []tokenSpan
-	pos := 0
-	i := 0
-	n := len(text)
-	for i < n {
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			i += size
-			continue
-		}
-		runStart := i
-		for i < n {
-			r2, sz2 := utf8.DecodeRuneInString(text[i:])
-			if !unicode.IsLetter(r2) && !unicode.IsDigit(r2) {
-				break
-			}
-			i += sz2
-		}
-		run := text[runStart:i]
-		if len(run) > phraseMaxTokenBytes {
-			// Match TreeDB's oversized-token elision: preserve position gap.
-			pos++
-			continue
-		}
-		// Split camelCase / letter-digit boundaries within alphanumeric runs.
-		subStart := 0
-		var prevRune rune
-		var prevSize int
-		for off := 0; off < len(run); {
-			cr, csz := utf8.DecodeRuneInString(run[off:])
-			if off > subStart {
-				nextLower := false
-				if off+csz < len(run) {
-					nr, _ := utf8.DecodeRuneInString(run[off+csz:])
-					nextLower = unicode.IsLower(nr)
-				}
-				split := false
-				if unicode.IsLower(prevRune) && unicode.IsUpper(cr) {
-					split = true
-				} else if unicode.IsUpper(prevRune) && unicode.IsUpper(cr) && nextLower {
-					split = true
-				} else if unicode.IsLetter(prevRune) != unicode.IsLetter(cr) {
-					split = true
-				}
-				if split {
-					tok := strings.ToLower(run[subStart:off])
-					if _, stop := phraseStopWords[tok]; !stop {
-						out = append(out, tokenSpan{
-							text:      tok,
-							pos:       pos,
-							startByte: runStart + subStart,
-							endByte:   runStart + off,
-						})
-					}
-					pos++
-					subStart = off
-				}
-			}
-			prevRune = cr
-			prevSize = csz
-			off += csz
-		}
-		_ = prevSize
-		if subStart < len(run) {
-			tok := strings.ToLower(run[subStart:])
-			if _, stop := phraseStopWords[tok]; !stop {
-				out = append(out, tokenSpan{
-					text:      tok,
-					pos:       pos,
-					startByte: runStart + subStart,
-					endByte:   runStart + len(run),
-				})
-			}
-			pos++
-		}
-	}
-	return out
-}
-
-func findTokenizedPhraseSpan(text string, queryTokens []tokenSpan, slop int) (startByte, endByte int, ok bool) {
+// findTokenizedPhraseSpan matches queryTokens in order against text using
+// TreeDB's exact TextAnalyzerSimple tokenization and cumulative slop semantics
+// (enforcing documentGap >= expectedGap and cumulative excess gap <= slop).
+func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, slop int) (startByte, endByte int, ok bool) {
 	if len(queryTokens) == 0 || text == "" {
 		return 0, 0, false
 	}
 	if slop < 0 {
 		slop = 0
 	}
-	docTokens := tokenizeWithSpans(text)
-	if len(docTokens) < len(queryTokens) {
+	docTokens, err := collections.AnalyzeTextWithOptions(collections.TextAnalyzerSimple, store.TextAnalyzerOptions(), text)
+	if err != nil || len(docTokens) < len(queryTokens) {
 		return 0, 0, false
 	}
 	if len(queryTokens) == 1 {
-		want := queryTokens[0].text
+		want := queryTokens[0].Term
 		for _, dt := range docTokens {
-			if dt.text == want {
-				return dt.startByte, dt.endByte, true
+			if dt.Term == want {
+				return dt.StartOffset, dt.EndOffset, true
 			}
 		}
 		return 0, 0, false
 	}
-	first := queryTokens[0].text
+	first := queryTokens[0].Term
 	for i := 0; i < len(docTokens); i++ {
-		if docTokens[i].text != first {
+		if docTokens[i].Term != first {
 			continue
 		}
-		prevPos := docTokens[i].pos
-		idx := i
-		matched := true
-		for qi := 1; qi < len(queryTokens); qi++ {
-			wantGap := queryTokens[qi].pos - queryTokens[qi-1].pos
-			if wantGap < 1 {
-				wantGap = 1
-			}
-			maxPos := prevPos + wantGap + slop
-			foundNext := false
-			for j := idx + 1; j < len(docTokens); j++ {
-				if docTokens[j].pos > maxPos {
-					break
-				}
-				if docTokens[j].pos > prevPos && docTokens[j].text == queryTokens[qi].text {
-					idx = j
-					prevPos = docTokens[j].pos
-					foundNext = true
-					break
-				}
-			}
-			if !foundNext {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return docTokens[i].startByte, docTokens[idx].endByte, true
+		if endOffset, matched := matchPhraseFrom(docTokens, i, queryTokens, 1, 0, slop); matched {
+			return docTokens[i].StartOffset, endOffset, true
 		}
 	}
 	return 0, 0, false
+}
+
+// matchPhraseFrom recursively searches docTokens starting after prevIdx for
+// queryTokens[qi:], enforcing exact minimum position gaps and cumulative slop
+// matching TreeDB's textV2OrderedPositionsMatchFrom.
+func matchPhraseFrom(docTokens []collections.TextToken, prevIdx int, queryTokens []collections.TextToken, qi int, usedSlop int, maxSlop int) (int, bool) {
+	if qi >= len(queryTokens) {
+		return docTokens[prevIdx].EndOffset, true
+	}
+	wantGap := queryTokens[qi].Position - queryTokens[qi-1].Position
+	if wantGap < 1 {
+		wantGap = 1
+	}
+	prevPos := docTokens[prevIdx].Position
+	wantTerm := queryTokens[qi].Term
+	for j := prevIdx + 1; j < len(docTokens); j++ {
+		gap := docTokens[j].Position - prevPos
+		if gap < wantGap {
+			continue
+		}
+		stepSlop := gap - wantGap
+		if usedSlop+stepSlop > maxSlop {
+			break
+		}
+		if docTokens[j].Term != wantTerm {
+			continue
+		}
+		if endOffset, ok := matchPhraseFrom(docTokens, j, queryTokens, qi+1, usedSlop+stepSlop, maxSlop); ok {
+			return endOffset, true
+		}
+	}
+	return 0, false
 }
 
 // findExactSingleLineLiteral performs a case-insensitive exact substring search
@@ -198,8 +104,6 @@ func findExactSingleLineLiteral(text, phrase string) (startByte, endByte int, ok
 		}
 		lowerLine := strings.ToLower(line)
 		if idx := strings.Index(lowerLine, needle); idx >= 0 {
-			// Map byte offset from lowerLine back to line using rune counts
-			// (handles any case-folding byte-length differences safely).
 			prefixRunes := utf8.RuneCountInString(lowerLine[:idx])
 			needleRunes := utf8.RuneCountInString(needle)
 			origStart := runeIndexToByteOffset(line, prefixRunes)
@@ -233,6 +137,9 @@ func buildCenteredSnippet(text string, startByte, endByte int, windowRunes int) 
 	}
 	if startByte < 0 {
 		startByte = 0
+	}
+	if startByte > len(text) {
+		startByte = len(text)
 	}
 	if endByte > len(text) {
 		endByte = len(text)
@@ -279,9 +186,9 @@ type phraseMatchInfo struct {
 
 func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int, phrase string, slop int, exactLiteral bool) phraseMatchInfo {
 	var info phraseMatchInfo
-	var qTokens []tokenSpan
+	var qTokens []collections.TextToken
 	if !exactLiteral {
-		qTokens = tokenizeWithSpans(phrase)
+		qTokens, _ = collections.AnalyzeTextWithOptions(collections.TextAnalyzerSimple, store.TextAnalyzerOptions(), phrase)
 	}
 	for _, f := range fields {
 		if strings.TrimSpace(f.text) == "" {
@@ -320,38 +227,75 @@ func contentBodyHash(body string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// classifyUnindexedFile explains why a path returned zero chunks from repo_chunks.
-func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReason, detail string) {
+// normalizeSafeRelPath cleans a caller-supplied repo-relative path and reports
+// whether it stays lexically within the repository root.
+func normalizeSafeRelPath(rawPath string) (string, bool) {
 	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" {
-		return "excluded", "invalid_path", "path is empty"
+	if trimmed == "" || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", false
 	}
-	norm := filepath.ToSlash(filepath.Clean(trimmed))
-	if filepath.IsAbs(trimmed) || norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+	norm := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(trimmed, `\`, "/")))
+	if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") || strings.HasPrefix(norm, "/") {
+		return "", false
+	}
+	return norm, true
+}
+
+// classifyUnindexedFile explains why a path returned zero chunks from repo_chunks.
+// It confines filesystem inspection to cfg.RepoDir via os.OpenRoot and checks
+// every path component with Lstat so symlinked parent directories cannot escape
+// the repository root.
+func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReason, detail string) {
+	norm, ok := normalizeSafeRelPath(rawPath)
+	if !ok {
 		return "excluded", "invalid_path", "path must be relative within repository root"
+	}
+	parts := strings.Split(norm, "/")
+	for _, p := range parts {
+		if p == ".git" {
+			return "excluded", "excluded_dir", ".git metadata directory is excluded from indexing"
+		}
 	}
 	if strings.TrimSpace(cfg.RepoDir) == "" {
 		return "not_found", "not_found", "repository directory is not configured"
 	}
-	repoRoot, err := filepath.Abs(cfg.RepoDir)
+	realRoot, err := filepath.EvalSymlinks(cfg.RepoDir)
 	if err != nil {
 		return "not_found", "not_found", "cannot resolve repository root"
 	}
-	absPath := filepath.Join(repoRoot, filepath.FromSlash(norm))
-	relCheck, relErr := filepath.Rel(repoRoot, absPath)
-	if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return "excluded", "invalid_path", "path escapes repository root"
+	root, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return "not_found", "not_found", "cannot open repository root"
 	}
+	defer func() { _ = root.Close() }()
 
-	info, statErr := os.Lstat(absPath)
-	if statErr != nil {
-		if os.IsNotExist(statErr) {
-			return "not_found", "not_found", "path does not exist in repository checkout"
+	// Walk every component with Lstat inside root so symlinked intermediate
+	// directories are rejected rather than traversed.
+	cur := ""
+	var info os.FileInfo
+	for idx, seg := range parts {
+		if idx == 0 {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
 		}
-		return "excluded", "stat_error", statErr.Error()
+		st, statErr := root.Lstat(cur)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				return "not_found", "not_found", "path does not exist in repository checkout"
+			}
+			return "excluded", "stat_error", statErr.Error()
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return "excluded", "symlink_or_non_regular", "path or parent directory is a symlink"
+		}
+		if idx < len(parts)-1 && !st.IsDir() {
+			return "not_found", "not_found", "parent path component is not a directory"
+		}
+		info = st
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return "excluded", "symlink_or_non_regular", "path is a symlink or non-regular file"
+	if info == nil || !info.Mode().IsRegular() {
+		return "excluded", "symlink_or_non_regular", "path is not a regular file"
 	}
 
 	ext, _, include, classReason := cfg.ClassifyRepoFile(norm)
@@ -374,19 +318,27 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 		return "excluded", "empty_or_binary", "file is empty"
 	}
 
-	f, openErr := os.Open(absPath)
+	f, openErr := root.Open(norm)
 	if openErr != nil {
 		return "excluded", "read_error", openErr.Error()
 	}
 	defer func() { _ = f.Close() }()
+	fInfo, fStatErr := f.Stat()
+	if fStatErr != nil || !os.SameFile(info, fInfo) {
+		return "excluded", "symlink_or_non_regular", "file changed or resolved to different object during open"
+	}
 	buf := make([]byte, 4096)
 	n, readErr := io.ReadFull(f, buf)
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
 		return "excluded", "read_error", readErr.Error()
 	}
 	sample := buf[:n]
-	if config.LooksBinary(sample) || len(strings.TrimSpace(string(sample))) == 0 {
-		return "excluded", "empty_or_binary", "file appears binary or whitespace-only"
+	if config.LooksBinary(sample) {
+		return "excluded", "empty_or_binary", "file appears binary"
+	}
+	// Only treat whitespace-only as empty when the entire file fit in the sample.
+	if info.Size() <= int64(len(buf)) && len(strings.TrimSpace(string(sample))) == 0 {
+		return "excluded", "empty_or_binary", "file is whitespace-only"
 	}
 
 	return "unindexed", "not_indexed_yet", "eligible file exists on disk but is not in the current index snapshot; run sync_now or read via git show"

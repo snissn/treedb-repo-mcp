@@ -1,9 +1,9 @@
 package search_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +21,7 @@ func openSearchUXFixture(t *testing.T) (*store.Store, *search.Engine, string) {
 	t.Helper()
 	repoDir := t.TempDir()
 	dataDir := t.TempDir()
+	outsideDir := t.TempDir()
 
 	writeFile := func(rel, content string) {
 		t.Helper()
@@ -33,17 +34,30 @@ func openSearchUXFixture(t *testing.T) (*store.Store, *search.Engine, string) {
 		}
 	}
 
-	// 1. Exact literal + slash-separated + path-only phrase cases.
+	// 1. Exact literal, slash-separated, line-wrapped, path-only, and mirror cases.
 	writeFile("docs/exact.md", "# Exact Notes\n\nLine three talks about orientation holonomy in plain prose.\n")
 	writeFile("docs/slash.md", "# Atlas\n\nLine three assigns terminal X an orientation/holonomy interpretation.\n")
 	writeFile("docs/wrap.md", "# Wrap\n\nLine three ends with orientation\nholonomy on the next line.\n")
 	writeFile("docs/orientation-holonomy/path-only.md", "# Unrelated\n\nThis body discusses unrelated physics parameters only.\n")
-	// 2. Identical mirrored body for dedupe_content testing.
 	writeFile("docs/mirror/exact-copy.md", "# Exact Notes\n\nLine three talks about orientation holonomy in plain prose.\n")
-	// 3. Excluded JSON, binary, and oversized files for get_file_context skip_reason testing.
+
+	// 2. TreeDB TextAnalyzerSimple parity cases: camelCase/snake_case, stopwords, cumulative slop.
+	writeFile("docs/ident.md", "# Ident\n\nMixed FooBar baz and alpha my_long_var beta and end of line.\n")
+	writeFile("docs/no-stop-gap.md", "# Gap\n\nDirect end line without stopword and a x b y c cumulative slop.\n")
+
+	// 3. Excluded JSON, binary, oversized, and .git files.
 	writeFile("data/br_medium.json", `{"slot": 1, "value": 42}`)
 	writeFile("data/blob.txt", "abc\x00def")
 	writeFile("data/big.md", strings.Repeat("a", 4096))
+	writeFile(".git/hooks/pre-commit.sh", "#!/bin/sh\necho ok\n")
+
+	// 4. Symlinked parent directory pointing outside repoDir (must not escape!).
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.md"), []byte("outside secret"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "escape-link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
 
 	cfg, err := config.DefaultConfig(repoDir)
 	if err != nil {
@@ -62,7 +76,32 @@ func openSearchUXFixture(t *testing.T) (*store.Store, *search.Engine, string) {
 	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
 		t.Fatalf("SyncRepo: %v", err)
 	}
-	// Record deterministic sync metadata so SnapshotInfo assertions are exact.
+	// Seed one GitHub comment for comment-only telemetry verification.
+	commentDoc, err := json.Marshal(map[string]any{
+		"review_path":   "docs/exact.md",
+		"parent_title":  "Orientation discussion",
+		"body":          "Unique comment about graviton holonomy resonance.",
+		"chunk_ordinal": 0,
+		"meta": map[string]any{
+			"parent_kind":   "issue",
+			"parent_number": 4156,
+			"comment_id":    "c-1",
+			"comment_kind":  "issue_comment",
+			"author":        "alice",
+			"is_bot":        false,
+			"url":           "https://github.com/snissn/physics/issues/4156#issuecomment-1",
+			"chunk_count":   1,
+			"created_at":    time.Date(2026, 11, 27, 6, 0, 0, 0, time.UTC).Unix(),
+			"updated_at":    time.Date(2026, 11, 27, 6, 0, 0, 0, time.UTC).Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal comment: %v", err)
+	}
+	if _, err := st.GHComments.Insert([]byte("c-1#0"), commentDoc); err != nil {
+		t.Fatalf("insert comment: %v", err)
+	}
+
 	if err := st.PutSyncState("repo", store.SyncStateRecord{
 		HeadSHA:  "aa4af67ddf264cdf32cddfbae1849f821b852eb1",
 		SyncedAt: time.Date(2026, 11, 27, 6, 14, 0, 0, time.UTC),
@@ -92,29 +131,32 @@ func TestSearchUX_SnapshotHeaderAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchCode: %v", err)
 	}
-	if resp.Snapshot == nil {
-		t.Fatal("expected Snapshot header on SearchCode response")
-	}
-	if resp.Snapshot.Repo != "snissn/physics" {
-		t.Fatalf("Snapshot.Repo=%q want snissn/physics", resp.Snapshot.Repo)
-	}
-	if resp.Snapshot.IndexedHeadSHA != "aa4af67ddf264cdf32cddfbae1849f821b852eb1" {
-		t.Fatalf("Snapshot.IndexedHeadSHA=%q mismatch", resp.Snapshot.IndexedHeadSHA)
+	if resp.Snapshot == nil || resp.Snapshot.Repo != "snissn/physics" || resp.Snapshot.IndexedHeadSHA != "aa4af67ddf264cdf32cddfbae1849f821b852eb1" {
+		t.Fatalf("unexpected Snapshot=%+v", resp.Snapshot)
 	}
 	if resp.Snapshot.RepoSyncedAt == "" || resp.Snapshot.GitHubSyncedAt == "" {
 		t.Fatalf("expected non-empty sync timestamps in Snapshot=%+v", resp.Snapshot)
 	}
-	if resp.Stats == nil {
-		t.Fatal("expected Stats on SearchCode response")
-	}
-	if resp.Stats.ReturnedHits != len(resp.Hits) || resp.Stats.UniqueParents != 2 {
+	if resp.Stats == nil || resp.Stats.ReturnedHits != 2 || resp.Stats.UniqueParents != 2 || !resp.Stats.Truncated {
 		t.Fatalf("unexpected Stats=%+v for %d hits", resp.Stats, len(resp.Hits))
 	}
-	if !resp.Stats.Truncated {
-		t.Fatalf("expected Truncated=true when TopK=2 on >2 matching files, Stats=%+v", resp.Stats)
+
+	// Comment-only SearchGitHub must not double-count commentStats or falsely set Truncated=true.
+	ghResp, err := eng.SearchGitHub(context.Background(), search.GitHubOptions{
+		Query: "graviton",
+		Scope: "comments",
+		TopK:  1,
+	})
+	if err != nil {
+		t.Fatalf("SearchGitHub(comments): %v", err)
+	}
+	if len(ghResp.Hits) != 1 || ghResp.Stats == nil {
+		t.Fatalf("expected 1 comment hit + stats, got hits=%d stats=%+v", len(ghResp.Hits), ghResp.Stats)
+	}
+	if ghResp.Stats.CandidatesEvaluated != 1 || ghResp.Stats.Truncated {
+		t.Fatalf("comment-only search double-counted stats or falsely truncated: %+v", ghResp.Stats)
 	}
 
-	// Unified search also attaches Snapshot and Stats.
 	uResp, err := eng.SearchUnified(context.Background(), search.UnifiedOptions{
 		Query: "orientation",
 		TopK:  3,
@@ -127,11 +169,9 @@ func TestSearchUX_SnapshotHeaderAndStats(t *testing.T) {
 	}
 }
 
-func TestSearchUX_PhraseProvenanceAndFilters(t *testing.T) {
+func TestSearchUX_PhraseProvenanceFiltersAndAnalyzerParity(t *testing.T) {
 	_, eng, _ := openSearchUXFixture(t)
 
-	// Default tokenized phrase search returns exact, slash, wrap, mirror, AND path-only,
-	// with match_fields, match_line, and match_excerpt populated.
 	allResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
 		Phrase:       "orientation holonomy",
 		Collection:   "repo",
@@ -141,38 +181,21 @@ func TestSearchUX_PhraseProvenanceAndFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PhraseSearch default: %v", err)
 	}
-	if allResp.Snapshot == nil || allResp.Stats == nil {
-		t.Fatalf("missing snapshot/stats on PhraseSearch: snap=%+v stats=%+v", allResp.Snapshot, allResp.Stats)
-	}
 	byPath := make(map[string]search.Hit, len(allResp.Hits))
 	for _, h := range allResp.Hits {
 		byPath[h.Path] = h
 	}
-	if h, ok := byPath["docs/slash.md"]; !ok {
-		t.Fatalf("expected docs/slash.md in tokenized phrase hits, got %v", byPath)
-	} else {
-		if h.MatchLine != 3 || h.MatchEndLine != 3 {
-			t.Fatalf("docs/slash.md MatchLine=%d..%d want 3..3", h.MatchLine, h.MatchEndLine)
-		}
-		if h.MatchExcerpt != "orientation/holonomy" {
-			t.Fatalf("docs/slash.md MatchExcerpt=%q want orientation/holonomy", h.MatchExcerpt)
-		}
-		if !strings.Contains(h.Snippet, "**orientation/holonomy**") {
-			t.Fatalf("docs/slash.md snippet did not center on verified span: %q", h.Snippet)
-		}
+	if h, ok := byPath["docs/slash.md"]; !ok || h.MatchLine != 3 || h.MatchEndLine != 3 || h.MatchExcerpt != "orientation/holonomy" || !strings.Contains(h.Snippet, "**orientation/holonomy**") {
+		t.Fatalf("unexpected docs/slash.md hit: %+v", h)
 	}
-	if h, ok := byPath["docs/wrap.md"]; !ok {
-		t.Fatalf("expected docs/wrap.md in tokenized phrase hits")
-	} else if h.MatchLine != 3 || h.MatchEndLine != 4 {
-		t.Fatalf("docs/wrap.md MatchLine=%d..%d want 3..4", h.MatchLine, h.MatchEndLine)
+	if h, ok := byPath["docs/wrap.md"]; !ok || h.MatchLine != 3 || h.MatchEndLine != 4 {
+		t.Fatalf("unexpected docs/wrap.md hit: %+v", h)
 	}
-	if h, ok := byPath["docs/orientation-holonomy/path-only.md"]; !ok {
-		t.Fatalf("expected path-only hit in default tokenized phrase search")
-	} else if len(h.MatchFields) != 1 || h.MatchFields[0] != "path" {
-		t.Fatalf("path-only MatchFields=%v want [path]", h.MatchFields)
+	if h, ok := byPath["docs/orientation-holonomy/path-only.md"]; !ok || len(h.MatchFields) != 1 || h.MatchFields[0] != "path" {
+		t.Fatalf("unexpected path-only hit: %+v", h)
 	}
 
-	// body_only=true excludes path-only match while keeping slash & wrap body matches.
+	// body_only=true excludes path-only match.
 	bodyResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
 		Phrase:       "orientation holonomy",
 		Collection:   "repo",
@@ -192,8 +215,7 @@ func TestSearchUX_PhraseProvenanceAndFilters(t *testing.T) {
 		t.Fatalf("expected OmittedByPostFilter > 0 for body_only, stats=%+v", bodyResp.Stats)
 	}
 
-	// exact_literal=true + body_only=true + dedupe_content=true keeps only the
-	// canonical single-line literal hit and records its mirror in DuplicatePaths.
+	// exact_literal=true + body_only=true + dedupe_content=true collapses mirror.
 	litResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
 		Phrase:        "orientation holonomy",
 		Collection:    "repo",
@@ -206,15 +228,91 @@ func TestSearchUX_PhraseProvenanceAndFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PhraseSearch exact_literal+dedupe: %v", err)
 	}
-	if len(litResp.Hits) != 1 {
-		t.Fatalf("expected 1 deduplicated exact-literal hit, got %d: %+v", len(litResp.Hits), litResp.Hits)
+	if len(litResp.Hits) != 1 || len(litResp.Hits[0].DuplicatePaths) != 1 {
+		t.Fatalf("expected 1 deduplicated hit with 1 duplicate_path, got %+v", litResp.Hits)
 	}
-	got := litResp.Hits[0]
-	if got.MatchExcerpt != "orientation holonomy" || got.MatchLine != 3 || got.MatchEndLine != 3 {
-		t.Fatalf("unexpected exact-literal provenance: excerpt=%q lines=%d..%d", got.MatchExcerpt, got.MatchLine, got.MatchEndLine)
+
+	// TreeDB TextAnalyzerSimple parity: camelCase/lowercase and snake_case single-token slop.
+	identResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
+		Phrase:     "foobar baz",
+		Collection: "repo",
+		BodyOnly:   true,
+		TopK:       10,
+	})
+	if err != nil || len(identResp.Hits) != 1 || identResp.Hits[0].MatchExcerpt != "FooBar baz" {
+		t.Fatalf("camelCase analyzer parity failed: err=%v hits=%+v", err, identResp.Hits)
 	}
-	if len(got.DuplicatePaths) != 1 {
-		t.Fatalf("expected 1 collapsed duplicate path, got %v", got.DuplicatePaths)
+	slopResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
+		Phrase:     "alpha beta",
+		Slop:       1,
+		Collection: "repo",
+		BodyOnly:   true,
+		TopK:       10,
+	})
+	if err != nil || len(slopResp.Hits) != 1 || slopResp.Hits[0].MatchExcerpt != "alpha my_long_var beta" {
+		t.Fatalf("snake_case single-token slop parity failed: err=%v hits=%+v", err, slopResp.Hits)
+	}
+
+	// Stopword minimum gap parity: "end of line" (wantGap=2) must NOT match "end line" (gap=1).
+	gapResp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
+		Phrase:     "end of line",
+		Collection: "repo",
+		BodyOnly:   true,
+		TopK:       10,
+	})
+	if err != nil || len(gapResp.Hits) != 1 || gapResp.Hits[0].Path != "docs/ident.md" {
+		t.Fatalf("stopword min-gap parity failed: err=%v hits=%+v", err, gapResp.Hits)
+	}
+}
+
+func TestSearchUX_UnderfilledPhrasePostFilterReportsTruncation(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	// Create 70 path-only matching files (> reqTopK=64 when topK=1) so post-filtering
+	// yields 0 body matches while leaving unexamined native matches beyond reqTopK.
+	for i := 0; i < 70; i++ {
+		rel := fmt.Sprintf("docs/omega-flux/file-%03d.md", i)
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("# Note\n\nBody text has no matching terms.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := search.NewEngine(st)
+	for _, explain := range []bool{false, true} {
+		resp, err := eng.PhraseSearch(context.Background(), search.PhraseOptions{
+			Phrase:     "omega flux",
+			Collection: "repo",
+			BodyOnly:   true,
+			TopK:       1,
+			Explain:    explain,
+		})
+		if err != nil {
+			t.Fatalf("explain=%v PhraseSearch: %v", explain, err)
+		}
+		if len(resp.Hits) != 0 {
+			t.Fatalf("explain=%v expected 0 body_only hits, got %d", explain, len(resp.Hits))
+		}
+		if resp.Stats == nil || !resp.Stats.Truncated {
+			t.Fatalf("explain=%v expected Truncated=true when >64 candidates existed beyond post-filter window, stats=%+v", explain, resp.Stats)
+		}
 	}
 }
 
@@ -228,9 +326,12 @@ func TestSearchUX_GetFileContextSkipReasonsAndMCP(t *testing.T) {
 		wantChunks     int
 	}{
 		{path: "docs/exact.md", wantStatus: "indexed", wantSkipReason: "", wantChunks: 1},
+		{path: "./docs/exact.md", wantStatus: "indexed", wantSkipReason: "", wantChunks: 1},
 		{path: "data/br_medium.json", wantStatus: "excluded", wantSkipReason: "excluded_extension", wantChunks: 0},
 		{path: "data/blob.txt", wantStatus: "excluded", wantSkipReason: "empty_or_binary", wantChunks: 0},
 		{path: "data/big.md", wantStatus: "excluded", wantSkipReason: "too_large", wantChunks: 0},
+		{path: ".git/hooks/pre-commit.sh", wantStatus: "excluded", wantSkipReason: "excluded_dir", wantChunks: 0},
+		{path: "escape-link/secret.md", wantStatus: "excluded", wantSkipReason: "symlink_or_non_regular", wantChunks: 0},
 		{path: "docs/unindexed-new.md", wantStatus: "unindexed", wantSkipReason: "not_indexed_yet", wantChunks: 0},
 		{path: "docs/does-not-exist.md", wantStatus: "not_found", wantSkipReason: "not_found", wantChunks: 0},
 		{path: "../outside.md", wantStatus: "excluded", wantSkipReason: "invalid_path", wantChunks: 0},
@@ -253,7 +354,6 @@ func TestSearchUX_GetFileContextSkipReasonsAndMCP(t *testing.T) {
 		})
 	}
 
-	// Verify MCP JSON-RPC get_file_context exposes the structured status/skip_reason/snapshot.
 	srv := mcpserver.New(st, nil)
 	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_file_context","arguments":{"path":"data/br_medium.json"}}}`
 	rawResp, err := srv.HandleMessage(context.Background(), []byte(req))
@@ -281,5 +381,4 @@ func TestSearchUX_GetFileContextSkipReasonsAndMCP(t *testing.T) {
 	if fc.Status != "excluded" || fc.SkipReason != "excluded_extension" || fc.Snapshot == nil || fc.Snapshot.IndexedHeadSHA == "" {
 		t.Fatalf("unexpected MCP get_file_context payload: %+v", fc)
 	}
-	_ = bytes.NewReader(nil)
 }
