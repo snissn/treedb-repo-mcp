@@ -3,6 +3,7 @@ package search
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -309,11 +310,11 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 		return "excluded", "symlink_or_non_regular", "path is not a regular file"
 	}
 
-	// Mirror ingest's path-selection exclusions before checking eligibility:
-	// gitignored untracked files in git repos, or excluded directories in
-	// non-git directories (node_modules, .venv, __pycache__).
-	if _, gitErr := os.Stat(filepath.Join(realRoot, ".git")); gitErr == nil {
-		if isGitIgnoredPath(realRoot, norm) {
+	// Mirror ingest.listRepoFiles path-selection exclusions before checking
+	// eligibility: ask git directly so both subdir git worktrees and non-git
+	// directories containing a stray ".git" entry behave identically to ingest.
+	if inGitRepo, ignored := gitIgnoreStatus(realRoot, norm); inGitRepo {
+		if ignored {
 			return "excluded", "gitignored", "path is ignored by .gitignore and excluded from indexing"
 		}
 	} else {
@@ -370,7 +371,19 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 	return "unindexed", "not_indexed_yet", "eligible file exists on disk but is not in the current index snapshot; run sync_now or read via git show"
 }
 
-func isGitIgnoredPath(repoRoot, relPath string) bool {
+// gitIgnoreStatus reports whether repoRoot is inside a valid git worktree and,
+// if so, whether relPath is ignored by git ignore rules.
+// `git check-ignore -q` exits 0 when ignored, 1 when not ignored inside a git
+// repo, and 128 when not inside a git worktree.
+func gitIgnoreStatus(repoRoot, relPath string) (inGitRepo bool, ignored bool) {
 	cmd := exec.Command("git", "-C", repoRoot, "check-ignore", "-q", "--", relPath)
-	return cmd.Run() == nil
+	err := cmd.Run()
+	if err == nil {
+		return true, true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return true, false
+	}
+	return false, false
 }

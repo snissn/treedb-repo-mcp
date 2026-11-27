@@ -261,7 +261,8 @@ func hybridStatsSummary(st *collections.HybridSearchStats, candLimit int) (evalu
 	}
 	afterFilter = int(st.CandidatesAfterFilter)
 	collapseRej = int(st.CollapseRejections)
-	truncated = st.Truncated > st.CollapseRejections
+	blockMaxScorePruned := st.TextBlockMaxThresholds > 0 && st.TextPostingBlocksSkipped > st.TextScalarPostingBlocksSkipped
+	truncated = st.Truncated > st.CollapseRejections || blockMaxScorePruned
 	if st.CandidateBudgetStopReason == collections.HybridCandidateBudgetStopReasonRequestedBudgetReached {
 		budgetHit = true
 	}
@@ -454,7 +455,8 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 			cands = len(decoded)
 		}
 		budgetHit := tResp.Stats.Truncated || (candLimit > 0 && int(tResp.Stats.TextCandidatesReturned) >= candLimit)
-		retrievalTruncated := int(tResp.Stats.CandidatesScored) > len(tResp.Results) || tResp.Stats.TextPostingBlocksSkipped > 0
+		blockMaxScorePruned := tResp.Stats.TextBlockMaxThresholds > 0 && tResp.Stats.TextPostingBlocksSkipped > tResp.Stats.TextScalarPostingBlocksSkipped
+		retrievalTruncated := int(tResp.Stats.CandidatesScored) > len(tResp.Results) || blockMaxScorePruned
 		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, 0, moreAfterTopK || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
@@ -915,10 +917,13 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			tResp.Stats.TextPostingsScanned >= phraseMaxPostings ||
 			tResp.Stats.TextCandidatesReturned >= phraseCandLimit
 		// Detect retrieval window truncation independently of final hit count so
-		// post-filters that underfill topK never report an incomplete scan as exhaustive.
+		// post-filters that underfill topK never report an incomplete scan as exhaustive,
+		// while gating Block-Max skips on threshold activation so disjoint non-overlapping
+		// posting blocks on 0-hit / <topK queries do not falsely report truncation.
+		blockMaxScorePruned := tResp.Stats.TextBlockMaxThresholds > 0 && tResp.Stats.TextPostingBlocksSkipped > tResp.Stats.TextScalarPostingBlocksSkipped
 		retrievalTruncated := int(tResp.Stats.TextPhraseCandidatesMatched) > len(tResp.Results) ||
 			int(tResp.Stats.CandidatesScored) > len(tResp.Results) ||
-			tResp.Stats.TextPostingBlocksSkipped > 0 ||
+			blockMaxScorePruned ||
 			(needsPostFilter && len(tResp.Results) >= fetchTopK)
 		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0

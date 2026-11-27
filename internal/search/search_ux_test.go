@@ -364,6 +364,7 @@ func TestSearchUX_GetFileContextSkipReasonsAndMCP(t *testing.T) {
 		{path: "data/blob.txt", wantStatus: "excluded", wantSkipReason: "empty_or_binary", wantChunks: 0},
 		{path: "data/big.md", wantStatus: "excluded", wantSkipReason: "too_large", wantChunks: 0},
 		{path: ".git/hooks/pre-commit.sh", wantStatus: "excluded", wantSkipReason: "excluded_dir", wantChunks: 0},
+		{path: "node_modules/pkg/readme.md", wantStatus: "excluded", wantSkipReason: "excluded_dir", wantChunks: 0},
 		{path: "escape-link/secret.md", wantStatus: "excluded", wantSkipReason: "symlink_or_non_regular", wantChunks: 0},
 		{path: "docs/unindexed-new.md", wantStatus: "unindexed", wantSkipReason: "not_indexed_yet", wantChunks: 0},
 		{path: "docs/does-not-exist.md", wantStatus: "not_found", wantSkipReason: "not_found", wantChunks: 0},
@@ -481,5 +482,125 @@ func TestSearchUX_PersistedSnapshotRepoAndGitIgnoredFile(t *testing.T) {
 	}
 	if res.Snapshot == nil || res.Snapshot.Repo != "snissn/physics" {
 		t.Fatalf("expected persisted snapshot.repo=snissn/physics, got %+v", res.Snapshot)
+	}
+}
+
+func TestSearchUX_MultiBlockSealedExplainTruncationAccuracy(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	// Populate >220 files across distinct posting blocks so Maintain seals multiple
+	// blocks where disjoint terms exercise Block-Max non-overlapping block skipping.
+	for i := 0; i < 240; i++ {
+		var body string
+		switch {
+		case i == 0:
+			body = "blockalphaonly sharedcommonterm rarealphaunique\n"
+		case i == 239:
+			body = "blockomegaonly sharedcommonterm rareomegaunique\n"
+		case i == 120:
+			body = "exactsinglehit phrasewitness sharedcommonterm\n"
+		case i < 120:
+			body = fmt.Sprintf("blockalphaonly sharedcommonterm filler_low_%03d\n", i)
+		default:
+			body = fmt.Sprintf("blockomegaonly sharedcommonterm filler_high_%03d\n", i)
+		}
+		p := filepath.Join(repoDir, fmt.Sprintf("docs/f_%03d.md", i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Maintain(ctx, true, false); err != nil {
+		t.Fatal(err)
+	}
+	eng := search.NewEngine(st)
+
+	// 1. Disjoint multi-block AND + Phrase queries with 0 hits must NOT report Truncated=true.
+	for _, explain := range []bool{false, true} {
+		andZero, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:    "blockalphaonly blockomegaonly",
+			Operator: "and",
+			TopK:     10,
+			Explain:  explain,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode AND 0-hit explain=%v: %v", explain, err)
+		}
+		if len(andZero.Hits) != 0 || andZero.Stats == nil || andZero.Stats.Truncated {
+			t.Fatalf("SearchCode AND 0-hit explain=%v expected 0 hits & Truncated=false, got hits=%d stats=%+v",
+				explain, len(andZero.Hits), andZero.Stats)
+		}
+
+		phZero, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+			Phrase:  "blockalphaonly blockomegaonly",
+			TopK:    10,
+			Explain: explain,
+		})
+		if err != nil {
+			t.Fatalf("PhraseSearch 0-hit explain=%v: %v", explain, err)
+		}
+		if len(phZero.Hits) != 0 || phZero.Stats == nil || phZero.Stats.Truncated {
+			t.Fatalf("PhraseSearch 0-hit explain=%v expected 0 hits & Truncated=false, got hits=%d stats=%+v",
+				explain, len(phZero.Hits), phZero.Stats)
+		}
+
+		// 2. Single-hit AND + Phrase queries with TopK=10 must NOT report Truncated=true.
+		andOne, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:    "exactsinglehit sharedcommonterm",
+			Operator: "and",
+			TopK:     10,
+			Explain:  explain,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode AND 1-hit explain=%v: %v", explain, err)
+		}
+		if len(andOne.Hits) != 1 || andOne.Stats == nil || andOne.Stats.Truncated {
+			t.Fatalf("SearchCode AND 1-hit explain=%v expected 1 hit & Truncated=false, got hits=%d stats=%+v",
+				explain, len(andOne.Hits), andOne.Stats)
+		}
+
+		phOne, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+			Phrase:  "exactsinglehit phrasewitness",
+			TopK:    10,
+			Explain: explain,
+		})
+		if err != nil {
+			t.Fatalf("PhraseSearch 1-hit explain=%v: %v", explain, err)
+		}
+		if len(phOne.Hits) != 1 || phOne.Stats == nil || phOne.Stats.Truncated {
+			t.Fatalf("PhraseSearch 1-hit explain=%v expected 1 hit & Truncated=false, got hits=%d stats=%+v",
+				explain, len(phOne.Hits), phOne.Stats)
+		}
+
+		// 3. Capped query (TopK=2 across 240 matching docs) MUST report Truncated=true.
+		capped, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:   "sharedcommonterm",
+			TopK:    2,
+			Explain: explain,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode capped explain=%v: %v", explain, err)
+		}
+		if len(capped.Hits) != 2 || capped.Stats == nil || !capped.Stats.Truncated {
+			t.Fatalf("SearchCode capped explain=%v expected 2 hits & Truncated=true, got hits=%d stats=%+v",
+				explain, len(capped.Hits), capped.Stats)
+		}
 	}
 }
