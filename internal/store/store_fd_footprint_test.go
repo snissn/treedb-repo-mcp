@@ -243,13 +243,17 @@ func TestStoreMaintainBoundedFDsAndFootprint(t *testing.T) {
 						t.Fatalf("cycle %d leaf_vlog FDs grew across steady-state maintenance: %d (cycle1=%d)", cycle, fdCensus.DBOpenLeafVlogFDs, cycle1LeafVlogFDs)
 					}
 				}
-				maxDiskBytes := cycle0DiskBytes * 3
+				// A single unrotated leaf_vlog segment on low-core runners can absorb all 3
+				// tiny 180-doc cycles (~2.8 MiB vs ~700 KiB cycle0) before hitting segment
+				// rotation/pack thresholds; keep a modest 6 MiB floor while capping growth
+				// relative to cycle0 on larger profiles.
+				maxDiskBytes := max(cycle0DiskBytes*3, 6<<20)
 				if runtime.GOOS != "linux" {
 					// Non-Linux platforms (e.g. darwin) skip cross-parent no-replace
 					// leaf-generation packing in non-exhaustive CompactStorage, so small
 					// partial-mutation cycles retain earlier partially-live leaf_vlog
 					// generations until fully dead.
-					maxDiskBytes = max(cycle0DiskBytes*5, 4<<20)
+					maxDiskBytes = max(cycle0DiskBytes*5, 6<<20)
 				}
 				if cycle > 0 && diskBytes > maxDiskBytes {
 					t.Fatalf("cycle %d disk usage grew unexpectedly: %d bytes (cycle0=%d bytes, max=%d)", cycle, diskBytes, cycle0DiskBytes, maxDiskBytes)
