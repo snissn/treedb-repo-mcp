@@ -140,6 +140,11 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		opts := treedb.OptionsFor(profile, dbDir)
 		opts.IndexOuterLeavesInValueLog = true
 		opts.ValueLog.PointerThreshold = 512
+		// Disable the caching-layer background vlogGenerationLoop so all value-log
+		// and leaf-log compaction is serialized through explicit Maintain() ->
+		// CompactStorage calls rather than racing with direct backend
+		// MaintainTextIndexes writes (see snissn/gomap#5893).
+		opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
