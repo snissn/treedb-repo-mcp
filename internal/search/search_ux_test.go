@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -103,18 +104,21 @@ func openSearchUXFixture(t *testing.T) (*store.Store, *search.Engine, string) {
 	}
 
 	if err := st.PutSyncState("repo", store.SyncStateRecord{
-		HeadSHA:  "aa4af67ddf264cdf32cddfbae1849f821b852eb1",
-		SyncedAt: time.Date(2026, 11, 27, 6, 14, 0, 0, time.UTC),
+		GitHubRepo: "snissn/physics",
+		HeadSHA:    "aa4af67ddf264cdf32cddfbae1849f821b852eb1",
+		SyncedAt:   time.Date(2026, 11, 27, 6, 14, 0, 0, time.UTC),
 	}); err != nil {
 		t.Fatalf("PutSyncState(repo): %v", err)
 	}
 	if err := st.PutSyncState("github", store.SyncStateRecord{
-		SyncedAt: time.Date(2026, 11, 27, 6, 34, 54, 0, time.UTC),
+		GitHubRepo: "snissn/physics",
+		SyncedAt:   time.Date(2026, 11, 27, 6, 34, 54, 0, time.UTC),
 	}); err != nil {
 		t.Fatalf("PutSyncState(github): %v", err)
 	}
 
-	// Add an eligible file AFTER SyncRepo to test status="unindexed" / skip_reason="not_indexed_yet".
+	// Add a non-git excluded dir file (node_modules) and an eligible file AFTER SyncRepo.
+	writeFile("node_modules/pkg/readme.md", "# Ignored dep\n")
 	writeFile("docs/unindexed-new.md", "# Fresh File\n\nCreated after snapshot sync.\n")
 
 	return st, search.NewEngine(st), repoDir
@@ -137,15 +141,44 @@ func TestSearchUX_SnapshotHeaderAndStats(t *testing.T) {
 	if resp.Snapshot.RepoSyncedAt == "" || resp.Snapshot.GitHubSyncedAt == "" {
 		t.Fatalf("expected non-empty sync timestamps in Snapshot=%+v", resp.Snapshot)
 	}
-	if resp.Stats == nil || resp.Stats.ReturnedHits != 2 || resp.Stats.UniqueParents != 2 || !resp.Stats.Truncated {
+	if resp.Stats == nil || resp.Stats.ReturnedHits != 2 || resp.Stats.UniqueParents != 2 || !resp.Stats.Truncated || resp.Stats.CandidateBudgetExhausted {
 		t.Fatalf("unexpected Stats=%+v for %d hits", resp.Stats, len(resp.Hits))
+	}
+
+	// Exhaustive 0-hit and 1-hit queries with default TopK=10, MaxChunksPerFile=2
+	// must NOT falsely set Truncated or CandidateBudgetExhausted.
+	zeroResp, err := eng.SearchCode(context.Background(), search.CodeOptions{
+		Query:            "nonexistent_quantum_token_xyz",
+		TopK:             10,
+		MaxChunksPerFile: 2,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode zero hits: %v", err)
+	}
+	if zeroResp.Stats == nil || zeroResp.Stats.Truncated || zeroResp.Stats.CandidateBudgetExhausted {
+		t.Fatalf("exhaustive 0-hit SearchCode falsely reported truncation/budget exhaustion: %+v", zeroResp.Stats)
+	}
+
+	// Scalar-filtered IndexStatePostfilter query with MaxChunksPerFile == TopK (non-binding collapse)
+	// must still report Truncated=true when more filtered docs exist, without CandidateBudgetExhausted.
+	filtResp, err := eng.SearchCode(context.Background(), search.CodeOptions{
+		Query:            "orientation",
+		Ext:              "md",
+		TopK:             2,
+		MaxChunksPerFile: 2,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode filtered TopK=2: %v", err)
+	}
+	if filtResp.Stats == nil || !filtResp.Stats.Truncated || filtResp.Stats.CandidateBudgetExhausted {
+		t.Fatalf("filtered TopK=2 SearchCode expected Truncated=true CandidateBudgetExhausted=false, got %+v", filtResp.Stats)
 	}
 
 	// Comment-only SearchGitHub must not double-count commentStats or falsely set Truncated=true.
 	ghResp, err := eng.SearchGitHub(context.Background(), search.GitHubOptions{
 		Query: "graviton",
 		Scope: "comments",
-		TopK:  1,
+		TopK:  10,
 	})
 	if err != nil {
 		t.Fatalf("SearchGitHub(comments): %v", err)
@@ -153,7 +186,7 @@ func TestSearchUX_SnapshotHeaderAndStats(t *testing.T) {
 	if len(ghResp.Hits) != 1 || ghResp.Stats == nil {
 		t.Fatalf("expected 1 comment hit + stats, got hits=%d stats=%+v", len(ghResp.Hits), ghResp.Stats)
 	}
-	if ghResp.Stats.CandidatesEvaluated != 1 || ghResp.Stats.Truncated {
+	if ghResp.Stats.CandidatesEvaluated != 1 || ghResp.Stats.Truncated || ghResp.Stats.CandidateBudgetExhausted {
 		t.Fatalf("comment-only search double-counted stats or falsely truncated: %+v", ghResp.Stats)
 	}
 
@@ -380,5 +413,73 @@ func TestSearchUX_GetFileContextSkipReasonsAndMCP(t *testing.T) {
 	}
 	if fc.Status != "excluded" || fc.SkipReason != "excluded_extension" || fc.Snapshot == nil || fc.Snapshot.IndexedHeadSHA == "" {
 		t.Fatalf("unexpected MCP get_file_context payload: %+v", fc)
+	}
+}
+
+func TestSearchUX_PersistedSnapshotRepoAndGitIgnoredFile(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if out, err := exec.Command("git", "-C", repoDir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".gitignore"), []byte("ignored/\n*.tmp.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "ignored"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "ignored", "notes.md"), []byte("# Secret draft\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "keep.md"), []byte("# Keep\n\nTracked prose.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.GitHubRepo = "snissn/physics"
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := st.PutSyncState("repo", store.SyncStateRecord{
+		GitHubRepo: "snissn/physics",
+		HeadSHA:    "1111111111111111111111111111111111111111",
+		SyncedAt:   time.Date(2026, 11, 27, 6, 0, 0, 0, time.UTC),
+	}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen read-only with a DIFFERENT configured GitHubRepo: snapshot.repo
+	// must still report the persisted indexed repo ("snissn/physics").
+	cfg.GitHubRepo = "snissn/other-repo"
+	ro, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ro.Close() }()
+	eng := search.NewEngine(ro)
+
+	res, err := eng.GetFileContextDetailed("ignored/notes.md", -1, 0, 0)
+	if err != nil {
+		t.Fatalf("GetFileContextDetailed(ignored/notes.md): %v", err)
+	}
+	if res.Status != "excluded" || res.SkipReason != "gitignored" {
+		t.Fatalf("expected excluded/gitignored, got status=%q skip=%q detail=%q", res.Status, res.SkipReason, res.Detail)
+	}
+	if res.Snapshot == nil || res.Snapshot.Repo != "snissn/physics" {
+		t.Fatalf("expected persisted snapshot.repo=snissn/physics, got %+v", res.Snapshot)
 	}
 }

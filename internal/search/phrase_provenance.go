@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -15,6 +16,8 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
+
+const phrasePositionMatchBudget = 4096
 
 // findTokenizedPhraseSpan matches queryTokens in order against text using
 // TreeDB's exact TextAnalyzerSimple tokenization and cumulative slop semantics
@@ -40,11 +43,15 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 		return 0, 0, false
 	}
 	first := queryTokens[0].Term
+	steps := 0
 	for i := 0; i < len(docTokens); i++ {
+		if steps >= phrasePositionMatchBudget {
+			break
+		}
 		if docTokens[i].Term != first {
 			continue
 		}
-		if endOffset, matched := matchPhraseFrom(docTokens, i, queryTokens, 1, 0, slop); matched {
+		if endOffset, matched := matchPhraseFrom(docTokens, i, queryTokens, 1, 0, slop, &steps); matched {
 			return docTokens[i].StartOffset, endOffset, true
 		}
 	}
@@ -52,9 +59,9 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 }
 
 // matchPhraseFrom recursively searches docTokens starting after prevIdx for
-// queryTokens[qi:], enforcing exact minimum position gaps and cumulative slop
-// matching TreeDB's textV2OrderedPositionsMatchFrom.
-func matchPhraseFrom(docTokens []collections.TextToken, prevIdx int, queryTokens []collections.TextToken, qi int, usedSlop int, maxSlop int) (int, bool) {
+// queryTokens[qi:], enforcing exact minimum position gaps, cumulative slop, and
+// a bounded recursion step budget matching TreeDB's textV2OrderedPositionsMatchFrom.
+func matchPhraseFrom(docTokens []collections.TextToken, prevIdx int, queryTokens []collections.TextToken, qi int, usedSlop int, maxSlop int, steps *int) (int, bool) {
 	if qi >= len(queryTokens) {
 		return docTokens[prevIdx].EndOffset, true
 	}
@@ -65,6 +72,10 @@ func matchPhraseFrom(docTokens []collections.TextToken, prevIdx int, queryTokens
 	prevPos := docTokens[prevIdx].Position
 	wantTerm := queryTokens[qi].Term
 	for j := prevIdx + 1; j < len(docTokens); j++ {
+		if *steps >= phrasePositionMatchBudget {
+			return 0, false
+		}
+		*steps++
 		gap := docTokens[j].Position - prevPos
 		if gap < wantGap {
 			continue
@@ -76,7 +87,7 @@ func matchPhraseFrom(docTokens []collections.TextToken, prevIdx int, queryTokens
 		if docTokens[j].Term != wantTerm {
 			continue
 		}
-		if endOffset, ok := matchPhraseFrom(docTokens, j, queryTokens, qi+1, usedSlop+stepSlop, maxSlop); ok {
+		if endOffset, ok := matchPhraseFrom(docTokens, j, queryTokens, qi+1, usedSlop+stepSlop, maxSlop, steps); ok {
 			return endOffset, true
 		}
 	}
@@ -279,7 +290,7 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 		} else {
 			cur = cur + "/" + seg
 		}
-		st, statErr := root.Lstat(cur)
+		st, statErr := root.Lstat(filepath.FromSlash(cur))
 		if statErr != nil {
 			if os.IsNotExist(statErr) {
 				return "not_found", "not_found", "path does not exist in repository checkout"
@@ -296,6 +307,21 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 	}
 	if info == nil || !info.Mode().IsRegular() {
 		return "excluded", "symlink_or_non_regular", "path is not a regular file"
+	}
+
+	// Mirror ingest's path-selection exclusions before checking eligibility:
+	// gitignored untracked files in git repos, or excluded directories in
+	// non-git directories (node_modules, .venv, __pycache__).
+	if _, gitErr := os.Stat(filepath.Join(realRoot, ".git")); gitErr == nil {
+		if isGitIgnoredPath(realRoot, norm) {
+			return "excluded", "gitignored", "path is ignored by .gitignore and excluded from indexing"
+		}
+	} else {
+		for _, p := range parts[:len(parts)-1] {
+			if p == "node_modules" || p == ".venv" || p == "__pycache__" {
+				return "excluded", "excluded_dir", fmt.Sprintf("directory %q is excluded from indexing", p)
+			}
+		}
 	}
 
 	ext, _, include, classReason := cfg.ClassifyRepoFile(norm)
@@ -318,7 +344,7 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 		return "excluded", "empty_or_binary", "file is empty"
 	}
 
-	f, openErr := root.Open(norm)
+	f, openErr := root.Open(filepath.FromSlash(norm))
 	if openErr != nil {
 		return "excluded", "read_error", openErr.Error()
 	}
@@ -342,4 +368,9 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 	}
 
 	return "unindexed", "not_indexed_yet", "eligible file exists on disk but is not in the current index snapshot; run sync_now or read via git show"
+}
+
+func isGitIgnoredPath(repoRoot, relPath string) bool {
+	cmd := exec.Command("git", "-C", repoRoot, "check-ignore", "-q", "--", relPath)
+	return cmd.Run() == nil
 }

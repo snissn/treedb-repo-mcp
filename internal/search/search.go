@@ -171,22 +171,37 @@ func (e *Engine) currentSnapshot() *SnapshotInfo {
 		return nil
 	}
 	cfg := e.store.Config()
-	snap := &SnapshotInfo{
-		Repo: strings.TrimSpace(cfg.GitHubRepo),
-	}
-	if snap.Repo == "" && strings.TrimSpace(cfg.RepoDir) != "" {
-		snap.Repo = filepath.Base(cfg.RepoDir)
-	}
+	snap := &SnapshotInfo{}
+	var repoRec, ghRec store.SyncStateRecord
+	hasRepoRec := false
 	if rec, ok, err := e.store.GetSyncState("repo"); err == nil && ok {
+		repoRec = rec
+		hasRepoRec = true
 		snap.IndexedHeadSHA = rec.HeadSHA
 		if !rec.SyncedAt.IsZero() {
 			snap.RepoSyncedAt = rec.SyncedAt.UTC().Format(time.RFC3339)
 		}
 	}
 	if rec, ok, err := e.store.GetSyncState("github"); err == nil && ok {
+		ghRec = rec
 		if !rec.SyncedAt.IsZero() {
 			snap.GitHubSyncedAt = rec.SyncedAt.UTC().Format(time.RFC3339)
 		}
+	}
+	// Prefer persisted sync-state repository identity over runtime config so a
+	// store opened read-only with a different --github-repo flag still labels
+	// results with the repository that was actually indexed.
+	switch {
+	case strings.TrimSpace(ghRec.GitHubRepo) != "":
+		snap.Repo = strings.TrimSpace(ghRec.GitHubRepo)
+	case strings.TrimSpace(repoRec.GitHubRepo) != "":
+		snap.Repo = strings.TrimSpace(repoRec.GitHubRepo)
+	case strings.TrimSpace(cfg.GitHubRepo) != "":
+		snap.Repo = strings.TrimSpace(cfg.GitHubRepo)
+	case hasRepoRec && strings.TrimSpace(repoRec.RepoDir) != "":
+		snap.Repo = filepath.Base(repoRec.RepoDir)
+	case strings.TrimSpace(cfg.RepoDir) != "":
+		snap.Repo = filepath.Base(cfg.RepoDir)
 	}
 	return snap
 }
@@ -230,9 +245,9 @@ func buildResultStats(
 	}
 }
 
-func hybridStatsCandidatesAndBudget(st *collections.HybridSearchStats, candLimit int) (evaluated int, afterFilter int, collapseRej int, budgetHit bool) {
+func hybridStatsSummary(st *collections.HybridSearchStats, candLimit int) (evaluated int, afterFilter int, collapseRej int, truncated bool, budgetHit bool) {
 	if st == nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
 	evaluated = int(st.TextCandidatesScored)
 	if evaluated == 0 {
@@ -246,19 +261,23 @@ func hybridStatsCandidatesAndBudget(st *collections.HybridSearchStats, candLimit
 	}
 	afterFilter = int(st.CandidatesAfterFilter)
 	collapseRej = int(st.CollapseRejections)
-	if st.CollapseExhaustions > 0 {
+	truncated = st.Truncated > st.CollapseRejections
+	if st.CandidateBudgetStopReason == collections.HybridCandidateBudgetStopReasonRequestedBudgetReached {
 		budgetHit = true
 	}
-	if st.TextCandidateBudgetEffective > 0 && st.TextCandidatesReturned >= st.TextCandidateBudgetEffective && st.TextCandidatesScored > st.TextCandidatesReturned {
+	if st.TextCandidatesRequested > 0 && st.TextCandidatesReturned >= st.TextCandidatesRequested {
 		budgetHit = true
 	}
-	if st.VectorCandidateBudgetEffective > 0 && st.VectorCandidatesReturned >= st.VectorCandidateBudgetEffective && st.VectorCandidatesExamined > st.VectorCandidatesReturned {
+	if st.VectorCandidatesRequested > 0 && st.VectorCandidatesReturned >= st.VectorCandidatesRequested {
 		budgetHit = true
 	}
 	if candLimit > 0 && (int(st.TextCandidatesReturned) >= candLimit || int(st.VectorCandidatesReturned) >= candLimit) {
 		budgetHit = true
 	}
-	return evaluated, afterFilter, collapseRej, budgetHit
+	if st.ScalarFilterProbeTruncated > 0 {
+		budgetHit = true
+	}
+	return evaluated, afterFilter, collapseRej, truncated, budgetHit
 }
 
 func searchHybridWithRetry(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
@@ -435,7 +454,8 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 			cands = len(decoded)
 		}
 		budgetHit := tResp.Stats.Truncated || (candLimit > 0 && int(tResp.Stats.TextCandidatesReturned) >= candLimit)
-		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, 0, moreAfterTopK || (int(tResp.Stats.TextCandidatesReturned) > len(decoded)), budgetHit)
+		retrievalTruncated := int(tResp.Stats.CandidatesScored) > len(tResp.Results) || tResp.Stats.TextPostingBlocksSkipped > 0
+		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, 0, moreAfterTopK || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
@@ -521,11 +541,11 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 		hits = filtered
 	}
 	resp.Hits = hits
-	cands, afterFilter, collapseRej, budgetHit := hybridStatsCandidatesAndBudget(&hResp.Stats, candLimit)
+	cands, afterFilter, collapseRej, hybridTrunc, budgetHit := hybridStatsSummary(&hResp.Stats, candLimit)
 	if cands == 0 {
 		cands = len(hResp.Results)
 	}
-	if !moreAfterTopK && afterFilter > len(hResp.Results)+collapseRej {
+	if !moreAfterTopK && (hybridTrunc || afterFilter > len(hResp.Results)+collapseRej) {
 		moreAfterTopK = true
 	}
 	if !moreAfterTopK && (pathPrefix != "" || (filter != nil && hOpts.Vector != nil)) && len(hResp.Results) >= hOpts.TopK {
@@ -754,8 +774,13 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 		itemStats = commentStats
 	}
 	omittedPost := 0
+	postFilterWindowFull := false
 	if mode == "vector" || mode == "hybrid" {
 		beforeItems, beforeComments := len(itemHits), len(commentHits)
+		reqTopK := min(topK*10, 200)
+		if beforeItems >= reqTopK || beforeComments >= reqTopK {
+			postFilterWindowFull = true
+		}
 		itemHits = filterGitHubHits(itemHits, opts, scope, afterUnix, hasAfter, beforeUnix, hasBefore)
 		commentHits = filterGitHubHits(commentHits, opts, scope, afterUnix, hasAfter, beforeUnix, hasBefore)
 		omittedPost = (beforeItems - len(itemHits)) + (beforeComments - len(commentHits))
@@ -771,19 +796,21 @@ func (e *Engine) SearchGitHub(ctx context.Context, opts GitHubOptions) (Response
 	cands := 0
 	totalAfterFilter := 0
 	totalCollapseRej := 0
+	anyHybridTrunc := false
 	budgetHit := false
 	for _, st := range []*collections.HybridSearchStats{rawItemStats, rawCommentStats} {
-		ev, af, cr, bh := hybridStatsCandidatesAndBudget(st, 0)
+		ev, af, cr, tr, bh := hybridStatsSummary(st, 0)
 		cands += ev
 		totalAfterFilter += af
 		totalCollapseRej += cr
+		anyHybridTrunc = anyHybridTrunc || tr
 		budgetHit = budgetHit || bh
 	}
 	totalOmittedCap := omittedCap + totalCollapseRej
 	if cands == 0 {
 		cands = len(itemHits) + len(commentHits) + omittedCap + omittedPost
 	}
-	moreAfterTopK := moreComments || moreMerged || (totalAfterFilter > len(merged)+totalOmittedCap+omittedPost)
+	moreAfterTopK := moreComments || moreMerged || anyHybridTrunc || postFilterWindowFull || (totalAfterFilter > len(merged)+totalOmittedCap+omittedPost)
 	return Response{
 		Query:       opts.Query,
 		Mode:        mode,
@@ -890,7 +917,8 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		// Detect retrieval window truncation independently of final hit count so
 		// post-filters that underfill topK never report an incomplete scan as exhaustive.
 		retrievalTruncated := int(tResp.Stats.TextPhraseCandidatesMatched) > len(tResp.Results) ||
-			int(tResp.Stats.TextCandidatesReturned) > len(tResp.Results) ||
+			int(tResp.Stats.CandidatesScored) > len(tResp.Results) ||
+			tResp.Stats.TextPostingBlocksSkipped > 0 ||
 			(needsPostFilter && len(tResp.Results) >= fetchTopK)
 		resp.Stats = buildResultStats(resp.Hits, cands, omittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
@@ -937,12 +965,11 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if cands == 0 {
 		cands = len(hResp.Results)
 	}
-	collapseRej := int(hResp.Stats.CollapseRejections)
+	_, afterFilter, collapseRej, hybridTrunc, hybridBudget := hybridStatsSummary(&hResp.Stats, phraseCandLimit)
 	totalOmittedCap := omittedCap + collapseRej
-	budgetHit := hResp.Stats.TextPostingsScanned >= phraseMaxPostings ||
-		hResp.Stats.TextCandidatesReturned >= phraseCandLimit ||
-		(hResp.Stats.TextCandidateBudgetEffective > 0 && hResp.Stats.TextCandidatesReturned >= hResp.Stats.TextCandidateBudgetEffective)
-	retrievalTruncated := int(hResp.Stats.CandidatesAfterFilter) > len(hResp.Results)+collapseRej ||
+	budgetHit := hybridBudget || hResp.Stats.TextPostingsScanned >= phraseMaxPostings
+	retrievalTruncated := hybridTrunc ||
+		afterFilter > len(hResp.Results)+collapseRej ||
 		(len(leaves) == 0 && int(hResp.Stats.TextPhraseCandidatesMatched) > len(hResp.Results)+collapseRej) ||
 		(needsPostFilter && len(hResp.Results) >= reqTopK)
 	resp.Stats = buildResultStats(resp.Hits, cands, totalOmittedCap, omittedPost, moreAfterTopK || retrievalTruncated, budgetHit)
@@ -1125,6 +1152,7 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 	if len(ids) == 0 && lookupPath != trimmed {
 		if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
 			ids = rawIDs
+			lookupPath = trimmed
 		}
 	}
 	if len(ids) == 0 {
