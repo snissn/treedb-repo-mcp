@@ -1301,3 +1301,73 @@ func TestDurabilityProfileExplicitCommandWALDurableAndValidation(t *testing.T) {
 		t.Fatalf("expected error for no_wal_fast with embeddings enabled")
 	}
 }
+
+func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data-no-vlog-gen")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	cfg.DurabilityProfile = config.DurabilityProfileCommandWALDurable
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	body := strings.Repeat("alpha beta gamma delta epsilon ", 64)
+	ids := make([][]byte, 20)
+	docs := make([][]byte, 20)
+	for i := range ids {
+		path := fmt.Sprintf("src/file_%02d.go", i)
+		ids[i] = []byte(fmt.Sprintf("%s#0", path))
+		raw, err := json.Marshal(map[string]any{
+			"path":          path,
+			"title":         path,
+			"heading":       "pkg",
+			"body":          body,
+			"chunk_parent":  path,
+			"chunk_ordinal": 0,
+			"meta": map[string]any{
+				"top_dir": "src", "sub_dir": "src", "ext": "go", "lang": "go",
+				"start_line": 1, "end_line": 10, "chunk_count": 1, "updated_at": int64(1700000000 + i),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs[i] = raw
+	}
+	if _, err := st.RepoChunks.InsertBatch(ids, docs); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		_ = st.Close()
+		t.Fatalf("Maintain: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	statePath := filepath.Join(cfg.DBDir(), "vlog_generation_state.json")
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("expected ValueLogGenerationOff to skip writing %s, stat err=%v", statePath, err)
+	}
+
+	// Reopening after Maintain must remain clean and not materialize vlog_generation_state.json.
+	st2, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("close reopened store: %v", err)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("expected reopened store to remain without %s, stat err=%v", statePath, err)
+	}
+}
