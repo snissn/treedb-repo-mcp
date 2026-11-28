@@ -514,8 +514,10 @@ func syncFileList(
 		}
 	}()
 
+	var readWG sync.WaitGroup
 	defer func() {
 		pipeCancel()
+		readWG.Wait()
 		closeRaw()
 		wg.Wait()
 	}()
@@ -786,11 +788,13 @@ func syncFileList(
 	} else {
 		pathCh := make(chan string, numWorkers*4)
 		resCh := make(chan processedRepoFile, numWorkers*4)
-		var readWG sync.WaitGroup
-		readWG.Add(numWorkers)
+		var workersWG sync.WaitGroup
+		workersWG.Add(numWorkers)
+		readWG.Add(numWorkers + 1)
 		for w := 0; w < numWorkers; w++ {
 			go func() {
 				defer readWG.Done()
+				defer workersWG.Done()
 				for norm := range pathCh {
 					if pipeCtx.Err() != nil {
 						return
@@ -805,6 +809,7 @@ func syncFileList(
 			}()
 		}
 		go func() {
+			defer readWG.Done()
 			defer close(pathCh)
 			for _, norm := range paths {
 				select {
@@ -815,7 +820,7 @@ func syncFileList(
 			}
 		}()
 		go func() {
-			readWG.Wait()
+			workersWG.Wait()
 			close(resCh)
 		}()
 		for res := range resCh {

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1431,10 +1432,54 @@ func TestStoreCloseIdempotentAndSyncStateCache(t *testing.T) {
 		t.Fatalf("GetSyncState after PutSyncState mismatch: got=%+v ok=%v err=%v", got, ok, err)
 	}
 
-	if err := st.Close(); err != nil {
-		t.Fatalf("first Close: %v", err)
+	// Concurrent GetSyncState/PutSyncState must remain race-free and coherent.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				rec := want
+				rec.FilesIndexed = id*100 + i
+				if err := st.PutSyncState("concurrent", rec); err != nil {
+					errCh <- err
+					return
+				}
+				if _, _, err := st.GetSyncState("concurrent"); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Get/PutSyncState failed: %v", err)
+	}
+	if got, ok, err := st.GetSyncState("concurrent"); err != nil || !ok || got.HeadSHA != "deadbeef" {
+		t.Fatalf("post-race GetSyncState mismatch: got=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	// Concurrent Close must serialize cleanly and remain idempotent.
+	var closeWG sync.WaitGroup
+	closeErrs := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			closeErrs <- st.Close()
+		}()
+	}
+	closeWG.Wait()
+	close(closeErrs)
+	for err := range closeErrs {
+		if err != nil {
+			t.Fatalf("concurrent Close failed: %v", err)
+		}
 	}
 	if err := st.Close(); err != nil {
-		t.Fatalf("second Close must be idempotent, got: %v", err)
+		t.Fatalf("repeat Close must be idempotent, got: %v", err)
 	}
 }

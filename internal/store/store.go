@@ -61,6 +61,7 @@ type Store struct {
 	queryEmbMu    sync.Mutex
 
 	syncStateMu     sync.RWMutex
+	syncStateGen    uint64
 	syncStateCache  map[string]SyncStateRecord
 	syncStateLoaded map[string]bool
 
@@ -351,12 +352,11 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	if s.closed {
-		s.closeMu.Unlock()
 		return nil
 	}
 	s.closed = true
-	s.closeMu.Unlock()
 
 	var errs []error
 	if s.manager != nil {
@@ -395,7 +395,7 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		return stats, err
 	}
 	if s.HasEmbedder() {
-		if err := s.rebuildVectorIndexesContext(ctx, false, s.RepoChunks, s.GHItems, s.GHComments); err != nil {
+		if err := s.rebuildVectorIndexesContext(ctx, compact, s.RepoChunks, s.GHItems, s.GHComments); err != nil {
 			return stats, err
 		}
 	}
@@ -676,6 +676,18 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, col
 		// already short-circuit empty collections via TextIndexStatus, and gomap's
 		// per_granule_alpha quantized asset builder rejects 0-row scalar alpha parts.
 		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed && ts.LiveDocuments == 0 {
+			// If a previously populated collection was emptied, still release
+			// any cached prepared search handles and reclaim eligible assets.
+			if status, statusErr := col.VectorIndexStatus(VectorIndexName); statusErr == nil && (status.Loaded || status.RebuildNeeded) {
+				if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+					return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
+				}
+				if gcAll && col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
+					if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr == nil && dry.SegmentsEligible > 0 {
+						gcCols = append(gcCols, col)
+					}
+				}
+			}
 			continue
 		}
 		status, statusErr := col.VectorIndexStatus(VectorIndexName)
@@ -685,8 +697,16 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, col
 			}
 			rebuilt = true
 		}
-		if (rebuilt || gcAll) && col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
-			gcCols = append(gcCols, col)
+		if col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
+			if rebuilt {
+				gcCols = append(gcCols, col)
+			} else if gcAll {
+				// Avoid evicting warm mmap search caches on idle Maintain calls unless
+				// there are actually unreferenced column/vector asset segments to reclaim.
+				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 {
+					gcCols = append(gcCols, col)
+				}
+			}
 		}
 	}
 	if len(gcCols) == 0 {
@@ -822,6 +842,7 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 		s.syncStateMu.RUnlock()
 		return rec, ok, nil
 	}
+	observedGen := s.syncStateGen
 	s.syncStateMu.RUnlock()
 
 	raw, err := s.SyncState.Get([]byte(key))
@@ -830,7 +851,7 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 	}
 	if len(raw) == 0 {
 		s.syncStateMu.Lock()
-		if s.syncStateLoaded != nil {
+		if s.syncStateLoaded != nil && s.syncStateGen == observedGen {
 			delete(s.syncStateCache, key)
 			s.syncStateLoaded[key] = true
 		}
@@ -842,7 +863,7 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 		return SyncStateRecord{}, false, err
 	}
 	s.syncStateMu.Lock()
-	if s.syncStateLoaded != nil {
+	if s.syncStateLoaded != nil && s.syncStateGen == observedGen {
 		s.syncStateCache[key] = rec
 		s.syncStateLoaded[key] = true
 	}
@@ -858,6 +879,11 @@ func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 		return err
 	}
 	id := []byte(key)
+
+	s.syncStateMu.Lock()
+	defer s.syncStateMu.Unlock()
+	s.syncStateGen++
+
 	existing, err := s.SyncState.Get(id)
 	if err != nil {
 		return err
@@ -870,14 +896,16 @@ func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 		})
 	}
 	if err != nil {
+		if s.syncStateLoaded != nil {
+			delete(s.syncStateCache, key)
+			delete(s.syncStateLoaded, key)
+		}
 		return err
 	}
-	s.syncStateMu.Lock()
 	if s.syncStateLoaded != nil {
 		s.syncStateCache[key] = rec
 		s.syncStateLoaded[key] = true
 	}
-	s.syncStateMu.Unlock()
 	return nil
 }
 

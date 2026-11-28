@@ -1373,9 +1373,10 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 					Query:              opts.Query,
 					QueryMode:          normalizeQueryMode(opts.QueryMode),
 					Operator:           normalizeOperator(opts.Operator),
-					TopK:               topK,
+					TopK:               1,
 					CandidateLimit:     exCandLimit,
 					MaxPostingsScanned: exMaxPostings,
+					IncludeDocuments:   false,
 					Explain:            true,
 				}); exErr == nil {
 					itemExplain = ex.Explain
