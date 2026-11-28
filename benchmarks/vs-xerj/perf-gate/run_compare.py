@@ -4,7 +4,7 @@ XERJ v1.0.0-rc.105 Perf-Gate (`gen_corpus.py --size-mb 200 --seed 2421`) &
 Idle-Budget (`/proc` CPU %, voluntary+nonvoluntary wakeups/s, steady RSS).
 
 Runs two clearly labeled slices on real NVMe disk (one engine at a time):
-  1. `code_md_parity`: exact same `.rs/.go/.py/.ts/.md` subset (~105 MiB, ~6,107 files)
+  1. `code_md_parity`: exact same `.rs/.go/.py/.ts/.md` subset (~100.4 MiB, ~6,107 files)
      for strict file-for-file parity between XERJ and WAL-on treedb-repo-mcp.
   2. `full_smoke_200mb`: entire XERJ 200 MiB smoke corpus (8,772 files incl. CSV/JSONL/
      logs/HTML/JSON) comparing XERJ default autoindex (at the `smoke` 2048 MiB cap,
@@ -126,13 +126,20 @@ def read_proc_tree_wakeups(pid: int) -> int:
     return total
 
 
-def measure_idle_window(pid: int, drain_s: float = 5.0, window_s: float = 120.0) -> dict[str, Any]:
+def measure_idle_window(proc: subprocess.Popen, drain_s: float = 5.0, window_s: float = 120.0) -> dict[str, Any]:
+    if proc.poll() is not None:
+        raise RuntimeError(f"daemon exited before idle drain (rc={proc.returncode})")
     time.sleep(drain_s)
+    if proc.poll() is not None:
+        raise RuntimeError(f"daemon exited during idle drain (rc={proc.returncode})")
+    pid = proc.pid
     clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
     t0 = time.monotonic()
     cpu0 = read_proc_cpu_ticks(pid)
     wk0 = read_proc_tree_wakeups(pid)
     time.sleep(window_s)
+    if proc.poll() is not None:
+        raise RuntimeError(f"daemon exited during idle window (rc={proc.returncode})")
     t1 = time.monotonic()
     cpu1 = read_proc_cpu_ticks(pid)
     wk1 = read_proc_tree_wakeups(pid)
@@ -351,14 +358,21 @@ def run_xerj_slice(
 
     def start_server() -> tuple[subprocess.Popen, float, Any]:
         lf = srv_log.open("ab")
-        proc = subprocess.Popen(
-            [str(xerj_bin), "--insecure", "--data-dir", str(data_dir), "--port", str(port), "--disable-feedback"],
-            env=env,
-            stdout=lf,
-            stderr=lf,
-        )
-        boot_s = wait_http_ok(f"{url}/_cluster/health", timeout_s=120.0)
-        return proc, boot_s, lf
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [str(xerj_bin), "--insecure", "--data-dir", str(data_dir), "--port", str(port), "--disable-feedback"],
+                env=env,
+                stdout=lf,
+                stderr=lf,
+            )
+            boot_s = wait_http_ok(f"{url}/_cluster/health", timeout_s=120.0)
+            return proc, boot_s, lf
+        except Exception:
+            if proc is not None:
+                terminate_proc(proc)
+            lf.close()
+            raise
 
     srv, _, srv_lf = start_server()
     try:
@@ -457,15 +471,17 @@ def run_xerj_slice(
         except Exception:
             pass
 
-        idle_stats = measure_idle_window(srv.pid, drain_s=5.0, window_s=idle_window_s) if measure_idle else None
+        idle_stats = measure_idle_window(srv, drain_s=5.0, window_s=idle_window_s) if measure_idle else None
 
         # 60 uncached queries matching XERJ gate.py (simple_query_string + CLI xerj search)
         raw_ms_list = []
         raw_took_list = []
         raw_hits = 0
+        raw_errors = 0
         cli_ms_list = []
         cli_took_list = []
         cli_hits = 0
+        cli_errors = 0
 
         for q in queries:
             body = json.dumps({
@@ -488,7 +504,10 @@ def run_xerj_slice(
                 if payload.get("hits", {}).get("hits"):
                     raw_hits += 1
             except Exception:
+                raw_errors += 1
                 raw_ms_list.append((time.perf_counter() - qt0) * 1000.0)
+
+        post_raw_st = read_proc_status(srv.pid)
 
         for q in queries:
             qt0 = time.perf_counter()
@@ -507,9 +526,13 @@ def run_xerj_slice(
                     if payload.get("hits", {}).get("hits"):
                         cli_hits += 1
                 except Exception:
-                    pass
+                    cli_errors += 1
+            else:
+                cli_errors += 1
 
-        post_st = read_proc_status(srv.pid)
+        post_cli_st = read_proc_status(srv.pid)
+        denom_bytes = max(corpus_bytes, 1)
+        denom_q = max(len(queries), 1)
         return {
             "engine": "xerj",
             "slice": slice_name,
@@ -528,21 +551,24 @@ def run_xerj_slice(
             "disk_wal_incl_bytes": wal_incl,
             "state_dir_bytes": state_bytes,
             "disk_plus_state_bytes": wal_incl + state_bytes,
-            "disk_ratio_wal_excl": round(wal_excl / corpus_bytes, 3),
-            "disk_ratio_wal_incl": round(wal_incl / corpus_bytes, 3),
-            "disk_plus_state_ratio": round((wal_incl + state_bytes) / corpus_bytes, 3),
+            "disk_ratio_wal_excl": round(wal_excl / denom_bytes, 3),
+            "disk_ratio_wal_incl": round(wal_incl / denom_bytes, 3),
+            "disk_plus_state_ratio": round((wal_incl + state_bytes) / denom_bytes, 3),
             "peak_node_rss_mb": peaks.get(node_pid, 0.0),
             "peak_client_rss_mb": peaks.get(client_pid, 0.0),
             "cold_restart_s": cold_restart_s,
             "idle_budget": idle_stats,
             "queries_count": len(queries),
-            "raw_http_hits_pct": round(100.0 * raw_hits / len(queries), 1),
+            "raw_http_hits_pct": round(100.0 * raw_hits / denom_q, 1),
+            "raw_http_errors": raw_errors,
             "raw_http_latency": summarize_latencies(raw_ms_list),
             "raw_http_server_took": summarize_latencies(raw_took_list),
-            "cli_hits_pct": round(100.0 * cli_hits / len(queries), 1),
+            "cli_hits_pct": round(100.0 * cli_hits / denom_q, 1),
+            "cli_errors": cli_errors,
             "cli_latency": summarize_latencies(cli_ms_list),
             "cli_server_took": summarize_latencies(cli_took_list),
-            "post_query_rss_mb": round(post_st["vm_rss_kb"] / 1024.0, 2),
+            "post_query_rss_mb": round(post_raw_st["vm_rss_kb"] / 1024.0, 2),
+            "post_cli_query_rss_mb": round(post_cli_st["vm_rss_kb"] / 1024.0, 2),
         }
     finally:
         terminate_proc(srv)
@@ -600,35 +626,43 @@ def run_treedb_slice(
         http_addr = f"127.0.0.1:{p}"
         srv_log = work_dir / f"treedb-{slice_name}-watch{not no_watch}.log"
         lf = srv_log.open("wb")
-        cmd = [
-            str(treedb_bin), "daemon",
-            "--repo", str(corpus_dir),
-            "--data-dir", str(data_dir),
-            "--http", http_addr,
-            "--no-github",
-            "--git-poll", "0",
-            "--maintain-interval", "0",
-            "--skip-initial-sync",
-            "--durability-profile", "command_wal_durable",
-            *extra_flags,
-        ]
-        if no_watch:
-            cmd.append("--no-watch")
-        proc = subprocess.Popen(cmd, stdout=lf, stderr=lf)
-        boot_s = wait_http_ok(f"http://{http_addr}/health", timeout_s=120.0)
-        return proc, boot_s, lf
+        proc = None
+        try:
+            cmd = [
+                str(treedb_bin), "daemon",
+                "--repo", str(corpus_dir),
+                "--data-dir", str(data_dir),
+                "--http", http_addr,
+                "--no-github",
+                "--git-poll", "0",
+                "--maintain-interval", "0",
+                "--skip-initial-sync",
+                "--durability-profile", "command_wal_durable",
+                *extra_flags,
+            ]
+            if no_watch:
+                cmd.append("--no-watch")
+            proc = subprocess.Popen(cmd, stdout=lf, stderr=lf)
+            boot_s = wait_http_ok(f"http://{http_addr}/health", timeout_s=120.0)
+            return proc, boot_s, lf
+        except Exception:
+            if proc is not None:
+                terminate_proc(proc)
+            lf.close()
+            raise
 
     daemon, cold_restart_s, lf = start_daemon(no_watch=True, p=port)
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=10.0) as resp:
             status_obj = json.loads(resp.read().decode("utf-8"))
 
-        idle_no_watch = measure_idle_window(daemon.pid, drain_s=5.0, window_s=idle_window_s) if measure_idle else None
+        idle_no_watch = measure_idle_window(daemon, drain_s=5.0, window_s=idle_window_s) if measure_idle else None
 
         client = MCPHTTPClient(f"http://127.0.0.1:{port}/mcp")
         http_ms_list = []
         srv_ms_list = []
         hits_count = 0
+        mcp_errors = 0
         for q in queries:
             qt0 = time.perf_counter()
             try:
@@ -639,6 +673,7 @@ def run_treedb_slice(
                 if res.get("hits"):
                     hits_count += 1
             except Exception:
+                mcp_errors += 1
                 http_ms_list.append((time.perf_counter() - qt0) * 1000.0)
 
         post_st = read_proc_status(daemon.pid)
@@ -650,13 +685,15 @@ def run_treedb_slice(
     if measure_idle:
         d_watch, watch_boot_s, lf_w = start_daemon(no_watch=False, p=port + 1)
         try:
-            idle_watch = measure_idle_window(d_watch.pid, drain_s=5.0, window_s=idle_window_s)
+            idle_watch = measure_idle_window(d_watch, drain_s=5.0, window_s=idle_window_s)
             idle_watch["boot_s"] = watch_boot_s
         finally:
             terminate_proc(d_watch)
             lf_w.close()
 
     repo_state = status_obj.get("repo_sync_state") or {}
+    denom_bytes = max(corpus_bytes, 1)
+    denom_q = max(len(queries), 1)
     return {
         "engine": f"treedb-repo-mcp ({slice_name})",
         "slice": slice_name,
@@ -670,14 +707,15 @@ def run_treedb_slice(
         "files_skipped": repo_state.get("files_skipped", 0),
         "disk_wal_excl_bytes": wal_excl,
         "disk_wal_incl_bytes": wal_incl,
-        "disk_ratio_wal_excl": round(wal_excl / corpus_bytes, 3),
-        "disk_ratio_wal_incl": round(wal_incl / corpus_bytes, 3),
+        "disk_ratio_wal_excl": round(wal_excl / denom_bytes, 3),
+        "disk_ratio_wal_incl": round(wal_incl / denom_bytes, 3),
         "peak_ingest_rss_mb": peaks.get(sync_proc.pid, 0.0),
         "cold_restart_s": cold_restart_s,
         "idle_budget_no_watch": idle_no_watch,
         "idle_budget_watch": idle_watch,
         "queries_count": len(queries),
-        "mcp_hits_pct": round(100.0 * hits_count / len(queries), 1),
+        "mcp_hits_pct": round(100.0 * hits_count / denom_q, 1),
+        "mcp_errors": mcp_errors,
         "mcp_http_latency": summarize_latencies(http_ms_list),
         "mcp_server_elapsed": summarize_latencies(srv_ms_list),
         "post_query_rss_mb": round(post_st["vm_rss_kb"] / 1024.0, 2),
