@@ -52,11 +52,17 @@ type Store struct {
 
 	backend       *backenddb.DB
 	closeDB       func() error
+	closeMu       sync.Mutex
+	closed        bool
 	manager       *collections.CollectionManager
 	embedder      embedding.Embedder
 	embMu         sync.Mutex
 	queryEmbedder embedding.Embedder
 	queryEmbMu    sync.Mutex
+
+	syncStateMu     sync.RWMutex
+	syncStateCache  map[string]SyncStateRecord
+	syncStateLoaded map[string]bool
 
 	RepoChunks    *collections.Collection
 	RepoFilesMeta *collections.Collection
@@ -122,9 +128,10 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 	var err error
 	if readOnly {
 		opts := treedb.Options{
-			Dir:                    dbDir,
-			ReadOnly:               true,
-			DisableBackgroundPrune: true,
+			Dir:                      dbDir,
+			ReadOnly:                 true,
+			DisableBackgroundPrune:   true,
+			LeafPageReadCacheEntries: 32768,
 		}
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
@@ -167,6 +174,7 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		opts := treedb.OptionsFor(profile, dbDir)
 		opts.IndexOuterLeavesInValueLog = true
 		opts.ValueLog.PointerThreshold = 512
+		opts.LeafPageReadCacheEntries = 32768
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
 		// Disable the 30s background index vacuum goroutine so index vacuuming
@@ -187,11 +195,13 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 
 	mgr := collections.NewCollectionManager(backend)
 	s := &Store{
-		cfg:      cfg,
-		readOnly: readOnly,
-		backend:  backend,
-		closeDB:  closeFn,
-		manager:  mgr,
+		cfg:             cfg,
+		readOnly:        readOnly,
+		backend:         backend,
+		closeDB:         closeFn,
+		manager:         mgr,
+		syncStateCache:  make(map[string]SyncStateRecord, 2),
+		syncStateLoaded: make(map[string]bool, 2),
 	}
 
 	if cfg.Embedding.Enabled() {
@@ -335,10 +345,19 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 }
 
 // Close flushes, closes the collection manager, and cleanly closes TreeDB.
+// Close is idempotent and safe to call more than once.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.closeMu.Unlock()
+
 	var errs []error
 	if s.manager != nil {
 		if !s.readOnly {
@@ -376,7 +395,7 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		return stats, err
 	}
 	if s.HasEmbedder() {
-		if err := s.rebuildVectorIndexesContext(ctx, true, s.RepoChunks, s.GHItems, s.GHComments); err != nil {
+		if err := s.rebuildVectorIndexesContext(ctx, false, s.RepoChunks, s.GHItems, s.GHComments); err != nil {
 			return stats, err
 		}
 	}
@@ -393,15 +412,25 @@ func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
 		return nil
 	}
 	return []collections.VectorIndexDefinition{{
-		Name:       VectorIndexName,
-		Field:      "embedding",
-		Dimensions: s.cfg.Embedding.Dimensions,
-		Metric:     collections.VectorMetricCosine,
-		Strategy:   collections.VectorIndexStrategyColumnGraph,
+		Name:           VectorIndexName,
+		Field:          "embedding",
+		Dimensions:     s.cfg.Embedding.Dimensions,
+		Metric:         collections.VectorMetricCosine,
+		Strategy:       collections.VectorIndexStrategyColumnGraph,
+		M:              24,
+		EfConstruction: 200,
 		QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{{
 			Name:    VectorQuantizedIndexName,
 			Codec:   collections.QuantizedVectorCodecScalarU8,
 			Version: 1,
+			ScalarU8Calibration: &collections.ScalarU8CalibrationConfig{
+				Mode:     collections.ScalarU8CalibrationModePerGranuleAlpha,
+				Grouping: collections.ScalarU8CalibrationGroupingStorageLayoutGranule,
+				AlphaPolicy: collections.ScalarU8AlphaPolicy{
+					Name:        collections.ScalarU8AlphaPolicyAbsQuantile,
+					QuantilePPM: collections.ScalarU8AlphaPolicyAbsQuantilePPM999,
+				},
+			},
 		}},
 	}}
 }
@@ -643,6 +672,12 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, col
 			continue
 		}
 		rebuilt := false
+		// Skip vector index rebuild on empty collections (0 live docs): SearchCode/SearchGitHub
+		// already short-circuit empty collections via TextIndexStatus, and gomap's
+		// per_granule_alpha quantized asset builder rejects 0-row scalar alpha parts.
+		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed && ts.LiveDocuments == 0 {
+			continue
+		}
 		status, statusErr := col.VectorIndexStatus(VectorIndexName)
 		if statusErr != nil || !status.Loaded || status.RebuildNeeded {
 			if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
@@ -778,19 +813,40 @@ func (s *Store) NeedsEmbeddingResync() bool {
 	return s.VerifyEmbeddingForScope("repo") != nil || s.VerifyEmbeddingForScope("github") != nil
 }
 
-// GetSyncState loads one named state document from sync_state ("repo" or "github").
+// GetSyncState loads one named state document from sync_state ("repo" or "github"),
+// serving repeat reads from an in-memory cache kept coherent by PutSyncState.
 func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
+	s.syncStateMu.RLock()
+	if s.syncStateLoaded != nil && s.syncStateLoaded[key] {
+		rec, ok := s.syncStateCache[key]
+		s.syncStateMu.RUnlock()
+		return rec, ok, nil
+	}
+	s.syncStateMu.RUnlock()
+
 	raw, err := s.SyncState.Get([]byte(key))
 	if err != nil {
 		return SyncStateRecord{}, false, err
 	}
 	if len(raw) == 0 {
+		s.syncStateMu.Lock()
+		if s.syncStateLoaded != nil {
+			delete(s.syncStateCache, key)
+			s.syncStateLoaded[key] = true
+		}
+		s.syncStateMu.Unlock()
 		return SyncStateRecord{}, false, nil
 	}
 	var rec SyncStateRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return SyncStateRecord{}, false, err
 	}
+	s.syncStateMu.Lock()
+	if s.syncStateLoaded != nil {
+		s.syncStateCache[key] = rec
+		s.syncStateLoaded[key] = true
+	}
+	s.syncStateMu.Unlock()
 	return rec, true, nil
 }
 
@@ -808,12 +864,21 @@ func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 	}
 	if len(existing) == 0 {
 		_, err = s.SyncState.Insert(id, raw)
+	} else {
+		_, _, err = s.SyncState.Update(id, func([]byte) ([]byte, bool, error) {
+			return raw, true, nil
+		})
+	}
+	if err != nil {
 		return err
 	}
-	_, _, err = s.SyncState.Update(id, func([]byte) ([]byte, bool, error) {
-		return raw, true, nil
-	})
-	return err
+	s.syncStateMu.Lock()
+	if s.syncStateLoaded != nil {
+		s.syncStateCache[key] = rec
+		s.syncStateLoaded[key] = true
+	}
+	s.syncStateMu.Unlock()
+	return nil
 }
 
 // IndexStorageSummary captures O(1) TreeDB text-v2 index status counters for status reporting.

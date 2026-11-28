@@ -1399,3 +1399,42 @@ func TestStoreDisablesBackgroundVlogGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreCloseIdempotentAndSyncStateCache(t *testing.T) {
+	repoDir := t.TempDir()
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-close-cache")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	if _, ok, err := st.GetSyncState("repo"); err != nil || ok {
+		t.Fatalf("expected missing repo sync state, got ok=%v err=%v", ok, err)
+	}
+	want := store.SyncStateRecord{
+		RepoDir:       repoDir,
+		HeadSHA:       "deadbeef",
+		FilesIndexed:  7,
+		ChunksIndexed: 11,
+	}
+	if err := st.PutSyncState("repo", want); err != nil {
+		t.Fatalf("PutSyncState: %v", err)
+	}
+	got, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || got.HeadSHA != "deadbeef" || got.FilesIndexed != 7 || got.ChunksIndexed != 11 {
+		t.Fatalf("GetSyncState after PutSyncState mismatch: got=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close must be idempotent, got: %v", err)
+	}
+}
