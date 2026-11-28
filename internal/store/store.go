@@ -676,17 +676,15 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, gcAll bool, col
 		// already short-circuit empty collections via TextIndexStatus, and gomap's
 		// per_granule_alpha quantized asset builder rejects 0-row scalar alpha parts.
 		if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed && ts.LiveDocuments == 0 {
-			// If a previously populated collection was emptied (a vector index was
-			// previously built/loaded, so a column manifest exists), release any
-			// cached prepared search handles and reclaim eligible assets.
-			if status, statusErr := col.VectorIndexStatus(VectorIndexName); statusErr == nil && status.Loaded {
-				if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
-					return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
-				}
-				if gcAll && col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
-					if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 {
-						gcCols = append(gcCols, col)
-					}
+			// Release any cached prepared search handles (O(1) no-op if empty) and,
+			// if a previously populated collection has an active column manifest,
+			// allow dry-run-gated ColumnAssetGC to reclaim superseded segments.
+			if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+				return fmt.Errorf("close vector prepared search cache on %s: %w", col.Meta().Name, err)
+			}
+			if cs := col.Meta().Options.ColumnStore; gcAll && cs != nil && cs.Enabled && cs.ActiveManifest != nil {
+				if dry, dryErr := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true}); dryErr != nil || dry.SegmentsEligible > 0 {
+					gcCols = append(gcCols, col)
 				}
 			}
 			continue

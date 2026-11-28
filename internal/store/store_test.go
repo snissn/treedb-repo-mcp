@@ -1483,3 +1483,56 @@ func TestStoreCloseIdempotentAndSyncStateCache(t *testing.T) {
 		t.Fatalf("repeat Close must be idempotent, got: %v", err)
 	}
 }
+
+func TestStoreEmptiedVectorCollectionMaintainAndGC(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	filePath := filepath.Join(repoDir, "doc.md")
+	if err := os.WriteFile(filePath, []byte("# Title\n\nAlpha beta gamma vector content.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-emptied-vec")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 64,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		t.Fatalf("initial Maintain: %v", err)
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "alpha vector", Mode: "hybrid", TopK: 5})
+	if err != nil || len(res.Hits) == 0 {
+		t.Fatalf("initial hybrid search expected hit, got hits=%d err=%v", len(res.Hits), err)
+	}
+
+	// Delete all repo files, re-sync, and maintain with compaction.
+	if err := os.Remove(filePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("post-delete SyncRepo: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, true); err != nil {
+		t.Fatalf("post-delete Maintain(compact=true) failed: %v", err)
+	}
+	resAfter, err := eng.SearchCode(ctx, search.CodeOptions{Query: "alpha vector", Mode: "hybrid", TopK: 5})
+	if err != nil || len(resAfter.Hits) != 0 {
+		t.Fatalf("post-delete hybrid search expected 0 hits, got hits=%d err=%v", len(resAfter.Hits), err)
+	}
+}
