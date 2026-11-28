@@ -420,39 +420,42 @@ def run_xerj_beir(
         if "_err" in r_create:
             raise RuntimeError(f"xerj PUT /{idx} failed: {r_create}")
 
-        mon = PeakRSSMonitor([srv.pid])
+        ingest_pid = srv.pid
+        mon = PeakRSSMonitor([ingest_pid])
         mon.start()
-        t0 = time.perf_counter()
-        batch_size = 64 if arm == "hybrid" else 200
-        retries_429 = 0
-        for i in range(0, len(docs), batch_size):
-            lines = []
-            for d in docs[i:i + batch_size]:
-                lines.append(json.dumps({"index": {"_index": idx, "_id": d["_id"]}}))
-                if arm == "hybrid":
-                    body_txt = f"{d['title']}. {d['text']}" if d["title"] else d["text"]
-                    lines.append(json.dumps({"title": d["title"], "text": d["text"], "body": body_txt}))
-                else:
-                    lines.append(json.dumps({"title": d["title"], "text": d["text"]}))
-            payload = ("\n".join(lines) + "\n").encode("utf-8")
-            last_r: dict[str, Any] = {}
-            for _ in range(60):
-                last_r = http_json(f"{url}/_bulk", method="POST", body=payload, content_type="application/x-ndjson", timeout=300.0)
-                throttled = last_r.get("_err") == 429 or (
-                    last_r.get("errors")
-                    and any(next(iter(it.values())).get("status") == 429 for it in last_r.get("items", []))
-                )
-                if not throttled:
-                    break
-                retries_429 += 1
-                time.sleep(2.0)
-            if last_r.get("errors") or "_err" in last_r:
-                raise RuntimeError(f"xerj bulk error ({tag}) at offset {i}: {str(last_r)[:400]}")
+        try:
+            t0 = time.perf_counter()
+            batch_size = 64 if arm == "hybrid" else 200
+            retries_429 = 0
+            for i in range(0, len(docs), batch_size):
+                lines = []
+                for d in docs[i:i + batch_size]:
+                    lines.append(json.dumps({"index": {"_index": idx, "_id": d["_id"]}}))
+                    if arm == "hybrid":
+                        body_txt = f"{d['title']}. {d['text']}" if d["title"] else d["text"]
+                        lines.append(json.dumps({"title": d["title"], "text": d["text"], "body": body_txt}))
+                    else:
+                        lines.append(json.dumps({"title": d["title"], "text": d["text"]}))
+                payload = ("\n".join(lines) + "\n").encode("utf-8")
+                last_r: dict[str, Any] = {}
+                for _ in range(60):
+                    last_r = http_json(f"{url}/_bulk", method="POST", body=payload, content_type="application/x-ndjson", timeout=300.0)
+                    throttled = last_r.get("_err") == 429 or (
+                        last_r.get("errors")
+                        and any(next(iter(it.values())).get("status") == 429 for it in last_r.get("items", []))
+                    )
+                    if not throttled:
+                        break
+                    retries_429 += 1
+                    time.sleep(2.0)
+                if last_r.get("errors") or "_err" in last_r:
+                    raise RuntimeError(f"xerj bulk error ({tag}) at offset {i}: {str(last_r)[:400]}")
 
-        http_json(f"{url}/{idx}/_refresh", method="POST", body=b"")
-        http_json(f"{url}/_flush", method="POST", body=b"")
-        ingest_s = round(time.perf_counter() - t0, 3)
-        peaks = mon.stop()
+            http_json(f"{url}/{idx}/_refresh", method="POST", body=b"")
+            http_json(f"{url}/_flush", method="POST", body=b"")
+            ingest_s = round(time.perf_counter() - t0, 3)
+        finally:
+            peaks = mon.stop()
 
         cnt = http_json(f"{url}/{idx}/_count", method="GET")
         indexed_docs = int(cnt.get("count", 0))
@@ -498,7 +501,8 @@ def run_xerj_beir(
                 qscores: dict[str, float] = {}
                 for rank, h in enumerate(hits):
                     did = str(h["_id"])
-                    sc = float(h.get("_score") or (1.0 / (rank + 1)))
+                    raw_sc = h.get("_score")
+                    sc = float(raw_sc) if raw_sc is not None else (1.0 / (rank + 1))
                     if did not in qscores or sc > qscores[did]:
                         qscores[did] = sc
                 run_dict[qid] = qscores
@@ -541,7 +545,7 @@ def run_xerj_beir(
             "disk_wal_incl_bytes": wal_incl,
             "disk_ratio_wal_excl": round(wal_excl / denom_bytes, 3),
             "disk_ratio_wal_incl": round(wal_incl / denom_bytes, 3),
-            "peak_ingest_rss_mb": peaks.get(srv.pid, 0.0),
+            "peak_ingest_rss_mb": peaks.get(ingest_pid),
             "cold_restart_s": cold_restart_s,
             "post_query_rss_mb": round(post_st["vm_rss_kb"] / 1024.0, 2),
             "embed_texts_delta": (emb_after.get("texts_embedded", 0) - emb_before.get("texts_embedded", 0)) if arm == "hybrid" else 0,
@@ -606,9 +610,14 @@ def run_treedb_beir(
     sync_proc = subprocess.Popen(sync_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     mon = PeakRSSMonitor([sync_proc.pid])
     mon.start()
-    sync_out, sync_err = sync_proc.communicate()
-    ingest_s = round(time.perf_counter() - t0, 3)
-    peaks = mon.stop()
+    try:
+        sync_out, sync_err = sync_proc.communicate()
+        ingest_s = round(time.perf_counter() - t0, 3)
+    except BaseException:
+        terminate_proc(sync_proc)
+        raise
+    finally:
+        peaks = mon.stop()
     if sync_proc.returncode != 0:
         raise RuntimeError(f"treedb sync ({tag}) failed rc={sync_proc.returncode}: {sync_out[-400:]}\n{sync_err[-400:]}")
 
@@ -684,7 +693,8 @@ def run_treedb_beir(
                     did = rel_to_doc_id.get(rel)
                     if not did:
                         continue
-                    sc = float(h.get("score") or (1.0 / (rank + 1)))
+                    raw_sc = h.get("score")
+                    sc = float(raw_sc) if raw_sc is not None else (1.0 / (rank + 1))
                     if did not in qscores or sc > qscores[did]:
                         qscores[did] = sc
                 run_dict[qid] = qscores
@@ -750,7 +760,7 @@ def format_markdown(rep: dict[str, Any]) -> str:
         "",
         f"- **Host:** `{rep['host']['hostname']}` ({rep['host']['machine']}, {rep['host']['cpus']} CPUs, filesystem `{rep['host']['fs_type']}`)",
         f"- **Shared Embedder:** `{rep['embedder']['model']}` (`{rep['embedder']['dims']}d`, `max_length={rep['embedder']['max_length']}`, CUDA `{rep['embedder']['device']}` at `{rep['embedder']['endpoint']}`)",
-        "- **Scoring:** `pytrec_eval` (`ndcg_cut_10`, `recall_10`) with verified 100% document-count parity across both engines.",
+        "- **Scoring:** `pytrec_eval` (`ndcg_cut_10`, `recall_10`) with verified 100% non-empty document parity across both engines (see FiQA parity note).",
         "- **TreeDB Profile:** WAL-on (`--durability-profile command_wal_durable`), hybrid/vector via `--embed-encoding-format base64 --embed-vector-mode quantized_rerank`.",
         "- **XERJ Profile:** `xerj v1.0.0-rc.105` default lexical (`multi_match`) and `--embed-mode proxy` (`hybrid` RRF + `semantic`).",
         "",
@@ -812,11 +822,13 @@ def format_markdown(rep: dict[str, Any]) -> str:
         for arm_key, label in [("lexical", "Lexical"), ("hybrid", "Hybrid (`bge-m3`)")]:
             xr = ds[arm_key]["xerj"]
             tr = ds[arm_key]["treedb"]
+            x_peak = "N/A" if xr.get("peak_ingest_rss_mb") is None else f"{xr['peak_ingest_rss_mb']}"
+            t_peak = "N/A" if tr.get("peak_ingest_rss_mb") is None else f"{tr['peak_ingest_rss_mb']}"
             lines.append(
                 f"| **{ds_name}** | {label} | "
                 f"XERJ {xr['docs_indexed']:,} / TreeDB {tr['files_indexed']:,} ({tr['chunks_indexed']:,} chunks) | "
-                f"{xr['peak_ingest_rss_mb']} / {xr['post_query_rss_mb']} MiB | "
-                f"{tr['peak_ingest_rss_mb']} / {tr['post_query_rss_mb']} MiB | "
+                f"{x_peak} / {xr['post_query_rss_mb']} MiB | "
+                f"{t_peak} / {tr['post_query_rss_mb']} MiB | "
                 f"{xr['embed_texts_delta']:,} | {tr['embed_texts_delta']:,} |"
             )
     lines.append("")
@@ -879,8 +891,8 @@ def main() -> None:
             "lexical": {"xerj": lx, "treedb": lt},
             "hybrid": {"xerj": hx, "treedb": ht},
         }
-        # Checkpoint partial results after each dataset so long FiQA runs never lose prior datasets.
-        (args.out_dir / f"partial_{ds_name}.json").write_text(json.dumps(datasets_rep[ds_name], indent=2) + "\n", encoding="utf-8")
+        # Checkpoint partial results in work_dir so long FiQA runs never lose prior datasets or dirty out_dir.
+        (args.work_dir / f"partial_{ds_name}.json").write_text(json.dumps(datasets_rep[ds_name], indent=2) + "\n", encoding="utf-8")
 
         if not args.keep_data:
             for d in args.work_dir.glob(f"*{ds_name}*"):
