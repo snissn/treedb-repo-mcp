@@ -1367,7 +1367,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 			itemStats = &stCopy
 			itemHits = decodeGHItemHybridResults(hResp.Results, opts.Query)
 			if opts.Explain && mode == "lexical" {
-				exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(topK)
+				exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(1)
 				if ex, _, exErr := searchTextWithBudgetRetry(e.store.GHItems, collections.TextSearchOptions{
 					IndexName:          store.TextIndexName,
 					Query:              opts.Query,

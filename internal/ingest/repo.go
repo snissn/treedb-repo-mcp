@@ -790,7 +790,7 @@ func syncFileList(
 		resCh := make(chan processedRepoFile, numWorkers*4)
 		var workersWG sync.WaitGroup
 		workersWG.Add(numWorkers)
-		readWG.Add(numWorkers + 1)
+		readWG.Add(numWorkers + 2)
 		for w := 0; w < numWorkers; w++ {
 			go func() {
 				defer readWG.Done()
@@ -820,6 +820,7 @@ func syncFileList(
 			}
 		}()
 		go func() {
+			defer readWG.Done()
 			workersWG.Wait()
 			close(resCh)
 		}()
