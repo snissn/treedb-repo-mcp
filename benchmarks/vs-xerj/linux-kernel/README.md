@@ -131,6 +131,6 @@ python3 benchmarks/vs-xerj/linux-kernel/run_compare.py \
 ## XERJ Welterweight Round 3 Hybrid Memory Cliff (`182.62 MiB`)
 
 - **DNF under default `8.0 GiB` and `6.0 GiB` caps:** After `2,395.7 s` (`39.9 min`) embedding `521,231` chunks into **`2,428.38 MiB` (`2.37 GiB`, `13.3×` raw)** on disk, XERJ rejected single hybrid queries with **`HTTP 429 circuit_breaking_exception`** (`stored_values_decode` requested `2.5–3.0 GiB` transient RAM atop `4.8–5.9 GiB` resident memory = `6.4–8.4 GiB`).
-- **Uncapped (`XERJ_MAX_PROCESS_MEMORY_MB=20480`):** XERJ completed all 4 scopes (`unfiltered` `0.7850`, `top_dir=mm` `0.8571`, `sub_dir=kernel/sched` `0.7500`, `ext=c` `0.8917` MRR@10), but required **`16,825.59 MiB` (`16.43 GiB`) peak query RSS (`92×` raw input)**, **`8,457.34 MiB` (`8.26 GiB`) steady RSS**, **`10.3–14.0 s` p50 per query**, and returned **`1.36–1.97 MiB` of JSON per query**.
+- **Uncapped (`XERJ_MAX_PROCESS_MEMORY_MB=20480`):** XERJ completed all 4 scopes (`unfiltered` `0.7850`, `top_dir=mm` `0.8571`, `sub_dir=kernel/sched` `0.7500`, `ext=c` `0.8917` MRR@10), but required **`16,825.59 MiB` (`16.43 GiB`) peak query RSS (`92×` raw input)**, **`8,457.34 MiB` (`8.26 GiB`) steady RSS**, **`10.3–14.0 s` p50 per query**, and returned **`1.30–1.88 MiB` (`1,361,584–1,967,429 B`) of JSON per query**.
 - **Heavyweight (`~1.5 GiB`) Round 3 extrapolation:** Scaling `8.2×` from Welterweight projects `~5.5+ hr` GPU embedding for XERJ alone and `~135 GiB` peak query RAM (guaranteed OOM/DNF on `host111`'s `29.9 GiB` RAM), validating the GPU/memory deferral gate.
 

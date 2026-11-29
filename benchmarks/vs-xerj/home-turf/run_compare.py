@@ -581,93 +581,103 @@ def main() -> None:
     (t_data / "gh-cache").mkdir(parents=True)
     shutil.copy2(gh_td_jsonl, t_data / "gh-cache" / "items.jsonl")
 
-    t0 = time.perf_counter()
-    t_sync_cmd = [
-        str(args.treedb_bin), "sync",
-        "--repo", str(clean_repo),
-        "--github-repo", args.github_repo,
-        "--data-dir", str(t_data),
-        "--durability-profile", "command_wal_durable",
-        "--gh-from-cache",
-    ]
-    t_sync_proc = subprocess.Popen(t_sync_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    t_mon = PeakRSSMonitor([t_sync_proc.pid])
-    t_mon.start()
-    t_out, _ = t_sync_proc.communicate()
-    t_peak_rss = t_mon.stop()
-    t_ingest_s = round(time.perf_counter() - t0, 3)
-    if t_sync_proc.returncode != 0:
-        raise RuntimeError(f"treedb sync failed rc={t_sync_proc.returncode}:\n{t_out}")
-    t_disk = treedb_disk_breakdown(t_data / "treedb")
-    t_disk["gh_cache_mib"] = round(du_bytes(t_data / "gh-cache") / (1024 * 1024), 2)
-
-    t_log = args.work_dir / "treedb.log"
-    t_proc = subprocess.Popen(
-        [
-            str(args.treedb_bin), "daemon",
-            "--repo", str(clean_repo),
-            "--github-repo", args.github_repo,
-            "--data-dir", str(t_data),
-            "--http", f"127.0.0.1:{port_t}",
-            "--socket", str(t_data / "mcp.sock"),
-            "--durability-profile", "command_wal_durable",
-            "--no-watch", "--git-poll", "0s", "--gh-poll", "0s", "--maintain-interval", "0s", "--skip-initial-sync",
-        ],
-        stdout=t_log.open("ab"),
-        stderr=subprocess.STDOUT,
-    )
-    wait_http_ok(f"http://127.0.0.1:{port_t}/health")
-    t_mcp = f"http://127.0.0.1:{port_t}/mcp"
-    http_json(t_mcp, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
-
+    t_sync_proc: subprocess.Popen | None = None
+    t_mon: PeakRSSMonitor | None = None
+    t_proc: subprocess.Popen | None = None
     t_lat_code, t_lat_gh, t_lat_thread = [], [], []
     t_ctx_bytes = []
     t_code_hits, t_gh_hits, t_thread_hits = 0, 0, 0
     t_bot_leaks = 0
     t_gh_total_hits = 0
+    try:
+        t0 = time.perf_counter()
+        t_sync_cmd = [
+            str(args.treedb_bin), "sync",
+            "--repo", str(clean_repo),
+            "--github-repo", args.github_repo,
+            "--data-dir", str(t_data),
+            "--durability-profile", "command_wal_durable",
+            "--gh-from-cache",
+        ]
+        t_sync_proc = subprocess.Popen(t_sync_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        t_mon = PeakRSSMonitor([t_sync_proc.pid])
+        t_mon.start()
+        t_out, _ = t_sync_proc.communicate()
+        t_peak_rss = t_mon.stop()
+        t_mon = None
+        t_ingest_s = round(time.perf_counter() - t0, 3)
+        if t_sync_proc.returncode != 0:
+            raise RuntimeError(f"treedb sync failed rc={t_sync_proc.returncode}:\n{t_out}")
+        t_sync_proc = None
+        t_disk = treedb_disk_breakdown(t_data / "treedb")
+        t_disk["gh_cache_mib"] = round(du_bytes(t_data / "gh-cache") / (1024 * 1024), 2)
 
-    for idx, q in enumerate(queries):
-        if q["kind"] == "code":
-            res, dt = mcp_call(t_mcp, "search_code", {"query": q["query"], "top_k": 10, "max_chunks_per_file": 1}, req_id=100 + idx)
-            t_lat_code.append(dt)
-            hits = res.get("hits", [])
-            t_ctx_bytes.append(len(json.dumps(hits, ensure_ascii=False).encode("utf-8")))
-            paths = [str(h.get("path", "")) for h in hits]
-            if any(any(exp in p for exp in q["expected_files"]) for p in paths[:5]):
-                t_code_hits += 1
-        elif q["kind"] == "github":
-            res, dt = mcp_call(t_mcp, "search_github", {"query": q["query"], "exclude_bots": True, "top_k": 10}, req_id=200 + idx)
-            t_lat_gh.append(dt)
-            hits = res.get("hits", [])
-            t_ctx_bytes.append(len(json.dumps(hits, ensure_ascii=False).encode("utf-8")))
-            nums = []
-            for h in hits:
-                t_gh_total_hits += 1
-                if h.get("is_bot") is True:
-                    t_bot_leaks += 1
-                if h.get("number"):
-                    nums.append(int(h["number"]))
-            if any(n in q["expected_numbers"] for n in nums[:5]):
-                t_gh_hits += 1
-        else:
-            res, dt = mcp_call(t_mcp, "get_github_thread", {"number": q["number"], "exclude_bots": True, "offset": 0, "limit": 50}, req_id=300 + idx)
-            t_lat_thread.append(dt)
-            t_ctx_bytes.append(len(json.dumps(res, ensure_ascii=False).encode("utf-8")))
-            comments = res.get("comments", [])
-            for c in comments:
-                t_gh_total_hits += 1
-                if c.get("is_bot") is True:
-                    t_bot_leaks += 1
-            if res.get("number") or comments:
-                t_thread_hits += 1
+        t_log = args.work_dir / "treedb.log"
+        with t_log.open("ab") as tlf:
+            t_proc = subprocess.Popen(
+                [
+                    str(args.treedb_bin), "daemon",
+                    "--repo", str(clean_repo),
+                    "--github-repo", args.github_repo,
+                    "--data-dir", str(t_data),
+                    "--http", f"127.0.0.1:{port_t}",
+                    "--socket", str(t_data / "mcp.sock"),
+                    "--durability-profile", "command_wal_durable",
+                    "--no-watch", "--git-poll", "0s", "--gh-poll", "0s", "--maintain-interval", "0s", "--skip-initial-sync",
+                ],
+                stdout=tlf,
+                stderr=subprocess.STDOUT,
+            )
+        wait_http_ok(f"http://127.0.0.1:{port_t}/health")
+        t_mcp = f"http://127.0.0.1:{port_t}/mcp"
+        http_json(t_mcp, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
 
-    t_post_rss = round(read_proc_rss_kb(t_proc.pid)[0] / 1024.0, 2)
-    terminate_proc(t_proc)
-    if not args.keep_data:
-        shutil.rmtree(t_data, ignore_errors=True)
-        shutil.rmtree(clean_repo, ignore_errors=True)
-        shutil.rmtree(gh_xj_dir, ignore_errors=True)
-        shutil.rmtree(gh_td_jsonl.parent, ignore_errors=True)
+        for idx, q in enumerate(queries):
+            if q["kind"] == "code":
+                res, dt = mcp_call(t_mcp, "search_code", {"query": q["query"], "top_k": 10, "max_chunks_per_file": 1}, req_id=100 + idx)
+                t_lat_code.append(dt)
+                hits = res.get("hits", [])
+                t_ctx_bytes.append(len(json.dumps(hits, ensure_ascii=False).encode("utf-8")))
+                paths = [str(h.get("path", "")) for h in hits]
+                if any(any(exp in p for exp in q["expected_files"]) for p in paths[:5]):
+                    t_code_hits += 1
+            elif q["kind"] == "github":
+                res, dt = mcp_call(t_mcp, "search_github", {"query": q["query"], "exclude_bots": True, "top_k": 10}, req_id=200 + idx)
+                t_lat_gh.append(dt)
+                hits = res.get("hits", [])
+                t_ctx_bytes.append(len(json.dumps(hits, ensure_ascii=False).encode("utf-8")))
+                nums = []
+                for h in hits:
+                    t_gh_total_hits += 1
+                    if h.get("is_bot") is True:
+                        t_bot_leaks += 1
+                    if h.get("number"):
+                        nums.append(int(h["number"]))
+                if any(n in q["expected_numbers"] for n in nums[:5]):
+                    t_gh_hits += 1
+            else:
+                res, dt = mcp_call(t_mcp, "get_github_thread", {"number": q["number"], "exclude_bots": True, "offset": 0, "limit": 50}, req_id=300 + idx)
+                t_lat_thread.append(dt)
+                t_ctx_bytes.append(len(json.dumps(res, ensure_ascii=False).encode("utf-8")))
+                comments = res.get("comments", [])
+                for c in comments:
+                    t_gh_total_hits += 1
+                    if c.get("is_bot") is True:
+                        t_bot_leaks += 1
+                if res.get("number") or comments:
+                    t_thread_hits += 1
+
+        t_post_rss = round(read_proc_rss_kb(t_proc.pid)[0] / 1024.0, 2)
+    finally:
+        if t_mon is not None:
+            t_mon.stop()
+        terminate_proc(t_sync_proc)
+        terminate_proc(t_proc)
+        if not args.keep_data:
+            shutil.rmtree(t_data, ignore_errors=True)
+            shutil.rmtree(clean_repo, ignore_errors=True)
+            shutil.rmtree(gh_xj_dir, ignore_errors=True)
+            shutil.rmtree(gh_td_jsonl.parent, ignore_errors=True)
 
     rep = {
         "benchmark": "home-turf-snissn-gomap-repo-plus-github",
