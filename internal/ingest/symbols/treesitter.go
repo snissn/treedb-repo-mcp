@@ -77,7 +77,7 @@ func extractTreeSitter(langName, _ string, src []byte) ([]Symbol, error) {
 	case "cpp":
 		walkCCpp(root, lang, src, "cpp", nil, false, &out)
 	case "rust":
-		walkRust(root, lang, src, "", &out)
+		walkRust(root, lang, src, "", false, &out)
 	case "python":
 		walkPython(root, lang, src, "", &out)
 	case "typescript", "javascript":
@@ -482,7 +482,7 @@ func cHasStaticKeyword(n *gotreesitter.Node, lang *gotreesitter.Language, src []
 
 // --- Rust ---
 
-func walkRust(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope string, out *[]Symbol) {
+func walkRust(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, scope string, inImplOrTrait bool, out *[]Symbol) {
 	if n == nil {
 		return
 	}
@@ -507,9 +507,11 @@ func walkRust(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sco
 				sigEnd = body.StartByte()
 			}
 			kind := "func"
+			if inImplOrTrait {
+				kind = "method"
+			}
 			qual := name
 			if scope != "" {
-				kind = "method"
 				qual = scope + "::" + name
 			}
 			sLine, eLine := nodeLineRange(ch)
@@ -535,9 +537,11 @@ func walkRust(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sco
 				continue
 			}
 			kind := "func"
+			if inImplOrTrait {
+				kind = "method"
+			}
 			qual := name
 			if scope != "" {
-				kind = "method"
 				qual = scope + "::" + name
 			}
 			sLine, eLine := nodeLineRange(ch)
@@ -589,7 +593,7 @@ func walkRust(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sco
 			})
 			if ch.Type(lang) == "trait_item" {
 				if body := ch.ChildByFieldName("body", lang); body != nil {
-					walkRust(body, lang, src, qual, out)
+					walkRust(body, lang, src, qual, true, out)
 				}
 			}
 
@@ -610,7 +614,7 @@ func walkRust(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sco
 					}
 				}
 			}
-			walkRust(body, lang, src, implScope, out)
+			walkRust(body, lang, src, implScope, true, out)
 
 		case "mod_item":
 			body := ch.ChildByFieldName("body", lang)
@@ -627,7 +631,7 @@ func walkRust(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sco
 					}
 				}
 			}
-			walkRust(body, lang, src, modScope, out)
+			walkRust(body, lang, src, modScope, false, out)
 		}
 	}
 }

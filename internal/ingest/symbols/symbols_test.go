@@ -254,6 +254,10 @@ impl<T> BlockCache<T> {
 pub fn new_cache() -> BlockCache<u64> {
     BlockCache { items: Vec::new() }
 }
+
+mod storage {
+    pub fn flush_all() {}
+}
 `)
 	syms, err := Extract("rust", "cache.rs", src)
 	if err != nil {
@@ -278,6 +282,10 @@ pub fn new_cache() -> BlockCache<u64> {
 	fn := findSym(t, syms, "new_cache")
 	if fn.Kind != "func" || !fn.IsDef || !fn.IsExported {
 		t.Fatalf("unexpected rust fn: %+v", fn)
+	}
+	modFn := findSym(t, syms, "flush_all")
+	if modFn.Kind != "func" || modFn.QualifiedName != "storage::flush_all" || !modFn.IsDef || !modFn.IsExported {
+		t.Fatalf("expected inline mod fn kind=func, got %+v", modFn)
 	}
 }
 
