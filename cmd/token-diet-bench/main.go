@@ -709,6 +709,8 @@ func renderMarkdown(rep BenchmarkReport) string {
 	fmt.Fprintf(&b, "go run ./cmd/token-diet-bench \\\n")
 	fmt.Fprintf(&b, "  --repo . \\\n")
 	fmt.Fprintf(&b, "  --ref %s \\\n", rep.RepoCommit)
+	fmt.Fprintf(&b, "  --read-top-files %d \\\n", rep.BaselineTopN)
+	fmt.Fprintf(&b, "  --context-window-lines %d \\\n", rep.ContextWindow)
 	fmt.Fprintf(&b, "  --tasks benchmarks/token-diet/tasks.json \\\n")
 	fmt.Fprintf(&b, "  --out-json benchmarks/token-diet/results.json \\\n")
 	fmt.Fprintf(&b, "  --out-md benchmarks/token-diet/README.md\n")

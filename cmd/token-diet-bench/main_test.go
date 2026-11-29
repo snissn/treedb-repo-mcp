@@ -128,8 +128,10 @@ func TestRunBenchmark_EndToEndDeepSymbolCodeAndOverlay(t *testing.T) {
 		t.Fatalf("expected overlay task to exercise overlay_files >= 1, got %+v", rep.Results[3].TreatmentTreeDB)
 	}
 	md := renderMarkdown(rep)
-	if !strings.Contains(md, "--ref "+rep.RepoCommit) {
-		t.Fatalf("expected Reproduce command to pin --ref %s:\n%s", rep.RepoCommit, md)
+	if !strings.Contains(md, "--ref "+rep.RepoCommit) ||
+		!strings.Contains(md, "--read-top-files 3") ||
+		!strings.Contains(md, "--context-window-lines 30") {
+		t.Fatalf("expected Reproduce command to pin --ref, --read-top-files, and --context-window-lines:\n%s", md)
 	}
 
 	// Regression: invalid flags rejected.

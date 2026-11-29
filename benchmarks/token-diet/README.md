@@ -48,6 +48,8 @@ Controlled, deterministic retrieval benchmark measuring the **exact context-wind
 go run ./cmd/token-diet-bench \
   --repo . \
   --ref 3b2a3791b17fa1fb654fed6d9b131b5803ec59e6 \
+  --read-top-files 3 \
+  --context-window-lines 30 \
   --tasks benchmarks/token-diet/tasks.json \
   --out-json benchmarks/token-diet/results.json \
   --out-md benchmarks/token-diet/README.md
