@@ -86,7 +86,10 @@ type AggregateSummary struct {
 type BenchmarkReport struct {
 	GeneratedAtUTC string           `json:"generated_at_utc"`
 	RepoCommit     string           `json:"repo_commit"`
+	RepoArg        string           `json:"repo_arg,omitempty"`
 	TasksPath      string           `json:"tasks_path,omitempty"`
+	OutJSONPath    string           `json:"out_json_path,omitempty"`
+	OutMDPath      string           `json:"out_md_path,omitempty"`
 	BaselineTopN   int              `json:"baseline_read_top_files"`
 	ContextWindow  int              `json:"context_window_lines"`
 	SyncDurationMS float64          `json:"sync_duration_ms"`
@@ -649,6 +652,25 @@ func runBenchmark(
 	}, nil
 }
 
+func shellArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '/' || c == '_' || c == '-' || c == ':' || c == '+') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
 func renderMarkdown(rep BenchmarkReport) string {
 	var b strings.Builder
 	s := rep.Summary
@@ -705,20 +727,32 @@ func renderMarkdown(rep BenchmarkReport) string {
 	fmt.Fprintf(&b, "- **Conservative baseline included:** Because some agents read only the first grep-matched file while others read 2–4 candidates, we report both Top-%d file reads and Top-1-only file reads.\n", rep.BaselineTopN)
 	fmt.Fprintf(&b, "- **Token estimator:** `ceil(utf8_bytes / 4)` is used as a deterministic cross-model token estimator alongside exact raw UTF-8 byte counts in [`results.json`](results.json).\n\n")
 
+	repoArg := strings.TrimSpace(rep.RepoArg)
+	if repoArg == "" {
+		repoArg = "."
+	}
 	tasksArg := strings.TrimSpace(rep.TasksPath)
 	if tasksArg == "" {
 		tasksArg = "benchmarks/token-diet/tasks.json"
 	}
+	outJSONArg := strings.TrimSpace(rep.OutJSONPath)
+	if outJSONArg == "" {
+		outJSONArg = "benchmarks/token-diet/results.json"
+	}
+	outMDArg := strings.TrimSpace(rep.OutMDPath)
+	if outMDArg == "" {
+		outMDArg = "benchmarks/token-diet/README.md"
+	}
 	fmt.Fprintf(&b, "## Reproduce\n\n")
 	fmt.Fprintf(&b, "```bash\n")
 	fmt.Fprintf(&b, "go run ./cmd/token-diet-bench \\\n")
-	fmt.Fprintf(&b, "  --repo . \\\n")
-	fmt.Fprintf(&b, "  --ref %s \\\n", rep.RepoCommit)
+	fmt.Fprintf(&b, "  --repo %s \\\n", shellArg(repoArg))
+	fmt.Fprintf(&b, "  --ref %s \\\n", shellArg(rep.RepoCommit))
 	fmt.Fprintf(&b, "  --read-top-files %d \\\n", rep.BaselineTopN)
 	fmt.Fprintf(&b, "  --context-window-lines %d \\\n", rep.ContextWindow)
-	fmt.Fprintf(&b, "  --tasks %s \\\n", tasksArg)
-	fmt.Fprintf(&b, "  --out-json benchmarks/token-diet/results.json \\\n")
-	fmt.Fprintf(&b, "  --out-md benchmarks/token-diet/README.md\n")
+	fmt.Fprintf(&b, "  --tasks %s \\\n", shellArg(tasksArg))
+	fmt.Fprintf(&b, "  --out-json %s \\\n", shellArg(outJSONArg))
+	fmt.Fprintf(&b, "  --out-md %s\n", shellArg(outMDArg))
 	fmt.Fprintf(&b, "```\n")
 	return b.String()
 }
@@ -769,7 +803,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "benchmark failed: %v\n", err)
 		os.Exit(1)
 	}
+	rep.RepoArg = *repoDir
 	rep.TasksPath = *tasksPath
+	rep.OutJSONPath = *outJSON
+	rep.OutMDPath = *outMD
 
 	jsonBytes, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
