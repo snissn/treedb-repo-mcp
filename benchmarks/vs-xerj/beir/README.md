@@ -8,7 +8,7 @@ Standard academic information-retrieval benchmark scored with `pytrec_eval` (`nd
 
 - **6-for-6 Lexical + Hybrid nDCG@10 sweep over XERJ:** TreeDB wins both Lexical BM25F and Shared `bge-m3` Hybrid on **all three** BEIR datasets (`NFCorpus`, `SciFact`, and `FiQA-2018`).
 - **24.4× faster hybrid queries at scale (`FiQA-2018`, `57.6k` docs):** TreeDB hybrid p50 is **`65.1 ms`** vs XERJ **`1,588.4 ms`**, while also winning `FiQA` vector-only nDCG@10 by **`+10.9%`** (`0.4116` vs `0.3710`).
-- **3.4×–15.5× lower post-query daemon RAM & big Round 1–3 gains:** FiQA lexical ingest dropped **`-59.5%`** (`56.8 → 23.0 s`), FiQA lexical durable disk dropped **`-39.3%`** (`202.1 → 122.6 MiB`), and FiQA lexical peak RSS dropped **`-48.0%`** (`1,988 → 1,035 MiB`).
+- **3.0×–13.2× lower hybrid post-query daemon RAM & big Round 1–3 gains:** FiQA lexical ingest dropped **`-59.5%`** (`56.8 → 23.0 s`), FiQA lexical durable disk dropped **`-39.3%`** (`202.1 → 122.6 MiB`), and FiQA lexical peak RSS dropped **`-48.0%`** (`1,988 → 1,035 MiB`).
 
 ## Environment & Methodology
 

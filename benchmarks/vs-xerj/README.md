@@ -21,7 +21,7 @@ Head-to-head benchmark suite comparing **WAL-on `treedb-repo-mcp`** (`--durabili
 ## Where Each Engine Wins (Honest Trade-Offs)
 
 ### Where `treedb-repo-mcp` Leads
-- **Memory & Storage Efficiency:** `3×–26×` lower steady-state daemon RSS (`47–251 MiB` vs `346–5,332 MiB`) and `2×–9×` smaller durable disk on real repositories and hybrid indexes, with zero OOM/circuit-breaker failures under scale-up.
+- **Memory & Storage Efficiency:** `3×–26×` lower steady-state daemon RSS across all suites (`47–1,050 MiB` vs `346–8,457 MiB`) and `2×–9×` smaller durable disk on real repositories and hybrid indexes, with zero OOM/circuit-breaker failures under scale-up.
 - **Exact Phrase & Hybrid Latency:** Native Block-Max WAND positional phrase search runs `200×–479×` faster on Linux kernel code (`2.3–25.4 ms` vs `454 ms–12.2 s`); hybrid search with `scalar_u8` quantized candidate generation runs `24.4×` faster on FiQA (`65 ms` vs `1.59 s`) and `1.3×–1.4×` faster on filtered kernel scopes.
 - **Retrieval Quality on Public IR & Conceptual Code:** Sweeps all 6 BEIR Lexical + Hybrid nDCG@10 arms (`NFCorpus`, `SciFact`, `FiQA`) and leads Linux kernel `conceptual_flow` (`1.000` vs `0.762`).
 - **Live Freshness & GitHub Ergonomics:** Sub-second `fsnotify` updates (`255 ms` vs `6,005 ms` manual reindex), native single-store GitHub issues/PRs/reviews/threads with `exclude_bots` (`0%` bot leaks vs `20.8%`), and `11×–58×` leaner agent context payloads.

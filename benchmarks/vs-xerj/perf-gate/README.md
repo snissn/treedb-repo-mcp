@@ -38,7 +38,7 @@ Head-to-head benchmark running XERJ's own synthetic `perf-gate` (`gen_corpus.py 
 ## Honest Trade-Offs & Methodology Notes
 
 - **Tabular/log dumps (`Slice 2 --include-ext all`):** XERJ's schema inference routes structured CSV/JSONL into typed field indices (`298 MiB` disk), whereas forcing `treedb-repo-mcp` to chunk and positionally FTS-index every numeric CSV/JSONL dump inflates durable disk to `402 MiB` (`2.01×`). By default `treedb-repo-mcp` intentionally skips large numeric/log dumps (`440` files skipped in default mode; Slice 2 ratios use the full `200.01 MiB` input denominator per perf-gate convention). Note `1` of `60` queries missed on `--include-ext all` (`98.3%`, well above the `>=90%` gate) due to `TextAnalyzerCode` tokenizing a numeric CSV/log marker.
-- **Idle wakeups:** XERJ averaged `0.150%` CPU and `24.5` wakeups/s vs TreeDB's `0.175%–0.183%` CPU and `60.6–85.2` wakeups/s (all well inside XERJ's `<0.5%` / `<100/s` gate), while TreeDB used **`7.3×` less idle RSS** (`47–48 MiB` vs `346 MiB`).
+- **Idle wakeups:** XERJ averaged `0.150%` CPU and `24.4` wakeups/s vs TreeDB's `0.175%–0.183%` CPU and `73.0–73.4` wakeups/s (all well inside XERJ's `<0.5%` / `<100/s` gate), while TreeDB used **`7.3×` less idle RSS** (`47–48 MiB` vs `346 MiB`).
 - **Query shapes:** XERJ raw HTTP `_search` used `simple_query_string` (`fields: ["*"], lenient: true, request_cache=false`), matching XERJ's `scripts/perf/gate.py` `q_raw`. TreeDB ran over live HTTP MCP (`search_code`, `top_k=10`). TreeDB idle measurements passed `--skip-initial-sync` after `sync` to measure steady-state idle.
 
 ## Reproduction

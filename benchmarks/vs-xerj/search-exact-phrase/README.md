@@ -26,12 +26,12 @@ Head-to-head benchmark running XERJ's own `search-exact-phrase` suite (`300` fro
 | Durable disk WAL-excl (8 MiB cap) | `27.62 MiB` (`2` skipped) | `35.28 MiB` (`1.65×`) | `52.87 → 35.28 MiB` (**`-33.3%`**) |
 | Cold restart time | `0.164 s` | **`0.102 s`** | `0.102 s → 0.102 s` |
 | Post-query daemon RSS (2 MiB cap) | `5,331.86 MiB` (`5.21 GiB`) | **`204.30 MiB`** (**`26×` less**) | `217.19 → 204.30 MiB` (`-5.9%`) |
-| `A_exact_string` `search_code` MRR@10 (R@1/5/10) | `0.6023` (`58/64/66`) | **`0.8839` (`83/96/98`)** | `0.8873 → 0.8839` |
-| `A_exact_string` `phrase_search` MRR@10 (R@1/5/10) | `0.6023` (`58/64/66`) | **`0.9808` (`97/100/100`)** | `0.9825 → 0.9808` |
-| `B_words_of_symbol` MRR@10 (R@1/5/10) | `0.3990` (`34/49/54`) | **`0.9215` (`88/98/99`)** | `0.7543 → 0.9215` (**`+22.2%`**) |
-| `C_identifier` MRR@10 (R@1/5/10) | `0.8200` (`82/82/82`) | **`0.9282` (`89/98/99`)** | `0.9733 → 0.9282` (`-4.6%`) |
-| Cold server latency p50 / p95 / p99 | `167.0 / 279.0 / 323.0 ms` | **`2.70 / 5.07 / 6.20 ms`** (**`62×`**) | `2.43 → 2.70 ms` |
-| Warm `phrase_search` p50 / p95 | `0.0 ms` *(HTTP req cache)* | **`0.73 / 3.99 ms`** *(uncached)* | `0.56 → 0.73 ms` |
+| `A_exact_string` `search_code` (8 MiB cap) MRR@10 (R@1/5/10) | `0.6023` (`58/64/66`) | **`0.8839` (`83/96/98`)** | `0.8873 → 0.8839` |
+| `A_exact_string` `phrase_search` (8 MiB cap) MRR@10 (R@1/5/10) | `0.6023` (`58/64/66`) | **`0.9808` (`97/100/100`)** | `0.9825 → 0.9808` |
+| `B_words_of_symbol` (8 MiB cap) MRR@10 (R@1/5/10) | `0.3990` (`34/49/54`) | **`0.9215` (`88/98/99`)** | `0.7543 → 0.9215` (**`+22.2%`**) |
+| `C_identifier` (8 MiB cap) MRR@10 (R@1/5/10) | `0.8200` (`82/82/82`) | **`0.9282` (`89/98/99`)** | `0.9733 → 0.9282` (`-4.6%`) |
+| Cold server latency p50 / p95 / p99 (2 MiB cap) | `167.0 / 279.0 / 323.0 ms` | **`2.70 / 5.07 / 6.20 ms`** (**`62×`**) | `2.43 → 2.70 ms` |
+| Warm `phrase_search` p50 / p95 (8 MiB cap) | `0.0 ms` *(HTTP req cache)* | **`0.73 / 3.99 ms`** *(uncached)* | `0.56 → 0.73 ms` |
 
 ## Methodology & Honest Trade-Offs
 
