@@ -86,10 +86,41 @@ func TestExtractFocusedPassage_ExactLineNumbersAndUTF8(t *testing.T) {
 		t.Fatalf("expected line range 42..42 for single-line chunk, got %d..%d", sU, eU)
 	}
 
-	// GitHub / non-repo chunkStartLine == 0 must return 0..0.
+	// GitHub / non-repo chunkStartLine <= 0 must return 0..0.
 	pGH, sGH, eGH, _ := extractFocusedPassage(body, 0, "", "shrinkFolioList", spec, 300, nil)
 	if pGH == "" || sGH != 0 || eGH != 0 {
 		t.Fatalf("expected non-empty passage with 0..0 lines for chunkStartLine=0, got (%q, %d, %d)", pGH, sGH, eGH)
+	}
+	pNeg, sNeg, eNeg, _ := extractFocusedPassage(body, -5, "doc.md", "shrinkFolioList", spec, 300, nil)
+	if pNeg == "" || sNeg != 0 || eNeg != 0 {
+		t.Fatalf("expected non-empty passage with 0..0 lines for negative chunkStartLine, got (%q, %d, %d)", pNeg, sNeg, eNeg)
+	}
+
+	// Empty and blank/newline-only bodies must return ("", 0, 0, "").
+	for _, blank := range []string{"", "\n", "\n\n", "   \r\n\t\r\n"} {
+		pb, sb, eb, symb := extractFocusedPassage(blank, 10, "a.go", "foo", spec, 300, nil)
+		if pb != "" || sb != 0 || eb != 0 || symb != "" {
+			t.Fatalf("expected empty result for blank body %q, got (%q, %d, %d, %q)", blank, pb, sb, eb, symb)
+		}
+	}
+
+	// CRLF (\r\n) bodies must not leave dangling trailing '\r' on passage lines.
+	crlfBody := "line one\r\n\r\nfunc crlfTarget() {\r\n\treturn\r\n}\r\n\r\ntail\r\n"
+	pCRLF, sCRLF, eCRLF, _ := extractFocusedPassage(crlfBody, 1, "win.go", "crlfTarget", spec, 200, nil)
+	if strings.HasSuffix(pCRLF, "\r") || !strings.Contains(pCRLF, "crlfTarget") {
+		t.Fatalf("unexpected CRLF passage: %q (lines %d..%d)", pCRLF, sCRLF, eCRLF)
+	}
+
+	// Out-of-range / non-enclosing EnclosingSpanFunc must not mislabel symbol or return unrelated span.
+	badEnclosing := func(path string, line int) (int, int, string, bool) {
+		return 100, 102, "wrongSymbol", true // does not enclose matchLine 104
+	}
+	pBad, sBad, eBad, symBad := extractFocusedPassage(body, 100, "mm/vmscan.go", "reclaimed", spec, 300, badEnclosing)
+	if symBad != "" {
+		t.Fatalf("expected empty symbol for non-enclosing span, got %q", symBad)
+	}
+	if !strings.Contains(pBad, "reclaimed") || sBad < 100 || eBad < sBad {
+		t.Fatalf("expected fallback around matched line, got (%q, %d..%d)", pBad, sBad, eBad)
 	}
 }
 
@@ -240,6 +271,56 @@ func TestSearchResponseModes_PassageChunkCompactAndValidation(t *testing.T) {
 			t.Fatalf("expected passage-only hit in unified search, got %+v", uh)
 		}
 	}
+
+	// 6. Explain=true + response_mode="passage" preserves stats, Explain, and MatchedTerms while still omitting Snippet/Body.
+	expResp, err := eng.SearchCode(ctx, CodeOptions{Query: "balancePgdatWatermarks", ResponseMode: ResponseModePassage, Explain: true, TopK: 5})
+	if err != nil || len(expResp.Hits) == 0 {
+		t.Fatalf("SearchCode passage+explain failed: hits=%d err=%v", len(expResp.Hits), err)
+	}
+	if expResp.Explain == nil || expResp.TextStats == nil {
+		t.Fatalf("expected Explain and TextStats preserved in passage+explain mode")
+	}
+	eh := expResp.Hits[0]
+	if eh.Passage == "" || eh.Snippet != "" || eh.Body != "" || len(eh.MatchedTerms) == 0 {
+		t.Fatalf("expected passage + matched_terms without snippet/body in passage+explain mode, got %+v", eh)
+	}
+
+	// 7. Post-filters (PathPrefix, UpdatedAfter/UpdatedBefore) continue working in passage mode.
+	pfResp, err := eng.SearchCode(ctx, CodeOptions{Query: "balancePgdatWatermarks", PathPrefix: "reclaim", ResponseMode: ResponseModePassage, TopK: 5})
+	if err != nil || len(pfResp.Hits) != 1 {
+		t.Fatalf("expected PathPrefix post-filter hit in passage mode, got len=%d err=%v", len(pfResp.Hits), err)
+	}
+	ghFiltResp, err := eng.SearchGitHub(ctx, GitHubOptions{
+		Query:         "balancePgdatWatermarks",
+		UpdatedAfter:  now.Add(-time.Hour).Format(time.RFC3339),
+		UpdatedBefore: now.Add(time.Hour).Format(time.RFC3339),
+		ResponseMode:  ResponseModePassage,
+		TopK:          5,
+	})
+	if err != nil || len(ghFiltResp.Hits) != 1 {
+		t.Fatalf("expected UpdatedAfter/Before filter hit in passage mode, got len=%d err=%v", len(ghFiltResp.Hits), err)
+	}
+
+	// 8. Concurrent SetEnclosingSpanFunc + SearchCode must be race-free under -race.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			if i%2 == 0 {
+				eng.SetEnclosingSpanFunc(func(path string, line int) (int, int, string, bool) {
+					return line, line + 2, "balancePgdatWatermarks", true
+				})
+			} else {
+				eng.SetEnclosingSpanFunc(nil)
+			}
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		if _, err := eng.SearchCode(ctx, CodeOptions{Query: "balancePgdatWatermarks", ResponseMode: ResponseModePassage, TopK: 3}); err != nil {
+			t.Fatalf("concurrent SearchCode failed: %v", err)
+		}
+	}
+	<-done
 }
 
 func BenchmarkExtractFocusedPassage(b *testing.B) {

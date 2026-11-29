@@ -2,6 +2,7 @@ package search
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -86,13 +87,16 @@ func makeDecodeFormat(modeRaw string, maxPassageRunes int, explain bool, enclosi
 func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query string, spec store.TextAnalyzerSpec, df decodeFormat) {
 	switch df.mode {
 	case ResponseModePassage:
-		passage, pStart, pEnd, sym := extractFocusedPassage(body, chunkStartLine, path, query, spec, df.maxPassageRunes, df.enclosing)
+		passage, pStart, pEnd, sym, terms := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, df.maxPassageRunes, df.enclosing, df.explain)
 		h.Passage = passage
 		h.PassageStartLine = pStart
 		h.PassageEndLine = pEnd
 		h.Symbol = sym
 		h.Snippet = ""
 		h.Body = ""
+		if df.explain && len(h.MatchedTerms) == 0 && len(terms) > 0 {
+			h.MatchedTerms = terms
+		}
 	case ResponseModeChunk:
 		snip, terms := extractSnippet(body, query, spec.Analyzer, spec.Options)
 		h.Snippet = snip
@@ -136,7 +140,7 @@ func projectResponseForMode(resp *Response, df decodeFormat) {
 
 type lineSpan struct {
 	start int // inclusive byte offset in body
-	end   int // exclusive byte offset in body (excluding trailing '\n')
+	end   int // exclusive byte offset in body (excluding trailing '\r' and '\n')
 }
 
 func splitLineSpans(body string) []lineSpan {
@@ -149,10 +153,18 @@ func splitLineSpans(body string) []lineSpan {
 	for pos <= len(body) {
 		nl := strings.IndexByte(body[pos:], '\n')
 		if nl < 0 {
-			spans = append(spans, lineSpan{start: pos, end: len(body)})
+			end := len(body)
+			if end > pos && body[end-1] == '\r' {
+				end--
+			}
+			spans = append(spans, lineSpan{start: pos, end: end})
 			break
 		}
-		spans = append(spans, lineSpan{start: pos, end: pos + nl})
+		end := pos + nl
+		if end > pos && body[end-1] == '\r' {
+			end--
+		}
+		spans = append(spans, lineSpan{start: pos, end: end})
 		pos += nl + 1
 		if pos == len(body) {
 			// Trailing newline does not start an extra content line.
@@ -162,13 +174,13 @@ func splitLineSpans(body string) []lineSpan {
 	return spans
 }
 
-func findBestMatchAnchor(body, query string, spec store.TextAnalyzerSpec) (int, int) {
+func findBestMatchAnchor(body, query string, spec store.TextAnalyzerSpec, collectTerms bool) (int, int, []string) {
 	if body == "" || strings.TrimSpace(query) == "" {
-		return 0, 0
+		return 0, 0, nil
 	}
 	qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, query)
 	if err != nil || len(qToks) == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 	want := make(map[string]struct{}, len(qToks))
 	for _, qt := range qToks {
@@ -177,11 +189,11 @@ func findBestMatchAnchor(body, query string, spec store.TextAnalyzerSpec) (int, 
 		}
 	}
 	if len(want) == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 	docToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, body)
 	if err != nil || len(docToks) == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 	type matchTok struct {
 		term  string
@@ -189,6 +201,10 @@ func findBestMatchAnchor(body, query string, spec store.TextAnalyzerSpec) (int, 
 		end   int
 	}
 	matches := make([]matchTok, 0, 16)
+	var matchedSet map[string]struct{}
+	if collectTerms {
+		matchedSet = make(map[string]struct{}, len(want))
+	}
 	for _, dt := range docToks {
 		if _, ok := want[dt.Term]; ok {
 			s := dt.StartOffset
@@ -201,14 +217,25 @@ func findBestMatchAnchor(body, query string, spec store.TextAnalyzerSpec) (int, 
 			}
 			if s <= e {
 				matches = append(matches, matchTok{term: dt.Term, start: s, end: e})
+				if collectTerms {
+					matchedSet[dt.Term] = struct{}{}
+				}
 			}
 		}
 	}
 	if len(matches) == 0 {
-		return 0, 0
+		return 0, 0, nil
+	}
+	var matchedTerms []string
+	if collectTerms && len(matchedSet) > 0 {
+		matchedTerms = make([]string, 0, len(matchedSet))
+		for t := range matchedSet {
+			matchedTerms = append(matchedTerms, t)
+		}
+		sort.Strings(matchedTerms)
 	}
 	if len(matches) == 1 || len(want) == 1 {
-		return matches[0].start, matches[0].end
+		return matches[0].start, matches[0].end, matchedTerms
 	}
 
 	// Sliding byte-window density search (~600 bytes) preferring highest distinct
@@ -239,7 +266,7 @@ func findBestMatchAnchor(body, query string, spec store.TextAnalyzerSpec) (int, 
 			bestEnd = matches[right].end
 		}
 	}
-	return bestStart, bestEnd
+	return bestStart, bestEnd, matchedTerms
 }
 
 func lineIndexForOffset(spans []lineSpan, offset int) int {
@@ -278,7 +305,6 @@ func sliceRunesAroundByte(s string, anchorByte, maxRunes int) string {
 	if anchorByte > len(s) {
 		anchorByte = len(s)
 	}
-	// Find rune index of anchorByte.
 	anchorRune := 0
 	for i := range s {
 		if i >= anchorByte {
@@ -315,35 +341,55 @@ func extractFocusedPassage(
 	maxRunes int,
 	enclosing EnclosingSpanFunc,
 ) (passage string, startLine, endLine int, symbol string) {
-	if body == "" {
-		return "", 0, 0, ""
+	p, s, e, sym, _ := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, maxRunes, enclosing, false)
+	return p, s, e, sym
+}
+
+func extractFocusedPassageDetailed(
+	body string,
+	chunkStartLine int,
+	path string,
+	query string,
+	spec store.TextAnalyzerSpec,
+	maxRunes int,
+	enclosing EnclosingSpanFunc,
+	collectTerms bool,
+) (passage string, startLine, endLine int, symbol string, matchedTerms []string) {
+	if strings.TrimSpace(body) == "" {
+		return "", 0, 0, "", nil
 	}
 	maxRunes = normalizeMaxPassageRunes(maxRunes)
 	spans := splitLineSpans(body)
 	if len(spans) == 0 {
-		return "", 0, 0, ""
+		return "", 0, 0, "", nil
 	}
 
-	matchStart, _ := findBestMatchAnchor(body, query, spec)
+	matchStart, _, matchedTerms := findBestMatchAnchor(body, query, spec, collectTerms)
 	anchorIdx := lineIndexForOffset(spans, matchStart)
+	minBound, maxBound := 0, len(spans)-1
 
 	// Optional enclosing symbol clamping (hook for AST symbol index #57).
+	// Validate that [symStart, symEnd] genuinely encloses matchLine and overlaps
+	// the chunk before assigning symbol or clamping bounds.
 	if enclosing != nil && path != "" && chunkStartLine > 0 {
 		matchLine := chunkStartLine + anchorIdx
-		if symStart, symEnd, symName, ok := enclosing(path, matchLine); ok && symStart > 0 && symEnd >= symStart {
-			symbol = symName
+		if symStart, symEnd, symName, ok := enclosing(path, matchLine); ok &&
+			symStart > 0 && symStart <= matchLine && matchLine <= symEnd {
 			lo := max(0, symStart-chunkStartLine)
 			hi := min(len(spans)-1, symEnd-chunkStartLine)
-			if lo <= hi {
-				cand := body[spans[lo].start:spans[hi].end]
-				if utf8.RuneCountInString(cand) <= maxRunes {
-					for lo < hi && isBlankLine(body, spans[lo]) {
-						lo++
-					}
-					for hi > lo && isBlankLine(body, spans[hi]) {
-						hi--
-					}
-					return body[spans[lo].start:spans[hi].end], chunkStartLine + lo, chunkStartLine + hi, symbol
+			if lo <= anchorIdx && anchorIdx <= hi {
+				symbol = symName
+				minBound, maxBound = lo, hi
+				candLo, candHi := lo, hi
+				for candLo < candHi && isBlankLine(body, spans[candLo]) {
+					candLo++
+				}
+				for candHi > candLo && isBlankLine(body, spans[candHi]) {
+					candHi--
+				}
+				cand := body[spans[candLo].start:spans[candHi].end]
+				if strings.TrimSpace(cand) != "" && utf8.RuneCountInString(cand) <= maxRunes {
+					return cand, chunkStartLine + candLo, chunkStartLine + candHi, symbol, matchedTerms
 				}
 			}
 		}
@@ -354,14 +400,18 @@ func extractFocusedPassage(
 	if utf8.RuneCountInString(anchorLineStr) > maxRunes {
 		relAnchor := matchStart - spans[anchorIdx].start
 		clipped := sliceRunesAroundByte(anchorLineStr, relAnchor, maxRunes)
-		if chunkStartLine > 0 {
-			return clipped, chunkStartLine + anchorIdx, chunkStartLine + anchorIdx, symbol
+		if strings.TrimSpace(clipped) == "" {
+			return "", 0, 0, "", matchedTerms
 		}
-		return clipped, 0, 0, symbol
+		if chunkStartLine > 0 {
+			return clipped, chunkStartLine + anchorIdx, chunkStartLine + anchorIdx, symbol, matchedTerms
+		}
+		return clipped, 0, 0, symbol, matchedTerms
 	}
 
-	// Expand line-by-line around anchorIdx, snapping cleanly at blank-line
-	// paragraph/block boundaries once a reasonable local context is captured.
+	// Expand line-by-line around anchorIdx within [minBound, maxBound], snapping
+	// cleanly at blank-line paragraph/block boundaries once a reasonable local
+	// context is captured.
 	lo, hi := anchorIdx, anchorIdx
 	curRunes := utf8.RuneCountInString(anchorLineStr)
 	stopUp, stopDown := false, false
@@ -371,10 +421,11 @@ func extractFocusedPassage(
 		progressed := false
 
 		// Prefer expanding downward slightly more than upward (captures function bodies after signatures).
-		if !stopDown && hi+1 < len(spans) {
+		if !stopDown && hi+1 <= maxBound {
 			nextSp := spans[hi+1]
 			nextBlank := isBlankLine(body, nextSp)
-			addRunes := 1 + utf8.RuneCountInString(body[nextSp.start:nextSp.end])
+			sepRunes := nextSp.start - spans[hi].end // exact '\n' or '\r\n' length
+			addRunes := sepRunes + utf8.RuneCountInString(body[nextSp.start:nextSp.end])
 			if nextBlank && curRunes >= minSoftRunes {
 				stopDown = true
 			} else if curRunes+addRunes <= maxRunes {
@@ -388,10 +439,11 @@ func extractFocusedPassage(
 			stopDown = true
 		}
 
-		if !stopUp && lo > 0 {
+		if !stopUp && lo > minBound {
 			prevSp := spans[lo-1]
 			prevBlank := isBlankLine(body, prevSp)
-			addRunes := 1 + utf8.RuneCountInString(body[prevSp.start:prevSp.end])
+			sepRunes := spans[lo].start - prevSp.end // exact '\n' or '\r\n' length
+			addRunes := sepRunes + utf8.RuneCountInString(body[prevSp.start:prevSp.end])
 			if prevBlank && curRunes >= minSoftRunes {
 				stopUp = true
 			} else if curRunes+addRunes <= maxRunes {
@@ -419,8 +471,11 @@ func extractFocusedPassage(
 	}
 
 	out := body[spans[lo].start:spans[hi].end]
-	if chunkStartLine > 0 {
-		return out, chunkStartLine + lo, chunkStartLine + hi, symbol
+	if strings.TrimSpace(out) == "" {
+		return "", 0, 0, "", matchedTerms
 	}
-	return out, 0, 0, symbol
+	if chunkStartLine > 0 {
+		return out, chunkStartLine + lo, chunkStartLine + hi, symbol, matchedTerms
+	}
+	return out, 0, 0, symbol, matchedTerms
 }

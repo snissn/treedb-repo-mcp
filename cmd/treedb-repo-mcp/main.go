@@ -572,6 +572,9 @@ func runQuery(args []string) error {
 			Explain:         *explain,
 		})
 	case "phrase":
+		if strings.TrimSpace(*responseMode) != "" {
+			return errors.New("--response-mode is only supported for --target all, code, or github (not phrase)")
+		}
 		res, err = eng.PhraseSearch(ctx, search.PhraseOptions{
 			Phrase:      q,
 			Slop:        *slop,

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -21,29 +22,29 @@ import (
 // Hit is one normalized search result across repo code/docs, GitHub issues,
 // GitHub PRs, or GitHub comments/reviews.
 type Hit struct {
-	ID             string                        `json:"id"`
-	Source         string                        `json:"source"` // "repo", "issue", "pr", "comment"
-	Rank           int                           `json:"rank"`
-	Score          float64                       `json:"score"`
-	ScoreKind      string                        `json:"score_kind"`
-	Title          string                        `json:"title,omitempty"`
-	Path           string                        `json:"path,omitempty"`
-	Ext            string                        `json:"ext,omitempty"`
-	Lang           string                        `json:"lang,omitempty"`
-	Heading        string                        `json:"heading,omitempty"`
-	StartLine      int                           `json:"start_line,omitempty"`
-	EndLine        int                           `json:"end_line,omitempty"`
-	ChunkOrdinal   *int                          `json:"chunk_ordinal,omitempty"`
-	ChunkCount     int                           `json:"chunk_count,omitempty"`
-	Number         int                           `json:"number,omitempty"`
-	State          string                        `json:"state,omitempty"`
-	Author         string                        `json:"author,omitempty"`
-	IsBot          bool                          `json:"is_bot,omitempty"`
-	CommentKind    string                        `json:"comment_kind,omitempty"`
-	ReviewPath     string                        `json:"review_path,omitempty"`
-	ReviewLine     int                           `json:"review_line,omitempty"`
-	Labels         []string                      `json:"labels,omitempty"`
-	URL            string                        `json:"url,omitempty"`
+	ID               string                        `json:"id"`
+	Source           string                        `json:"source"` // "repo", "issue", "pr", "comment"
+	Rank             int                           `json:"rank"`
+	Score            float64                       `json:"score"`
+	ScoreKind        string                        `json:"score_kind"`
+	Title            string                        `json:"title,omitempty"`
+	Path             string                        `json:"path,omitempty"`
+	Ext              string                        `json:"ext,omitempty"`
+	Lang             string                        `json:"lang,omitempty"`
+	Heading          string                        `json:"heading,omitempty"`
+	StartLine        int                           `json:"start_line,omitempty"`
+	EndLine          int                           `json:"end_line,omitempty"`
+	ChunkOrdinal     *int                          `json:"chunk_ordinal,omitempty"`
+	ChunkCount       int                           `json:"chunk_count,omitempty"`
+	Number           int                           `json:"number,omitempty"`
+	State            string                        `json:"state,omitempty"`
+	Author           string                        `json:"author,omitempty"`
+	IsBot            bool                          `json:"is_bot,omitempty"`
+	CommentKind      string                        `json:"comment_kind,omitempty"`
+	ReviewPath       string                        `json:"review_path,omitempty"`
+	ReviewLine       int                           `json:"review_line,omitempty"`
+	Labels           []string                      `json:"labels,omitempty"`
+	URL              string                        `json:"url,omitempty"`
 	UpdatedAt        string                        `json:"updated_at,omitempty"`
 	Snippet          string                        `json:"snippet,omitempty"`
 	Body             string                        `json:"body,omitempty"`
@@ -52,12 +53,12 @@ type Hit struct {
 	PassageEndLine   int                           `json:"passage_end_line,omitempty"`
 	Symbol           string                        `json:"symbol,omitempty"`
 	MatchedTerms     []string                      `json:"matched_terms,omitempty"`
-	TextMatches    []collections.HybridTextMatch `json:"text_matches,omitempty"`
-	MatchFields    []string                      `json:"match_fields,omitempty"`
-	MatchLine      int                           `json:"match_line,omitempty"`
-	MatchEndLine   int                           `json:"match_end_line,omitempty"`
-	MatchExcerpt   string                        `json:"match_excerpt,omitempty"`
-	DuplicatePaths []string                      `json:"duplicate_paths,omitempty"`
+	TextMatches      []collections.HybridTextMatch `json:"text_matches,omitempty"`
+	MatchFields      []string                      `json:"match_fields,omitempty"`
+	MatchLine        int                           `json:"match_line,omitempty"`
+	MatchEndLine     int                           `json:"match_end_line,omitempty"`
+	MatchExcerpt     string                        `json:"match_excerpt,omitempty"`
+	DuplicatePaths   []string                      `json:"duplicate_paths,omitempty"`
 }
 
 // SnapshotInfo identifies the indexed repository and sync watermarks attached
@@ -160,14 +161,14 @@ type PhraseOptions struct {
 
 // UnifiedOptions searches across repo files, GitHub issues, PRs, and comments concurrently.
 type UnifiedOptions struct {
-	Query        string   `json:"query"`
-	Sources      []string `json:"sources,omitempty"`     // default ["repo","issues","prs","comments"]
-	Mode         string   `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
-	VectorMode   string   `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
-	Operator     string   `json:"operator,omitempty"`
-	QueryMode    string   `json:"query_mode,omitempty"`
-	Fuzzy        string   `json:"fuzzy,omitempty"` // "auto" (default), "off", "variants"
-	ExcludeBots  bool     `json:"exclude_bots,omitempty"`
+	Query           string   `json:"query"`
+	Sources         []string `json:"sources,omitempty"`     // default ["repo","issues","prs","comments"]
+	Mode            string   `json:"mode,omitempty"`        // "lexical" (default), "hybrid", "vector"
+	VectorMode      string   `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
+	Operator        string   `json:"operator,omitempty"`
+	QueryMode       string   `json:"query_mode,omitempty"`
+	Fuzzy           string   `json:"fuzzy,omitempty"` // "auto" (default), "off", "variants"
+	ExcludeBots     bool     `json:"exclude_bots,omitempty"`
 	TopK            int      `json:"top_k,omitempty"`
 	MaxPerParent    int      `json:"max_per_parent,omitempty"`
 	ResponseMode    string   `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
@@ -178,7 +179,7 @@ type UnifiedOptions struct {
 // Engine executes searches against a Store using TreeDB text-v2, hybrid, and snippet APIs.
 type Engine struct {
 	store         *store.Store
-	enclosingSpan EnclosingSpanFunc
+	enclosingSpan atomic.Pointer[EnclosingSpanFunc]
 }
 
 func NewEngine(st *store.Store) *Engine {
@@ -187,10 +188,26 @@ func NewEngine(st *store.Store) *Engine {
 
 // SetEnclosingSpanFunc attaches an optional symbol-span resolver used by
 // response_mode="passage" to snap passages cleanly to enclosing AST symbol spans.
+// Safe for concurrent use with active searches.
 func (e *Engine) SetEnclosingSpanFunc(fn EnclosingSpanFunc) {
-	if e != nil {
-		e.enclosingSpan = fn
+	if e == nil {
+		return
 	}
+	if fn == nil {
+		e.enclosingSpan.Store(nil)
+		return
+	}
+	e.enclosingSpan.Store(&fn)
+}
+
+func (e *Engine) getEnclosingSpanFunc() EnclosingSpanFunc {
+	if e == nil {
+		return nil
+	}
+	if ptr := e.enclosingSpan.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 func (e *Engine) currentSnapshot() *SnapshotInfo {
@@ -1099,7 +1116,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if err != nil {
 		return Response{}, err
 	}
-	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.enclosingSpan)
+	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.getEnclosingSpanFunc())
 	if err != nil {
 		return Response{}, err
 	}
@@ -1344,7 +1361,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 	if err != nil {
 		return Response{}, err
 	}
-	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.enclosingSpan)
+	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.getEnclosingSpanFunc())
 	if err != nil {
 		return Response{}, err
 	}
@@ -1777,7 +1794,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if err != nil {
 		return Response{}, err
 	}
-	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.enclosingSpan)
+	df, err := makeDecodeFormat(opts.ResponseMode, opts.MaxPassageRunes, opts.Explain, e.getEnclosingSpanFunc())
 	if err != nil {
 		return Response{}, err
 	}
@@ -2437,7 +2454,7 @@ func decodeRepoTextResultsWithFormat(spec store.TextAnalyzerSpec, results []coll
 			UpdatedAt:    formatUnix(d.Meta.UpdatedAt),
 		}
 		applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, query, spec, df)
-		if df.mode != ResponseModePassage && len(h.MatchedTerms) == 0 {
+		if (df.mode != ResponseModePassage || df.explain) && len(h.MatchedTerms) == 0 {
 			h.MatchedTerms = r.MatchedTerms
 		}
 		out = append(out, h)

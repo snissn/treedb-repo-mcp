@@ -470,4 +470,17 @@ func TestMCPResponseModeSchemaAndPassageDispatch(t *testing.T) {
 	if strings.Contains(text, `"snippet"`) || strings.Contains(text, `"body"`) {
 		t.Fatalf("expected snippet/body omitted in MCP passage output: %s", text)
 	}
+
+	// Verify invalid response_mode surfaces MCP isError=true cleanly.
+	rawErrCall, err := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"targetPassageMarker","response_mode":"invalid_mode"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errResp map[string]any
+	if err := json.Unmarshal(rawErrCall, &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if isErr, _ := errResp["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected isError=true for invalid response_mode, got %s", string(rawErrCall))
+	}
 }
