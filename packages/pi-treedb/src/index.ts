@@ -131,6 +131,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     let resolvedConfigKey: string | undefined;
     let mountedReposLoaded = false;
     let mountedRepos: MountedRepoEntry[] = [];
+    let mountedReposInFlight: Promise<void> | undefined;
 
     pi.registerFlag("treedb-url", {
       description: "Streamable HTTP URL for treedb-repo-mcp (e.g. http://127.0.0.1:7337/mcp)",
@@ -188,6 +189,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         resolvedConfigKey = key;
         mountedReposLoaded = false;
         mountedRepos = [];
+        mountedReposInFlight = undefined;
       }
       return managedClient;
     };
@@ -198,15 +200,28 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       signal?: AbortSignal,
     ): Promise<WorkspaceTargetInfo> => {
       if (!mountedReposLoaded) {
-        try {
-          const res = await client.callTool("list_repos", {}, signal);
-          if (!res.isError && res.parsed && Array.isArray(res.parsed.repos)) {
-            mountedRepos = res.parsed.repos as MountedRepoEntry[];
-            mountedReposLoaded = true;
-          }
-        } catch {
-          mountedRepos = [];
+        if (!mountedReposInFlight) {
+          const reqClient = client;
+          const req = reqClient
+            .callTool("list_repos", {}, signal)
+            .then((res) => {
+              if ((opts.client ?? managedClient) !== reqClient) return;
+              if (!res.isError && res.parsed && Array.isArray(res.parsed.repos)) {
+                mountedRepos = res.parsed.repos as MountedRepoEntry[];
+                mountedReposLoaded = true;
+              }
+            })
+            .catch(() => {
+              // Keep any previously loaded state; remain retryable if not yet loaded.
+            })
+            .finally(() => {
+              if (mountedReposInFlight === req) {
+                mountedReposInFlight = undefined;
+              }
+            });
+          mountedReposInFlight = req;
         }
+        await mountedReposInFlight;
       }
 
       const cfg = client.getTransportConfig();
@@ -658,9 +673,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const envRepo = process.env.TREEDB_MCP_REPO?.trim();
       const targetRepoName = envRepo || (targetInfo.multiRepo ? targetInfo.matchedRepoName : undefined);
 
-      // In multi-repo mode, if the workspace does not match any mounted repo and no
-      // TREEDB_MCP_REPO override is set, avoid leaking unrelated repo memories.
-      if (targetInfo.multiRepo && !targetRepoName) {
+      // Require a workspace match (or explicit TREEDB_MCP_REPO override) before implicit
+      // memory recall, even on single-repo remote HTTP servers, so unrelated project memories
+      // are never leaked into an unmatched workspace.
+      if (!envRepo && !targetInfo.workspaceMatched) {
         memoryCache.markEmpty();
         return undefined;
       }

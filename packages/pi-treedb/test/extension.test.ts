@@ -288,6 +288,15 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
   const telemetry = new SessionTelemetry();
   const harness = createMockPiHarness();
 
+  const savedEnv = {
+    TREEDB_PI_AUTO_PIN_REF: process.env.TREEDB_PI_AUTO_PIN_REF,
+    TREEDB_PI_AUTO_MEMORY: process.env.TREEDB_PI_AUTO_MEMORY,
+    TREEDB_MCP_REPO: process.env.TREEDB_MCP_REPO,
+  };
+  delete process.env.TREEDB_PI_AUTO_PIN_REF;
+  delete process.env.TREEDB_PI_AUTO_MEMORY;
+  delete process.env.TREEDB_MCP_REPO;
+
   let gitResolveCalls = 0;
   try {
     createPiTreeDBExtension({
@@ -415,6 +424,10 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
     await harness.commands.get("treedb-stats")!.handler("", ctx);
     assert.ok(notifications.some((n) => n.msg.includes("TreeDB Session Telemetry") && n.msg.includes("Calls: 8")));
   } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     trace.disable();
     await client.close();
     await mock.close();

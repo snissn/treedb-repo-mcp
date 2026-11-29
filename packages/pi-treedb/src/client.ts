@@ -120,22 +120,29 @@ export function extractSnapshotMeta(parsed?: Record<string, unknown>): SnapshotM
     };
   }
   const snapshots = parsed.snapshots;
-  if (Array.isArray(snapshots) && snapshots.length > 0) {
+  if (Array.isArray(snapshots) && snapshots.length === 1) {
+    const item = snapshots[0];
+    if (item && typeof item === "object") {
+      const s = item as Record<string, unknown>;
+      return {
+        verified_commit: typeof s.verified_commit === "string" ? s.verified_commit : undefined,
+        base_commit: typeof s.base_commit === "string" ? s.base_commit : undefined,
+        overlay_files: typeof s.overlay_files === "number" ? s.overlay_files : undefined,
+        drift: typeof s.drift === "boolean" ? s.drift : undefined,
+      };
+    }
+  }
+  if (Array.isArray(snapshots) && snapshots.length > 1) {
+    // Do not collapse multiple distinct repo commits into one scalar verified_commit.
     let totalOverlay = 0;
     let anyDrift = false;
-    let firstVerified: string | undefined;
-    let firstBase: string | undefined;
     for (const item of snapshots) {
       if (!item || typeof item !== "object") continue;
       const s = item as Record<string, unknown>;
-      if (!firstVerified && typeof s.verified_commit === "string") firstVerified = s.verified_commit;
-      if (!firstBase && typeof s.base_commit === "string") firstBase = s.base_commit;
       if (typeof s.overlay_files === "number") totalOverlay += s.overlay_files;
       if (s.drift === true) anyDrift = true;
     }
     return {
-      verified_commit: firstVerified,
-      base_commit: firstBase,
       overlay_files: totalOverlay,
       drift: anyDrift,
     };
@@ -424,6 +431,9 @@ export class TreeDBClient {
     params: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (this.closed) {
+      return Promise.reject(new Error("TreeDBClient is closed"));
+    }
     if (!this.child || this.child.killed) {
       this.startStdioProcess();
     }
