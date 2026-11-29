@@ -40,9 +40,12 @@ export function parseGitHubSlug(remoteUrl: string): string | undefined {
     return sshMatch[1];
   }
 
-  // Match https://host/owner/repo(.git)
+  // Match https://host/owner/repo(.git) (reject file:// or non-git protocols)
   try {
     const parsed = new URL(trimmed);
+    if (!["http:", "https:", "ssh:", "git:"].includes(parsed.protocol)) {
+      return undefined;
+    }
     const segments = parsed.pathname.replace(/^\/+|\/+$/g, "").split("/");
     if (segments.length >= 2 && segments[0] && segments[1]) {
       const repo = segments[1].replace(/\.git$/i, "");

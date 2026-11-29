@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -33,6 +34,72 @@ interface MountedRepoEntry {
   name?: string;
   repo_dir?: string;
   github_repo?: string;
+}
+
+interface WorkspaceTargetInfo {
+  matchedRepoName?: string;
+  multiRepo: boolean;
+  workspaceMatched: boolean;
+}
+
+function canonicalizePath(p: string | undefined): string {
+  if (!p) return "";
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+function normalizeSymbolLang(lang: string | undefined): string | undefined {
+  if (!lang) return undefined;
+  const lower = lang.trim().toLowerCase();
+  if (lower === "ts") return "typescript";
+  if (lower === "js") return "javascript";
+  return lower || undefined;
+}
+
+function allowsAutoRefForCall(mcpToolName: string, callArgs: Record<string, unknown>): boolean {
+  if (mcpToolName === "search") {
+    if (Array.isArray(callArgs.sources) && callArgs.sources.length > 0) {
+      return callArgs.sources.some((s) => {
+        const v = String(s).trim().toLowerCase();
+        return v === "repo" || v === "code";
+      });
+    }
+    return true;
+  }
+  if (mcpToolName === "phrase_search") {
+    if (typeof callArgs.collection === "string" && callArgs.collection.trim() !== "") {
+      return callArgs.collection.trim().toLowerCase() === "repo";
+    }
+    return true;
+  }
+  return true;
+}
+
+function isTargetingWorkspaceRepo(
+  callArgs: Record<string, unknown>,
+  targetInfo: WorkspaceTargetInfo,
+): boolean {
+  if (!targetInfo.workspaceMatched) return false;
+
+  const explicitRepos = Array.isArray(callArgs.repos)
+    ? callArgs.repos.map((r) => String(r).trim()).filter(Boolean)
+    : [];
+  if (explicitRepos.length > 0) {
+    if (explicitRepos.length !== 1 || !targetInfo.matchedRepoName) return false;
+    return explicitRepos[0]!.toLowerCase() === targetInfo.matchedRepoName.toLowerCase();
+  }
+
+  const explicitRepo = typeof callArgs.repo === "string" ? callArgs.repo.trim() : "";
+  if (explicitRepo !== "") {
+    if (!targetInfo.matchedRepoName) return false;
+    return explicitRepo.toLowerCase() === targetInfo.matchedRepoName.toLowerCase();
+  }
+
+  // No explicit repo/repos selector: only targets workspace if single-repo mode.
+  return !targetInfo.multiRepo;
 }
 
 function envFlagDisabled(envKey: string): boolean {
@@ -125,15 +192,11 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       return managedClient;
     };
 
-    const resolveWorkspaceRepoName = async (
+    const resolveWorkspaceTarget = async (
       client: TreeDBClient,
       git?: GitWorkspaceContext,
       signal?: AbortSignal,
-    ): Promise<string | undefined> => {
-      const explicitEnv = process.env.TREEDB_MCP_REPO?.trim();
-      if (explicitEnv) return explicitEnv;
-      if (!git) return undefined;
-
+    ): Promise<WorkspaceTargetInfo> => {
       if (!mountedReposLoaded) {
         try {
           const res = await client.callTool("list_repos", {}, signal);
@@ -145,12 +208,30 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           mountedRepos = [];
         }
       }
-      if (mountedRepos.length <= 1) {
-        return undefined;
+
+      const cfg = client.getTransportConfig();
+      const isLocalSingleRepoStdio =
+        cfg.mode === "stdio" &&
+        !cfg.configPath &&
+        Boolean(git?.repoRoot) &&
+        canonicalizePath(cfg.repoDir) === canonicalizePath(git?.repoRoot);
+
+      if (!mountedReposLoaded) {
+        return {
+          multiRepo: false,
+          workspaceMatched: isLocalSingleRepoStdio,
+        };
       }
+
+      const multiRepo = mountedRepos.length > 1;
+      if (!git) {
+        return { multiRepo, workspaceMatched: false };
+      }
+
+      const canonRoot = canonicalizePath(git.repoRoot);
       for (const entry of mountedRepos) {
-        if (entry.repo_dir && entry.repo_dir === git.repoRoot && entry.name) {
-          return entry.name;
+        if (entry.repo_dir && canonicalizePath(entry.repo_dir) === canonRoot && entry.name) {
+          return { matchedRepoName: entry.name, multiRepo, workspaceMatched: true };
         }
       }
       if (git.repoSlug) {
@@ -160,11 +241,19 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             (entry.name && entry.name.toLowerCase() === lowerSlug) ||
             (entry.github_repo && entry.github_repo.toLowerCase() === lowerSlug)
           ) {
-            return entry.name;
+            return { matchedRepoName: entry.name, multiRepo, workspaceMatched: true };
           }
         }
       }
-      return undefined;
+
+      if (!multiRepo && isLocalSingleRepoStdio) {
+        return {
+          matchedRepoName: mountedRepos[0]?.name,
+          multiRepo: false,
+          workspaceMatched: true,
+        };
+      }
+      return { multiRepo, workspaceMatched: false };
     };
 
     async function invokeMcp(params: {
@@ -181,29 +270,46 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const client = getClient(params.ctx.cwd, git);
       const callArgs: Record<string, unknown> = { ...params.args };
 
-      // Auto-select matching mounted repo in multi-repo mode when caller omitted repo/repos.
+      const needsTargetInfo =
+        Boolean(params.supportsSingleRepoAutoSelect) ||
+        Boolean(params.supportsRef) ||
+        Boolean(params.autoLinkCommit);
+      const targetInfo: WorkspaceTargetInfo = needsTargetInfo
+        ? await resolveWorkspaceTarget(client, git, params.signal)
+        : { multiRepo: false, workspaceMatched: false };
+
+      // Auto-select matching mounted repo (or TREEDB_MCP_REPO override) in multi-repo mode
+      // when caller omitted repo/repos.
       if (
         params.supportsSingleRepoAutoSelect &&
         !callArgs.repo &&
         !(Array.isArray(callArgs.repos) && callArgs.repos.length > 0)
       ) {
-        const matched = await resolveWorkspaceRepoName(client, git, params.signal);
-        if (matched) {
-          callArgs.repo = matched;
+        const envRepo = process.env.TREEDB_MCP_REPO?.trim();
+        if (envRepo) {
+          callArgs.repo = envRepo;
+        } else if (targetInfo.multiRepo && targetInfo.matchedRepoName) {
+          callArgs.repo = targetInfo.matchedRepoName;
         }
       }
 
+      const targetingWorkspace = isTargetingWorkspaceRepo(callArgs, targetInfo);
+
       // Automatic HEAD commit pinning (explicit ref="" opts out cleanly).
+      // Only pin when targeting the current workspace repo and the tool/source supports ref.
       let autoPinnedRef = false;
       if (params.supportsRef) {
         if (callArgs.ref === "") {
           delete callArgs.ref;
-        } else if (callArgs.ref === undefined && isAutoPinRef() && git?.headSha) {
-          const isFanOut = Array.isArray(callArgs.repos) && callArgs.repos.length > 1;
-          if (!isFanOut) {
-            callArgs.ref = git.headSha;
-            autoPinnedRef = true;
-          }
+        } else if (
+          callArgs.ref === undefined &&
+          isAutoPinRef() &&
+          git?.headSha &&
+          targetingWorkspace &&
+          allowsAutoRefForCall(params.mcpToolName, callArgs)
+        ) {
+          callArgs.ref = git.headSha;
+          autoPinnedRef = true;
         }
       }
 
@@ -211,6 +317,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         params.autoLinkCommit &&
         !callArgs.linked_commit_sha &&
         git?.headSha &&
+        targetingWorkspace &&
         ((Array.isArray(callArgs.linked_paths) && callArgs.linked_paths.length > 0) ||
           (Array.isArray(callArgs.linked_symbols) && callArgs.linked_symbols.length > 0))
       ) {
@@ -268,7 +375,17 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         repo: Type.Optional(Type.String({ description: "Target repository name in multi-repo mode." })),
         repos: Type.Optional(Type.Array(Type.String(), { description: "Optional list of repositories for fan-out search." })),
         ref: Type.Optional(Type.String({ description: "Git commit SHA/branch/tag (auto-pinned to HEAD if omitted; pass empty string to disable)." })),
-        sources: Type.Optional(Type.Array(Type.String(), { description: "Optional source filter: repo, github_items, github_comments." })),
+        sources: Type.Optional(
+          Type.Array(
+            Type.Union([
+              Type.Literal("repo"),
+              Type.Literal("issues"),
+              Type.Literal("prs"),
+              Type.Literal("comments"),
+            ]),
+            { description: "Optional source filter: repo, issues, prs, comments." },
+          ),
+        ),
         mode: Type.Optional(Type.Union([Type.Literal("lexical"), Type.Literal("hybrid"), Type.Literal("vector")])),
         response_mode: Type.Optional(Type.Union([Type.Literal("compact"), Type.Literal("passage"), Type.Literal("chunk")])),
         max_passage_runes: Type.Optional(Type.Integer({ minimum: 100, maximum: 4000 })),
@@ -305,7 +422,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         repos: Type.Optional(Type.Array(Type.String())),
         ref: Type.Optional(Type.String()),
         kind: Type.Optional(Type.String({ description: "Optional symbol kind filter (func, method, type, struct, class)." })),
-        lang: Type.Optional(Type.String({ description: "Optional language filter (go, c, cpp, rust, python, ts, js, java)." })),
+        lang: Type.Optional(Type.String({ description: "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)." })),
         top_dir: Type.Optional(Type.String()),
         defs_only: Type.Optional(Type.Boolean()),
         top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
@@ -316,6 +433,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           mcpToolName: "find_symbol",
           args: {
             ...params,
+            lang: normalizeSymbolLang(params.lang),
             defs_only: params.defs_only ?? true,
           },
           ctx,
@@ -458,7 +576,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         supersedes_id: Type.Optional(Type.String()),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        const res = await invokeMcp({
+        return invokeMcp({
           piToolName: "treedb_memory_retain",
           mcpToolName: "memory_retain",
           args: params,
@@ -467,8 +585,6 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           supportsSingleRepoAutoSelect: true,
           autoLinkCommit: true,
         });
-        memoryCache.invalidate();
-        return res;
       },
     });
 
@@ -485,7 +601,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         superseded_by: Type.Optional(Type.String()),
       }),
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        const res = await invokeMcp({
+        return invokeMcp({
           piToolName: "treedb_memory_invalidate",
           mcpToolName: "memory_invalidate",
           args: params,
@@ -493,8 +609,6 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           signal,
           supportsSingleRepoAutoSelect: true,
         });
-        memoryCache.invalidate();
-        return res;
       },
     });
 
@@ -523,21 +637,49 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     // Prompt-cache-safe first-turn memory recall hook
     pi.on("before_agent_start", async (event, ctx) => {
       if (!isAutoMemoryRecall()) return undefined;
+      // Fast-path: reuse cached block on subsequent turns with zero git/MCP subprocess overhead.
+      if (memoryCache.isLoaded()) {
+        const cached = memoryCache.getCached();
+        if (!cached) return undefined;
+        return { systemPrompt: `${event.systemPrompt}\n\n${cached}` };
+      }
+
+      const hookSignal = AbortSignal.timeout(3000);
       const git = await gitResolver(ctx.cwd);
       let client: TreeDBClient;
       try {
         client = getClient(ctx.cwd, git);
       } catch {
+        memoryCache.markEmpty();
         return undefined;
       }
-      const repoName = await resolveWorkspaceRepoName(client, git);
+
+      const targetInfo = await resolveWorkspaceTarget(client, git, hookSignal);
+      const envRepo = process.env.TREEDB_MCP_REPO?.trim();
+      const targetRepoName = envRepo || (targetInfo.multiRepo ? targetInfo.matchedRepoName : undefined);
+
+      // In multi-repo mode, if the workspace does not match any mounted repo and no
+      // TREEDB_MCP_REPO override is set, avoid leaking unrelated repo memories.
+      if (targetInfo.multiRepo && !targetRepoName) {
+        memoryCache.markEmpty();
+        return undefined;
+      }
+
+      const allowPinRef =
+        isAutoPinRef() &&
+        targetInfo.workspaceMatched &&
+        (!targetRepoName ||
+          (Boolean(targetInfo.matchedRepoName) &&
+            targetRepoName.toLowerCase() === targetInfo.matchedRepoName!.toLowerCase()));
+
       const block = await memoryCache.getOrLoad({
         client,
         git,
-        repoName,
-        autoPinRef: isAutoPinRef(),
+        repoName: targetRepoName,
+        allowPinRef,
         maxChars: opts.maxMemoryChars,
         maxItems: opts.maxMemoryItems,
+        signal: hookSignal,
       });
       if (!block) return undefined;
       return {

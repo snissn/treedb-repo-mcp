@@ -141,39 +141,36 @@ async function startMockHttpMcp(
   };
 }
 
-test("parseGitHubSlug handles SSH and HTTPS origin URLs", () => {
+test("parseGitHubSlug handles SSH and HTTPS origin URLs and rejects file://", () => {
   assert.equal(parseGitHubSlug("git@github.com:snissn/treedb-repo-mcp.git"), "snissn/treedb-repo-mcp");
   assert.equal(parseGitHubSlug("https://github.com/snissn/gomap.git"), "snissn/gomap");
   assert.equal(parseGitHubSlug("ssh://git@github.com/snissn/physics"), "snissn/physics");
+  assert.equal(parseGitHubSlug("file:///Users/alice/repo"), undefined);
   assert.equal(parseGitHubSlug("not-a-remote"), undefined);
 });
 
-test("formatMemoryBlock renders stale warnings and enforces char cap", () => {
+test("formatMemoryBlock preserves stale warnings under tight truncation and enforces char cap", () => {
+  const longBody = "A".repeat(3000);
   const block = formatMemoryBlock(
     [
       {
         id: "mem_1",
         kind: "decision",
         title: "WAL profile",
-        body: "Always call SyncDurable on authoritative collections.",
+        body: longBody,
         linked_paths: ["internal/store/store.go"],
         linked_commit_sha: "deadbeef1234567890abcdef1234567890abcdef",
         stale_code_warning: true,
         changed_paths: ["internal/store/store.go"],
       },
-      {
-        id: "mem_2",
-        kind: "gotcha",
-        body: "Keep socket paths below 104 bytes on macOS.",
-        linked_paths: ["internal/config/registry.go"],
-      },
     ],
-    { maxChars: 600, maxItems: 5 },
+    { maxChars: 350, maxItems: 5 },
   );
   assert.ok(block);
+  assert.ok(block.length <= 350, `block length ${block.length} exceeded maxChars 350`);
   assert.match(block, /<treedb_memories>/);
   assert.match(block, /\[STALE CODE: internal\/store\/store\.go modified since deadbeef\]/);
-  assert.match(block, /\[GOTCHA\] \(mem_2\)/);
+  assert.match(block, /\.\.\./);
   assert.match(block, /<\/treedb_memories>/);
 });
 
@@ -291,16 +288,20 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
   const telemetry = new SessionTelemetry();
   const harness = createMockPiHarness();
 
+  let gitResolveCalls = 0;
   try {
     createPiTreeDBExtension({
       client,
       telemetry,
-      gitResolver: async () => ({
-        repoRoot: "/workspace/gomap",
-        headSha,
-        isDirty: false,
-        repoSlug: "snissn/gomap",
-      }),
+      gitResolver: async () => {
+        gitResolveCalls += 1;
+        return {
+          repoRoot: "/workspace/gomap",
+          headSha,
+          isDirty: false,
+          repoSlug: "snissn/gomap",
+        };
+      },
     })(harness.pi);
 
     assert.equal(harness.tools.size, 8);
@@ -329,7 +330,35 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
     assert.ok(unpinnedCall);
     assert.equal("ref" in unpinnedCall.arguments, false);
 
-    // 3. treedb_memory_retain auto-links linked_commit_sha = HEAD when linked_paths provided.
+    // 2b. Foreign repo query (repo or single-element repos) MUST NOT inherit workspace HEAD ref.
+    await searchTool.execute("call-2b", { query: "bell", repo: "snissn/physics" }, undefined, undefined, ctx);
+    const foreignCall = mock.calls.filter((c) => c.name === "search")[2];
+    assert.ok(foreignCall);
+    assert.equal(foreignCall.arguments.repo, "snissn/physics");
+    assert.equal("ref" in foreignCall.arguments, false);
+
+    // 2c. GitHub-only search and gh_items phrase search MUST NOT inject ref.
+    await searchTool.execute("call-2c", { query: "issue", sources: ["issues", "prs"] }, undefined, undefined, ctx);
+    const ghOnlySearch = mock.calls.filter((c) => c.name === "search")[3];
+    assert.ok(ghOnlySearch);
+    assert.equal("ref" in ghOnlySearch.arguments, false);
+
+    const phraseTool = harness.tools.get("treedb_phrase_search")!;
+    await phraseTool.execute("call-2d", { phrase: "exact phrase", collection: "gh_items" }, undefined, undefined, ctx);
+    const ghPhrase = mock.calls.find((c) => c.name === "phrase_search");
+    assert.ok(ghPhrase);
+    assert.equal("ref" in ghPhrase.arguments, false);
+
+    // 2e. treedb_find_symbol normalizes lang alias "ts" -> "typescript".
+    const symTool = harness.tools.get("treedb_find_symbol")!;
+    await symTool.execute("call-2e", { name: "TreeDBClient", lang: "ts" }, undefined, undefined, ctx);
+    const symCall = mock.calls.find((c) => c.name === "find_symbol");
+    assert.ok(symCall);
+    assert.equal(symCall.arguments.lang, "typescript");
+    assert.equal(symCall.arguments.ref, headSha);
+
+    // 3. treedb_memory_retain auto-links linked_commit_sha = HEAD for workspace repo,
+    //    but MUST NOT link workspace HEAD when retaining to a foreign repo.
     const retainTool = harness.tools.get("treedb_memory_retain")!;
     await retainTool.execute(
       "call-3",
@@ -338,17 +367,29 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
       undefined,
       ctx,
     );
-    const retainCall = mock.calls.find((c) => c.name === "memory_retain");
-    assert.ok(retainCall);
-    assert.equal(retainCall.arguments.linked_commit_sha, headSha);
-    assert.equal(retainCall.arguments.repo, "snissn/gomap");
+    await retainTool.execute(
+      "call-3b",
+      { repo: "snissn/physics", body: "Foreign note", linked_paths: ["paper.md"] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const retainCalls = mock.calls.filter((c) => c.name === "memory_retain");
+    assert.equal(retainCalls.length, 2);
+    assert.equal(retainCalls[0]!.arguments.linked_commit_sha, headSha);
+    assert.equal(retainCalls[0]!.arguments.repo, "snissn/gomap");
+    assert.equal(retainCalls[1]!.arguments.repo, "snissn/physics");
+    assert.equal("linked_commit_sha" in retainCalls[1]!.arguments, false);
 
-    // 4. before_agent_start recalls memories once and preserves byte-identical prompt across turns.
+    // 4. before_agent_start recalls memories once, stays byte-identical across turns,
+    //    and skips gitResolver completely on cached turns.
     const beforeHandlers = harness.handlers.get("before_agent_start") ?? [];
     assert.equal(beforeHandlers.length, 1);
     const turn1 = await beforeHandlers[0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    const gitCallsAfterTurn1 = gitResolveCalls;
     const turn2 = await beforeHandlers[0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
     assert.equal(recallCount, 1);
+    assert.equal(gitResolveCalls, gitCallsAfterTurn1, "cached before_agent_start must not invoke gitResolver");
     assert.equal(turn1.systemPrompt, turn2.systemPrompt);
     assert.match(turn1.systemPrompt, /<treedb_memories>/);
     assert.match(turn1.systemPrompt, /STALE CODE/);
@@ -372,7 +413,7 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
 
     // 7. Verify /treedb-stats slash command outputs telemetry summary.
     await harness.commands.get("treedb-stats")!.handler("", ctx);
-    assert.ok(notifications.some((n) => n.msg.includes("TreeDB Session Telemetry") && n.msg.includes("Calls: 3")));
+    assert.ok(notifications.some((n) => n.msg.includes("TreeDB Session Telemetry") && n.msg.includes("Calls: 8")));
   } finally {
     trace.disable();
     await client.close();

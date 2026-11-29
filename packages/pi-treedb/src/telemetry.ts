@@ -168,6 +168,9 @@ export class SessionTelemetry {
     if ((obs.staleMemories ?? 0) > 0) this.staleMemoryWarnings += obs.staleMemories ?? 0;
     this.totalResponseBytes += obs.responseBytes;
     this.totalEstimatedTokens += obs.estimatedTokens;
+    if (this.latencies.length >= 4096) {
+      this.latencies.shift();
+    }
     this.latencies.push(obs.latencyMs);
     this.byTool.set(obs.piToolName, (this.byTool.get(obs.piToolName) ?? 0) + 1);
   }

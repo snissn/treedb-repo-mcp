@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -55,6 +55,7 @@ export function defaultRegistryPath(): string {
 
 function isExecutable(p: string): boolean {
   try {
+    if (!statSync(p).isFile()) return false;
     accessSync(p, fsConstants.X_OK);
     return true;
   } catch {
@@ -209,6 +210,10 @@ export class TreeDBClient {
     this.timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
+  getTransportConfig(): Readonly<TransportConfig> {
+    return this.cfg;
+  }
+
   async ensureInitialized(signal?: AbortSignal): Promise<void> {
     if (this.closed) {
       throw new Error("TreeDBClient is closed");
@@ -278,7 +283,7 @@ export class TreeDBClient {
       },
       signal,
     );
-    await this.rpcNotify("notifications/initialized", {});
+    await this.rpcNotify("notifications/initialized", {}, signal);
   }
 
   private startStdioProcess(): void {
@@ -300,6 +305,11 @@ export class TreeDBClient {
     });
     this.child = child;
     this.stderrTail = [];
+
+    // Prevent unhandled EPIPE errors if the child exits mid-write.
+    child.stdin.on("error", () => {
+      // Handled via child exit / write callback.
+    });
 
     child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8").trim();
@@ -335,8 +345,12 @@ export class TreeDBClient {
     });
 
     const failAll = (reason: string) => {
+      if (this.child !== child) return;
       this.child = undefined;
-      this.rl = undefined;
+      if (this.rl === rl) {
+        this.rl = undefined;
+      }
+      rl.close();
       this.initPromise = undefined;
       const stderrSummary = this.stderrTail.length > 0 ? ` (stderr: ${this.stderrTail.join(" | ")})` : "";
       for (const [, p] of this.pending.entries()) {
@@ -366,28 +380,42 @@ export class TreeDBClient {
     return this.stdioRequest(method, params, signal);
   }
 
-  private async rpcNotify(method: string, params: Record<string, unknown>): Promise<void> {
+  private async rpcNotify(
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
     if (this.cfg.mode === "http") {
-      if (!this.cfg.httpUrl) return;
+      if (!this.cfg.httpUrl || signal?.aborted) return;
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
       };
       if (this.httpSessionId) headers["Mcp-Session-Id"] = this.httpSessionId;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 5000));
+      const onAbort = () => controller.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
         await fetch(this.cfg.httpUrl, {
           method: "POST",
           headers,
           body: payload,
+          signal: controller.signal,
         });
       } catch {
         // Best-effort notification.
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
       }
       return;
     }
-    if (this.child && !this.child.killed) {
-      this.child.stdin.write(`${payload}\n`);
+    if (this.child && !this.child.killed && this.child.stdin.writable) {
+      this.child.stdin.write(`${payload}\n`, () => {
+        // Best-effort notification.
+      });
     }
   }
 
@@ -458,6 +486,9 @@ export class TreeDBClient {
     }
 
     const controller = new AbortController();
+    if (signal?.aborted) {
+      controller.abort();
+    }
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const onAbort = () => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -485,19 +516,29 @@ export class TreeDBClient {
       let decoded: JsonRpcResponse | undefined;
 
       if (contentType.includes("text/event-stream")) {
-        for (const line of bodyText.split(/\r?\n/)) {
-          if (!line.startsWith("data:")) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === "[DONE]") continue;
+        const dataLines: string[] = [];
+        const flushEvent = () => {
+          if (dataLines.length === 0) return;
+          const dataStr = dataLines.join("\n").trim();
+          dataLines.length = 0;
+          if (!dataStr || dataStr === "[DONE]") return;
           try {
             const candidate = JSON.parse(dataStr) as JsonRpcResponse;
-            if (candidate.id === id || candidate.result !== undefined || candidate.error !== undefined) {
+            if (candidate.id === id) {
               decoded = candidate;
             }
           } catch {
-            // ignore non-JSON SSE chunks
+            // ignore non-JSON SSE events
+          }
+        };
+        for (const line of bodyText.split(/\r?\n/)) {
+          if (line.trim() === "") {
+            flushEvent();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).replace(/^ /, ""));
           }
         }
+        flushEvent();
       } else {
         decoded = JSON.parse(bodyText) as JsonRpcResponse;
       }
