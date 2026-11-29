@@ -97,6 +97,7 @@ type CodeOptions struct {
 	VectorMode       string `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
 	Operator         string `json:"operator,omitempty"`    // "or" (default), "and"
 	QueryMode        string `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
+	Fuzzy            string `json:"fuzzy,omitempty"`       // "auto" (default), "off", "variants"
 	TopDir           string `json:"top_dir,omitempty"`
 	SubDir           string `json:"sub_dir,omitempty"`
 	Ext              string `json:"ext,omitempty"`
@@ -116,6 +117,7 @@ type GitHubOptions struct {
 	VectorMode    string `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
 	Operator      string `json:"operator,omitempty"`    // "or" (default), "and"
 	QueryMode     string `json:"query_mode,omitempty"`  // "literal" (default), "boolean"
+	Fuzzy         string `json:"fuzzy,omitempty"`       // "auto" (default), "off", "variants"
 	State         string `json:"state,omitempty"`       // "open", "closed", "merged"
 	Author        string `json:"author,omitempty"`
 	ExcludeBots   bool   `json:"exclude_bots,omitempty"`
@@ -155,6 +157,7 @@ type UnifiedOptions struct {
 	VectorMode   string   `json:"vector_mode,omitempty"` // "quantized_rerank" (default), "exact"
 	Operator     string   `json:"operator,omitempty"`
 	QueryMode    string   `json:"query_mode,omitempty"`
+	Fuzzy        string   `json:"fuzzy,omitempty"` // "auto" (default), "off", "variants"
 	ExcludeBots  bool     `json:"exclude_bots,omitempty"`
 	TopK         int      `json:"top_k,omitempty"`
 	MaxPerParent int      `json:"max_per_parent,omitempty"`
@@ -488,6 +491,28 @@ func normalizeOperator(op string) collections.TextSearchOperator {
 	return collections.TextSearchOperatorOR
 }
 
+// effectiveOperator resolves the query boolean operator. When the caller leaves
+// operator unset in literal mode and supplies a single whitespace-free compound
+// identifier that TextAnalyzerCode splits into multiple subtokens (e.g.
+// "ComputeBellCHSH" or "nested_dir_token_44201"), default to AND so the search
+// requires all parts of the identifier instead of matching every document with
+// any single subtoken. Multi-word natural-language queries keep OR by default.
+func effectiveOperator(rawOp, query string, qMode collections.TextSearchQueryMode) collections.TextSearchOperator {
+	if strings.TrimSpace(rawOp) != "" {
+		return normalizeOperator(rawOp)
+	}
+	if qMode == collections.TextSearchQueryModeLiteral {
+		trimmed := strings.TrimSpace(query)
+		if trimmed != "" && !strings.ContainsAny(trimmed, " \t\r\n") {
+			toks, err := collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), trimmed)
+			if err == nil && len(toks) >= 2 {
+				return collections.TextSearchOperatorAND
+			}
+		}
+	}
+	return collections.TextSearchOperatorOR
+}
+
 func normalizeQueryMode(mode string) collections.TextSearchQueryMode {
 	if strings.EqualFold(strings.TrimSpace(mode), "boolean") {
 		return collections.TextSearchQueryModeBoolean
@@ -553,10 +578,26 @@ func buildVectorSearchOptions(qVec []float32, vectorCandLimit int, vectorMode st
 }
 
 const (
-	rrfFusionK            = 60.0
-	hybridTextRRFWeight   = 1.5
+	rrfFusionK = 60.0
+	// Slight lexical edge (1.02 vs 1.00) ensures exact lexical rank-1 beats
+	// vector-only rank-1 on ties (1.02/61 > 1.00/61) while keeping top semantic
+	// vector matches in the top-3 instead of burying them beneath 30 lexical ranks.
+	hybridTextRRFWeight   = 1.02
 	hybridVectorRRFWeight = 1.0
 )
+
+func normalizeFuzzyMode(raw string) (collections.TextSearchFuzzyMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return collections.TextSearchFuzzyAuto, nil
+	case "off", "none", "false":
+		return collections.TextSearchFuzzyOff, nil
+	case "variants":
+		return collections.TextSearchFuzzyVariants, nil
+	default:
+		return "", fmt.Errorf("unsupported fuzzy mode %q (want auto, off, or variants)", raw)
+	}
+}
 
 type vectorHybridRequest struct {
 	col                *collections.Collection
@@ -565,6 +606,7 @@ type vectorHybridRequest struct {
 	query              string
 	queryMode          collections.TextSearchQueryMode
 	operator           collections.TextSearchOperator
+	fuzzy              collections.TextSearchFuzzyMode
 	qVec               []float32
 	textCandLimit      int
 	textMaxPostings    int
@@ -672,6 +714,7 @@ func executeVectorOrHybridSearch(ctx context.Context, req vectorHybridRequest) (
 					Query:              req.query,
 					QueryMode:          req.queryMode,
 					Operator:           req.operator,
+					Fuzzy:              req.fuzzy,
 					CandidateLimit:     req.textCandLimit,
 					MaxPostingsScanned: req.textMaxPostings,
 					IncludeTextMatches: true,
@@ -986,7 +1029,7 @@ func buildScalarFilter(leaves []collections.HybridScalarFilter) *collections.Hyb
 
 func extractSnippet(body, query string) (string, []string) {
 	snips, err := collections.ExtractTextSnippets(
-		collections.TextAnalyzerSimple,
+		store.TextAnalyzer,
 		store.TextAnalyzerOptions(),
 		body,
 		query,
@@ -1050,8 +1093,12 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	pathPrefix := strings.TrimSpace(opts.PathPrefix)
 
 	resp := Response{Query: opts.Query, Mode: mode, Snapshot: e.currentSnapshot(), Hits: []Hit{}}
-	op := normalizeOperator(opts.Operator)
 	qMode := normalizeQueryMode(opts.QueryMode)
+	op := effectiveOperator(opts.Operator, opts.Query, qMode)
+	fuzzyMode, err := normalizeFuzzyMode(opts.Fuzzy)
+	if err != nil {
+		return Response{}, err
+	}
 
 	// Pure lexical with Explain requested and no scalar filter/pathPrefix -> direct SearchText to surface full TextSearchExplain!
 	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
@@ -1061,6 +1108,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			Query:                opts.Query,
 			QueryMode:            qMode,
 			Operator:             op,
+			Fuzzy:                fuzzyMode,
 			TopK:                 topK * maxPerFile,
 			CandidateLimit:       candLimit,
 			MaxPostingsScanned:   maxPostings,
@@ -1131,6 +1179,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			query:              opts.Query,
 			queryMode:          qMode,
 			operator:           op,
+			fuzzy:              fuzzyMode,
 			qVec:               qVec,
 			textCandLimit:      textCandLimit,
 			textMaxPostings:    textMaxPostings,
@@ -1150,6 +1199,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				Query:              opts.Query,
 				QueryMode:          qMode,
 				Operator:           op,
+				Fuzzy:              fuzzyMode,
 				CandidateLimit:     textCandLimit,
 				MaxPostingsScanned: textMaxPostings,
 				IncludeTextMatches: true,
@@ -1216,6 +1266,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			Query:              opts.Query,
 			QueryMode:          qMode,
 			Operator:           op,
+			Fuzzy:              fuzzyMode,
 			TopK:               1,
 			CandidateLimit:     exCandLimit,
 			MaxPostingsScanned: exMaxPostings,
@@ -1256,6 +1307,10 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 		return Response{}, err
 	}
 	vectorMode, err := e.resolveVectorMode(opts.VectorMode)
+	if err != nil {
+		return Response{}, err
+	}
+	fuzzyMode, err := normalizeFuzzyMode(opts.Fuzzy)
 	if err != nil {
 		return Response{}, err
 	}
@@ -1357,7 +1412,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "updated_at", Range: rng})
 			}
 
-			hResp, notes, err := e.runCollectionHybrid(ctx, e.store.GHItems, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, max(1, opts.MaxPerThread))
+			hResp, notes, err := e.runCollectionHybrid(ctx, e.store.GHItems, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, fuzzyMode, leaves, topK, max(1, opts.MaxPerThread))
 			if err != nil {
 				itemErr = err
 				return
@@ -1368,11 +1423,13 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 			itemHits = decodeGHItemHybridResults(hResp.Results, opts.Query)
 			if opts.Explain && mode == "lexical" {
 				exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(1)
+				exQMode := normalizeQueryMode(opts.QueryMode)
 				if ex, _, exErr := searchTextWithBudgetRetry(e.store.GHItems, collections.TextSearchOptions{
 					IndexName:          store.TextIndexName,
 					Query:              opts.Query,
-					QueryMode:          normalizeQueryMode(opts.QueryMode),
-					Operator:           normalizeOperator(opts.Operator),
+					QueryMode:          exQMode,
+					Operator:           effectiveOperator(opts.Operator, opts.Query, exQMode),
+					Fuzzy:              fuzzyMode,
 					TopK:               1,
 					CandidateLimit:     exCandLimit,
 					MaxPostingsScanned: exMaxPostings,
@@ -1427,7 +1484,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 				}
 				leaves = append(leaves, collections.HybridScalarFilter{IndexName: "updated_at", Range: rng})
 			}
-			hResp, notes, err := e.runCollectionHybrid(ctx, e.store.GHComments, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, leaves, topK, 1)
+			hResp, notes, err := e.runCollectionHybrid(ctx, e.store.GHComments, opts.Query, qVec, mode, vectorMode, opts.Operator, opts.QueryMode, fuzzyMode, leaves, topK, 1)
 			if err != nil {
 				commentErr = err
 				return
@@ -1679,6 +1736,9 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if err != nil {
 		return Response{}, err
 	}
+	if _, err := normalizeFuzzyMode(opts.Fuzzy); err != nil {
+		return Response{}, err
+	}
 	wantRepo, wantIssues, wantPRs, wantComments := false, false, false, false
 	if len(opts.Sources) == 0 {
 		wantRepo, wantIssues, wantPRs, wantComments = true, true, true, true
@@ -1783,6 +1843,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				VectorMode:       vectorMode,
 				Operator:         opts.Operator,
 				QueryMode:        opts.QueryMode,
+				Fuzzy:            opts.Fuzzy,
 				TopK:             topK,
 				MaxChunksPerFile: maxPerParent,
 				Explain:          opts.Explain,
@@ -1803,6 +1864,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				VectorMode:   vectorMode,
 				Operator:     opts.Operator,
 				QueryMode:    opts.QueryMode,
+				Fuzzy:        opts.Fuzzy,
 				ExcludeBots:  opts.ExcludeBots,
 				TopK:         topK,
 				MaxPerThread: maxPerParent,
@@ -2117,6 +2179,7 @@ func (e *Engine) runCollectionHybrid(
 	query string,
 	qVec []float32,
 	mode, vectorMode, operator, queryMode string,
+	fuzzy collections.TextSearchFuzzyMode,
 	leaves []collections.HybridScalarFilter,
 	topK, maxPerParent int,
 ) (collections.HybridSearchResponse, []string, error) {
@@ -2131,14 +2194,17 @@ func (e *Engine) runCollectionHybrid(
 	if len(leaves) > 0 && (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
 		reqTopK = min(topK*10, 200)
 	}
+	qMode := normalizeQueryMode(queryMode)
+	op := effectiveOperator(operator, query, qMode)
 	if (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
 		return executeVectorOrHybridSearch(ctx, vectorHybridRequest{
 			col:                col,
 			mode:               mode,
 			vectorMode:         vectorMode,
 			query:              query,
-			queryMode:          normalizeQueryMode(queryMode),
-			operator:           normalizeOperator(operator),
+			queryMode:          qMode,
+			operator:           op,
+			fuzzy:              fuzzy,
 			qVec:               qVec,
 			textCandLimit:      textCandLimit,
 			textMaxPostings:    textMaxPostings,
@@ -2156,8 +2222,9 @@ func (e *Engine) runCollectionHybrid(
 		Text: &collections.HybridTextQuery{
 			IndexName:          store.TextIndexName,
 			Query:              query,
-			QueryMode:          normalizeQueryMode(queryMode),
-			Operator:           normalizeOperator(operator),
+			QueryMode:          qMode,
+			Operator:           op,
+			Fuzzy:              fuzzy,
 			CandidateLimit:     textCandLimit,
 			MaxPostingsScanned: textMaxPostings,
 			IncludeTextMatches: true,

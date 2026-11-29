@@ -21,8 +21,9 @@ import (
 const phrasePositionMatchBudget = 4096
 
 // findTokenizedPhraseSpan matches queryTokens in order against text using
-// TreeDB's exact TextAnalyzerSimple tokenization and cumulative slop semantics
-// (enforcing documentGap >= expectedGap and cumulative excess gap <= slop).
+// TreeDB's configured analyzer (store.TextAnalyzer) tokenization and cumulative
+// slop semantics (enforcing documentGap >= expectedGap and cumulative excess
+// gap <= slop).
 func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, slop int) (startByte, endByte int, ok bool) {
 	if len(queryTokens) == 0 || text == "" {
 		return 0, 0, false
@@ -30,7 +31,7 @@ func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, s
 	if slop < 0 {
 		slop = 0
 	}
-	docTokens, err := collections.AnalyzeTextWithOptions(collections.TextAnalyzerSimple, store.TextAnalyzerOptions(), text)
+	docTokens, err := collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), text)
 	if err != nil || len(docTokens) < len(queryTokens) {
 		return 0, 0, false
 	}
@@ -200,7 +201,7 @@ func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int
 	var info phraseMatchInfo
 	var qTokens []collections.TextToken
 	if !exactLiteral {
-		qTokens, _ = collections.AnalyzeTextWithOptions(collections.TextAnalyzerSimple, store.TextAnalyzerOptions(), phrase)
+		qTokens, _ = collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), phrase)
 	}
 	for _, f := range fields {
 		if strings.TrimSpace(f.text) == "" {

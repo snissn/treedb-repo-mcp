@@ -614,12 +614,13 @@ func syncFileList(
 		err             error
 	}
 
+	var verifiedDirs sync.Map
 	processOneFile := func(norm string) processedRepoFile {
 		ext, lang, include, _ := cfg.ClassifyRepoFile(norm)
 		if !include {
 			return processedRepoFile{norm: norm, skipped: true, markStale: true}
 		}
-		info, raw, safeOK, tooLarge, err := readSafeRepoFile(repoRoot, norm, cfg.MaxFileBytes)
+		info, raw, safeOK, tooLarge, err := readSafeRepoFileWithDirCache(repoRoot, norm, cfg.MaxFileBytes, &verifiedDirs)
 		if !safeOK {
 			return processedRepoFile{norm: norm, markStale: true}
 		}
@@ -1130,6 +1131,10 @@ func openRepoRoot(repoDir string) (*os.Root, error) {
 // path with zero symlink components (neither intermediate directories nor the
 // target file itself) and points to a regular file inside repoRoot.
 func lstatSafeRegularRepoFile(repoRoot *os.Root, norm string) (os.FileInfo, bool) {
+	return lstatSafeRegularRepoFileWithDirCache(repoRoot, norm, nil)
+}
+
+func lstatSafeRegularRepoFileWithDirCache(repoRoot *os.Root, norm string, verifiedDirs *sync.Map) (os.FileInfo, bool) {
 	if repoRoot == nil || norm == "" || norm == "." || strings.HasPrefix(norm, "/") {
 		return nil, false
 	}
@@ -1144,29 +1149,40 @@ func lstatSafeRegularRepoFile(repoRoot *os.Root, norm string) (os.FileInfo, bool
 		} else {
 			cur = cur + string(filepath.Separator) + part
 		}
-		info, err := repoRoot.Lstat(cur)
-		if err != nil {
-			return nil, false
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, false
-		}
 		if i < len(parts)-1 {
-			if !info.IsDir() {
+			if verifiedDirs != nil {
+				if v, ok := verifiedDirs.Load(cur); ok {
+					if !v.(bool) {
+						return nil, false
+					}
+					continue
+				}
+			}
+			info, err := repoRoot.Lstat(cur)
+			ok := err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+			if verifiedDirs != nil {
+				verifiedDirs.Store(cur, ok)
+			}
+			if !ok {
 				return nil, false
 			}
-		} else {
-			if !info.Mode().IsRegular() {
-				return nil, false
-			}
-			return info, true
+			continue
 		}
+		info, err := repoRoot.Lstat(cur)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, false
+		}
+		return info, true
 	}
 	return nil, false
 }
 
 func readSafeRepoFile(repoRoot *os.Root, norm string, maxBytes int64) (os.FileInfo, []byte, bool, bool, error) {
-	linfo, ok := lstatSafeRegularRepoFile(repoRoot, norm)
+	return readSafeRepoFileWithDirCache(repoRoot, norm, maxBytes, nil)
+}
+
+func readSafeRepoFileWithDirCache(repoRoot *os.Root, norm string, maxBytes int64, verifiedDirs *sync.Map) (os.FileInfo, []byte, bool, bool, error) {
+	linfo, ok := lstatSafeRegularRepoFileWithDirCache(repoRoot, norm, verifiedDirs)
 	if !ok {
 		return nil, nil, false, false, nil
 	}

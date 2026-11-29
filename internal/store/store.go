@@ -31,6 +31,7 @@ const (
 	ColSyncState     = "sync_state"
 
 	TextIndexName            = "lexical"
+	TextAnalyzer             = collections.TextAnalyzerCode
 	VectorIndexName          = "embedding_graph"
 	VectorQuantizedIndexName = "embedding_scalar_u8"
 )
@@ -134,6 +135,8 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 			DisableBackgroundPrune:   true,
 			LeafPageReadCacheEntries: 32768,
 		}
+		opts.ValueLog.GroupedFrameCacheEntries = 8192
+		opts.ValueLog.GroupedFrameCacheMaxBytes = 128 << 20
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb read-only %q: %w", dbDir, err)
@@ -172,10 +175,9 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 				profile = treedb.ProfileCommandWALDurable
 			}
 		}
-		opts := treedb.OptionsFor(profile, dbDir)
+		opts := treedb.OptionsForSemantic(profile, dbDir)
 		opts.IndexOuterLeavesInValueLog = true
 		opts.ValueLog.PointerThreshold = 512
-		opts.LeafPageReadCacheEntries = 32768
 		opts.BackgroundCheckpointInterval = -1
 		opts.BackgroundCheckpointIdleDuration = -1
 		// Disable the 30s background index vacuum goroutine so index vacuuming
@@ -184,9 +186,7 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 		// (see snissn/gomap#5899).
 		opts.BackgroundIndexVacuumInterval = -1
 		// Disable background generational value-log maintenance so compaction
-		// runs deterministically inside explicit Maintain() -> CompactStorage
-		// and idle daemons do not spin in rewrite_stage_confirm_exit
-		// (see snissn/gomap#5942).
+		// runs deterministically inside explicit Maintain() -> CompactStorage.
 		opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
@@ -404,7 +404,10 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 
 // TextAnalyzerOptions returns the persisted analyzer options used by all text indexes.
 func TextAnalyzerOptions() *collections.TextAnalyzerOptions {
-	return &collections.TextAnalyzerOptions{StopWords: ConservativeStopWords}
+	return &collections.TextAnalyzerOptions{
+		Stemmer:   collections.TextStemmerEnglish,
+		StopWords: ConservativeStopWords,
+	}
 }
 
 func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
@@ -477,7 +480,7 @@ func (s *Store) ensureCollections() error {
 			TextIndexes: []collections.TextIndexDefinition{{
 				Name:            TextIndexName,
 				Version:         collections.TextIndexVersionV2,
-				Analyzer:        collections.TextAnalyzerSimple,
+				Analyzer:        TextAnalyzer,
 				AnalyzerOptions: TextAnalyzerOptions(),
 				StorePositions:  true,
 				Fields: []collections.TextIndexField{
@@ -520,7 +523,7 @@ func (s *Store) ensureCollections() error {
 			TextIndexes: []collections.TextIndexDefinition{{
 				Name:            TextIndexName,
 				Version:         collections.TextIndexVersionV2,
-				Analyzer:        collections.TextAnalyzerSimple,
+				Analyzer:        TextAnalyzer,
 				AnalyzerOptions: TextAnalyzerOptions(),
 				StorePositions:  true,
 				Fields: []collections.TextIndexField{
@@ -553,7 +556,7 @@ func (s *Store) ensureCollections() error {
 			TextIndexes: []collections.TextIndexDefinition{{
 				Name:            TextIndexName,
 				Version:         collections.TextIndexVersionV2,
-				Analyzer:        collections.TextAnalyzerSimple,
+				Analyzer:        TextAnalyzer,
 				AnalyzerOptions: TextAnalyzerOptions(),
 				StorePositions:  true,
 				Fields: []collections.TextIndexField{
