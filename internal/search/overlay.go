@@ -739,7 +739,7 @@ func classifyCommitPath(ctx context.Context, cfg config.Config, repoDir, targetS
 	if prefix, err := gitRepoSubdirPrefix(ctx, repoDir); err == nil && prefix != "" {
 		treePath = prefix + lookupPath
 	}
-	out, err := gitRunStdout(ctx, repoDir, nil, "ls-tree", "-z", targetSHA, "--", treePath)
+	out, err := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath)
 	if err != nil || len(out) == 0 {
 		return "not_found", "not_found", fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))])
 	}

@@ -462,3 +462,88 @@ func TestCommitPinnedOverlayExcludesSymlinks(t *testing.T) {
 		t.Fatalf("symlink target path must not be indexed as file content, got %+v", res.Hits)
 	}
 }
+
+func TestCommitPinnedOverlaySubdirRepoDir(t *testing.T) {
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "monorepo")
+	subDir := filepath.Join(rootDir, "pkg", "svc")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, rootDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(rootDir, "outside.go"), []byte("package root\nfunc OutsideToken() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "service.go"), []byte("package svc\nfunc SubdirBase() string { return \"sub_base_tok\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "ignored.bin"), []byte("binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, rootDir, "add", ".")
+	runGitCommit(t, rootDir, "commit", "-m", "base")
+	baseSHA := runGitCommit(t, rootDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(subDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit modifying both outside.go and pkg/svc/service.go
+	runGitCommit(t, rootDir, "checkout", "-b", "feat/sub")
+	if err := os.WriteFile(filepath.Join(rootDir, "outside.go"), []byte("package root\nfunc OutsideBranchToken() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "service.go"), []byte("package svc\nfunc SubdirNew() string { return \"sub_feat_tok\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, rootDir, "add", ".")
+	runGitCommit(t, rootDir, "commit", "-m", "subdir change")
+	featSHA := runGitCommit(t, rootDir, "rev-parse", "HEAD")
+	runGitCommit(t, rootDir, "checkout", "main")
+
+	eng := search.NewEngine(st)
+	ctx := context.Background()
+
+	// Must find updated subdir file normalized to "service.go" and mask old token
+	resNew, err := eng.SearchCode(ctx, search.CodeOptions{Query: "sub_feat_tok", Ref: featSHA})
+	if err != nil {
+		t.Fatalf("subdir SearchCode new: %v", err)
+	}
+	if len(resNew.Hits) != 1 || resNew.Hits[0].Path != "service.go" {
+		t.Fatalf("expected service.go hit, got %+v", resNew.Hits)
+	}
+	resOld, err := eng.SearchCode(ctx, search.CodeOptions{Query: "sub_base_tok", Ref: featSHA})
+	if err != nil {
+		t.Fatalf("subdir SearchCode old: %v", err)
+	}
+	if len(resOld.Hits) != 0 {
+		t.Fatalf("expected old subdir token masked, got %+v", resOld.Hits)
+	}
+	// Must NOT leak outside.go into subdir overlay
+	resOut, err := eng.SearchCode(ctx, search.CodeOptions{Query: "OutsideBranchToken", Ref: featSHA})
+	if err != nil {
+		t.Fatalf("subdir SearchCode outside: %v", err)
+	}
+	if len(resOut.Hits) != 0 {
+		t.Fatalf("expected outside.go excluded from subdir overlay, got %+v", resOut.Hits)
+	}
+	// classifyCommitPath via GetFileContextAtRef must find excluded file at subdir path (no double-prefix)
+	ctxIgn, err := eng.GetFileContextAtRef(ctx, "ignored.bin", baseSHA, -1, 0, 0)
+	if err != nil {
+		t.Fatalf("GetFileContextAtRef excluded subdir file: %v", err)
+	}
+	if ctxIgn.Status != "excluded" || ctxIgn.SkipReason != "excluded_extension" {
+		t.Fatalf("expected excluded_extension for ignored.bin in subdir RepoDir, got %+v", ctxIgn)
+	}
+}
