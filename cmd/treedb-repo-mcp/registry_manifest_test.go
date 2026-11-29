@@ -73,6 +73,20 @@ func TestServerJSON_MatchesOfficialMCPSchemaConstraints(t *testing.T) {
 	if m.Repository == nil || m.Repository.Source != "github" || !strings.HasPrefix(m.Repository.URL, "https://github.com/") {
 		t.Fatalf("invalid repository metadata: %+v", m.Repository)
 	}
+	licRaw, err := os.ReadFile(filepath.Join(root, "LICENSE"))
+	if err != nil {
+		t.Fatalf("read root LICENSE: %v", err)
+	}
+	if !strings.Contains(string(licRaw), "MIT License") {
+		t.Fatalf("expected root LICENSE to contain MIT License header")
+	}
+	relWorkflow, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release.yml: %v", err)
+	}
+	if !strings.Contains(string(relWorkflow), "README.md llms.txt LICENSE") {
+		t.Fatalf("expected release.yml to package LICENSE alongside README.md and llms.txt")
+	}
 	// If any remote endpoints are declared, Official MCP Registry requires public HTTPS URLs
 	// (rejecting http://, localhost, loopback, and private IPs).
 	for _, r := range m.Remotes {
