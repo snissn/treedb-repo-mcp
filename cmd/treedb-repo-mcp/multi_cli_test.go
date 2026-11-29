@@ -27,11 +27,12 @@ func TestMultiRepoCLIFlow(t *testing.T) {
 	}
 
 	cfgPath := filepath.Join(tmp, "repos.toml")
-	if err := runRepoAdd([]string{"--config", cfgPath, "--name", "snissn/gomap", "--no-github", "--no-watch", "--data-dir", filepath.Join(tmp, "d-a"), repoA}); err != nil {
-		t.Fatalf("repo add A: %v", err)
+	// Test operand-first flag ordering matching documented usage.
+	if err := runRepoAdd([]string{repoA, "--config", cfgPath, "--name", "snissn/gomap", "--no-github", "--no-watch", "--data-dir", filepath.Join(tmp, "d-a")}); err != nil {
+		t.Fatalf("repo add A (operand-first): %v", err)
 	}
 	if err := runRepoAdd([]string{"--config", cfgPath, "--name", "snissn/physics", "--no-github", "--no-watch", "--data-dir", filepath.Join(tmp, "d-b"), repoB}); err != nil {
-		t.Fatalf("repo add B: %v", err)
+		t.Fatalf("repo add B (flags-first): %v", err)
 	}
 
 	if err := runMultiSync(context.Background(), cfgPath, false, false, true); err != nil {
@@ -45,8 +46,8 @@ func TestMultiRepoCLIFlow(t *testing.T) {
 		t.Fatalf("repos status table: %v", err)
 	}
 
-	if err := runRepoRemove([]string{"--config", cfgPath, "snissn/gomap"}); err != nil {
-		t.Fatalf("repo remove: %v", err)
+	if err := runRepoRemove([]string{"snissn/gomap", "--config", cfgPath}); err != nil {
+		t.Fatalf("repo remove (operand-first): %v", err)
 	}
 	reg, err := config.LoadRegistry(cfgPath)
 	if err != nil {

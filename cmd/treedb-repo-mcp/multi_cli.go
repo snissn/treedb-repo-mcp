@@ -52,8 +52,32 @@ func runReposCommand(args []string) error {
 	}
 }
 
+// parseFlagsInterspersed parses flags even when positional operands appear before
+// flags (e.g. `repo add /path --config custom.toml --no-github`), matching standard
+// POSIX/CLI ergonomics instead of Go's default stop-at-first-positional behavior.
+func parseFlagsInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	cur := args
+	for len(cur) > 0 {
+		if err := fs.Parse(cur); err != nil {
+			return nil, err
+		}
+		rem := fs.Args()
+		if len(rem) == 0 {
+			break
+		}
+		if rem[0] == "--" {
+			positional = append(positional, rem[1:]...)
+			break
+		}
+		positional = append(positional, rem[0])
+		cur = rem[1:]
+	}
+	return positional, nil
+}
+
 func runRepoAdd(args []string) error {
-	fs := flag.NewFlagSet("repo add", flag.ExitOnError)
+	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file (repos.toml or repos.json)")
 	name := fs.String("name", "", "Canonical repository name (defaults to GitHub owner/repo or directory basename)")
 	ghRepo := fs.String("github-repo", "", "Optional GitHub owner/repo override")
@@ -61,14 +85,16 @@ func runRepoAdd(args []string) error {
 	noGitHub := fs.Bool("no-github", false, "Disable GitHub indexing for this repo")
 	noWatch := fs.Bool("no-watch", false, "Disable fsnotify watching for this repo")
 	gitPoll := fs.String("git-poll", "", "Optional git poll interval override (e.g. 60s, 0s)")
-	_ = fs.Parse(args)
-
-	if fs.NArg() < 1 {
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
 		return errors.New("usage: treedb-repo-mcp repo add <path> [--name owner/repo] [--config path]")
 	}
 	entry := config.RepoEntry{
 		Name:       strings.TrimSpace(*name),
-		Path:       fs.Arg(0),
+		Path:       pos[0],
 		GitHubRepo: strings.TrimSpace(*ghRepo),
 		DataDir:    strings.TrimSpace(*dataDir),
 	}
@@ -92,13 +118,16 @@ func runRepoAdd(args []string) error {
 }
 
 func runRepoRemove(args []string) error {
-	fs := flag.NewFlagSet("repo remove", flag.ExitOnError)
+	fs := flag.NewFlagSet("repo remove", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file")
-	_ = fs.Parse(args)
-	if fs.NArg() < 1 {
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
 		return errors.New("usage: treedb-repo-mcp repo remove <name-or-path> [--config path]")
 	}
-	reg, removed, err := config.RemoveRepoFromRegistry(*cfgPath, fs.Arg(0))
+	reg, removed, err := config.RemoveRepoFromRegistry(*cfgPath, pos[0])
 	if err != nil {
 		return err
 	}
@@ -122,7 +151,7 @@ func runReposStatus(args []string) error {
 		return err
 	}
 	if strings.TrimSpace(*socketOverride) != "" {
-		sockPath = strings.TrimSpace(*socketOverride)
+		sockPath = config.ExpandHomePath(*socketOverride)
 	}
 
 	var report daemon.MultiStatusReport
@@ -244,7 +273,7 @@ func runMultiDaemon(parentCtx context.Context, registryPath, sockOverride, httpO
 		return err
 	}
 	if strings.TrimSpace(sockOverride) != "" {
-		sockPath = strings.TrimSpace(sockOverride)
+		sockPath = config.ExpandHomePath(sockOverride)
 	}
 	if strings.TrimSpace(httpOverride) != "" {
 		httpAddr = strings.TrimSpace(httpOverride)
@@ -349,7 +378,7 @@ func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride s
 		return err
 	}
 	if strings.TrimSpace(sockOverride) != "" {
-		sockPath = strings.TrimSpace(sockOverride)
+		sockPath = config.ExpandHomePath(sockOverride)
 	}
 	if strings.TrimSpace(httpOverride) != "" {
 		httpAddr = strings.TrimSpace(httpOverride)
@@ -384,7 +413,7 @@ func runMultiMCP(ctx context.Context, registryPath, sockOverride, httpOverride s
 
 	var autoArgs []string
 	if !noAutoStart {
-		autoArgs = []string{"daemon", "--config", registryPath, "--socket", sockPath}
+		autoArgs = []string{"daemon", "--config", config.CanonicalPath(registryPath), "--socket", sockPath}
 		if httpAddr != "" {
 			autoArgs = append(autoArgs, "--http", httpAddr)
 		}

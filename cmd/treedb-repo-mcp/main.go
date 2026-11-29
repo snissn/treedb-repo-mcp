@@ -541,6 +541,9 @@ func runQuery(args []string) error {
 	if q == "" {
 		return errors.New("query text is required")
 	}
+	if strings.TrimSpace(cf.configPath) != "" {
+		return errors.New("query does not accept --config; use `treedb-repo-mcp mcp --config ...` or pass `--repo <path>`")
+	}
 	cfg, err := cf.toConfig()
 	if err != nil {
 		return err
@@ -661,7 +664,7 @@ func runStatus(args []string) error {
 			return err
 		}
 		if strings.TrimSpace(cf.socketPath) != "" {
-			sockPath = strings.TrimSpace(cf.socketPath)
+			sockPath = config.ExpandHomePath(cf.socketPath)
 		}
 		var rep daemon.MultiStatusReport
 		if sockPath != "" {

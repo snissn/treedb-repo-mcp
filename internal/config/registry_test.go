@@ -147,3 +147,109 @@ func TestRegistryAddRemoveAndDuplicateRejection(t *testing.T) {
 		t.Fatalf("unexpected after remove: removed=%q repos=%+v", removed, regAfter.Repos)
 	}
 }
+
+func TestRegistryCanonicalSocketAndEmbeddingOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	dir1 := filepath.Join(tmp, "proj1")
+	dir2 := filepath.Join(tmp, "proj2")
+	repo1 := filepath.Join(dir1, "r1")
+	repo2 := filepath.Join(dir2, "r2")
+	_ = os.MkdirAll(repo1, 0o755)
+	_ = os.MkdirAll(repo2, 0o755)
+
+	reg1 := filepath.Join(dir1, "repos.toml")
+	reg2 := filepath.Join(dir2, "repos.toml")
+
+	// Distinct directories must hash to distinct sockets even when invoked with the same basename.
+	s1 := DefaultMultiSocketPath(reg1)
+	s2 := DefaultMultiSocketPath(reg2)
+	if s1 == s2 {
+		t.Fatalf("expected distinct sockets for distinct registry paths, both got %q", s1)
+	}
+	// Relative and absolute references to the same file must hash identically.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(cwd) })
+	if err := os.Chdir(dir1); err != nil {
+		t.Fatal(err)
+	}
+	if relSock := DefaultMultiSocketPath("repos.toml"); relSock != s1 {
+		t.Fatalf("relative socket %q != abs socket %q", relSock, s1)
+	}
+
+	// Broken embedding config (missing dims) must fail ResolveRepoConfigs.
+	brokenTOML := `
+[[repos]]
+name = "r1"
+path = "` + repo1 + `"
+[repos.embedding]
+provider = "openai_compat"
+`
+	if err := os.WriteFile(reg1, []byte(brokenTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parsedBroken, err := LoadRegistry(reg1)
+	if err != nil {
+		t.Fatalf("LoadRegistry broken: %v", err)
+	}
+	if _, _, _, err := ResolveRepoConfigs(parsedBroken, reg1); err == nil {
+		t.Fatal("expected error when embedding provider is set without positive dimensions")
+	}
+
+	// Explicit disable override [repos.embedding] provider = "" must survive SaveRegistry -> LoadRegistry.
+	overrideTOML := `
+[defaults]
+include_extensions = [
+  "toml",
+  "yaml",
+]
+[defaults.embedding]
+provider = "hashing"
+dimensions = 64
+
+[[repos]]
+name = "r1"
+path = "` + repo1 + `"
+
+[[repos]]
+name = "r2"
+path = "` + repo2 + `"
+[repos.embedding]
+provider = ""
+`
+	if err := os.WriteFile(reg1, []byte(overrideTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := LoadRegistry(reg1)
+	if err != nil {
+		t.Fatalf("LoadRegistry override: %v", err)
+	}
+	savedPath := filepath.Join(tmp, "resaved.toml")
+	if err := SaveRegistry(savedPath, parsed); err != nil {
+		t.Fatalf("SaveRegistry: %v", err)
+	}
+	reloaded, err := LoadRegistry(savedPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry reloaded: %v", err)
+	}
+	resolved, _, _, err := ResolveRepoConfigs(reloaded, savedPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs reloaded: %v", err)
+	}
+	if !resolved[0].Config.Embedding.Enabled() {
+		t.Fatalf("expected r1 to inherit defaults.embedding")
+	}
+	if resolved[1].Config.Embedding.Enabled() {
+		t.Fatalf("expected r2 explicit disable override to survive SaveRegistry, got %+v", resolved[1].Config.Embedding)
+	}
+
+	// Reject malformed TOML single quotes and empty array elements.
+	if _, err := ParseRegistryTOML("socket_path = 'a' 'b'\n"); err == nil {
+		t.Fatal("expected error for internal single quote")
+	}
+	if _, err := ParseRegistryTOML("[defaults]\ninclude_extensions = [\"a\", , \"b\"]\n"); err == nil {
+		t.Fatal("expected error for empty array element")
+	}
+}

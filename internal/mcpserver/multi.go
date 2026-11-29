@@ -149,19 +149,30 @@ func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {
 			return s.targets[idx], nil
 		}
 	}
-	// Exact case-insensitive match or unambiguous suffix "/<req>" (e.g. "gomap" -> "snissn/gomap").
+	// Exact case-insensitive match first, then unambiguous GitHubRepo or "/<req>" suffix match.
+	var ghMatches []RepoTarget
 	var suffixMatches []RepoTarget
 	for _, t := range targets {
 		tl := strings.ToLower(t.Name)
 		if tl == lower {
 			return t, nil
 		}
+		if t.Store != nil && strings.EqualFold(strings.TrimSpace(t.Store.Config().GitHubRepo), req) {
+			ghMatches = append(ghMatches, t)
+		}
 		if strings.HasSuffix(tl, "/"+lower) {
 			suffixMatches = append(suffixMatches, t)
 		}
-		if t.Store != nil && strings.EqualFold(strings.TrimSpace(t.Store.Config().GitHubRepo), req) {
-			return t, nil
+	}
+	if len(ghMatches) == 1 {
+		return ghMatches[0], nil
+	}
+	if len(ghMatches) > 1 {
+		names := make([]string, len(ghMatches))
+		for i, m := range ghMatches {
+			names[i] = m.Name
 		}
+		return RepoTarget{}, fmt.Errorf("ambiguous github_repo %q matches %s; specify full repo name", requested, strings.Join(names, ", "))
 	}
 	if len(suffixMatches) == 1 {
 		return suffixMatches[0], nil
@@ -261,6 +272,8 @@ func (s *Server) runFanOutResponse(
 	}
 	var allHits []search.Hit
 	var errs []string
+	anyChildTruncated := false
+	anyBudgetExhausted := false
 	for _, p := range parts {
 		if p.err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", p.name, p.err))
@@ -271,6 +284,16 @@ func (s *Server) runFanOutResponse(
 		}
 		if merged.Mode == "" {
 			merged.Mode = p.res.Mode
+		} else if p.res.Mode != "" && p.res.Mode != merged.Mode {
+			merged.Mode = "mixed"
+		}
+		if p.res.Stats != nil {
+			if p.res.Stats.Truncated {
+				anyChildTruncated = true
+			}
+			if p.res.Stats.CandidateBudgetExhausted {
+				anyBudgetExhausted = true
+			}
 		}
 		if p.res.Snapshot != nil {
 			snap := *p.res.Snapshot
@@ -306,8 +329,8 @@ func (s *Server) runFanOutResponse(
 		}
 		return allHits[i].ID < allHits[j].ID
 	})
-	truncated := len(allHits) > topK
-	if truncated {
+	truncated := len(allHits) > topK || anyChildTruncated
+	if len(allHits) > topK {
 		allHits = allHits[:topK]
 	}
 	for i := range allHits {
@@ -316,8 +339,9 @@ func (s *Server) runFanOutResponse(
 	merged.Hits = allHits
 	merged.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 	merged.Stats = &search.ResultStats{
-		ReturnedHits: len(allHits),
-		Truncated:    truncated,
+		ReturnedHits:             len(allHits),
+		Truncated:                truncated,
+		CandidateBudgetExhausted: anyBudgetExhausted,
 	}
 	return merged, nil
 }

@@ -100,7 +100,7 @@ func ComputeRepoSummary(name string, rep StatusReport) RepoSummary {
 			s.LastGitHubPol = rep.Daemon.LastGitHubSync
 		}
 		switch {
-		case rep.Daemon.Watching && rep.Daemon.WatchDegraded:
+		case rep.Daemon.WatchDegraded:
 			s.WatcherState = "degraded"
 		case rep.Daemon.Watching:
 			s.WatcherState = "watching"
@@ -136,7 +136,7 @@ func ComputeRepoSummary(name string, rep StatusReport) RepoSummary {
 		s.HealthReason = "repository has not been indexed yet"
 	case s.HeadSHA != "" && s.IndexedSHA != "" && s.HeadSHA != s.IndexedSHA:
 		s.Health = "stale"
-		if s.LagUnknown {
+		if s.LagUnknown || s.LagCommits == 0 {
 			s.HealthReason = fmt.Sprintf("indexed %s differs from HEAD %s", shortSHA(s.IndexedSHA), shortSHA(s.HeadSHA))
 		} else {
 			s.HealthReason = fmt.Sprintf("indexed %s is %d commit(s) behind HEAD %s", shortSHA(s.IndexedSHA), s.LagCommits, shortSHA(s.HeadSHA))
@@ -389,12 +389,13 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if qRepo := strings.TrimSpace(r.URL.Query().Get("repo")); qRepo != "" {
-			if mr, ok := m.byLower[strings.ToLower(qRepo)]; ok {
-				_ = json.NewEncoder(w).Encode(mr.Daemon.Status())
+			mr, err := m.resolveRepoHTTP(qRepo)
+			if err != nil {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 				return
 			}
-			w.WriteHeader(http.StatusNotFound)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": fmt.Sprintf("unknown repo %q", qRepo)})
+			_ = json.NewEncoder(w).Encode(mr.Daemon.Status())
 			return
 		}
 		_ = json.NewEncoder(w).Encode(m.MultiStatus())
@@ -471,17 +472,39 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	return serveErr
 }
 
+func (m *MultiDaemon) resolveRepoHTTP(qRepo string) (*MountedRepo, error) {
+	lower := strings.ToLower(strings.TrimSpace(qRepo))
+	if mr, ok := m.byLower[lower]; ok {
+		return mr, nil
+	}
+	var suffixMatches []*MountedRepo
+	for _, mr := range m.repos {
+		if strings.HasSuffix(strings.ToLower(mr.Name), "/"+lower) {
+			suffixMatches = append(suffixMatches, mr)
+		}
+	}
+	if len(suffixMatches) == 1 {
+		return suffixMatches[0], nil
+	}
+	if len(suffixMatches) > 1 {
+		return nil, fmt.Errorf("ambiguous repo %q", qRepo)
+	}
+	return nil, fmt.Errorf("unknown repo %q", qRepo)
+}
+
 // FetchMultiStatusOverUnix queries GET /status from a live multi-repo daemon
 // listening on sockPath.
 func FetchMultiStatusOverUnix(ctx context.Context, sockPath string) (MultiStatusReport, error) {
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(dialCtx, "unix", sockPath)
-			},
+	tr := &http.Transport{
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", sockPath)
 		},
-		Timeout: 5 * time.Second,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   5 * time.Second,
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/status", nil)
 	if err != nil {
@@ -502,6 +525,9 @@ func FetchMultiStatusOverUnix(ctx context.Context, sockPath string) (MultiStatus
 	var out MultiStatusReport
 	if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
 		return MultiStatusReport{}, fmt.Errorf("decode multi-status: %w", err)
+	}
+	if !out.MultiRepo {
+		return MultiStatusReport{}, errors.New("socket responded with single-repo status, not multi-repo daemon")
 	}
 	return out, nil
 }

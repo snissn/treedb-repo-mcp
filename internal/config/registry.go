@@ -67,16 +67,21 @@ func DefaultRegistryPath() string {
 }
 
 // DefaultMultiSocketPath returns the default Unix socket path for a multi-repo daemon.
+// registryPath is expanded and resolved to an absolute cleaned path before hashing so
+// relative, tilde, and absolute references to the same registry share one socket, while
+// different registries with the same filename (e.g. ./repos.toml) get distinct sockets.
 func DefaultMultiSocketPath(registryPath string) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = os.TempDir()
 	}
-	h := shortHash(registryPath)
+	canon := CanonicalPath(registryPath)
+	h := shortHash(canon)
 	return DefaultSocketPath(filepath.Join(home, ".cache", "treedb-repo-mcp"), "multi-"+h+".sock", h)
 }
 
-func expandHomePath(p string) string {
+// ExpandHomePath expands a leading "~" or "~/" to the current user's home directory.
+func ExpandHomePath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
@@ -91,6 +96,32 @@ func expandHomePath(p string) string {
 	}
 	return p
 }
+
+// CanonicalPath expands "~", resolves p to a cleaned absolute path, and
+// resolves symlinks on existing paths (or their parent directory) so equivalent
+// references (e.g. /var vs /private/var on macOS, or relative vs absolute) map
+// to the exact same canonical path.
+func CanonicalPath(p string) string {
+	p = ExpandHomePath(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = filepath.Clean(abs)
+	} else {
+		p = filepath.Clean(p)
+	}
+	if realPath, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(realPath)
+	}
+	dir := filepath.Dir(p)
+	if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(filepath.Join(realDir, filepath.Base(p)))
+	}
+	return p
+}
+
+func expandHomePath(p string) string { return ExpandHomePath(p) }
 
 // LoadRegistry reads and parses a RegistryConfig from a .toml or .json file.
 func LoadRegistry(path string) (RegistryConfig, error) {
@@ -200,10 +231,8 @@ func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoCon
 		if err := cfg.ValidateGitPoll(); err != nil {
 			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
 		}
-		if cfg.Embedding.Enabled() {
-			if err := cfg.Embedding.Validate(); err != nil {
-				return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
-			}
+		if err := cfg.Embedding.Validate(); err != nil {
+			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
 		}
 		if err := cfg.ValidateDurabilityProfile(); err != nil {
 			return nil, "", "", fmt.Errorf("repos[%d] (%s): %w", i, entry.Path, err)
@@ -223,7 +252,8 @@ func ResolveRepoConfigs(reg RegistryConfig, registryPath string) ([]NamedRepoCon
 		}
 		seenNames[lowerName] = name
 
-		cleanDataDir := filepath.Clean(cfg.DataDir)
+		cleanDataDir := CanonicalPath(cfg.DataDir)
+		cfg.DataDir = cleanDataDir
 		if prev, dup := seenDataDirs[cleanDataDir]; dup {
 			return nil, "", "", fmt.Errorf("repo %q shares data_dir %q with %q", name, cleanDataDir, prev)
 		}
@@ -249,6 +279,9 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 		if err != nil {
 			return fmt.Errorf("invalid git_poll_interval %q: %w", s.GitPollInterval, err)
 		}
+		if d < 0 {
+			return fmt.Errorf("git_poll_interval must be >= 0, got %s", d)
+		}
 		cfg.GitPollInterval = d
 	}
 	if strings.TrimSpace(s.GitRemote) != "" {
@@ -262,12 +295,18 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 		if err != nil {
 			return fmt.Errorf("invalid github_poll_interval %q: %w", s.GitHubPollInterval, err)
 		}
+		if d < 0 {
+			return fmt.Errorf("github_poll_interval must be >= 0, got %s", d)
+		}
 		cfg.GitHubPollInterval = d
 	}
 	if strings.TrimSpace(s.WatchDebounce) != "" {
 		d, err := time.ParseDuration(strings.TrimSpace(s.WatchDebounce))
 		if err != nil {
 			return fmt.Errorf("invalid watch_debounce %q: %w", s.WatchDebounce, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("watch_debounce must be >= 0, got %s", d)
 		}
 		cfg.WatchDebounce = d
 	}
@@ -276,13 +315,25 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 		if err != nil {
 			return fmt.Errorf("invalid maintain_interval %q: %w", s.MaintainInterval, err)
 		}
+		if d < 0 {
+			return fmt.Errorf("maintain_interval must be >= 0, got %s", d)
+		}
 		cfg.MaintainInterval = d
+	}
+	if s.MaxFileBytes < 0 {
+		return fmt.Errorf("max_file_bytes must be >= 0, got %d", s.MaxFileBytes)
 	}
 	if s.MaxFileBytes > 0 {
 		cfg.MaxFileBytes = s.MaxFileBytes
 	}
+	if s.ChunkSizeRunes < 0 {
+		return fmt.Errorf("chunk_size_runes must be >= 0, got %d", s.ChunkSizeRunes)
+	}
 	if s.ChunkSizeRunes > 0 {
 		cfg.ChunkSizeRunes = s.ChunkSizeRunes
+	}
+	if s.ChunkOverlapRunes < 0 {
+		return fmt.Errorf("chunk_overlap_runes must be >= 0, got %d", s.ChunkOverlapRunes)
 	}
 	if s.ChunkOverlapRunes > 0 {
 		cfg.ChunkOverlapRunes = s.ChunkOverlapRunes
@@ -415,9 +466,9 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 	curRepoIdx := -1
 
 	lines := strings.Split(src, "\n")
-	for lineIdx, rawLine := range lines {
+	for lineIdx := 0; lineIdx < len(lines); lineIdx++ {
 		lineNo := lineIdx + 1
-		line := strings.TrimSpace(stripTOMLComment(rawLine))
+		line := strings.TrimSpace(stripTOMLComment(lines[lineIdx]))
 		if line == "" {
 			continue
 		}
@@ -463,6 +514,28 @@ func ParseRegistryTOML(src string) (RegistryConfig, error) {
 		}
 		key := strings.TrimSpace(line[:eq])
 		valRaw := strings.TrimSpace(line[eq+1:])
+		if strings.HasPrefix(valRaw, "[") && !strings.HasSuffix(valRaw, "]") {
+			var b strings.Builder
+			b.WriteString(valRaw)
+			closed := false
+			for lineIdx+1 < len(lines) {
+				lineIdx++
+				next := strings.TrimSpace(stripTOMLComment(lines[lineIdx]))
+				if next == "" {
+					continue
+				}
+				b.WriteByte(' ')
+				b.WriteString(next)
+				if strings.HasSuffix(next, "]") {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return RegistryConfig{}, fmt.Errorf("line %d: unterminated array for key %q", lineNo, key)
+			}
+			valRaw = b.String()
+		}
 
 		switch section {
 		case "root":
@@ -768,7 +841,11 @@ func parseTOMLString(raw string) (string, error) {
 		return strconv.Unquote(raw)
 	}
 	if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
-		return raw[1 : len(raw)-1], nil
+		inner := raw[1 : len(raw)-1]
+		if strings.ContainsRune(inner, '\'') {
+			return "", fmt.Errorf("single-quoted TOML string must not contain internal quotes: %q", raw)
+		}
+		return inner, nil
 	}
 	return "", fmt.Errorf("expected quoted string, got %q", raw)
 }
@@ -803,11 +880,14 @@ func parseTOMLStringArray(raw string) ([]string, error) {
 	inDouble := false
 	inSingle := false
 	escaped := false
-	flush := func() error {
+	flush := func(allowEmpty bool) error {
 		tok := strings.TrimSpace(cur.String())
 		cur.Reset()
 		if tok == "" {
-			return nil
+			if allowEmpty {
+				return nil
+			}
+			return errors.New("empty element in string array")
 		}
 		s, err := parseTOMLString(tok)
 		if err != nil {
@@ -847,7 +927,7 @@ func parseTOMLStringArray(raw string) ([]string, error) {
 			inSingle = true
 			cur.WriteByte(c)
 		case ',':
-			if err := flush(); err != nil {
+			if err := flush(false); err != nil {
 				return nil, err
 			}
 		default:
@@ -857,7 +937,8 @@ func parseTOMLStringArray(raw string) ([]string, error) {
 	if inDouble || inSingle {
 		return nil, errors.New("unterminated string in array")
 	}
-	if err := flush(); err != nil {
+	// Allow trailing comma (e.g. ["a", "b",]) while rejecting ["a", , "b"].
+	if err := flush(true); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -878,7 +959,7 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 		}
 		b.WriteString("[defaults]\n")
 		writeSettingsTOML(&b, reg.Defaults)
-		if reg.Defaults.Embedding != nil && reg.Defaults.Embedding.Enabled() {
+		if reg.Defaults.Embedding != nil {
 			b.WriteString("\n[defaults.embedding]\n")
 			writeEmbeddingTOML(&b, *reg.Defaults.Embedding)
 		}
@@ -899,7 +980,7 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 			fmt.Fprintf(&b, "data_dir = %s\n", strconv.Quote(r.DataDir))
 		}
 		writeSettingsTOML(&b, r.RepoSettings)
-		if r.Embedding != nil && r.Embedding.Enabled() {
+		if r.Embedding != nil {
 			b.WriteString("\n[repos.embedding]\n")
 			writeEmbeddingTOML(&b, *r.Embedding)
 		}
@@ -923,7 +1004,7 @@ func hasAnySettings(s RepoSettings) bool {
 		len(s.ExcludeExtensions) > 0 ||
 		len(s.BotLogins) > 0 ||
 		strings.TrimSpace(s.DurabilityProfile) != "" ||
-		(s.Embedding != nil && s.Embedding.Enabled())
+		s.Embedding != nil
 }
 
 func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
@@ -975,9 +1056,7 @@ func writeSettingsTOML(b *strings.Builder, s RepoSettings) {
 }
 
 func writeEmbeddingTOML(b *strings.Builder, e EmbeddingConfig) {
-	if strings.TrimSpace(e.Provider) != "" {
-		fmt.Fprintf(b, "provider = %s\n", strconv.Quote(e.Provider))
-	}
+	fmt.Fprintf(b, "provider = %s\n", strconv.Quote(strings.TrimSpace(e.Provider)))
 	if e.Dimensions > 0 {
 		fmt.Fprintf(b, "dimensions = %d\n", e.Dimensions)
 	}
