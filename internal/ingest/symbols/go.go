@@ -39,8 +39,8 @@ func extractGo(path string, src []byte) ([]Symbol, error) {
 			if d.Name == nil || d.Name.Name == "" || d.Name.Name == "_" {
 				continue
 			}
-			startLine := fset.Position(d.Pos()).Line
-			endLine := fset.Position(d.End()).Line
+			startLine := fset.PositionFor(d.Pos(), false).Line
+			endLine := fset.PositionFor(d.End(), false).Line
 			kind := "func"
 			qual := d.Name.Name
 			if d.Recv != nil && len(d.Recv.List) > 0 {
@@ -73,8 +73,8 @@ func extractGo(path string, src []byte) ([]Symbol, error) {
 					if !ok || ts.Name == nil || ts.Name.Name == "" || ts.Name.Name == "_" {
 						continue
 					}
-					startLine := fset.Position(ts.Pos()).Line
-					endLine := fset.Position(ts.End()).Line
+					startLine := fset.PositionFor(ts.Pos(), false).Line
+					endLine := fset.PositionFor(ts.End(), false).Line
 					kind := "type"
 					var sig string
 					switch ts.Type.(type) {
@@ -111,8 +111,8 @@ func extractGo(path string, src []byte) ([]Symbol, error) {
 					if !ok {
 						continue
 					}
-					startLine := fset.Position(vs.Pos()).Line
-					endLine := fset.Position(vs.End()).Line
+					startLine := fset.PositionFor(vs.Pos(), false).Line
+					endLine := fset.PositionFor(vs.End(), false).Line
 					rawSig := kw + sliceSrc(vs.Pos(), vs.End())
 					for _, ident := range vs.Names {
 						if ident == nil || ident.Name == "" || ident.Name == "_" {

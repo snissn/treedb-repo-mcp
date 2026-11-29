@@ -884,18 +884,23 @@ func walkJSOrTS(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, l
 			case "enum_declaration":
 				kind = "enum"
 			}
+			body := ch.ChildByFieldName("body", lang)
 			sigEnd := ch.EndByte()
-			if body := ch.ChildByFieldName("body", lang); body != nil {
+			if body != nil {
 				sigEnd = body.StartByte()
 			}
 			sig := sliceBetween(src, ch.StartByte(), sigEnd)
 			if ch.Type(lang) == "type_alias_declaration" {
 				sig = firstLineOfNode(ch, src)
 			}
+			qual := name
+			if scope != "" {
+				qual = scope + "." + name
+			}
 			sLine, eLine := nodeLineRange(ch)
 			*out = append(*out, Symbol{
 				Name:          name,
-				QualifiedName: name,
+				QualifiedName: qual,
 				Kind:          kind,
 				Lang:          langName,
 				StartLine:     sLine,
@@ -904,6 +909,9 @@ func walkJSOrTS(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, l
 				IsDef:         true,
 				IsExported:    exported,
 			})
+			if ch.Type(lang) == "interface_declaration" && body != nil {
+				walkJSOrTS(body, lang, src, langName, qual, exported, out)
+			}
 
 		case "lexical_declaration", "variable_declaration":
 			if scope != "" {

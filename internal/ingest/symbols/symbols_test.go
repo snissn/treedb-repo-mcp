@@ -42,10 +42,17 @@ func (s *Store) FlushAll() error {
 }
 
 func asmFastHash(p *byte) uint64
+
+//line generated.y:1000
+func afterLineDirective() {}
 `)
 	syms, err := Extract("go", "store.go", src)
 	if err != nil {
 		t.Fatalf("Extract go: %v", err)
+	}
+	ld := findSym(t, syms, "afterLineDirective")
+	if ld.StartLine != 28 {
+		t.Fatalf("expected physical line 28 ignoring //line directive, got %+v", ld)
 	}
 
 	c := findSym(t, syms, "DefaultLimit")
@@ -326,6 +333,7 @@ def run_sync(root: str) -> None:
 func TestExtract_TypeScriptAndJavaScript(t *testing.T) {
 	tsSrc := []byte(`export interface SearchHit {
   id: string;
+  score(): number;
 }
 
 export type ScoreKind = "bm25" | "rrf";
@@ -365,6 +373,9 @@ export declare function ambientFlush(limit: number): void;
 	}
 	if amb := findSym(t, tsSyms, "ambientFlush"); amb.Kind != "func" || amb.IsDef || !amb.IsExported {
 		t.Fatalf("unexpected TS ambient declare function: %+v", amb)
+	}
+	if im := findSym(t, tsSyms, "score"); im.Kind != "method" || im.QualifiedName != "SearchHit.score" || im.IsDef {
+		t.Fatalf("unexpected TS interface method signature: %+v", im)
 	}
 
 	jsSrc := []byte(`export class Router {
