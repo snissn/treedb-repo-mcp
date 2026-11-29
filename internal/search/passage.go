@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -192,13 +193,13 @@ func splitLineSpans(body string) []lineSpan {
 	return spans
 }
 
-func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store.TextAnalyzerSpec, maxRunes int, collectTerms bool) (int, int, []string) {
+func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store.TextAnalyzerSpec, maxRunes int, collectTerms bool) (int, int, bool, []string) {
 	if body == "" || len(spans) == 0 || strings.TrimSpace(query) == "" {
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 	qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, query)
 	if err != nil || len(qToks) == 0 {
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 	want := make(map[string]struct{}, len(qToks))
 	for _, qt := range qToks {
@@ -207,11 +208,11 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 		}
 	}
 	if len(want) == 0 {
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 	docToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, body)
 	if err != nil || len(docToks) == 0 {
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 	type matchTok struct {
 		term      string
@@ -228,6 +229,7 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 	}
 	ordered := true
 	prevStart := -1
+	prevEnd := -1
 	for _, dt := range docToks {
 		if _, ok := want[dt.Term]; ok {
 			s := dt.StartOffset
@@ -239,10 +241,11 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 				e = len(body)
 			}
 			if s <= e {
-				if s < prevStart {
+				if s < prevStart || (s == prevStart && e < prevEnd) {
 					ordered = false
 				}
 				prevStart = s
+				prevEnd = e
 				ln := lineIndexForOffset(spans, s)
 				sp := spans[ln]
 				sClamped := min(max(s, sp.start), sp.end)
@@ -264,7 +267,7 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 		}
 	}
 	if len(matches) == 0 {
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 	if !ordered {
 		sort.SliceStable(matches, func(i, j int) bool {
@@ -283,7 +286,7 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 		sort.Strings(matchedTerms)
 	}
 	if len(matches) == 1 {
-		return matches[0].start, matches[0].end, matchedTerms
+		return matches[0].start, matches[0].end, true, matchedTerms
 	}
 
 	// Score sliding windows against the actual passage rune budget:
@@ -329,7 +332,7 @@ func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store
 			bestEnd = matches[right].end
 		}
 	}
-	return bestStart, bestEnd, matchedTerms
+	return bestStart, bestEnd, true, matchedTerms
 }
 
 func lineIndexForOffset(spans []lineSpan, offset int) int {
@@ -425,7 +428,12 @@ func extractFocusedPassageDetailed(
 		return "", 0, 0, "", nil
 	}
 
-	matchStart, matchEnd, matchedTerms := findBestMatchAnchor(body, spans, query, spec, maxRunes, collectTerms)
+	matchStart, matchEnd, matched, matchedTerms := findBestMatchAnchor(body, spans, query, spec, maxRunes, collectTerms)
+	if !matched {
+		if idx := strings.IndexFunc(body, func(r rune) bool { return !unicode.IsSpace(r) }); idx >= 0 {
+			matchStart, matchEnd = idx, idx
+		}
+	}
 	anchorLo := lineIndexForOffset(spans, matchStart)
 	anchorHi := anchorLo
 	if matchEnd > matchStart {

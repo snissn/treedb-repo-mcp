@@ -142,6 +142,19 @@ func TestExtractFocusedPassage_ExactLineNumbersAndUTF8(t *testing.T) {
 	if !strings.Contains(pMulti, "alpha") || !strings.Contains(pMulti, "beta") || sMulti != 10 || eMulti != 12 {
 		t.Fatalf("expected full multi-line dense block [10..12], got %q (%d..%d)", pMulti, sMulti, eMulti)
 	}
+
+	// No-match fallback on leading blank line followed by a long line (> maxRunes)
+	// or leading spaces >= maxRunes must still return non-empty content instead of "".
+	leadingBlankLong := "\n" + strings.Repeat("a", 200)
+	pLeadBlank, sLB, eLB, _ := extractFocusedPassage(leadingBlankLong, 1, "long.txt", "unmatchedQueryTerm", spec, 120, nil)
+	if strings.TrimSpace(pLeadBlank) == "" || sLB != 2 || eLB != 2 || utf8.RuneCountInString(pLeadBlank) > 120 {
+		t.Fatalf("expected non-empty fallback passage on line 2, got (%q, %d..%d)", pLeadBlank, sLB, eLB)
+	}
+	leadingSpacesLong := strings.Repeat(" ", 140) + "meaningfulText"
+	pLeadSpace, sLS, eLS, _ := extractFocusedPassage(leadingSpacesLong, 5, "spaces.txt", "unmatchedQueryTerm", spec, 120, nil)
+	if !strings.Contains(pLeadSpace, "meaningfulText") || sLS != 5 || eLS != 5 || utf8.RuneCountInString(pLeadSpace) > 120 {
+		t.Fatalf("expected non-empty fallback passage containing meaningfulText on line 5, got (%q, %d..%d)", pLeadSpace, sLS, eLS)
+	}
 }
 
 func TestSearchResponseModes_PassageChunkCompactAndValidation(t *testing.T) {
