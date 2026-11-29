@@ -56,7 +56,7 @@
     ],
     "notes": "Core scheduler task wakeup function in kernel/sched/core.c",
     "ground_truth_locations": [
-      "kernel/sched/core.c:2007"
+      "kernel/sched/core.c:4127"
     ]
   },
   {
@@ -68,7 +68,7 @@
     ],
     "notes": "EEVDF/CFS task selection in kernel/sched/fair.c",
     "ground_truth_locations": [
-      "kernel/sched/fair.c:6730"
+      "kernel/sched/fair.c:8879"
     ]
   },
   {
@@ -170,7 +170,7 @@
     ],
     "notes": "Background memory reclaim loop and zone watermarks",
     "ground_truth_locations": [
-      "mm/vmscan.c:6"
+      "mm/vmscan.c:6832"
     ]
   },
   {
@@ -208,7 +208,7 @@
     ],
     "notes": "memcg charging, high limit throttling, and OOM",
     "ground_truth_locations": [
-      "mm/memcontrol.c:28"
+      "mm/memcontrol.c:2157"
     ]
   },
   {
@@ -221,7 +221,7 @@
     ],
     "notes": "Physical page/folio migration flow",
     "ground_truth_locations": [
-      "mm/migrate.c:3",
+      "mm/migrate.c:2029",
       "Documentation/mm/page_migration.rst:2"
     ]
   },
@@ -235,7 +235,7 @@
     ],
     "notes": "NUMA/SMP load balancer in scheduler",
     "ground_truth_locations": [
-      "kernel/sched/fair.c:127",
+      "kernel/sched/fair.c:11669",
       "kernel/sched/topology.c:919"
     ]
   },
@@ -249,7 +249,7 @@
     ],
     "notes": "MGLRU implementation and documentation",
     "ground_truth_locations": [
-      "mm/vmscan.c:10",
+      "mm/vmscan.c:4559",
       "Documentation/mm/multigen_lru.rst:4"
     ]
   }

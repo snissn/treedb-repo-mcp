@@ -4,9 +4,9 @@ TreeDB WAL-on (`treedb-repo-mcp --durability-profile command_wal_durable`) vs
 XERJ (`v1.0.0-rc.105`) on pinned `torvalds/linux` (`v6.12`).
 
 Tiers:
-  - featherweight: mm/, kernel/sched/, Documentation/mm/ (~45 MiB, ~1,100 files)
-  - welterweight:  kernel/, mm/, fs/, net/, include/, Documentation/ (~350 MiB, ~15k files)
-  - heavyweight:   full torvalds/linux v6.12 (~1.5 GiB, ~85k files)
+  - featherweight: mm/, kernel/sched/, Documentation/mm/ (7.08 MiB, 284 files on v6.12)
+  - welterweight:  kernel/, mm/, fs/, net/, include/, Documentation/ (~183 MiB, ~21.6k files)
+  - heavyweight:   full torvalds/linux v6.12 (~1.5 GiB, ~86.7k files)
 
 Rounds:
   1. Weigh-In: cold ingest wall time & MiB/s, durable disk (WAL-excl & WAL-incl),
@@ -366,8 +366,8 @@ def start_xerj_server(
         cmd.extend(["--config", str(cfg_path), "--embed-mode", "proxy"])
     else:
         cmd.extend(["--embed-mode", "lexical"])
-    log_f = log_path.open("ab")
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+    with log_path.open("ab") as log_f:
+        proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=env)
     boot_s = wait_http_ok(f"http://127.0.0.1:{port}/_cluster/health", timeout_s=90.0)
     return proc, round(boot_s, 3)
 
@@ -476,8 +476,8 @@ def start_treedb_daemon(
             "--chunk-size",
             "3000",
         ])
-    log_f = log_path.open("ab")
-    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+    with log_path.open("ab") as log_f:
+        proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
     boot_s = wait_http_ok(f"http://127.0.0.1:{port}/health", timeout_s=60.0)
     # Initialize MCP session once
     http_json(
@@ -741,9 +741,9 @@ def eval_questions_xerj(
                 if scope_filter:
                     filters: list[dict[str, Any]] = []
                     if "top_dir" in scope_filter:
-                        filters.append({"wildcard": {"ax_path": f"*{scope_filter['top_dir']}/*"}})
+                        filters.append({"wildcard": {"ax_path": f"{scope_filter['top_dir']}/*"}})
                     if "sub_dir" in scope_filter:
-                        filters.append({"wildcard": {"ax_path": f"*{scope_filter['sub_dir']}/*"}})
+                        filters.append({"wildcard": {"ax_path": f"{scope_filter['sub_dir']}/*"}})
                     if "ext" in scope_filter:
                         filters.append({"wildcard": {"ax_path": f"*.{scope_filter['ext']}"}})
                     q_body: dict[str, Any] = {
@@ -772,13 +772,14 @@ def eval_questions_xerj(
                         "size": 25,
                     }
             else:
-                base_q: dict[str, Any] = {"simple_query_string": {"query": q["query"], "fields": ["*"], "lenient": True}}
+                q_str = f"\"{q['query']}\"" if (q.get("prefer_phrase", False) and scope_filter is None) else q["query"]
+                base_q: dict[str, Any] = {"simple_query_string": {"query": q_str, "fields": ["*"], "lenient": True}}
                 if scope_filter:
                     filters = []
                     if "top_dir" in scope_filter:
-                        filters.append({"wildcard": {"ax_path": f"*{scope_filter['top_dir']}/*"}})
+                        filters.append({"wildcard": {"ax_path": f"{scope_filter['top_dir']}/*"}})
                     if "sub_dir" in scope_filter:
-                        filters.append({"wildcard": {"ax_path": f"*{scope_filter['sub_dir']}/*"}})
+                        filters.append({"wildcard": {"ax_path": f"{scope_filter['sub_dir']}/*"}})
                     if "ext" in scope_filter:
                         filters.append({"wildcard": {"ax_path": f"*.{scope_filter['ext']}"}})
                     q_body = {"query": {"bool": {"must": [base_q], "filter": filters}}, "size": 25}
@@ -1000,22 +1001,26 @@ def run_round4_live_patch(
     stop_reader.set()
     reader_thread.join(timeout=5.0)
 
-    if engine == "treedb":
-        post_churn_pre_maint = treedb_disk_breakdown(data_dir)
-        # Trigger sync_now(maintain=True) over MCP
-        t_m0 = time.perf_counter()
-        mcp_call(f"http://127.0.0.1:{port}/mcp", "sync_now", {"repo": True, "github": False, "maintain": True}, req_id=9999, timeout=300.0)
-        maint_s = round(time.perf_counter() - t_m0, 3)
-        post_maint = treedb_disk_breakdown(data_dir)
-    else:
-        post_churn_pre_maint = xerj_disk_breakdown(data_dir, state_dir)
-        t_m0 = time.perf_counter()
-        http_json(f"http://127.0.0.1:{port}/ax-*/_forcemerge?max_num_segments=1", {}, timeout=300.0)
-        maint_s = round(time.perf_counter() - t_m0, 3)
-        post_maint = xerj_disk_breakdown(data_dir, state_dir)
-
-    terminate_proc(proc)
-    shutil.rmtree(r4_dir, ignore_errors=True)
+    maint_status: int | None = None
+    try:
+        if engine == "treedb":
+            post_churn_pre_maint = treedb_disk_breakdown(data_dir)
+            # Trigger sync_now(maintain=True) over MCP
+            t_m0 = time.perf_counter()
+            mcp_call(f"http://127.0.0.1:{port}/mcp", "sync_now", {"repo": True, "github": False, "maintain": True}, req_id=9999, timeout=300.0)
+            maint_s = round(time.perf_counter() - t_m0, 3)
+            maint_status = 200
+            post_maint = treedb_disk_breakdown(data_dir)
+        else:
+            post_churn_pre_maint = xerj_disk_breakdown(data_dir, state_dir)
+            t_m0 = time.perf_counter()
+            fm_status, _, _ = http_json(f"http://127.0.0.1:{port}/ax-*/_forcemerge?max_num_segments=1", {}, timeout=300.0)
+            maint_s = round(time.perf_counter() - t_m0, 3)
+            maint_status = fm_status
+            post_maint = xerj_disk_breakdown(data_dir, state_dir)
+    finally:
+        terminate_proc(proc)
+        shutil.rmtree(r4_dir, ignore_errors=True)
     return {
         "commits_replayed": applied_commits,
         "replay_wall_s": replay_wall_s,
@@ -1027,6 +1032,7 @@ def run_round4_live_patch(
         "disk_pre_churn": pre_disk,
         "disk_post_churn_pre_maint": post_churn_pre_maint,
         "maintain_or_forcemerge_s": maint_s,
+        "maintain_or_forcemerge_http_status": maint_status,
         "disk_post_maint": post_maint,
     }
 
@@ -1203,7 +1209,7 @@ def main() -> None:
     x_r2_cold = summarize_latencies([x_query_df(q) for q in ROUND2_HIGH_DF_QUERIES])
     x_r2_warm = summarize_latencies([x_query_df(q) for q in ROUND2_HIGH_DF_QUERIES])
     x_r2_phrase = summarize_latencies([x_query_phrase(it) for it in ROUND2_PHRASE_QUERIES])
-    x_r2_conc = run_concurrency_sweep(x_query_df, ROUND2_HIGH_DF_QUERIES, [1, 8, 32], rounds_per_c=3)
+    x_r2_conc = run_concurrency_sweep(x_query_df, ROUND2_HIGH_DF_QUERIES, [1, 8, 32], rounds_per_c=10)
 
     x_r5_main = eval_questions_xerj(args.xerj_bin, base_port, corpus_dir, x_state, questions_main, mode="lexical", use_def_for_symbols=True)
     x_r5_extra = eval_questions_xerj(args.xerj_bin, base_port, corpus_dir, x_state, questions_extra, mode="lexical", use_def_for_symbols=True) if questions_extra else None
@@ -1254,7 +1260,7 @@ def main() -> None:
     t_r2_cold = summarize_latencies([t_query_df(q) for q in ROUND2_HIGH_DF_QUERIES])
     t_r2_warm = summarize_latencies([t_query_df(q) for q in ROUND2_HIGH_DF_QUERIES])
     t_r2_phrase = summarize_latencies([t_query_phrase(it) for it in ROUND2_PHRASE_QUERIES])
-    t_r2_conc = run_concurrency_sweep(t_query_df, ROUND2_HIGH_DF_QUERIES, [1, 8, 32], rounds_per_c=3)
+    t_r2_conc = run_concurrency_sweep(t_query_df, ROUND2_HIGH_DF_QUERIES, [1, 8, 32], rounds_per_c=10)
 
     t_r5_main = eval_questions_treedb(t_mcp, questions_main, mode="lexical")
     t_r5_extra = eval_questions_treedb(t_mcp, questions_extra, mode="lexical") if questions_extra else None
