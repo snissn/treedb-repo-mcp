@@ -430,7 +430,7 @@ func TestWeightedRRFAndQueryPrefix(t *testing.T) {
 
 	repoDir := t.TempDir()
 	// Give the vector-only file a lexicographically EARLIER path ("a_semantic.md" < "z_bj_verify.py")
-	// so ONLY Weighted RRF (1.5 > 1.0) can rank z_bj_verify.py #1!
+	// so ONLY Weighted RRF (1.02 > 1.0) can rank z_bj_verify.py #1!
 	if err := os.WriteFile(filepath.Join(repoDir, "a_semantic.md"), []byte("# Semantic Neighbor\n\nsemantic_only_neighbor prose about abstract concepts.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

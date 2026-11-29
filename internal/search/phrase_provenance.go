@@ -15,23 +15,21 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 const phrasePositionMatchBudget = 4096
 
 // findTokenizedPhraseSpan matches queryTokens in order against text using
-// TreeDB's configured analyzer (store.TextAnalyzer) tokenization and cumulative
-// slop semantics (enforcing documentGap >= expectedGap and cumulative excess
-// gap <= slop).
-func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, slop int) (startByte, endByte int, ok bool) {
+// the collection's persisted analyzer tokenization and cumulative slop semantics
+// (enforcing documentGap >= expectedGap and cumulative excess gap <= slop).
+func findTokenizedPhraseSpan(text string, queryTokens []collections.TextToken, slop int, analyzer collections.TextAnalyzer, analyzerOpts *collections.TextAnalyzerOptions) (startByte, endByte int, ok bool) {
 	if len(queryTokens) == 0 || text == "" {
 		return 0, 0, false
 	}
 	if slop < 0 {
 		slop = 0
 	}
-	docTokens, err := collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), text)
+	docTokens, err := collections.AnalyzeTextWithOptions(analyzer, analyzerOpts, text)
 	if err != nil || len(docTokens) < len(queryTokens) {
 		return 0, 0, false
 	}
@@ -197,11 +195,11 @@ type phraseMatchInfo struct {
 	snippet      string
 }
 
-func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int, phrase string, slop int, exactLiteral bool) phraseMatchInfo {
+func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int, phrase string, slop int, exactLiteral bool, analyzer collections.TextAnalyzer, analyzerOpts *collections.TextAnalyzerOptions) phraseMatchInfo {
 	var info phraseMatchInfo
 	var qTokens []collections.TextToken
 	if !exactLiteral {
-		qTokens, _ = collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), phrase)
+		qTokens, _ = collections.AnalyzeTextWithOptions(analyzer, analyzerOpts, phrase)
 	}
 	for _, f := range fields {
 		if strings.TrimSpace(f.text) == "" {
@@ -212,7 +210,7 @@ func analyzePhraseMatch(fields []struct{ name, text string }, chunkStartLine int
 		if exactLiteral {
 			sb, eb, ok = findExactSingleLineLiteral(f.text, phrase)
 		} else {
-			sb, eb, ok = findTokenizedPhraseSpan(f.text, qTokens, slop)
+			sb, eb, ok = findTokenizedPhraseSpan(f.text, qTokens, slop, analyzer, analyzerOpts)
 		}
 		if !ok {
 			continue

@@ -71,6 +71,17 @@ type Store struct {
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
 	SyncState     *collections.Collection
+
+	// Immutable snapshots populated once during Open/ensureCollections so
+	// concurrent searches never race with collection metadata updates during writes.
+	textAnalyzers map[*collections.Collection]TextAnalyzerSpec
+	colNames      map[*collections.Collection]string
+}
+
+// TextAnalyzerSpec holds a collection's immutable lexical analyzer configuration.
+type TextAnalyzerSpec struct {
+	Analyzer collections.TextAnalyzer
+	Options  *collections.TextAnalyzerOptions
 }
 
 // SyncStateRecord persists repo or GitHub sync watermarks inside sync_state.
@@ -410,6 +421,57 @@ func TextAnalyzerOptions() *collections.TextAnalyzerOptions {
 	}
 }
 
+// TextAnalyzerFor returns the immutable persisted text-v2 analyzer and options
+// snapshotted when col was opened, avoiding concurrent col.Meta() reads during
+// writes while keeping legacy stores consistent across queries, snippets, and phrases.
+func (s *Store) TextAnalyzerFor(col *collections.Collection) TextAnalyzerSpec {
+	if s != nil && col != nil {
+		if spec, ok := s.textAnalyzers[col]; ok {
+			return spec
+		}
+	}
+	return TextAnalyzerSpec{
+		Analyzer: TextAnalyzer,
+		Options:  TextAnalyzerOptions(),
+	}
+}
+
+// CollectionName returns the immutable collection name snapshotted at Open.
+func (s *Store) CollectionName(col *collections.Collection) string {
+	if s != nil && col != nil {
+		if name, ok := s.colNames[col]; ok {
+			return name
+		}
+	}
+	return ""
+}
+
+func snapshotCollectionTextAnalyzer(col *collections.Collection) TextAnalyzerSpec {
+	if col != nil {
+		for _, ti := range col.Meta().TextIndexes {
+			if ti.Name == TextIndexName {
+				analyzer := ti.Analyzer
+				if analyzer == "" {
+					analyzer = collections.TextAnalyzerSimple
+				}
+				var optsCopy *collections.TextAnalyzerOptions
+				if ti.AnalyzerOptions != nil {
+					cp := *ti.AnalyzerOptions
+					if len(ti.AnalyzerOptions.StopWords) > 0 {
+						cp.StopWords = append([]string(nil), ti.AnalyzerOptions.StopWords...)
+					}
+					optsCopy = &cp
+				}
+				return TextAnalyzerSpec{Analyzer: analyzer, Options: optsCopy}
+			}
+		}
+	}
+	return TextAnalyzerSpec{
+		Analyzer: TextAnalyzer,
+		Options:  TextAnalyzerOptions(),
+	}
+}
+
 func (s *Store) optionalVectorIndexes() []collections.VectorIndexDefinition {
 	if !s.cfg.Embedding.Enabled() {
 		return nil
@@ -600,6 +662,18 @@ func (s *Store) ensureCollections() error {
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
 	s.SyncState = opened[ColSyncState]
+	s.colNames = map[*collections.Collection]string{
+		s.RepoChunks:    ColRepoChunks,
+		s.RepoFilesMeta: ColRepoFilesMeta,
+		s.GHItems:       ColGHItems,
+		s.GHComments:    ColGHComments,
+		s.SyncState:     ColSyncState,
+	}
+	s.textAnalyzers = map[*collections.Collection]TextAnalyzerSpec{
+		s.RepoChunks: snapshotCollectionTextAnalyzer(s.RepoChunks),
+		s.GHItems:    snapshotCollectionTextAnalyzer(s.GHItems),
+		s.GHComments: snapshotCollectionTextAnalyzer(s.GHComments),
+	}
 
 	if s.HasEmbedder() {
 		for _, col := range []*collections.Collection{s.RepoChunks, s.GHItems, s.GHComments} {

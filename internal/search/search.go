@@ -493,20 +493,27 @@ func normalizeOperator(op string) collections.TextSearchOperator {
 
 // effectiveOperator resolves the query boolean operator. When the caller leaves
 // operator unset in literal mode and supplies a single whitespace-free compound
-// identifier that TextAnalyzerCode splits into multiple subtokens (e.g.
-// "ComputeBellCHSH" or "nested_dir_token_44201"), default to AND so the search
-// requires all parts of the identifier instead of matching every document with
-// any single subtoken. Multi-word natural-language queries keep OR by default.
-func effectiveOperator(rawOp, query string, qMode collections.TextSearchQueryMode) collections.TextSearchOperator {
+// identifier that the collection's persisted analyzer splits into >= 2 distinct
+// terms (e.g. "ComputeBellCHSH" or "nested_dir_token_44201"), default to AND so
+// the search requires all parts of the identifier instead of matching every
+// document with any single subtoken. Single-term / duplicate-stem inputs (e.g.
+// "test_testing") and multi-word natural-language queries keep OR by default so
+// fuzzy expansion and Block-Max WAND remain active.
+func effectiveOperator(rawOp, query string, qMode collections.TextSearchQueryMode, spec store.TextAnalyzerSpec) collections.TextSearchOperator {
 	if strings.TrimSpace(rawOp) != "" {
 		return normalizeOperator(rawOp)
 	}
 	if qMode == collections.TextSearchQueryModeLiteral {
 		trimmed := strings.TrimSpace(query)
-		if trimmed != "" && !strings.ContainsAny(trimmed, " \t\r\n") {
-			toks, err := collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), trimmed)
+		if trimmed != "" && !strings.ContainsFunc(trimmed, unicode.IsSpace) {
+			toks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, trimmed)
 			if err == nil && len(toks) >= 2 {
-				return collections.TextSearchOperatorAND
+				first := toks[0].Term
+				for _, tok := range toks[1:] {
+					if tok.Term != first {
+						return collections.TextSearchOperatorAND
+					}
+				}
 			}
 		}
 	}
@@ -1027,10 +1034,10 @@ func buildScalarFilter(leaves []collections.HybridScalarFilter) *collections.Hyb
 	return &collections.HybridScalarFilter{And: leaves}
 }
 
-func extractSnippet(body, query string) (string, []string) {
+func extractSnippet(body, query string, analyzer collections.TextAnalyzer, analyzerOpts *collections.TextAnalyzerOptions) (string, []string) {
 	snips, err := collections.ExtractTextSnippets(
-		store.TextAnalyzer,
-		store.TextAnalyzerOptions(),
+		analyzer,
+		analyzerOpts,
 		body,
 		query,
 		collections.TextSnippetOptions{
@@ -1094,7 +1101,8 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 
 	resp := Response{Query: opts.Query, Mode: mode, Snapshot: e.currentSnapshot(), Hits: []Hit{}}
 	qMode := normalizeQueryMode(opts.QueryMode)
-	op := effectiveOperator(opts.Operator, opts.Query, qMode)
+	repoSpec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+	op := effectiveOperator(opts.Operator, opts.Query, qMode, repoSpec)
 	fuzzyMode, err := normalizeFuzzyMode(opts.Fuzzy)
 	if err != nil {
 		return Response{}, err
@@ -1122,7 +1130,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		resp.Notes = appendUniqueNotes(resp.Notes, notes...)
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		decoded := decodeRepoTextResults(tResp.Results, opts.Query)
+		decoded := decodeRepoTextResults(repoSpec, tResp.Results, opts.Query)
 		collapsed, omittedCap, moreAfterTopK := collapseCodeHitsDetailed(decoded, topK, maxPerFile)
 		resp.Hits = collapsed
 		cands := int(tResp.Stats.CandidatesScored)
@@ -1218,7 +1226,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	}
 	resp.Notes = appendUniqueNotes(resp.Notes, execNotes...)
 	resp.HybridStats = &hResp.Stats
-	hits := decodeRepoHybridResults(hResp.Results, opts.Query)
+	hits := decodeRepoHybridResults(repoSpec, hResp.Results, opts.Query)
 	omittedPost := 0
 	moreAfterTopK := false
 	if pathPrefix != "" || (filter != nil && usedVector) {
@@ -1420,7 +1428,8 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 			itemNotes = notes
 			stCopy := hResp.Stats
 			itemStats = &stCopy
-			itemHits = decodeGHItemHybridResults(hResp.Results, opts.Query)
+			itemSpec := e.store.TextAnalyzerFor(e.store.GHItems)
+			itemHits = decodeGHItemHybridResults(itemSpec, hResp.Results, opts.Query)
 			if opts.Explain && mode == "lexical" {
 				exCandLimit, exMaxPostings := defaultDirectTextCandidateBudget(1)
 				exQMode := normalizeQueryMode(opts.QueryMode)
@@ -1428,7 +1437,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 					IndexName:          store.TextIndexName,
 					Query:              opts.Query,
 					QueryMode:          exQMode,
-					Operator:           effectiveOperator(opts.Operator, opts.Query, exQMode),
+					Operator:           effectiveOperator(opts.Operator, opts.Query, exQMode, itemSpec),
 					Fuzzy:              fuzzyMode,
 					TopK:               1,
 					CandidateLimit:     exCandLimit,
@@ -1492,7 +1501,7 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 			commentNotes = notes
 			stCopy := hResp.Stats
 			commentStats = &stCopy
-			commentHits = decodeGHCommentHybridResults(hResp.Results, opts.Query)
+			commentHits = decodeGHCommentHybridResults(e.store.TextAnalyzerFor(e.store.GHComments), hResp.Results, opts.Query)
 		}()
 	}
 
@@ -1642,7 +1651,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		}
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
-		hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseTextResultsForCollection(col.Meta().Name, tResp.Results, opts, effSlop, topK, maxPerParent)
+		hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseTextResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), tResp.Results, opts, effSlop, topK, maxPerParent)
 		resp.Hits = hits
 		cands := int(tResp.Stats.TextPhraseCandidatesChecked)
 		if cands == 0 {
@@ -1700,7 +1709,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	if needsPostFilter {
 		applyParentCap = maxPerParent
 	}
-	hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseHybridResultsForCollection(col.Meta().Name, hResp.Results, opts, effSlop, topK, applyParentCap)
+	hits, omittedCap, omittedPost, moreAfterTopK := decodePhraseHybridResultsForCollection(e.store.CollectionName(col), e.store.TextAnalyzerFor(col), hResp.Results, opts, effSlop, topK, applyParentCap)
 	resp.Hits = hits
 	cands := int(hResp.Stats.TextPhraseCandidatesChecked)
 	if cands == 0 {
@@ -2195,7 +2204,7 @@ func (e *Engine) runCollectionHybrid(
 		reqTopK = min(topK*10, 200)
 	}
 	qMode := normalizeQueryMode(queryMode)
-	op := effectiveOperator(operator, query, qMode)
+	op := effectiveOperator(operator, query, qMode, e.store.TextAnalyzerFor(col))
 	if (mode == "vector" || mode == "hybrid") && len(qVec) > 0 {
 		return executeVectorOrHybridSearch(ctx, vectorHybridRequest{
 			col:                col,
@@ -2321,14 +2330,14 @@ func firstScoreKind(sources []collections.HybridSourceContribution) (string, []c
 	return "rrf", nil
 }
 
-func decodeRepoHybridResults(results []collections.HybridSearchResult, query string) []Hit {
+func decodeRepoHybridResults(spec store.TextAnalyzerSpec, results []collections.HybridSearchResult, query string) []Hit {
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d repoChunkDoc
 		if !r.DocumentFound || json.Unmarshal(r.Document, &d) != nil {
 			continue
 		}
-		snip, terms := extractSnippet(d.Body, query)
+		snip, terms := extractSnippet(d.Body, query, spec.Analyzer, spec.Options)
 		sk, tm := firstScoreKind(r.Sources)
 		out = append(out, Hit{
 			ID:           string(r.ID),
@@ -2354,14 +2363,14 @@ func decodeRepoHybridResults(results []collections.HybridSearchResult, query str
 	return out
 }
 
-func decodeRepoTextResults(results []collections.TextSearchResult, query string) []Hit {
+func decodeRepoTextResults(spec store.TextAnalyzerSpec, results []collections.TextSearchResult, query string) []Hit {
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d repoChunkDoc
 		if len(r.Document) == 0 || json.Unmarshal(r.Document, &d) != nil {
 			continue
 		}
-		snip, terms := extractSnippet(d.Body, query)
+		snip, terms := extractSnippet(d.Body, query, spec.Analyzer, spec.Options)
 		if len(terms) == 0 {
 			terms = r.MatchedTerms
 		}
@@ -2388,14 +2397,14 @@ func decodeRepoTextResults(results []collections.TextSearchResult, query string)
 	return out
 }
 
-func decodeGHItemHybridResults(results []collections.HybridSearchResult, query string) []Hit {
+func decodeGHItemHybridResults(spec store.TextAnalyzerSpec, results []collections.HybridSearchResult, query string) []Hit {
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghItemDoc
 		if !r.DocumentFound || json.Unmarshal(r.Document, &d) != nil {
 			continue
 		}
-		snip, terms := extractSnippet(d.Body, query)
+		snip, terms := extractSnippet(d.Body, query, spec.Analyzer, spec.Options)
 		sk, tm := firstScoreKind(r.Sources)
 		out = append(out, Hit{
 			ID:           string(r.ID),
@@ -2421,14 +2430,14 @@ func decodeGHItemHybridResults(results []collections.HybridSearchResult, query s
 	return out
 }
 
-func decodeGHItemTextResults(results []collections.TextSearchResult, query string) []Hit {
+func decodeGHItemTextResults(spec store.TextAnalyzerSpec, results []collections.TextSearchResult, query string) []Hit {
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghItemDoc
 		if len(r.Document) == 0 || json.Unmarshal(r.Document, &d) != nil {
 			continue
 		}
-		snip, terms := extractSnippet(d.Body, query)
+		snip, terms := extractSnippet(d.Body, query, spec.Analyzer, spec.Options)
 		out = append(out, Hit{
 			ID:           string(r.DocumentID),
 			Source:       d.Meta.Kind,
@@ -2452,14 +2461,14 @@ func decodeGHItemTextResults(results []collections.TextSearchResult, query strin
 	return out
 }
 
-func decodeGHCommentHybridResults(results []collections.HybridSearchResult, query string) []Hit {
+func decodeGHCommentHybridResults(spec store.TextAnalyzerSpec, results []collections.HybridSearchResult, query string) []Hit {
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghCommentDoc
 		if !r.DocumentFound || json.Unmarshal(r.Document, &d) != nil {
 			continue
 		}
-		snip, terms := extractSnippet(d.Body, query)
+		snip, terms := extractSnippet(d.Body, query, spec.Analyzer, spec.Options)
 		sk, tm := firstScoreKind(r.Sources)
 		out = append(out, Hit{
 			ID:           string(r.ID),
@@ -2486,14 +2495,14 @@ func decodeGHCommentHybridResults(results []collections.HybridSearchResult, quer
 	return out
 }
 
-func decodeGHCommentTextResults(results []collections.TextSearchResult, query string) []Hit {
+func decodeGHCommentTextResults(spec store.TextAnalyzerSpec, results []collections.TextSearchResult, query string) []Hit {
 	out := make([]Hit, 0, len(results))
 	for _, r := range results {
 		var d ghCommentDoc
 		if len(r.Document) == 0 || json.Unmarshal(r.Document, &d) != nil {
 			continue
 		}
-		snip, terms := extractSnippet(d.Body, query)
+		snip, terms := extractSnippet(d.Body, query, spec.Analyzer, spec.Options)
 		out = append(out, Hit{
 			ID:           string(r.DocumentID),
 			Source:       "comment",
@@ -2518,27 +2527,27 @@ func decodeGHCommentTextResults(results []collections.TextSearchResult, query st
 	return out
 }
 
-func decodeHybridResultsForCollection(colName string, results []collections.HybridSearchResult, query string) []Hit {
+func decodeHybridResultsForCollection(colName string, spec store.TextAnalyzerSpec, results []collections.HybridSearchResult, query string) []Hit {
 	switch colName {
 	case store.ColRepoChunks:
-		return decodeRepoHybridResults(results, query)
+		return decodeRepoHybridResults(spec, results, query)
 	case store.ColGHItems:
-		return decodeGHItemHybridResults(results, query)
+		return decodeGHItemHybridResults(spec, results, query)
 	case store.ColGHComments:
-		return decodeGHCommentHybridResults(results, query)
+		return decodeGHCommentHybridResults(spec, results, query)
 	default:
 		return nil
 	}
 }
 
-func decodeTextResultsForCollection(colName string, results []collections.TextSearchResult, query string) []Hit {
+func decodeTextResultsForCollection(colName string, spec store.TextAnalyzerSpec, results []collections.TextSearchResult, query string) []Hit {
 	switch colName {
 	case store.ColRepoChunks:
-		return decodeRepoTextResults(results, query)
+		return decodeRepoTextResults(spec, results, query)
 	case store.ColGHItems:
-		return decodeGHItemTextResults(results, query)
+		return decodeGHItemTextResults(spec, results, query)
 	case store.ColGHComments:
-		return decodeGHCommentTextResults(results, query)
+		return decodeGHCommentTextResults(spec, results, query)
 	default:
 		return nil
 	}
@@ -2559,6 +2568,8 @@ type phraseCollector struct {
 	effSlop       int
 	topK          int
 	maxPerParent  int
+	analyzer      collections.TextAnalyzer
+	analyzerOpts  *collections.TextAnalyzerOptions
 	out           []Hit
 	seenBodies    map[string]int
 	parentCounts  map[string]int
@@ -2567,12 +2578,14 @@ type phraseCollector struct {
 	moreAfterTopK bool
 }
 
-func newPhraseCollector(opts PhraseOptions, effSlop, topK, maxPerParent int) *phraseCollector {
+func newPhraseCollector(spec store.TextAnalyzerSpec, opts PhraseOptions, effSlop, topK, maxPerParent int) *phraseCollector {
 	return &phraseCollector{
 		opts:         opts,
 		effSlop:      effSlop,
 		topK:         topK,
 		maxPerParent: maxPerParent,
+		analyzer:     spec.Analyzer,
+		analyzerOpts: spec.Options,
 		out:          make([]Hit, 0, topK),
 		seenBodies:   make(map[string]int),
 		parentCounts: make(map[string]int),
@@ -2583,7 +2596,7 @@ func newPhraseCollector(opts PhraseOptions, effSlop, topK, maxPerParent int) *ph
 // body_only checks, dedupe_content against already-accepted hits, max_per_parent
 // enforcement (across repo, gh_items, and gh_comments), and topK capping.
 func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text string }, startLine int) {
-	info := analyzePhraseMatch(fields, startLine, c.opts.Phrase, c.effSlop, c.opts.ExactLiteral)
+	info := analyzePhraseMatch(fields, startLine, c.opts.Phrase, c.effSlop, c.opts.ExactLiteral, c.analyzer, c.analyzerOpts)
 	if c.opts.ExactLiteral && !info.matched {
 		c.omittedPost++
 		return
@@ -2634,7 +2647,7 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 	if info.snippet != "" {
 		h.Snippet = info.snippet
 	} else {
-		snip, terms := extractSnippet(body, c.opts.Phrase)
+		snip, terms := extractSnippet(body, c.opts.Phrase, c.analyzer, c.analyzerOpts)
 		h.Snippet = snip
 		if len(h.MatchedTerms) == 0 {
 			h.MatchedTerms = terms
@@ -2647,8 +2660,8 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 	c.out = append(c.out, h)
 }
 
-func decodePhraseHybridResultsForCollection(colName string, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
-	c := newPhraseCollector(opts, effSlop, topK, maxPerParent)
+func decodePhraseHybridResultsForCollection(colName string, spec store.TextAnalyzerSpec, results []collections.HybridSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(spec, opts, effSlop, topK, maxPerParent)
 	for _, r := range results {
 		if !r.DocumentFound || len(r.Document) == 0 {
 			continue
@@ -2662,8 +2675,8 @@ func decodePhraseHybridResultsForCollection(colName string, results []collection
 	return c.out, c.omittedCap, c.omittedPost, c.moreAfterTopK
 }
 
-func decodePhraseTextResultsForCollection(colName string, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
-	c := newPhraseCollector(opts, effSlop, topK, maxPerParent)
+func decodePhraseTextResultsForCollection(colName string, spec store.TextAnalyzerSpec, results []collections.TextSearchResult, opts PhraseOptions, effSlop, topK, maxPerParent int) ([]Hit, int, int, bool) {
+	c := newPhraseCollector(spec, opts, effSlop, topK, maxPerParent)
 	for _, r := range results {
 		if len(r.Document) == 0 {
 			continue
