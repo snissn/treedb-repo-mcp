@@ -225,6 +225,17 @@ func TestCommitPinnedOverlaySearchEndToEnd(t *testing.T) {
 	if len(symOld.Hits) != 0 {
 		t.Fatalf("expected OldHelper masked at featSHA, got %+v", symOld.Hits)
 	}
+	// Analyzed lexical fallback (snake_case -> CamelCase) on overlay symbols
+	symLex, err := eng.SearchSymbols(ctx, search.SymbolOptions{
+		Name: "commit_exact_lookup",
+		Ref:  featSHA,
+	})
+	if err != nil {
+		t.Fatalf("overlay SearchSymbols analyzed lexical: %v", err)
+	}
+	if len(symLex.Hits) != 1 || symLex.Hits[0].Name != "CommitExactLookup" {
+		t.Fatalf("expected analyzed lexical fallback to find CommitExactLookup, got %+v", symLex.Hits)
+	}
 
 	// 5. GetFileContextAtRef (modified, deleted, unchanged)
 	ctxMod, err := eng.GetFileContextAtRef(ctx, "core.go", featSHA, -1, 0, 0)

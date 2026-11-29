@@ -334,16 +334,77 @@ type rawDiffEntry struct {
 	newPath string
 }
 
+func gitRepoSubdirPrefix(ctx context.Context, repoDir string) (string, error) {
+	out, err := gitRunStdout(ctx, repoDir, nil, "rev-parse", "--show-prefix")
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(strings.TrimSpace(string(out)))
+	if p == "." || p == "./" {
+		return "", nil
+	}
+	if p != "" && !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p, nil
+}
+
 func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repoDir, baseSHA, targetSHA string, baseSyncedAt time.Time) (*commitOverlay, error) {
+	subdirPrefix, err := gitRepoSubdirPrefix(ctx, repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: git rev-parse --show-prefix: %w", err)
+	}
 	// Plumbing diff-tree avoids porcelain diff.* config (e.g. diff.relative) and
 	// exposes exact git file modes and destination blob OIDs.
-	diffOut, err := gitRunStdout(ctx, repoDir, nil, "diff-tree", "-r", "--no-commit-id", "--raw", "-z", "-M", baseSHA, targetSHA)
+	diffArgs := []string{"diff-tree", "-r", "--no-commit-id", "--raw", "-z", "-M", baseSHA, targetSHA}
+	if subdirPrefix != "" {
+		diffArgs = append(diffArgs, "--", ".")
+	}
+	diffOut, err := gitRunStdout(ctx, repoDir, nil, diffArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("commit-pinned ref failed closed: git diff-tree %s..%s: %w", baseSHA, targetSHA, err)
 	}
 	entries, err := parseGitDiffTreeRawZ(diffOut)
 	if err != nil {
 		return nil, fmt.Errorf("commit-pinned ref failed closed: parse git diff-tree: %w", err)
+	}
+	if subdirPrefix != "" {
+		scoped := make([]rawDiffEntry, 0, len(entries))
+		for _, ent := range entries {
+			inOld := ent.oldPath != "" && strings.HasPrefix(ent.oldPath, subdirPrefix)
+			inNew := ent.newPath != "" && strings.HasPrefix(ent.newPath, subdirPrefix)
+			switch ent.status {
+			case 'R':
+				switch {
+				case inOld && inNew:
+					ent.oldPath = strings.TrimPrefix(ent.oldPath, subdirPrefix)
+					ent.newPath = strings.TrimPrefix(ent.newPath, subdirPrefix)
+					scoped = append(scoped, ent)
+				case inOld && !inNew:
+					ent.status = 'D'
+					ent.oldPath = strings.TrimPrefix(ent.oldPath, subdirPrefix)
+					ent.newPath = ""
+					scoped = append(scoped, ent)
+				case !inOld && inNew:
+					ent.status = 'A'
+					ent.newPath = strings.TrimPrefix(ent.newPath, subdirPrefix)
+					ent.oldPath = ent.newPath
+					scoped = append(scoped, ent)
+				}
+			case 'D':
+				if inOld {
+					ent.oldPath = strings.TrimPrefix(ent.oldPath, subdirPrefix)
+					scoped = append(scoped, ent)
+				}
+			default:
+				if inNew {
+					ent.newPath = strings.TrimPrefix(ent.newPath, subdirPrefix)
+					ent.oldPath = ent.newPath
+					scoped = append(scoped, ent)
+				}
+			}
+		}
+		entries = scoped
 	}
 
 	masked := make(map[string]struct{}, len(entries)*2)
@@ -674,7 +735,11 @@ func classifyCommitPath(ctx context.Context, cfg config.Config, repoDir, targetS
 	if strings.TrimSpace(lookupPath) == "" {
 		return "not_found", "not_found", "empty path"
 	}
-	out, err := gitRunStdout(ctx, repoDir, nil, "ls-tree", "-z", targetSHA, "--", lookupPath)
+	treePath := lookupPath
+	if prefix, err := gitRepoSubdirPrefix(ctx, repoDir); err == nil && prefix != "" {
+		treePath = prefix + lookupPath
+	}
+	out, err := gitRunStdout(ctx, repoDir, nil, "ls-tree", "-z", targetSHA, "--", treePath)
 	if err != nil || len(out) == 0 {
 		return "not_found", "not_found", fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))])
 	}
@@ -1325,6 +1390,43 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
 
+	var symSpec store.TextAnalyzerSpec
+	if e != nil && e.store != nil {
+		symSpec = e.store.TextAnalyzerFor(e.store.RepoSymbols)
+	}
+	var qAnalyzedTerms []string
+	if symSpec.Analyzer != "" {
+		if qToks, err := collections.AnalyzeTextWithOptions(symSpec.Analyzer, symSpec.Options, query); err == nil {
+			seen := make(map[string]struct{}, len(qToks))
+			for _, tok := range qToks {
+				if tok.Term == "" {
+					continue
+				}
+				if _, dup := seen[tok.Term]; dup {
+					continue
+				}
+				seen[tok.Term] = struct{}{}
+				qAnalyzedTerms = append(qAnalyzedTerms, tok.Term)
+			}
+		}
+	}
+
+	analyzedSymbolMatch := func(doc storedSymbolDoc) bool {
+		if len(qAnalyzedTerms) == 0 || symSpec.Analyzer == "" {
+			return false
+		}
+		docTerms := analyzeTermFreqs(symSpec, doc.Name+" "+doc.QualifiedName)
+		if len(docTerms) == 0 {
+			return false
+		}
+		for _, qt := range qAnalyzedTerms {
+			if docTerms[qt] == 0 {
+				return false
+			}
+		}
+		return true
+	}
+
 	var tier1, tier2, tier3 []SymbolHit
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Symbols) == 0 {
@@ -1367,7 +1469,7 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 				tier1 = append(tier1, mkHit("exact", 100.0))
 			case strings.EqualFold(doc.Name, query) || strings.EqualFold(doc.QualifiedName, query):
 				tier2 = append(tier2, mkHit("exact_ci", 80.0))
-			case strings.Contains(strings.ToLower(doc.Name), lowerQ) || strings.Contains(strings.ToLower(doc.QualifiedName), lowerQ):
+			case strings.Contains(strings.ToLower(doc.Name), lowerQ) || strings.Contains(strings.ToLower(doc.QualifiedName), lowerQ) || analyzedSymbolMatch(doc):
 				tier3 = append(tier3, mkHit("lexical", 40.0))
 			}
 		}
