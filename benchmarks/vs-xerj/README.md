@@ -31,7 +31,7 @@ A key takeaway across every hybrid suite (`BEIR`, `Linux Kernel Featherweight`, 
 | **BEIR `FiQA-2018`** (`57,638` docs) | `23.00 s` / `122.55 MiB` / `18.74 ms` p50 | **`433.41 s`** / `705.38 MiB` (`60,156` embeds) / `65.1 ms` p50 | **`94.7%`** (`+410.4 s`) | `2.81 s → 451.14 s` (`124,369` embeds, `1,588 ms` p50) |
 
 - **Default (No Embeddings):** TreeDB indexes `7–183 MiB` of real source code in `1.8–58 s`, keeps durable disk at `1.3×–1.75×` raw input, and serves queries in `2.3–18.7 ms` p50 with zero GPU/API cost — and with [#57](https://github.com/snissn/treedb-repo-mcp/issues/57) merged on `main`, adds AST symbol-definition search with **`0` embeddings**.
-- **Optional Hybrid (With Embeddings):** Hybrid ingest is GPU-bound for both engines, and TreeDB stays faster and leaner because it embeds `2.1×–5.8×` fewer chunks than XERJ's default chunker (`3,052` vs `17,774` on Featherweight; `60,156` vs `124,369` on FiQA) while avoiding XERJ's `1,588 ms` (FiQA) and `10–14 s` / `16.4 GiB` (Welterweight) hybrid query cliffs.
+- **Optional Hybrid (With Embeddings):** Hybrid ingest adds `94.6%–97.8%` overhead over lexical ingest for TreeDB (and similarly dominates XERJ's hybrid wall time), with TreeDB finishing faster and leaner while embedding `2.1×–5.8×` fewer chunks than XERJ's default chunker (`3,052` vs `17,774` on Featherweight; `60,156` vs `124,369` on FiQA) and avoiding XERJ's `1,588 ms` (FiQA) and `10–14 s` / `16.4 GiB` (Welterweight) hybrid query cliffs.
 
 ## Where Each Engine Wins (Honest Trade-Offs)
 
