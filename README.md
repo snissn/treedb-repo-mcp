@@ -19,9 +19,9 @@ Head-to-head bare-metal NVMe benchmarks comparing **WAL-on `treedb-repo-mcp`** (
 
 ### Without Embeddings (Lexical — Default) vs. With Embeddings (Optional Hybrid)
 
-Out of the box, `treedb-repo-mcp` runs **without embeddings** (pure lexical BM25F + Block-Max WAND exact phrase + pure-Go AST symbols). When optional semantic embeddings are enabled, **~95%–98% of hybrid ingest wall time is GPU embedding creation (`BAAI/bge-m3`), not TreeDB indexing**:
+Out of the box, `treedb-repo-mcp` runs **without embeddings** (pure lexical BM25F + Block-Max WAND exact phrase + pure-Go AST symbols). When optional semantic embeddings are enabled, **~95%–98% of hybrid ingest wall time is added hybrid overhead** (dominated by GPU `BAAI/bge-m3` embedding generation plus vector column/graph construction) rather than lexical indexing:
 
-| Corpus | TreeDB Lexical (No Embeds) | TreeDB Hybrid (`bge-m3` GPU) | Embed Share of Hybrid Ingest | XERJ Lexical → Hybrid |
+| Corpus | TreeDB Lexical (No Embeds) | TreeDB Hybrid (`bge-m3` GPU) | Hybrid Overhead vs. Lexical | XERJ Lexical → Hybrid |
 | --- | ---: | ---: | ---: | ---: |
 | **Linux Featherweight** (`7.1 MiB`, `284` files) | **`1.78 s`** (`12.4 MiB`, `2.3–2.9 ms` p50) | **`82.05 s`** (`39.8 MiB`, `3,052` embeds, `50.8 ms` p50) | **`97.8%`** | `5.96 s → 91.27 s` (`17,774` embeds, `86.2 MiB`) |
 | **Linux Welterweight** (`182.6 MiB`, `21.6k` files) | **`57.98 s`** (`294.6 MiB`, `6.2–11.7 ms` p50) | **`2,177.7 s`** *(36.3 min, ~1.03 GiB RSS)* | **`97.3%`** | `81.30 s → 2,395.7 s` *(DNF under 6–8 GiB query caps)* |

@@ -20,9 +20,9 @@ Head-to-head benchmark suite comparing **WAL-on `treedb-repo-mcp`** (`--durabili
 
 ## Without Embeddings (Lexical) vs. With Embeddings (Hybrid)
 
-A key takeaway across every hybrid suite (`BEIR`, `Linux Kernel Featherweight`, `Linux Kernel Welterweight`) is that **embedding generation (`BAAI/bge-m3` GPU inference) accounts for ~95%–98% of hybrid ingest wall time** — not TreeDB indexing. Separating lexical-only runs (zero GPU / zero API cost, default mode) from optional hybrid runs makes the storage-engine vs. embedder cost explicit:
+A key takeaway across every hybrid suite (`BEIR`, `Linux Kernel Featherweight`, `Linux Kernel Welterweight`) is that **~95%–98% of hybrid ingest wall time is added hybrid overhead** (primarily GPU `BAAI/bge-m3` embedding generation plus vector column/graph construction) rather than lexical indexing. Separating lexical-only runs (zero GPU / zero API cost, default mode) from optional hybrid runs makes the base lexical vs. full hybrid-pipeline cost explicit:
 
-| Corpus | TreeDB Lexical (No Embeds) | TreeDB Hybrid (`bge-m3` GPU) | Embed Share of TreeDB Hybrid Ingest | XERJ Lexical → Hybrid (`bge-m3`) |
+| Corpus | TreeDB Lexical (No Embeds) | TreeDB Hybrid (`bge-m3` GPU) | Hybrid Overhead vs. Lexical | XERJ Lexical → Hybrid (`bge-m3`) |
 | --- | ---: | ---: | ---: | ---: |
 | **Linux Featherweight** (`7.08 MiB`, `284` files) | **`1.78 s`** / `12.37 MiB` / `2.3–2.9 ms` p50 | **`82.05 s`** / `39.78 MiB` (`3,052` embeds) / `50.8 ms` p50 | **`97.8%`** (`+80.3 s`) | `5.96 s → 91.27 s` (`17,774` embeds, `86.23 MiB`) |
 | **Linux Welterweight** (`182.62 MiB`, `21,584` files) | **`57.98 s`** / `294.64 MiB` / `6.2–11.7 ms` p50 | **`2,177.7 s`** *(36.3 min, ~1.03 GiB RSS)* | **`97.3%`** (`+2,120 s`) | `81.30 s → 2,395.7 s` (`521,231` embeds, `2.37 GiB`; DNF under `6–8 GiB` query caps) |

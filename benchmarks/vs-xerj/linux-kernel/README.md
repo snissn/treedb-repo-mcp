@@ -65,7 +65,7 @@ python3 benchmarks/vs-xerj/linux-kernel/run_compare.py \
 
 ### Round 3 — Filtered Hybrid Trap (Shared GPU `BAAI/bge-m3`)
 
-> **Embedding-bound hybrid ingest (`97.8%` GPU time on Featherweight):** Without embeddings (Round 1 lexical), TreeDB indexes Featherweight in **`1.78 s`** (`12.37 MiB` disk, `2.3–2.9 ms` query p50). Adding GPU `BAAI/bge-m3` embeddings brings total ingest to **`82.05 s`** — meaning **`80.3 s` (`97.8%`)** is GPU embedding creation, not TreeDB indexing. The same ratio holds on Welterweight (`57.98 s` lexical vs `2,177.7 s` hybrid = **`97.3%`** GPU embedding time).
+> **Hybrid-ingest overhead (`97.8%` of hybrid wall time on Featherweight):** Without embeddings (Round 1 lexical), TreeDB indexes Featherweight in **`1.78 s`** (`12.37 MiB` disk, `2.3–2.9 ms` query p50). Enabling GPU `BAAI/bge-m3` embeddings + vector indexing brings total ingest to **`82.05 s`** — meaning **`80.3 s` (`97.8%`)** is added hybrid overhead (primarily GPU embedding generation plus vector column/graph construction). The same ratio holds on Welterweight (`57.98 s` lexical vs `2,177.7 s` hybrid = **`97.3%`** hybrid overhead).
 
 - **Hybrid Ingest Efficiency:**
   - **TreeDB WAL-on:** **`82.054 s`**, `3,052` chunks embedded, **`39.78 MiB`** durable disk (`WAL-excl`), **`436.40 MiB`** peak ingest RSS, **`141.39 MiB`** post-query daemon RSS.
