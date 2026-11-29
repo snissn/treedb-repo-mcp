@@ -46,7 +46,7 @@ Out of the box, `treedb-repo-mcp` runs **without embeddings** (pure lexical BM25
 
 ### Agent Token-Diet A/B (vs. Raw `git grep` + `read_file`)
 
-On a reproducible 15-task suite (AST symbol lookup, code search, exact-phrase archaeology, and historical `v0.2.0` commit-pinned overlay queries) run directly against this repository via `go run ./cmd/token-diet-bench`, commit-pinned `treedb-repo-mcp` cuts agent context payload by **`22.9×` (`-95.6%`)** vs. `git grep` + top-3 `read_file` (`12,193` vs. `279,081` est. tokens) and **`10.6×` (`-90.6%`)** even vs. a conservative `git grep` + top-1 `read_file` (`129,630` est. tokens), while raising `hit@1` from `8/15` to **`14/15`** (`15/15` `hit@5`, `15/15` `drift == false`). See **[`benchmarks/token-diet/README.md`](benchmarks/token-diet/README.md)** for the full per-task scorecard and reproduction command.
+On a reproducible 15-task suite (AST symbol lookup + targeted context fetch, code search, exact-phrase archaeology, and historical `v0.2.0` commit-pinned overlay queries) run directly against this repository (`3b2a3791b17f`) via `go run ./cmd/token-diet-bench`, commit-pinned `treedb-repo-mcp` (measured with production indented MCP JSON output) cuts agent context payload by **`14.5×` (`-93.1%`)** vs. `git grep` + top-3 `read_file` (`19,228` vs. `279,081` est. tokens) and **`6.7×` (`-85.2%`)** even vs. a conservative `git grep` + top-1 `read_file` (`129,630` est. tokens), while raising `hit@1` from `8/15` to **`14/15`** (`15/15` `hit@5`, `15/15` `drift == false`). See **[`benchmarks/token-diet/README.md`](benchmarks/token-diet/README.md)** for the full per-task scorecard and exact reproduction command.
 
 ## Install
 

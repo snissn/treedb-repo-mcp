@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,24 +26,28 @@ func gitRun(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func TestRunBenchmark_EndToEndAndOverlay(t *testing.T) {
+func TestRunBenchmark_EndToEndDeepSymbolCodeAndOverlay(t *testing.T) {
 	repo := t.TempDir()
 	gitRun(t, repo, "init", "-b", "main")
 
-	// Create a sizable file with a clear symbol and exact phrase so passage/symbol
-	// retrieval delivers substantially fewer tokens than full-file read_file.
+	// Put 250 padding lines BEFORE the target symbol so it lands deep past chunk ordinal 1,
+	// exercising ordinal=-1 line-range context fetching in GetFileContextAtRef.
 	var sb strings.Builder
 	sb.WriteString("package demo\n\n")
-	sb.WriteString("// TargetEngine handles commit-pinned execution.\n")
+	for i := 0; i < 250; i++ {
+		sb.WriteString("// padding documentation line explaining unrelated architecture details for context budget measurement\n")
+	}
+	sb.WriteString("\n// TargetEngine handles commit-pinned execution with deterministic overlay verification.\n")
 	sb.WriteString("func ComputeCommitExactDelta(base, target string) error {\n")
 	sb.WriteString("\tif base == \"\" {\n")
 	sb.WriteString("\t\treturn errSentinel(\"exact commit delta invariant violated\")\n")
 	sb.WriteString("\t}\n")
 	sb.WriteString("\treturn nil\n")
-	sb.WriteString("}\n\n")
-	for i := 0; i < 200; i++ {
-		sb.WriteString("// padding documentation line explaining unrelated architecture details for context budget measurement\n")
+	sb.WriteString("}\n")
+	for i := 0; i < 150; i++ {
+		sb.WriteString("// trailing notes to ensure full-file reads remain much larger than targeted chunk context\n")
 	}
+
 	if err := os.WriteFile(filepath.Join(repo, "engine.go"), []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -62,13 +67,21 @@ func TestRunBenchmark_EndToEndAndOverlay(t *testing.T) {
 
 	tasks := []TaskSpec{
 		{
-			ID:           "sym-delta",
+			ID:           "sym-deep-delta",
 			Category:     "symbol",
-			Description:  "Find ComputeCommitExactDelta",
+			Description:  "Find ComputeCommitExactDelta deep in engine.go",
 			Query:        "ComputeCommitExactDelta",
 			GrepPattern:  "ComputeCommitExactDelta",
 			ExpectedPath: "engine.go",
 			FetchContext: true,
+		},
+		{
+			ID:           "code-overlay-verification",
+			Category:     "code",
+			Description:  "Find deterministic overlay verification code",
+			Query:        "TargetEngine deterministic overlay verification",
+			GrepPattern:  "TargetEngine|overlay verification",
+			ExpectedPath: "engine.go",
 		},
 		{
 			ID:           "phrase-invariant",
@@ -90,28 +103,57 @@ func TestRunBenchmark_EndToEndAndOverlay(t *testing.T) {
 		},
 	}
 
-	rep, err := runBenchmark(context.Background(), repo, tasks, "HEAD", 3, 20)
+	rep, err := runBenchmark(context.Background(), repo, tasks, "HEAD", 3, 30)
 	if err != nil {
 		t.Fatalf("runBenchmark: %v", err)
 	}
-	if rep.Summary.Tasks != 3 {
-		t.Fatalf("expected 3 tasks, got %d", rep.Summary.Tasks)
+	if rep.Summary.Tasks != 4 {
+		t.Fatalf("expected 4 tasks, got %d", rep.Summary.Tasks)
 	}
-	if rep.Summary.DriftVerifiedCount != 3 {
-		t.Fatalf("expected 3/3 drift verified, got %d/3", rep.Summary.DriftVerifiedCount)
+	if rep.Summary.DriftVerifiedCount != 4 {
+		t.Fatalf("expected 4/4 drift verified, got %d/4", rep.Summary.DriftVerifiedCount)
 	}
-	if rep.Summary.TreatmentHitAt1Count != 3 {
-		t.Fatalf("expected 3/3 treatment hit@1, got %d/3", rep.Summary.TreatmentHitAt1Count)
+	if rep.Summary.TreatmentHitAt1Count != 4 {
+		t.Fatalf("expected 4/4 treatment hit@1, got %d/4", rep.Summary.TreatmentHitAt1Count)
+	}
+	// Deep symbol fetch_context must have returned real non-empty source context (>1000 bytes).
+	if rep.Results[0].TreatmentTreeDB.Bytes < 1000 {
+		t.Fatalf("expected deep fetch_context payload to include real source chunk bytes, got %d", rep.Results[0].TreatmentTreeDB.Bytes)
 	}
 	if rep.Summary.TreatmentTotalTokens >= rep.Summary.BaselineTopNTotalTokens {
 		t.Fatalf("expected TreeDB tokens (%d) < baseline top-N tokens (%d)",
 			rep.Summary.TreatmentTotalTokens, rep.Summary.BaselineTopNTotalTokens)
 	}
-	if rep.Results[2].TreatmentTreeDB.OverlayFiles < 1 {
-		t.Fatalf("expected overlay task to exercise overlay_files >= 1, got %+v", rep.Results[2].TreatmentTreeDB)
+	if rep.Results[3].TreatmentTreeDB.OverlayFiles < 1 {
+		t.Fatalf("expected overlay task to exercise overlay_files >= 1, got %+v", rep.Results[3].TreatmentTreeDB)
 	}
 	md := renderMarkdown(rep)
-	if !strings.Contains(md, "Agent Token-Diet A/B Benchmark") || !strings.Contains(md, "sym-delta") {
-		t.Fatalf("unexpected markdown output:\n%s", md)
+	if !strings.Contains(md, "--ref "+rep.RepoCommit) {
+		t.Fatalf("expected Reproduce command to pin --ref %s:\n%s", rep.RepoCommit, md)
+	}
+
+	// Regression: invalid flags rejected.
+	if _, err := runBenchmark(context.Background(), repo, tasks, "HEAD", 0, 30); err == nil {
+		t.Fatal("expected error for readTopFiles=0")
+	}
+	if _, err := runBenchmark(context.Background(), repo, tasks, "HEAD", 3, 0); err == nil {
+		t.Fatal("expected error for ctxWindowLines=0")
+	}
+
+	// Regression: 0-match baseline must not produce NaN/-Inf or fail JSON marshaling.
+	zeroTasks := []TaskSpec{{
+		ID:           "zero-match",
+		Category:     "phrase",
+		Description:  "Unmatched phrase",
+		Query:        "definitely_nonexistent_sentinel_phrase_xyz",
+		GrepPattern:  "definitely_nonexistent_sentinel_phrase_xyz",
+		ExpectedPath: "engine.go",
+	}}
+	zeroRep, err := runBenchmark(context.Background(), repo, zeroTasks, "HEAD", 3, 30)
+	if err != nil {
+		t.Fatalf("zero-match runBenchmark: %v", err)
+	}
+	if _, err := json.MarshalIndent(zeroRep, "", "  "); err != nil {
+		t.Fatalf("json.MarshalIndent failed on zero-match report: %v", err)
 	}
 }

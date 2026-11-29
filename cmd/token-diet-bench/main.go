@@ -47,53 +47,53 @@ type ArmResult struct {
 }
 
 type TaskResult struct {
-	Task                   TaskSpec  `json:"task"`
-	ResolvedRef            string    `json:"resolved_ref"`
-	BaselineGrepTopN       ArmResult `json:"baseline_grep_top_n"`
-	BaselineGrepTop1       ArmResult `json:"baseline_grep_top_1"`
-	TreatmentTreeDB        ArmResult `json:"treatment_treedb"`
-	TokenReductionVsTopNX  float64   `json:"token_reduction_vs_top_n_x"`
-	TokenReductionVsTop1X  float64   `json:"token_reduction_vs_top_1_x"`
-	TokenSavingsPctVsTopN  float64   `json:"token_savings_pct_vs_top_n"`
-	TokenSavingsPctVsTop1  float64   `json:"token_savings_pct_vs_top_1"`
+	Task                  TaskSpec  `json:"task"`
+	ResolvedRef           string    `json:"resolved_ref"`
+	BaselineGrepTopN      ArmResult `json:"baseline_grep_top_n"`
+	BaselineGrepTop1      ArmResult `json:"baseline_grep_top_1"`
+	TreatmentTreeDB       ArmResult `json:"treatment_treedb"`
+	TokenReductionVsTopNX float64   `json:"token_reduction_vs_top_n_x"`
+	TokenReductionVsTop1X float64   `json:"token_reduction_vs_top_1_x"`
+	TokenSavingsPctVsTopN float64   `json:"token_savings_pct_vs_top_n"`
+	TokenSavingsPctVsTop1 float64   `json:"token_savings_pct_vs_top_1"`
 }
 
 type AggregateSummary struct {
-	Tasks                    int     `json:"tasks"`
-	BaselineTopNTotalBytes   int     `json:"baseline_top_n_total_bytes"`
-	BaselineTopNTotalTokens  int     `json:"baseline_top_n_total_tokens"`
-	BaselineTop1TotalBytes   int     `json:"baseline_top_1_total_bytes"`
-	BaselineTop1TotalTokens  int     `json:"baseline_top_1_total_tokens"`
-	TreatmentTotalBytes      int     `json:"treatment_total_bytes"`
-	TreatmentTotalTokens     int     `json:"treatment_total_tokens"`
-	OverallReductionVsTopNX  float64 `json:"overall_reduction_vs_top_n_x"`
-	OverallReductionVsTop1X  float64 `json:"overall_reduction_vs_top_1_x"`
-	OverallSavingsPctVsTopN  float64 `json:"overall_savings_pct_vs_top_n"`
-	OverallSavingsPctVsTop1  float64 `json:"overall_savings_pct_vs_top_1"`
-	BaselineHitAt1Count      int     `json:"baseline_hit_at_1_count"`
-	BaselineHitAt5Count      int     `json:"baseline_hit_at_5_count"`
-	TreatmentHitAt1Count     int     `json:"treatment_hit_at_1_count"`
-	TreatmentHitAt5Count     int     `json:"treatment_hit_at_5_count"`
-	BaselineP50MS            float64 `json:"baseline_p50_ms"`
-	BaselineP95MS            float64 `json:"baseline_p95_ms"`
-	BaselineTop1P50MS        float64 `json:"baseline_top_1_p50_ms"`
-	BaselineTop1P95MS        float64 `json:"baseline_top_1_p95_ms"`
-	TreatmentP50MS           float64 `json:"treatment_p50_ms"`
-	TreatmentP95MS           float64 `json:"treatment_p95_ms"`
-	DriftVerifiedCount       int     `json:"drift_verified_count"`
+	Tasks                   int     `json:"tasks"`
+	BaselineTopNTotalBytes  int     `json:"baseline_top_n_total_bytes"`
+	BaselineTopNTotalTokens int     `json:"baseline_top_n_total_tokens"`
+	BaselineTop1TotalBytes  int     `json:"baseline_top_1_total_bytes"`
+	BaselineTop1TotalTokens int     `json:"baseline_top_1_total_tokens"`
+	TreatmentTotalBytes     int     `json:"treatment_total_bytes"`
+	TreatmentTotalTokens    int     `json:"treatment_total_tokens"`
+	OverallReductionVsTopNX float64 `json:"overall_reduction_vs_top_n_x"`
+	OverallReductionVsTop1X float64 `json:"overall_reduction_vs_top_1_x"`
+	OverallSavingsPctVsTopN float64 `json:"overall_savings_pct_vs_top_n"`
+	OverallSavingsPctVsTop1 float64 `json:"overall_savings_pct_vs_top_1"`
+	BaselineHitAt1Count     int     `json:"baseline_hit_at_1_count"`
+	BaselineHitAt5Count     int     `json:"baseline_hit_at_5_count"`
+	TreatmentHitAt1Count    int     `json:"treatment_hit_at_1_count"`
+	TreatmentHitAt5Count    int     `json:"treatment_hit_at_5_count"`
+	BaselineP50MS           float64 `json:"baseline_p50_ms"`
+	BaselineP95MS           float64 `json:"baseline_p95_ms"`
+	BaselineTop1P50MS       float64 `json:"baseline_top_1_p50_ms"`
+	BaselineTop1P95MS       float64 `json:"baseline_top_1_p95_ms"`
+	TreatmentP50MS          float64 `json:"treatment_p50_ms"`
+	TreatmentP95MS          float64 `json:"treatment_p95_ms"`
+	DriftVerifiedCount      int     `json:"drift_verified_count"`
 }
 
 type BenchmarkReport struct {
-	GeneratedAtUTC   string           `json:"generated_at_utc"`
-	RepoCommit       string           `json:"repo_commit"`
-	BaselineTopN     int              `json:"baseline_read_top_files"`
-	ContextWindow    int              `json:"context_window_lines"`
-	SyncDurationMS   float64          `json:"sync_duration_ms"`
-	IndexedFiles     int              `json:"indexed_files"`
-	IndexedChunks    int              `json:"indexed_chunks"`
-	IndexedSymbols   int              `json:"indexed_symbols"`
-	Summary          AggregateSummary `json:"summary"`
-	Results          []TaskResult     `json:"results"`
+	GeneratedAtUTC string           `json:"generated_at_utc"`
+	RepoCommit     string           `json:"repo_commit"`
+	BaselineTopN   int              `json:"baseline_read_top_files"`
+	ContextWindow  int              `json:"context_window_lines"`
+	SyncDurationMS float64          `json:"sync_duration_ms"`
+	IndexedFiles   int              `json:"indexed_files"`
+	IndexedChunks  int              `json:"indexed_chunks"`
+	IndexedSymbols int              `json:"indexed_symbols"`
+	Summary        AggregateSummary `json:"summary"`
+	Results        []TaskResult     `json:"results"`
 }
 
 func estimateTokens(byteCount int) int {
@@ -105,6 +105,13 @@ func estimateTokens(byteCount int) int {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+func formatDeltaPct(savingsPct float64) string {
+	if savingsPct >= 0 {
+		return fmt.Sprintf("-%.1f%%", savingsPct)
+	}
+	return fmt.Sprintf("+%.1f%%", -savingsPct)
 }
 
 func percentile(vals []float64, p float64) float64 {
@@ -121,6 +128,17 @@ func percentile(vals []float64, p float64) float64 {
 		idx = len(cp) - 1
 	}
 	return round2(cp[idx])
+}
+
+// marshalMCPPayload uses the exact indented JSON formatting emitted by
+// internal/mcpserver/server.go (jsonToolResult) so byte/token counts match
+// the production MCP payload delivered into an agent context window.
+func marshalMCPPayload(v any) ([]byte, error) {
+	return json.MarshalIndent(v, "", "  ")
+}
+
+func isSnapshotVerified(snap *search.SnapshotInfo, expectedSHA string) bool {
+	return snap != nil && snap.VerifiedCommit == expectedSHA && snap.Drift != nil && !*snap.Drift
 }
 
 func resolveGitRef(ctx context.Context, repoDir, ref string) (string, error) {
@@ -140,7 +158,10 @@ func runBaselineGrep(
 	readTopFiles int,
 ) (topN ArmResult, top1 ArmResult, err error) {
 	started := time.Now()
-	args := []string{"-C", repoDir, "grep", "-n", "-I"}
+	// Use -c core.quotePath=false and -z for exact NUL-delimited path parsing
+	// (safe for filenames containing colons or non-ASCII characters). Each NUL
+	// replaces a single ':' delimiter, so stdout.Len() equals normal grep byte length.
+	args := []string{"-C", repoDir, "-c", "core.quotePath=false", "grep", "-n", "-I", "-z"}
 	switch task.Category {
 	case "phrase":
 		args = append(args, "-F")
@@ -150,13 +171,14 @@ func runBaselineGrep(
 	args = append(args, "--", task.GrepPattern, refSHA)
 
 	cmd := exec.CommandContext(ctx, "git", args...)
-	var stdout bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 {
-			return ArmResult{}, ArmResult{}, fmt.Errorf("git grep failed for %s: %w", task.ID, runErr)
+			return ArmResult{}, ArmResult{}, fmt.Errorf("git grep failed for %s: %w (%s)", task.ID, runErr, strings.TrimSpace(stderr.String()))
 		}
 	}
 
@@ -164,42 +186,48 @@ func runBaselineGrep(
 	prefix := refSHA + ":"
 	seen := make(map[string]struct{})
 	var orderedFiles []string
-	for _, line := range strings.Split(stdout.String(), "\n") {
-		if line == "" {
+	for _, line := range bytes.Split(stdout.Bytes(), []byte{'\n'}) {
+		if len(line) == 0 {
 			continue
 		}
-		rest := strings.TrimPrefix(line, prefix)
-		colon := strings.IndexByte(rest, ':')
-		if colon <= 0 {
+		// Format with -z -n: "<refSHA>:<path>\x00<lineno>\x00<line text>"
+		nul := bytes.IndexByte(line, 0)
+		if nul <= 0 {
 			continue
 		}
-		p := filepath.ToSlash(rest[:colon])
-		if _, ok := seen[p]; ok {
+		header := string(line[:nul])
+		rel, ok := strings.CutPrefix(header, prefix)
+		if !ok || rel == "" {
+			continue
+		}
+		p := filepath.ToSlash(rel)
+		if _, dup := seen[p]; dup {
 			continue
 		}
 		seen[p] = struct{}{}
 		orderedFiles = append(orderedFiles, p)
 	}
 
-	readFileBytes := func(relPath string) int {
+	readFileBytes := func(relPath string) (int, error) {
 		c := exec.CommandContext(ctx, "git", "-C", repoDir, "show", refSHA+":"+relPath)
-		b, e := c.Output()
-		if e != nil {
-			return 0
+		var out, errBuf bytes.Buffer
+		c.Stdout = &out
+		c.Stderr = &errBuf
+		if e := c.Run(); e != nil {
+			return 0, fmt.Errorf("git show %s:%s: %w (%s)", refSHA, relPath, e, strings.TrimSpace(errBuf.String()))
 		}
-		return len(b)
+		return out.Len(), nil
 	}
 
 	var top1Bytes, topNBytes int
 	top1Calls := 1
 	topNCalls := 1
 	top1ElapsedMS := round2(float64(time.Since(started).Microseconds()) / 1000.0)
-	limit := readTopFiles
-	if limit < 1 {
-		limit = 1
-	}
-	for i := 0; i < len(orderedFiles) && i < limit; i++ {
-		sz := readFileBytes(orderedFiles[i])
+	for i := 0; i < len(orderedFiles) && i < readTopFiles; i++ {
+		sz, rErr := readFileBytes(orderedFiles[i])
+		if rErr != nil {
+			return ArmResult{}, ArmResult{}, rErr
+		}
 		topNBytes += sz
 		topNCalls++
 		if i == 0 {
@@ -265,7 +293,17 @@ func runTreatmentTreeDB(
 	totalBytes := 0
 	var paths []string
 	var topStartLine int
-	var snap *search.SnapshotInfo
+	var primarySnap *search.SnapshotInfo
+	allSnapshotsVerified := true
+
+	recordSnapshot := func(snap *search.SnapshotInfo) {
+		if !isSnapshotVerified(snap, refSHA) {
+			allSnapshotsVerified = false
+		}
+		if primarySnap == nil && snap != nil {
+			primarySnap = snap
+		}
+	}
 
 	switch task.Category {
 	case "symbol", "overlay":
@@ -278,7 +316,15 @@ func runTreatmentTreeDB(
 		if err != nil {
 			return ArmResult{}, fmt.Errorf("SearchSymbols(%s): %w", task.ID, err)
 		}
-		// If symbol lookup found no hits (e.g. var/const rather than func/type), fall back to commit-pinned passage search.
+		rawSym, err := marshalMCPPayload(symRes)
+		if err != nil {
+			return ArmResult{}, fmt.Errorf("marshal SearchSymbols(%s): %w", task.ID, err)
+		}
+		totalBytes += len(rawSym)
+		recordSnapshot(symRes.Snapshot)
+
+		// If symbol lookup found no hits (e.g. var/const rather than func/type),
+		// count the initial empty response and issue a commit-pinned passage search fallback.
 		if len(symRes.Hits) == 0 {
 			codeRes, cErr := eng.SearchCode(ctx, search.CodeOptions{
 				Query:           task.Query,
@@ -290,9 +336,16 @@ func runTreatmentTreeDB(
 			if cErr != nil {
 				return ArmResult{}, fmt.Errorf("SearchCode fallback(%s): %w", task.ID, cErr)
 			}
-			raw, _ := json.Marshal(codeRes)
-			totalBytes += len(raw)
-			snap = codeRes.Snapshot
+			rawCode, mErr := marshalMCPPayload(codeRes)
+			if mErr != nil {
+				return ArmResult{}, fmt.Errorf("marshal SearchCode fallback(%s): %w", task.ID, mErr)
+			}
+			totalBytes += len(rawCode)
+			toolCalls++
+			recordSnapshot(codeRes.Snapshot)
+			if codeRes.Snapshot != nil && codeRes.Snapshot.OverlayFiles > primarySnap.OverlayFiles {
+				primarySnap = codeRes.Snapshot
+			}
 			for i, h := range codeRes.Hits {
 				paths = append(paths, h.Path)
 				if i == 0 {
@@ -300,9 +353,6 @@ func runTreatmentTreeDB(
 				}
 			}
 		} else {
-			raw, _ := json.Marshal(symRes)
-			totalBytes += len(raw)
-			snap = symRes.Snapshot
 			for i, h := range symRes.Hits {
 				paths = append(paths, h.Path)
 				if i == 0 {
@@ -321,9 +371,12 @@ func runTreatmentTreeDB(
 		if err != nil {
 			return ArmResult{}, fmt.Errorf("SearchCode(%s): %w", task.ID, err)
 		}
-		raw, _ := json.Marshal(res)
+		raw, err := marshalMCPPayload(res)
+		if err != nil {
+			return ArmResult{}, fmt.Errorf("marshal SearchCode(%s): %w", task.ID, err)
+		}
 		totalBytes += len(raw)
-		snap = res.Snapshot
+		recordSnapshot(res.Snapshot)
 		for i, h := range res.Hits {
 			paths = append(paths, h.Path)
 			if i == 0 {
@@ -340,9 +393,12 @@ func runTreatmentTreeDB(
 		if err != nil {
 			return ArmResult{}, fmt.Errorf("PhraseSearch(%s): %w", task.ID, err)
 		}
-		raw, _ := json.Marshal(res)
+		raw, err := marshalMCPPayload(res)
+		if err != nil {
+			return ArmResult{}, fmt.Errorf("marshal PhraseSearch(%s): %w", task.ID, err)
+		}
 		totalBytes += len(raw)
-		snap = res.Snapshot
+		recordSnapshot(res.Snapshot)
 		for i, h := range res.Hits {
 			paths = append(paths, h.Path)
 			if i == 0 {
@@ -354,46 +410,63 @@ func runTreatmentTreeDB(
 	}
 
 	// For symbol/overlay tasks, also perform a targeted commit-pinned GetFileContextAtRef
-	// so Treatment delivers full inspectable source context just like Baseline's read_file.
+	// using ordinal=-1 (line-range selection, matching internal/mcpserver/server.go) so
+	// Treatment delivers actual inspectable source context just like Baseline's read_file.
 	if task.FetchContext && len(paths) > 0 {
 		startLine := topStartLine - 5
 		if startLine < 1 {
 			startLine = 1
 		}
-		endLine := startLine + ctxWindowLines
-		fc, err := eng.GetFileContextAtRef(ctx, paths[0], refSHA, 0, startLine, endLine)
+		endLine := startLine + ctxWindowLines - 1
+		if endLine < startLine {
+			endLine = startLine
+		}
+		fc, err := eng.GetFileContextAtRef(ctx, paths[0], refSHA, -1, startLine, endLine)
 		if err != nil {
 			return ArmResult{}, fmt.Errorf("GetFileContextAtRef(%s, %s): %w", task.ID, paths[0], err)
 		}
-		rawFC, _ := json.Marshal(fc)
+		if fc.Status != "indexed" || len(fc.Chunks) == 0 {
+			return ArmResult{}, fmt.Errorf("GetFileContextAtRef(%s, %s, L%d-L%d) returned no chunks (status=%q)",
+				task.ID, paths[0], startLine, endLine, fc.Status)
+		}
+		rawFC, err := marshalMCPPayload(fc)
+		if err != nil {
+			return ArmResult{}, fmt.Errorf("marshal GetFileContextAtRef(%s): %w", task.ID, err)
+		}
 		totalBytes += len(rawFC)
 		toolCalls++
-		if fc.Snapshot != nil {
-			snap = fc.Snapshot
-		}
+		recordSnapshot(fc.Snapshot)
 	}
 
 	elapsedMS := round2(float64(time.Since(started).Microseconds()) / 1000.0)
-	hit1 := len(paths) > 0 && paths[0] == task.ExpectedPath
+	uniqueFiles := make([]string, 0, len(paths))
+	seenFiles := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if _, ok := seenFiles[p]; ok {
+			continue
+		}
+		seenFiles[p] = struct{}{}
+		uniqueFiles = append(uniqueFiles, p)
+	}
+
+	hit1 := len(uniqueFiles) > 0 && uniqueFiles[0] == task.ExpectedPath
 	hit5 := false
-	for i := 0; i < len(paths) && i < 5; i++ {
-		if paths[i] == task.ExpectedPath {
+	for i := 0; i < len(uniqueFiles) && i < 5; i++ {
+		if uniqueFiles[i] == task.ExpectedPath {
 			hit5 = true
 			break
 		}
 	}
 	topPath := ""
-	if len(paths) > 0 {
-		topPath = paths[0]
+	if len(uniqueFiles) > 0 {
+		topPath = uniqueFiles[0]
 	}
 
 	verifiedSHA := ""
 	overlayFiles := 0
-	driftVerified := false
-	if snap != nil {
-		verifiedSHA = snap.VerifiedCommit
-		overlayFiles = snap.OverlayFiles
-		driftVerified = (snap.VerifiedCommit == refSHA && snap.Drift != nil && !*snap.Drift)
+	if primarySnap != nil {
+		verifiedSHA = primarySnap.VerifiedCommit
+		overlayFiles = primarySnap.OverlayFiles
 	}
 
 	return ArmResult{
@@ -401,13 +474,13 @@ func runTreatmentTreeDB(
 		EstTokens:     estimateTokens(totalBytes),
 		LatencyMS:     elapsedMS,
 		ToolCalls:     toolCalls,
-		MatchedFiles:  len(paths),
+		MatchedFiles:  len(uniqueFiles),
 		HitAt1:        hit1,
 		HitAt5:        hit5,
 		TopHitPath:    topPath,
 		VerifiedSHA:   verifiedSHA,
 		OverlayFiles:  overlayFiles,
-		DriftVerified: driftVerified,
+		DriftVerified: allSnapshotsVerified,
 	}, nil
 }
 
@@ -419,6 +492,12 @@ func runBenchmark(
 	readTopFiles int,
 	ctxWindowLines int,
 ) (BenchmarkReport, error) {
+	if readTopFiles < 1 {
+		return BenchmarkReport{}, fmt.Errorf("read-top-files must be >= 1, got %d", readTopFiles)
+	}
+	if ctxWindowLines < 1 {
+		return BenchmarkReport{}, fmt.Errorf("context-window-lines must be >= 1, got %d", ctxWindowLines)
+	}
 	headSHA, err := resolveGitRef(ctx, repoDir, defaultRef)
 	if err != nil {
 		return BenchmarkReport{}, err
@@ -439,7 +518,6 @@ func runBenchmark(
 	}
 	defer func() {
 		_ = exec.Command("git", "-C", repoDir, "worktree", "remove", "--force", wtDir).Run()
-		_ = exec.Command("git", "-C", repoDir, "worktree", "prune").Run()
 	}()
 
 	dataDir := filepath.Join(tmpDir, "data")
@@ -541,9 +619,11 @@ func runBenchmark(
 		treatLatencies = append(treatLatencies, treat.LatencyMS)
 	}
 
-	if agg.TreatmentTotalTokens > 0 {
+	if agg.TreatmentTotalTokens > 0 && agg.BaselineTopNTotalTokens > 0 {
 		agg.OverallReductionVsTopNX = round2(float64(agg.BaselineTopNTotalTokens) / float64(agg.TreatmentTotalTokens))
 		agg.OverallSavingsPctVsTopN = round2(100.0 * (1.0 - float64(agg.TreatmentTotalTokens)/float64(agg.BaselineTopNTotalTokens)))
+	}
+	if agg.TreatmentTotalTokens > 0 && agg.BaselineTop1TotalTokens > 0 {
 		agg.OverallReductionVsTop1X = round2(float64(agg.BaselineTop1TotalTokens) / float64(agg.TreatmentTotalTokens))
 		agg.OverallSavingsPctVsTop1 = round2(100.0 * (1.0 - float64(agg.TreatmentTotalTokens)/float64(agg.BaselineTop1TotalTokens)))
 	}
@@ -577,14 +657,14 @@ func renderMarkdown(rep BenchmarkReport) string {
 	}
 
 	fmt.Fprintf(&b, "# Agent Token-Diet A/B Benchmark (`git grep` + `read_file` vs. `treedb-repo-mcp`)\n\n")
-	fmt.Fprintf(&b, "Controlled, deterministic retrieval benchmark measuring the **exact context-window payload** (UTF-8 bytes and estimated tokens at `ceil(bytes / 4)`), query latency, target localization (`hit@1` / `hit@5`), and commit-pinning verification (`drift == false`) across **%d real code-navigation, symbol-definition, exact-phrase, and historical commit-overlay tasks** on `snissn/treedb-repo-mcp` (`%s`).\n\n", s.Tasks, shortHead)
+	fmt.Fprintf(&b, "Controlled, deterministic retrieval benchmark measuring the **exact context-window payload** (production indented MCP JSON UTF-8 bytes and estimated tokens at `ceil(bytes / 4)`), query latency, target localization (`hit@1` / `hit@5`), and commit-pinning verification (`drift == false`) across **%d real code-navigation, symbol-definition, exact-phrase, and historical commit-overlay tasks** on `snissn/treedb-repo-mcp` (`%s`).\n\n", s.Tasks, shortHead)
 
 	fmt.Fprintf(&b, "## Headline Scorecard\n\n")
 	fmt.Fprintf(&b, "| Metric | Baseline A: `git grep` + Top-%d `read_file` | Baseline B (Conservative): `git grep` + Top-1 `read_file` | Treatment: `treedb-repo-mcp` (Commit-Pinned) |\n", rep.BaselineTopN)
 	fmt.Fprintf(&b, "| --- | ---: | ---: | ---: |\n")
 	fmt.Fprintf(&b, "| **Total context payload (bytes)** | `%d` | `%d` | **`%d`** |\n", s.BaselineTopNTotalBytes, s.BaselineTop1TotalBytes, s.TreatmentTotalBytes)
 	fmt.Fprintf(&b, "| **Total estimated tokens (`ceil(bytes/4)`)** | `%d` | `%d` | **`%d`** |\n", s.BaselineTopNTotalTokens, s.BaselineTop1TotalTokens, s.TreatmentTotalTokens)
-	fmt.Fprintf(&b, "| **Token reduction (TreeDB vs. arm)** | **`%.2f×` (`-%.1f%%`)** | **`%.2f×` (`-%.1f%%`)** | `1.00×` |\n", s.OverallReductionVsTopNX, s.OverallSavingsPctVsTopN, s.OverallReductionVsTop1X, s.OverallSavingsPctVsTop1)
+	fmt.Fprintf(&b, "| **Token reduction (TreeDB vs. arm)** | **`%.2f×` (`%s`)** | **`%.2f×` (`%s`)** | `1.00×` |\n", s.OverallReductionVsTopNX, formatDeltaPct(s.OverallSavingsPctVsTopN), s.OverallReductionVsTop1X, formatDeltaPct(s.OverallSavingsPctVsTop1))
 	fmt.Fprintf(&b, "| **Target localization (`hit@1` / `hit@5`)** | `%d/%d` / `%d/%d` | `%d/%d` / `%d/%d` | **`%d/%d` / `%d/%d`** |\n", s.BaselineHitAt1Count, s.Tasks, s.BaselineHitAt5Count, s.Tasks, s.BaselineHitAt1Count, s.Tasks, s.BaselineHitAt5Count, s.Tasks, s.TreatmentHitAt1Count, s.Tasks, s.TreatmentHitAt5Count, s.Tasks)
 	fmt.Fprintf(&b, "| **Query latency (p50 / p95)** | `%.2f ms` / `%.2f ms` | `%.2f ms` / `%.2f ms` | **`%.2f ms` / `%.2f ms`** |\n", s.BaselineP50MS, s.BaselineP95MS, s.BaselineTop1P50MS, s.BaselineTop1P95MS, s.TreatmentP50MS, s.TreatmentP95MS)
 	fmt.Fprintf(&b, "| **Commit-pinned `drift == false`** | `%d/%d` | `%d/%d` | **`%d/%d`** |\n\n", s.Tasks, s.Tasks, s.Tasks, s.Tasks, s.DriftVerifiedCount, s.Tasks)
@@ -619,8 +699,8 @@ func renderMarkdown(rep BenchmarkReport) string {
 	}
 
 	fmt.Fprintf(&b, "\n## Methodology & Transparency Notes\n\n")
-	fmt.Fprintf(&b, "- **Deterministic tool-output measurement (not noisy LLM-loop guessing):** This benchmark measures the exact bytes returned by retrieval tools into an agent's context window for identical ground-truth tasks at the exact same pinned git commit. End-to-end LLM session token savings also depend on model planning behavior and follow-up turns.\n")
-	fmt.Fprintf(&b, "- **Apples-to-apples context delivery:** For symbol and historical overlay tasks (`fetch_context: true`), the TreeDB arm counts **both** the `find_symbol` JSON response **and** a targeted commit-pinned `get_file_context` (`%d`-line window) call so both arms deliver inspectable source code.\n", rep.ContextWindow+1)
+	fmt.Fprintf(&b, "- **Deterministic tool-output measurement (not noisy LLM-loop guessing):** This benchmark measures the exact bytes returned by retrieval tools into an agent's context window (using `treedb-repo-mcp`'s production indented JSON serializer `json.MarshalIndent(..., \"\", \"  \")`) for identical ground-truth tasks at the exact same pinned git commit. End-to-end LLM session token savings also depend on model planning behavior and follow-up turns.\n")
+	fmt.Fprintf(&b, "- **Apples-to-apples context delivery:** For symbol and historical overlay tasks (`fetch_context: true`), the TreeDB arm counts **both** the `find_symbol` JSON response (plus any fallback search response) **and** a targeted commit-pinned `get_file_context` call (`ordinal=-1`, returning all chunks overlapping a `%d`-line window around the hit, failing loudly if 0 chunks are returned) so both arms deliver inspectable source code.\n", rep.ContextWindow)
 	fmt.Fprintf(&b, "- **Conservative baseline included:** Because some agents read only the first grep-matched file while others read 2–4 candidates, we report both Top-%d file reads and Top-1-only file reads.\n", rep.BaselineTopN)
 	fmt.Fprintf(&b, "- **Token estimator:** `ceil(utf8_bytes / 4)` is used as a deterministic cross-model token estimator alongside exact raw UTF-8 byte counts in [`results.json`](results.json).\n\n")
 
@@ -628,6 +708,7 @@ func renderMarkdown(rep BenchmarkReport) string {
 	fmt.Fprintf(&b, "```bash\n")
 	fmt.Fprintf(&b, "go run ./cmd/token-diet-bench \\\n")
 	fmt.Fprintf(&b, "  --repo . \\\n")
+	fmt.Fprintf(&b, "  --ref %s \\\n", rep.RepoCommit)
 	fmt.Fprintf(&b, "  --tasks benchmarks/token-diet/tasks.json \\\n")
 	fmt.Fprintf(&b, "  --out-json benchmarks/token-diet/results.json \\\n")
 	fmt.Fprintf(&b, "  --out-md benchmarks/token-diet/README.md\n")
@@ -644,6 +725,15 @@ func main() {
 	outJSON := flag.String("out-json", "", "Optional path to write machine-readable JSON report")
 	outMD := flag.String("out-md", "", "Optional path to write Markdown scorecard")
 	flag.Parse()
+
+	if *readTopFiles < 1 {
+		fmt.Fprintf(os.Stderr, "--read-top-files must be >= 1, got %d\n", *readTopFiles)
+		os.Exit(2)
+	}
+	if *ctxWindowLines < 1 {
+		fmt.Fprintf(os.Stderr, "--context-window-lines must be >= 1, got %d\n", *ctxWindowLines)
+		os.Exit(2)
+	}
 
 	rawTasks, err := os.ReadFile(*tasksPath)
 	if err != nil {

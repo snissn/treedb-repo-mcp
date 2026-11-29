@@ -1,9 +1,9 @@
 {
-  "generated_at_utc": "2026-11-29T17:51:54Z",
+  "generated_at_utc": "2026-11-29T17:59:10Z",
   "repo_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
   "baseline_read_top_files": 3,
   "context_window_lines": 30,
-  "sync_duration_ms": 465.12,
+  "sync_duration_ms": 399.72,
   "indexed_files": 88,
   "indexed_chunks": 811,
   "indexed_symbols": 1049,
@@ -13,22 +13,22 @@
     "baseline_top_n_total_tokens": 279081,
     "baseline_top_1_total_bytes": 518495,
     "baseline_top_1_total_tokens": 129630,
-    "treatment_total_bytes": 48745,
-    "treatment_total_tokens": 12193,
-    "overall_reduction_vs_top_n_x": 22.89,
-    "overall_reduction_vs_top_1_x": 10.63,
-    "overall_savings_pct_vs_top_n": 95.63,
-    "overall_savings_pct_vs_top_1": 90.59,
+    "treatment_total_bytes": 76888,
+    "treatment_total_tokens": 19228,
+    "overall_reduction_vs_top_n_x": 14.51,
+    "overall_reduction_vs_top_1_x": 6.74,
+    "overall_savings_pct_vs_top_n": 93.11,
+    "overall_savings_pct_vs_top_1": 85.17,
     "baseline_hit_at_1_count": 8,
     "baseline_hit_at_5_count": 14,
     "treatment_hit_at_1_count": 14,
     "treatment_hit_at_5_count": 15,
-    "baseline_p50_ms": 46.94,
-    "baseline_p95_ms": 74.19,
-    "baseline_top_1_p50_ms": 28.18,
-    "baseline_top_1_p95_ms": 44.17,
-    "treatment_p50_ms": 18.41,
-    "treatment_p95_ms": 87.61,
+    "baseline_p50_ms": 39.37,
+    "baseline_p95_ms": 49.32,
+    "baseline_top_1_p50_ms": 23.52,
+    "baseline_top_1_p95_ms": 31.16,
+    "treatment_p50_ms": 14.42,
+    "treatment_p95_ms": 76.64,
     "drift_verified_count": 15
   },
   "results": [
@@ -46,7 +46,7 @@
       "baseline_grep_top_n": {
         "bytes": 90336,
         "est_tokens": 22584,
-        "latency_ms": 74.19,
+        "latency_ms": 41.79,
         "tool_calls": 4,
         "matched_files": 9,
         "hit_at_1": false,
@@ -58,7 +58,7 @@
       "baseline_grep_top_1": {
         "bytes": 32519,
         "est_tokens": 8130,
-        "latency_ms": 36.24,
+        "latency_ms": 23.58,
         "tool_calls": 2,
         "matched_files": 9,
         "hit_at_1": false,
@@ -68,9 +68,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 1120,
-        "est_tokens": 280,
-        "latency_ms": 36.65,
+        "bytes": 7248,
+        "est_tokens": 1812,
+        "latency_ms": 28.66,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -79,10 +79,10 @@
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 80.66,
-      "token_reduction_vs_top_1_x": 29.04,
-      "token_savings_pct_vs_top_n": 98.76,
-      "token_savings_pct_vs_top_1": 96.56
+      "token_reduction_vs_top_n_x": 12.46,
+      "token_reduction_vs_top_1_x": 4.49,
+      "token_savings_pct_vs_top_n": 91.98,
+      "token_savings_pct_vs_top_1": 77.71
     },
     {
       "task": {
@@ -98,7 +98,7 @@
       "baseline_grep_top_n": {
         "bytes": 114881,
         "est_tokens": 28721,
-        "latency_ms": 51.21,
+        "latency_ms": 41.59,
         "tool_calls": 4,
         "matched_files": 4,
         "hit_at_1": false,
@@ -110,7 +110,7 @@
       "baseline_grep_top_1": {
         "bytes": 48041,
         "est_tokens": 12011,
-        "latency_ms": 28.45,
+        "latency_ms": 23.32,
         "tool_calls": 2,
         "matched_files": 4,
         "hit_at_1": false,
@@ -120,9 +120,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 1189,
-        "est_tokens": 298,
-        "latency_ms": 27.79,
+        "bytes": 6831,
+        "est_tokens": 1708,
+        "latency_ms": 27.71,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -131,10 +131,10 @@
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 96.38,
-      "token_reduction_vs_top_1_x": 40.31,
-      "token_savings_pct_vs_top_n": 98.96,
-      "token_savings_pct_vs_top_1": 97.52
+      "token_reduction_vs_top_n_x": 16.82,
+      "token_reduction_vs_top_1_x": 7.03,
+      "token_savings_pct_vs_top_n": 94.05,
+      "token_savings_pct_vs_top_1": 85.78
     },
     {
       "task": {
@@ -150,7 +150,7 @@
       "baseline_grep_top_n": {
         "bytes": 71629,
         "est_tokens": 17908,
-        "latency_ms": 52.6,
+        "latency_ms": 41.39,
         "tool_calls": 4,
         "matched_files": 4,
         "hit_at_1": false,
@@ -162,7 +162,7 @@
       "baseline_grep_top_1": {
         "bytes": 27102,
         "est_tokens": 6776,
-        "latency_ms": 30.22,
+        "latency_ms": 23.33,
         "tool_calls": 2,
         "matched_files": 4,
         "hit_at_1": false,
@@ -172,9 +172,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 1145,
-        "est_tokens": 287,
-        "latency_ms": 24.68,
+        "bytes": 6408,
+        "est_tokens": 1602,
+        "latency_ms": 20.9,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -183,10 +183,10 @@
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 62.4,
-      "token_reduction_vs_top_1_x": 23.61,
-      "token_savings_pct_vs_top_n": 98.4,
-      "token_savings_pct_vs_top_1": 95.76
+      "token_reduction_vs_top_n_x": 11.18,
+      "token_reduction_vs_top_1_x": 4.23,
+      "token_savings_pct_vs_top_n": 91.05,
+      "token_savings_pct_vs_top_1": 76.36
     },
     {
       "task": {
@@ -202,7 +202,7 @@
       "baseline_grep_top_n": {
         "bytes": 42893,
         "est_tokens": 10724,
-        "latency_ms": 48.95,
+        "latency_ms": 40.06,
         "tool_calls": 4,
         "matched_files": 3,
         "hit_at_1": false,
@@ -214,7 +214,7 @@
       "baseline_grep_top_1": {
         "bytes": 29470,
         "est_tokens": 7368,
-        "latency_ms": 27.75,
+        "latency_ms": 22.7,
         "tool_calls": 2,
         "matched_files": 3,
         "hit_at_1": false,
@@ -224,9 +224,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 4379,
-        "est_tokens": 1095,
-        "latency_ms": 21.13,
+        "bytes": 4677,
+        "est_tokens": 1170,
+        "latency_ms": 17.76,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -235,10 +235,10 @@
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 9.79,
-      "token_reduction_vs_top_1_x": 6.73,
-      "token_savings_pct_vs_top_n": 89.79,
-      "token_savings_pct_vs_top_1": 85.14
+      "token_reduction_vs_top_n_x": 9.17,
+      "token_reduction_vs_top_1_x": 6.3,
+      "token_savings_pct_vs_top_n": 89.09,
+      "token_savings_pct_vs_top_1": 84.12
     },
     {
       "task": {
@@ -253,7 +253,7 @@
       "baseline_grep_top_n": {
         "bytes": 89210,
         "est_tokens": 22303,
-        "latency_ms": 56.88,
+        "latency_ms": 47.27,
         "tool_calls": 4,
         "matched_files": 8,
         "hit_at_1": false,
@@ -265,7 +265,7 @@
       "baseline_grep_top_1": {
         "bytes": 15117,
         "est_tokens": 3780,
-        "latency_ms": 31.18,
+        "latency_ms": 28.88,
         "tool_calls": 2,
         "matched_files": 8,
         "hit_at_1": false,
@@ -275,21 +275,21 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 5406,
-        "est_tokens": 1352,
-        "latency_ms": 19.57,
+        "bytes": 6196,
+        "est_tokens": 1549,
+        "latency_ms": 15.89,
         "tool_calls": 1,
-        "matched_files": 5,
+        "matched_files": 3,
         "hit_at_1": true,
         "hit_at_5": true,
         "top_hit_path": "internal/store/store.go",
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 16.5,
-      "token_reduction_vs_top_1_x": 2.8,
-      "token_savings_pct_vs_top_n": 93.94,
-      "token_savings_pct_vs_top_1": 64.23
+      "token_reduction_vs_top_n_x": 14.4,
+      "token_reduction_vs_top_1_x": 2.44,
+      "token_savings_pct_vs_top_n": 93.05,
+      "token_savings_pct_vs_top_1": 59.02
     },
     {
       "task": {
@@ -304,7 +304,7 @@
       "baseline_grep_top_n": {
         "bytes": 136159,
         "est_tokens": 34040,
-        "latency_ms": 68.61,
+        "latency_ms": 49.32,
         "tool_calls": 4,
         "matched_files": 3,
         "hit_at_1": true,
@@ -316,7 +316,7 @@
       "baseline_grep_top_1": {
         "bytes": 48088,
         "est_tokens": 12022,
-        "latency_ms": 44.17,
+        "latency_ms": 31.16,
         "tool_calls": 2,
         "matched_files": 3,
         "hit_at_1": true,
@@ -326,21 +326,21 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 4739,
-        "est_tokens": 1185,
-        "latency_ms": 15.98,
+        "bytes": 5521,
+        "est_tokens": 1381,
+        "latency_ms": 13.01,
         "tool_calls": 1,
-        "matched_files": 5,
+        "matched_files": 3,
         "hit_at_1": false,
         "hit_at_5": true,
         "top_hit_path": "internal/search/overlay.go",
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 28.73,
-      "token_reduction_vs_top_1_x": 10.15,
-      "token_savings_pct_vs_top_n": 96.52,
-      "token_savings_pct_vs_top_1": 90.14
+      "token_reduction_vs_top_n_x": 24.65,
+      "token_reduction_vs_top_1_x": 8.71,
+      "token_savings_pct_vs_top_n": 95.94,
+      "token_savings_pct_vs_top_1": 88.51
     },
     {
       "task": {
@@ -355,7 +355,7 @@
       "baseline_grep_top_n": {
         "bytes": 152307,
         "est_tokens": 38077,
-        "latency_ms": 40.59,
+        "latency_ms": 32.05,
         "tool_calls": 3,
         "matched_files": 2,
         "hit_at_1": true,
@@ -367,7 +367,7 @@
       "baseline_grep_top_1": {
         "bytes": 29357,
         "est_tokens": 7340,
-        "latency_ms": 29.3,
+        "latency_ms": 23,
         "tool_calls": 2,
         "matched_files": 2,
         "hit_at_1": true,
@@ -377,21 +377,21 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 5150,
-        "est_tokens": 1288,
-        "latency_ms": 18.41,
+        "bytes": 5946,
+        "est_tokens": 1487,
+        "latency_ms": 14.42,
         "tool_calls": 1,
-        "matched_files": 5,
+        "matched_files": 3,
         "hit_at_1": true,
         "hit_at_5": true,
         "top_hit_path": "internal/memory/memory.go",
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 29.56,
-      "token_reduction_vs_top_1_x": 5.7,
-      "token_savings_pct_vs_top_n": 96.62,
-      "token_savings_pct_vs_top_1": 82.45
+      "token_reduction_vs_top_n_x": 25.61,
+      "token_reduction_vs_top_1_x": 4.94,
+      "token_savings_pct_vs_top_n": 96.09,
+      "token_savings_pct_vs_top_1": 79.74
     },
     {
       "task": {
@@ -406,7 +406,7 @@
       "baseline_grep_top_n": {
         "bytes": 12753,
         "est_tokens": 3189,
-        "latency_ms": 27.92,
+        "latency_ms": 23.37,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -418,7 +418,7 @@
       "baseline_grep_top_1": {
         "bytes": 12753,
         "est_tokens": 3189,
-        "latency_ms": 27.92,
+        "latency_ms": 23.37,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -428,21 +428,21 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 4653,
-        "est_tokens": 1164,
-        "latency_ms": 13.46,
+        "bytes": 5443,
+        "est_tokens": 1361,
+        "latency_ms": 12.17,
         "tool_calls": 1,
-        "matched_files": 5,
+        "matched_files": 4,
         "hit_at_1": true,
         "hit_at_5": true,
         "top_hit_path": "cmd/treedb-repo-mcp/multi_cli.go",
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 2.74,
-      "token_reduction_vs_top_1_x": 2.74,
-      "token_savings_pct_vs_top_n": 63.5,
-      "token_savings_pct_vs_top_1": 63.5
+      "token_reduction_vs_top_n_x": 2.34,
+      "token_reduction_vs_top_1_x": 2.34,
+      "token_savings_pct_vs_top_n": 57.32,
+      "token_savings_pct_vs_top_1": 57.32
     },
     {
       "task": {
@@ -457,7 +457,7 @@
       "baseline_grep_top_n": {
         "bytes": 29070,
         "est_tokens": 7268,
-        "latency_ms": 26.77,
+        "latency_ms": 24.23,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -469,7 +469,7 @@
       "baseline_grep_top_1": {
         "bytes": 29070,
         "est_tokens": 7268,
-        "latency_ms": 26.77,
+        "latency_ms": 24.23,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -479,21 +479,21 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 4440,
-        "est_tokens": 1110,
-        "latency_ms": 13.31,
+        "bytes": 5214,
+        "est_tokens": 1304,
+        "latency_ms": 11.54,
         "tool_calls": 1,
-        "matched_files": 5,
+        "matched_files": 3,
         "hit_at_1": true,
         "hit_at_5": true,
         "top_hit_path": "internal/memory/memory.go",
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 6.55,
-      "token_reduction_vs_top_1_x": 6.55,
-      "token_savings_pct_vs_top_n": 84.73,
-      "token_savings_pct_vs_top_1": 84.73
+      "token_reduction_vs_top_n_x": 5.57,
+      "token_reduction_vs_top_1_x": 5.57,
+      "token_savings_pct_vs_top_n": 82.06,
+      "token_savings_pct_vs_top_1": 82.06
     },
     {
       "task": {
@@ -508,7 +508,7 @@
       "baseline_grep_top_n": {
         "bytes": 123123,
         "est_tokens": 30781,
-        "latency_ms": 26.44,
+        "latency_ms": 23.71,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -520,7 +520,7 @@
       "baseline_grep_top_1": {
         "bytes": 123123,
         "est_tokens": 30781,
-        "latency_ms": 26.44,
+        "latency_ms": 23.71,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -530,9 +530,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 2011,
-        "est_tokens": 503,
-        "latency_ms": 11.76,
+        "bytes": 2607,
+        "est_tokens": 652,
+        "latency_ms": 9.94,
         "tool_calls": 1,
         "matched_files": 1,
         "hit_at_1": true,
@@ -541,10 +541,10 @@
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 61.19,
-      "token_reduction_vs_top_1_x": 61.19,
-      "token_savings_pct_vs_top_n": 98.37,
-      "token_savings_pct_vs_top_1": 98.37
+      "token_reduction_vs_top_n_x": 47.21,
+      "token_reduction_vs_top_1_x": 47.21,
+      "token_savings_pct_vs_top_n": 97.88,
+      "token_savings_pct_vs_top_1": 97.88
     },
     {
       "task": {
@@ -559,7 +559,7 @@
       "baseline_grep_top_n": {
         "bytes": 28911,
         "est_tokens": 7228,
-        "latency_ms": 26.97,
+        "latency_ms": 23.61,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -571,7 +571,7 @@
       "baseline_grep_top_1": {
         "bytes": 28911,
         "est_tokens": 7228,
-        "latency_ms": 26.97,
+        "latency_ms": 23.61,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -581,9 +581,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 1949,
-        "est_tokens": 488,
-        "latency_ms": 11.41,
+        "bytes": 2558,
+        "est_tokens": 640,
+        "latency_ms": 9.28,
         "tool_calls": 1,
         "matched_files": 1,
         "hit_at_1": true,
@@ -592,10 +592,10 @@
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 14.81,
-      "token_reduction_vs_top_1_x": 14.81,
-      "token_savings_pct_vs_top_n": 93.25,
-      "token_savings_pct_vs_top_1": 93.25
+      "token_reduction_vs_top_n_x": 11.29,
+      "token_reduction_vs_top_1_x": 11.29,
+      "token_savings_pct_vs_top_n": 91.15,
+      "token_savings_pct_vs_top_1": 91.15
     },
     {
       "task": {
@@ -610,7 +610,7 @@
       "baseline_grep_top_n": {
         "bytes": 16223,
         "est_tokens": 4056,
-        "latency_ms": 26.26,
+        "latency_ms": 22.96,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -622,7 +622,7 @@
       "baseline_grep_top_1": {
         "bytes": 16223,
         "est_tokens": 4056,
-        "latency_ms": 26.26,
+        "latency_ms": 22.96,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -632,21 +632,21 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 2750,
-        "est_tokens": 688,
-        "latency_ms": 11.08,
+        "bytes": 3630,
+        "est_tokens": 908,
+        "latency_ms": 10.02,
         "tool_calls": 1,
-        "matched_files": 2,
+        "matched_files": 1,
         "hit_at_1": true,
         "hit_at_5": true,
         "top_hit_path": "internal/ingest/git_pull.go",
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 5.9,
-      "token_reduction_vs_top_1_x": 5.9,
-      "token_savings_pct_vs_top_n": 83.04,
-      "token_savings_pct_vs_top_1": 83.04
+      "token_reduction_vs_top_n_x": 4.47,
+      "token_reduction_vs_top_1_x": 4.47,
+      "token_savings_pct_vs_top_n": 77.61,
+      "token_savings_pct_vs_top_1": 77.61
     },
     {
       "task": {
@@ -661,7 +661,7 @@
       "baseline_grep_top_n": {
         "bytes": 59983,
         "est_tokens": 14996,
-        "latency_ms": 38.06,
+        "latency_ms": 33.41,
         "tool_calls": 3,
         "matched_files": 2,
         "hit_at_1": true,
@@ -673,7 +673,7 @@
       "baseline_grep_top_1": {
         "bytes": 47648,
         "est_tokens": 11912,
-        "latency_ms": 28.18,
+        "latency_ms": 24.8,
         "tool_calls": 2,
         "matched_files": 2,
         "hit_at_1": true,
@@ -683,21 +683,21 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 3541,
-        "est_tokens": 886,
-        "latency_ms": 12.82,
+        "bytes": 4686,
+        "est_tokens": 1172,
+        "latency_ms": 10.64,
         "tool_calls": 1,
-        "matched_files": 3,
+        "matched_files": 2,
         "hit_at_1": true,
         "hit_at_5": true,
         "top_hit_path": "internal/search/overlay.go",
         "verified_commit": "3b2a3791b17fa1fb654fed6d9b131b5803ec59e6",
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 16.93,
-      "token_reduction_vs_top_1_x": 13.44,
-      "token_savings_pct_vs_top_n": 94.09,
-      "token_savings_pct_vs_top_1": 92.56
+      "token_reduction_vs_top_n_x": 12.8,
+      "token_reduction_vs_top_1_x": 10.16,
+      "token_savings_pct_vs_top_n": 92.18,
+      "token_savings_pct_vs_top_1": 90.16
     },
     {
       "task": {
@@ -714,7 +714,7 @@
       "baseline_grep_top_n": {
         "bytes": 75400,
         "est_tokens": 18850,
-        "latency_ms": 53.96,
+        "latency_ms": 42.56,
         "tool_calls": 4,
         "matched_files": 3,
         "hit_at_1": false,
@@ -726,7 +726,7 @@
       "baseline_grep_top_1": {
         "bytes": 5574,
         "est_tokens": 1394,
-        "latency_ms": 29.47,
+        "latency_ms": 23.52,
         "tool_calls": 2,
         "matched_files": 3,
         "hit_at_1": false,
@@ -736,9 +736,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 4093,
-        "est_tokens": 1024,
-        "latency_ms": 87.61,
+        "bytes": 4402,
+        "est_tokens": 1101,
+        "latency_ms": 76.64,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -748,10 +748,10 @@
         "overlay_files": 12,
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 18.41,
-      "token_reduction_vs_top_1_x": 1.36,
-      "token_savings_pct_vs_top_n": 94.57,
-      "token_savings_pct_vs_top_1": 26.54
+      "token_reduction_vs_top_n_x": 17.12,
+      "token_reduction_vs_top_1_x": 1.27,
+      "token_savings_pct_vs_top_n": 94.16,
+      "token_savings_pct_vs_top_1": 21.02
     },
     {
       "task": {
@@ -768,7 +768,7 @@
       "baseline_grep_top_n": {
         "bytes": 73422,
         "est_tokens": 18356,
-        "latency_ms": 46.94,
+        "latency_ms": 39.37,
         "tool_calls": 4,
         "matched_files": 5,
         "hit_at_1": false,
@@ -780,7 +780,7 @@
       "baseline_grep_top_1": {
         "bytes": 25499,
         "est_tokens": 6375,
-        "latency_ms": 26.38,
+        "latency_ms": 21.86,
         "tool_calls": 2,
         "matched_files": 5,
         "hit_at_1": false,
@@ -790,9 +790,9 @@
         "drift_verified": true
       },
       "treatment_treedb": {
-        "bytes": 2180,
-        "est_tokens": 545,
-        "latency_ms": 46.53,
+        "bytes": 5521,
+        "est_tokens": 1381,
+        "latency_ms": 38.11,
         "tool_calls": 2,
         "matched_files": 1,
         "hit_at_1": true,
@@ -802,10 +802,10 @@
         "overlay_files": 12,
         "drift_verified": true
       },
-      "token_reduction_vs_top_n_x": 33.68,
-      "token_reduction_vs_top_1_x": 11.7,
-      "token_savings_pct_vs_top_n": 97.03,
-      "token_savings_pct_vs_top_1": 91.45
+      "token_reduction_vs_top_n_x": 13.29,
+      "token_reduction_vs_top_1_x": 4.62,
+      "token_savings_pct_vs_top_n": 92.48,
+      "token_savings_pct_vs_top_1": 78.34
     }
   ]
 }
