@@ -95,7 +95,7 @@
     ],
     "notes": "epoll readiness notification flow",
     "ground_truth_locations": [
-      "fs/eventpoll.c:575"
+      "fs/eventpoll.c:1966"
     ]
   },
   {
@@ -107,7 +107,7 @@
     ],
     "notes": "TCP BBR congestion control",
     "ground_truth_locations": [
-      "net/ipv4/tcp_bbr.c:1"
+      "net/ipv4/tcp_bbr.c:1027"
     ]
   },
   {
@@ -120,7 +120,7 @@
     ],
     "notes": "Network NAPI polling architecture across net/core and Documentation",
     "ground_truth_locations": [
-      "net/core/dev.c:6353",
+      "net/core/dev.c:6931",
       "Documentation/networking/napi.rst:63"
     ]
   }

@@ -51,7 +51,7 @@ python3 benchmarks/vs-xerj/linux-kernel/run_compare.py \
 | --- | ---: | ---: | --- |
 | High-DF Cold (`10 q`) | `13.65 / 31.59 / 31.59 ms` | **`2.88 / 6.27 / 6.27 ms`** | **TreeDB (`4.73×` faster cold)** |
 | High-DF Warm (`10 q`) | **`0.41 / 4.41 / 4.41 ms`** | `2.78 / 3.34 / 3.34 ms` | **XERJ (`6.8×` faster warm p50)** |
-| Exact Phrase + Slop (`5 q`) | `454.08 / 596.29 / 596.29 ms` | **`2.27 / 5.25 / 5.25 ms`** | **TreeDB (`200×` faster)** |
+| Exact Phrase + Slop (`5 q`) | `454.08 / 596.30 / 596.30 ms` | **`2.27 / 5.25 / 5.25 ms`** | **TreeDB (`200×` faster)** |
 | Concurrency `c=1` (`100 q`) | **`0.33 / 3.76 / 4.26 ms` (`766.2 QPS`)** | `2.62 / 3.51 / 3.64 ms` (`364.1 QPS`) | **XERJ (`2.10×` QPS; TreeDB lower p99)** |
 | Concurrency `c=8` (`100 q`) | `4.26 / 7.81 / 9.54 ms` (`1,616.9 QPS`) | **`3.75 / 5.41 / 5.92 ms` (`1,902.6 QPS`)** | **TreeDB (`1.18×` QPS, lower p50 & p99)** |
 | Concurrency `c=32` (`100 q`) | `10.71 / 23.01 / 27.68 ms` (`1,491.2 QPS`) | **`13.94 / 21.88 / 24.69 ms` (`1,979.2 QPS`)** | **TreeDB (`1.33×` QPS, lower p99)** |

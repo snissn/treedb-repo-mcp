@@ -106,7 +106,7 @@
     ],
     "notes": "Atomic context scheduling BUG trace",
     "ground_truth_locations": [
-      "kernel/sched/core.c:5854"
+      "kernel/sched/core.c:5864"
     ]
   },
   {
@@ -156,7 +156,7 @@
     "expected_files": [
       "kernel/sched/fair.c"
     ],
-    "notes": "Scheduler time-slice calculation trace",
+    "notes": "Legacy scheduler time-slice comment reference retained in v6.12 EEVDF fair.c (frozen query string)",
     "ground_truth_locations": [
       "kernel/sched/fair.c:7133"
     ]
@@ -182,7 +182,7 @@
     ],
     "notes": "EEVDF scheduler virtual deadline and lag mechanics",
     "ground_truth_locations": [
-      "kernel/sched/fair.c:686"
+      "kernel/sched/fair.c:692"
     ]
   },
   {
@@ -195,7 +195,7 @@
     ],
     "notes": "THP background collapse daemon",
     "ground_truth_locations": [
-      "mm/khugepaged.c:234",
+      "mm/khugepaged.c:1092",
       "Documentation/mm/transhuge.rst:2"
     ]
   },
@@ -236,7 +236,7 @@
     "notes": "NUMA/SMP load balancer in scheduler",
     "ground_truth_locations": [
       "kernel/sched/fair.c:11669",
-      "kernel/sched/topology.c:919"
+      "kernel/sched/topology.c:926"
     ]
   },
   {
