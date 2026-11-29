@@ -939,7 +939,7 @@ func walkJSOrTS(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, l
 				if body := valNode.ChildByFieldName("body", lang); body != nil {
 					sigEnd = body.StartByte()
 				}
-				sLine, eLine := nodeLineRange(ch)
+				sLine, eLine := nodeLineRange(decl)
 				*out = append(*out, Symbol{
 					Name:          name,
 					QualifiedName: name,
@@ -947,7 +947,7 @@ func walkJSOrTS(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, l
 					Lang:          langName,
 					StartLine:     sLine,
 					EndLine:       eLine,
-					Sig:           sliceBetween(src, ch.StartByte(), sigEnd),
+					Sig:           sliceBetween(src, decl.StartByte(), sigEnd),
 					IsDef:         true,
 					IsExported:    exported,
 				})

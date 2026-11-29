@@ -350,6 +350,9 @@ export function normalizeQuery(q: string): string {
 
 export const buildFilter = (dir: string) => ({ dir });
 
+export const firstArrow = () => 1,
+  secondArrow = () => 2;
+
 export declare function ambientFlush(limit: number): void;
 `)
 	tsSyms, err := Extract("typescript", "engine.ts", tsSrc)
@@ -376,6 +379,11 @@ export declare function ambientFlush(limit: number): void;
 	}
 	if im := findSym(t, tsSyms, "score"); im.Kind != "method" || im.QualifiedName != "SearchHit.score" || im.IsDef {
 		t.Fatalf("unexpected TS interface method signature: %+v", im)
+	}
+	f1 := findSym(t, tsSyms, "firstArrow")
+	f2 := findSym(t, tsSyms, "secondArrow")
+	if f1.StartLine >= f2.StartLine {
+		t.Fatalf("expected distinct declarator start lines for multi-declarator const, got first=%+v second=%+v", f1, f2)
 	}
 
 	jsSrc := []byte(`export class Router {
