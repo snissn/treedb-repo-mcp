@@ -122,6 +122,26 @@ func TestExtractFocusedPassage_ExactLineNumbersAndUTF8(t *testing.T) {
 	if !strings.Contains(pBad, "reclaimed") || sBad < 100 || eBad < sBad {
 		t.Fatalf("expected fallback around matched line, got (%q, %d..%d)", pBad, sBad, eBad)
 	}
+
+	// Budget-aware window scoring: with max_passage_runes=120, an isolated early
+	// "alpha" separated by a 300-rune unrelated line from "alpha beta" must pick
+	// the dense "alpha beta" line instead of anchoring on the isolated "alpha".
+	budgetBody := "alpha\n" + strings.Repeat("u", 300) + "\nalpha beta\n"
+	pBudget, sBudget, eBudget, _ := extractFocusedPassage(budgetBody, 1, "budget.txt", "alpha beta", spec, 120, nil)
+	if !strings.Contains(pBudget, "alpha") || !strings.Contains(pBudget, "beta") {
+		t.Fatalf("expected budget-aware window to capture 'alpha beta', got %q (lines %d..%d)", pBudget, sBudget, eBudget)
+	}
+	if sBudget != 3 || eBudget != 3 {
+		t.Fatalf("expected line 3..3 for dense 'alpha beta', got %d..%d", sBudget, eBudget)
+	}
+
+	// Multi-line dense block retention: when a multi-line window fits inside
+	// max_passage_runes, both endpoints are retained in the extracted passage.
+	multiBody := "alpha\n" + strings.Repeat("m", 40) + "\nbeta\n"
+	pMulti, sMulti, eMulti, _ := extractFocusedPassage(multiBody, 10, "multi.txt", "alpha beta", spec, 160, nil)
+	if !strings.Contains(pMulti, "alpha") || !strings.Contains(pMulti, "beta") || sMulti != 10 || eMulti != 12 {
+		t.Fatalf("expected full multi-line dense block [10..12], got %q (%d..%d)", pMulti, sMulti, eMulti)
+	}
 }
 
 func TestSearchResponseModes_PassageChunkCompactAndValidation(t *testing.T) {
