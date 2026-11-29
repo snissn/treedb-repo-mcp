@@ -72,6 +72,7 @@ resolve_latest_tag() {
     case "$effective" in
       */releases/tag/*)
         resolved="${effective##*/releases/tag/}"
+        resolved="${resolved%%[?#]*}"
         ;;
     esac
   fi
@@ -118,7 +119,10 @@ main() {
   arch="$(detect_arch)"
 
   tmpdir="$(mktemp -d 2>/dev/null || mktemp -d -t treedb-repo-mcp-install)"
-  trap 'rm -rf "$tmpdir"' EXIT HUP INT TERM
+  trap 'rm -rf "$tmpdir"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   if [ "$VERSION" = "latest" ]; then
     tag="$(resolve_latest_tag "${tmpdir}/latest.json")"
@@ -161,7 +165,8 @@ main() {
     err "checksum entry for ${archive} not found in SHA256SUMS"
   fi
 
-  actual_sum="$(sha256_file "${tmpdir}/${archive}" | tr '[:upper:]' '[:lower:]')"
+  raw_sum="$(sha256_file "${tmpdir}/${archive}")"
+  actual_sum="$(printf '%s' "$raw_sum" | tr '[:upper:]' '[:lower:]')"
   if [ "$actual_sum" != "$expected_sum" ]; then
     err "SHA-256 mismatch for ${archive}: expected ${expected_sum}, got ${actual_sum}"
   fi

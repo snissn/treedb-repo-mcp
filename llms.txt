@@ -106,15 +106,15 @@ Pass `ref` (any git commit SHA, branch, or tag, e.g. `HEAD` or a feature-branch 
 
 - If the indexed base commit matches the resolved `ref` and the base snapshot came from a clean working tree, queries hit the TreeDB index directly at zero overlay cost.
 - Otherwise, `treedb-repo-mcp` computes the exact `git diff-tree` delta from the indexed base to `ref`, masks modified/deleted base paths, and overlays commit-only `git cat-file` blobs in memory.
-- Every response includes `resolved_ref`, `indexed_base_commit`, `overlay_applied`, and `overlay_changed_files`.
-- Fail-closed: invalid refs, multi-repo fan-out with `ref` (specify a single `repo`), dirty/unknown indexed bases, or oversized diffs (>32 MiB) return an explicit error instead of silently serving stale results.
+- Every response attaches a `snapshot` object (or `snapshots` array on multi-repo fan-out) with `verified_commit`, `base_commit`, `overlay_files` (omitted when `0`), and `drift` (`false` when verified).
+- Fail-closed: invalid refs, dirty/unknown indexed bases, oversized diffs (`>500` changed files or `>32 MiB`), or any targeted repo failing to verify `ref` during multi-repo fan-out (specify a single `repo` for repo-specific commit SHAs) return an explicit error instead of silently serving stale results.
 
 ## Code-Linked Agent Memory (`agent_memories`)
 
 Persistent, namespace-scoped memory stored in TreeDB with automatic git drift detection and a fail-closed secret-scanning gate:
 
 - `memory_retain`: Store a memory (`fact`, `decision`, `gotcha`, `preference`, `procedure`) linked to `linked_paths`, `linked_symbols`, and `linked_commit_sha` (defaults to repo `HEAD` when code links are provided). Supports `supersedes_id` immutable versioning and `ttl_seconds`. Rejects API keys, tokens, PEM private keys, and high-entropy credentials before persistence.
-- `memory_recall`: Search active memories via BM25F (`query`), `namespace`, `kind`, `tag`, `linked_path`, `include_inactive`, `include_expired`, and `check_code_drift` (default `true`). Flags `stale_code_warning: true` with `changed_paths` when linked files changed since `linked_commit_sha`.
+- `memory_recall`: Search active memories via BM25F (`query`), `namespace`, `kind`, `tag`, `linked_path`, `include_inactive`, `include_expired`, and optional `ref` (defaults to `HEAD`, failing closed if invalid). Automatically checks git drift against `ref` and flags `stale_code_warning: true` with `changed_paths` when linked files changed since `linked_commit_sha`.
 - `memory_invalidate`: Soft-delete a memory with an optional `reason` and `superseded_by` ID.
 
 ## MCP Tools (13 Total)
@@ -130,7 +130,7 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 | `get_file_context` | Fetch indexed chunks or exact `ref` lines for a file path | `path`, `repo`, `ref`, `chunk_ordinal`, `start_line`, `end_line` |
 | `get_github_thread` | Reconstruct an issue/PR body and chronological comments/reviews | `number`, `repo`, `exclude_bots`, `offset`, `limit` |
 | `memory_retain` | Persist a code-linked agent memory with secret-scanning gate | `body`, `repo`, `namespace`, `kind`, `title`, `tags`, `linked_paths`, `linked_symbols`, `linked_commit_sha`, `ttl_seconds`, `supersedes_id` |
-| `memory_recall` | Recall agent memories with scalar pre-filtering and git drift check | `query`, `repo`/`repos`, `namespace`, `kind`, `tag`, `linked_path`, `top_k`, `include_inactive`, `include_expired`, `check_code_drift` |
+| `memory_recall` | Recall agent memories with scalar pre-filtering and automatic git drift check | `query`, `repo`/`repos`, `ref`, `namespace`, `kind`, `tag`, `linked_path`, `top_k`, `include_inactive`, `include_expired` |
 | `memory_invalidate` | Soft-invalidate an outdated or superseded agent memory | `id`, `repo`, `reason`, `superseded_by` |
 | `sync_now` | Trigger immediate incremental repo sync, GitHub sync, or maintenance | `target_repo`, `repo`, `github`, `maintain` |
 | `status` | Report HEAD vs indexed HEAD, lag, watcher telemetry, and TreeDB stats | `repo` |
