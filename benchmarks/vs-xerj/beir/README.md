@@ -36,6 +36,8 @@ Standard academic information-retrieval benchmark scored with `pytrec_eval` (`nd
 
 ## Latest Ingest, Durable Disk (`WAL-excl`), Peak RSS & Query Latency
 
+> **Embedding-bound hybrid ingest (~95% GPU time):** Comparing the lexical (no-embedding) and hybrid (`BAAI/bge-m3`) rows below directly isolates embedding creation cost from storage-engine indexing — **~94.6%–95.0%** of TreeDB's hybrid ingest wall time (`41.85 s` vs `2.26 s` on NFCorpus, `58.72 s` vs `2.94 s` on SciFact, `433.41 s` vs `23.00 s` on FiQA) is GPU embedding generation, not TreeDB writes. TreeDB finishes hybrid ingest faster than XERJ on all three datasets (`41.9 s` vs `54.4 s`, `58.7 s` vs `74.9 s`, `433.4 s` vs `451.1 s`) primarily because XERJ's chunker embeds `2.1×–3.7×` more sub-chunks (`15,799` vs `4,320`; `20,988` vs `5,859`; `124,369` vs `60,156`).
+
 | Dataset | Arm | TreeDB Ingest (Before → After) | TreeDB Disk `WAL-excl` (Before → After) | TreeDB Peak RSS (Before → After) | Query Total p50 (TreeDB vs. XERJ) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | **NFCorpus** | Lexical | `4.05 s →` **`2.26 s` (`-44.2%`)** | `19.50 →` **`13.92 MiB` (`-28.6%`)** | `441.5 → 624.4 MiB` | `3.06 ms` vs `1.29 ms` |
