@@ -11,6 +11,7 @@
 set -eu
 
 WORK=""
+SOCK_DIR=""
 SOCK=""
 DAEMON_PID=""
 
@@ -19,8 +20,8 @@ cleanup() {
     kill "$DAEMON_PID" 2>/dev/null || true
     wait "$DAEMON_PID" 2>/dev/null || true
   fi
-  if [ -n "$SOCK" ] && [ -e "$SOCK" ]; then
-    rm -f "$SOCK"
+  if [ -n "$SOCK_DIR" ] && [ -d "$SOCK_DIR" ]; then
+    rm -rf "$SOCK_DIR"
   fi
   if [ -n "$WORK" ] && [ -d "$WORK" ]; then
     rm -rf "$WORK"
@@ -37,15 +38,19 @@ say() {
 }
 
 resolve_bin() {
-  if [ -n "${TREEDB_MCP_BIN:-}" ] && [ -x "$TREEDB_MCP_BIN" ]; then
-    printf '%s' "$TREEDB_MCP_BIN"
-    return
+  if [ -n "${TREEDB_MCP_BIN:-}" ]; then
+    if [ -f "$TREEDB_MCP_BIN" ] && [ -x "$TREEDB_MCP_BIN" ]; then
+      printf '%s' "$TREEDB_MCP_BIN"
+      return
+    fi
+    printf 'error: TREEDB_MCP_BIN=%s is not an executable file\n' "$TREEDB_MCP_BIN" >&2
+    exit 1
   fi
   if command -v treedb-repo-mcp >/dev/null 2>&1; then
     command -v treedb-repo-mcp
     return
   fi
-  if [ -x "${HOME}/.local/bin/treedb-repo-mcp" ]; then
+  if [ -f "${HOME}/.local/bin/treedb-repo-mcp" ] && [ -x "${HOME}/.local/bin/treedb-repo-mcp" ]; then
     printf '%s' "${HOME}/.local/bin/treedb-repo-mcp"
     return
   fi
@@ -62,13 +67,16 @@ resolve_bin() {
 git_init_commit() {
   dir="$1"
   msg="$2"
-  git -C "$dir" -c user.name="TreeDB Demo" -c user.email="demo@example.com" add .
-  git -C "$dir" -c user.name="TreeDB Demo" -c user.email="demo@example.com" commit -q -m "$msg"
+  git -C "$dir" -c user.name="TreeDB Demo" -c user.email="demo@example.com" -c commit.gpgsign=false add .
+  git -C "$dir" -c user.name="TreeDB Demo" -c user.email="demo@example.com" -c commit.gpgsign=false commit -q -m "$msg"
 }
 
 main() {
   WORK="$(mktemp -d 2>/dev/null || mktemp -d -t treedb-demo)"
-  SOCK="/tmp/treedb-demo-$$.sock"
+  # Private 0700 short directory under /tmp keeps the Unix socket path well below
+  # macOS's 104-byte sun_path limit without predictable /tmp filenames.
+  SOCK_DIR="$(mktemp -d /tmp/td-XXXXXX)"
+  SOCK="${SOCK_DIR}/d.sock"
   BIN="$(resolve_bin)"
 
   say "Using binary: ${BIN} ($("$BIN" version))"
@@ -103,8 +111,8 @@ EOF
 
   # 2. Register both repos in repos.toml and sync
   say "1. Multi-Repo Control Plane (repo add + sync + repos status)"
-  "$BIN" repo add "$REPO_A" --name demo/alpha --data-dir "$DATA_A" --no-github --config "$CFG"
-  "$BIN" repo add "$REPO_B" --name demo/beta --data-dir "$DATA_B" --no-github --config "$CFG"
+  "$BIN" repo add "$REPO_A" --name demo/alpha --data-dir "$DATA_A" --no-github --no-watch --git-poll 0s --config "$CFG"
+  "$BIN" repo add "$REPO_B" --name demo/beta --data-dir "$DATA_B" --no-github --no-watch --git-poll 0s --config "$CFG"
   "$BIN" sync --config "$CFG"
   "$BIN" repos status --config "$CFG"
 
@@ -125,11 +133,16 @@ EOF
 
   # 4. Live MCP daemon demo: retain a code-linked memory at v1 and recall at v2 -> stale_code_warning
   say "3. Code-Linked Agent Memory + Automatic Git Drift Warning (via live multi-repo MCP)"
-  "$BIN" daemon --config "$CFG" --socket "$SOCK" --no-watch --git-poll 0 --gh-poll 0 >"${WORK}/daemon.log" 2>&1 &
+  "$BIN" daemon --config "$CFG" --socket "$SOCK" --skip-initial-sync >"${WORK}/daemon.log" 2>&1 &
   DAEMON_PID="$!"
 
   waited=0
   while [ ! -S "$SOCK" ]; do
+    if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+      printf 'error: daemon exited early before creating socket %s\n' "$SOCK" >&2
+      cat "${WORK}/daemon.log" >&2 || true
+      exit 1
+    fi
     waited=$((waited + 1))
     if [ "$waited" -gt 100 ]; then
       printf 'error: daemon did not create socket %s\n' "$SOCK" >&2
@@ -147,7 +160,7 @@ EOF
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_recall","arguments":{"repo":"demo/alpha","query":"ApplyDelta invariant","ref":"${V2_SHA}"}}}
 EOF
 
-  "$BIN" mcp --config "$CFG" --socket "$SOCK" <"$MCP_INPUT"
+  "$BIN" mcp --config "$CFG" --socket "$SOCK" --no-autostart <"$MCP_INPUT"
 
   say "Demo complete (all temporary repos, indexes, and daemon cleaned up automatically)."
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func repoRootFromTest(t *testing.T) string {
@@ -57,29 +60,37 @@ func TestServerJSON_MatchesOfficialMCPSchemaConstraints(t *testing.T) {
 	if !nameRe.MatchString(m.Name) || len(m.Name) < 3 || len(m.Name) > 200 {
 		t.Fatalf("invalid reverse-DNS name: %q", m.Name)
 	}
-	if len(m.Title) < 1 || len(m.Title) > 100 {
-		t.Fatalf("invalid title length: %q", m.Title)
+	if n := utf8.RuneCountInString(m.Title); n < 1 || n > 100 {
+		t.Fatalf("invalid title length: %d (%q)", n, m.Title)
 	}
-	if len(m.Description) < 1 || len(m.Description) > 100 {
-		t.Fatalf("description must be 1..100 chars per 2025-12-11 schema, got %d (%q)", len(m.Description), m.Description)
+	if n := utf8.RuneCountInString(m.Description); n < 1 || n > 100 {
+		t.Fatalf("description must be 1..100 runes per 2025-12-11 schema, got %d (%q)", n, m.Description)
 	}
-	semverRe := regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`)
+	semverRe := regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
 	if !semverRe.MatchString(m.Version) {
 		t.Fatalf("version must be concrete semver (no ranges), got %q", m.Version)
 	}
 	if m.Repository == nil || m.Repository.Source != "github" || !strings.HasPrefix(m.Repository.URL, "https://github.com/") {
 		t.Fatalf("invalid repository metadata: %+v", m.Repository)
 	}
-	if len(m.Remotes) == 0 {
-		t.Fatal("expected at least one remote transport entry")
-	}
-	urlRe := regexp.MustCompile(`^https?://[^\s]+$`)
+	// If any remote endpoints are declared, Official MCP Registry requires public HTTPS URLs
+	// (rejecting http://, localhost, loopback, and private IPs).
 	for _, r := range m.Remotes {
 		if r.Type != "streamable-http" && r.Type != "sse" {
 			t.Fatalf("unexpected remote transport type %q", r.Type)
 		}
-		if !urlRe.MatchString(r.URL) {
-			t.Fatalf("invalid remote transport URL %q", r.URL)
+		u, err := url.Parse(r.URL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+			t.Fatalf("remote URL must be valid https:// URL, got %q", r.URL)
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			t.Fatalf("remote URL must not point to localhost: %q", r.URL)
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() {
+				t.Fatalf("remote URL must not point to loopback/private IP: %q", r.URL)
+			}
 		}
 	}
 }

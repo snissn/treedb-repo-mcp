@@ -10,12 +10,6 @@
     "source": "github",
     "id": "1472196938"
   },
-  "remotes": [
-    {
-      "type": "streamable-http",
-      "url": "http://127.0.0.1:7337/mcp"
-    }
-  ],
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "releaseTag": "v0.2.0",
@@ -27,6 +21,7 @@
         "--config",
         "~/.config/treedb-mcp/repos.toml"
       ],
+      "localHttpUrl": "http://127.0.0.1:7337/mcp",
       "platforms": [
         "linux/amd64",
         "linux/arm64",
