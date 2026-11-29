@@ -708,6 +708,10 @@ func walkPython(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, s
 			}
 		}
 		switch target.Type(lang) {
+		case "if_statement", "elif_clause", "else_clause",
+			"try_statement", "except_clause", "finally_clause", "block":
+			walkPython(target, lang, src, scope, out)
+
 		case "class_definition":
 			nameNode := target.ChildByFieldName("name", lang)
 			if nameNode == nil {

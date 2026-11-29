@@ -71,6 +71,10 @@ func afterLineDirective() {}
 	if iface.Kind != "interface" || !iface.IsDef {
 		t.Fatalf("unexpected interface: %+v", iface)
 	}
+	ifaceMethod := findSym(t, syms, "Read")
+	if ifaceMethod.Kind != "method" || ifaceMethod.QualifiedName != "Reader.Read" || ifaceMethod.IsDef || !ifaceMethod.IsExported {
+		t.Fatalf("unexpected Go interface method: %+v", ifaceMethod)
+	}
 	alias := findSym(t, syms, "AliasID")
 	if alias.Kind != "type" || !alias.IsDef {
 		t.Fatalf("unexpected type alias: %+v", alias)
@@ -307,6 +311,10 @@ func TestExtract_Python(t *testing.T) {
 
 def run_sync(root: str) -> None:
     pass
+
+if True:
+    def platform_hook() -> int:
+        return 1
 `)
 	syms, err := Extract("python", "indexer.py", src)
 	if err != nil {
@@ -327,6 +335,10 @@ def run_sync(root: str) -> None:
 	fn := findSym(t, syms, "run_sync")
 	if fn.Kind != "func" || !fn.IsDef || !fn.IsExported {
 		t.Fatalf("unexpected python func: %+v", fn)
+	}
+	ph := findSym(t, syms, "platform_hook")
+	if ph.Kind != "func" || !ph.IsDef || !ph.IsExported {
+		t.Fatalf("expected conditional python func platform_hook, got %+v", ph)
 	}
 }
 

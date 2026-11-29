@@ -77,13 +77,15 @@ func extractGo(path string, src []byte) ([]Symbol, error) {
 					endLine := fset.PositionFor(ts.End(), false).Line
 					kind := "type"
 					var sig string
-					switch ts.Type.(type) {
+					var ifaceType *ast.InterfaceType
+					switch t := ts.Type.(type) {
 					case *ast.StructType:
 						kind = "struct"
 						sig = "type " + ts.Name.Name + " struct"
 					case *ast.InterfaceType:
 						kind = "interface"
 						sig = "type " + ts.Name.Name + " interface"
+						ifaceType = t
 					default:
 						sig = "type " + sliceSrc(ts.Pos(), ts.End())
 					}
@@ -98,6 +100,35 @@ func extractGo(path string, src []byte) ([]Symbol, error) {
 						IsDef:         true,
 						IsExported:    ast.IsExported(ts.Name.Name),
 					})
+					if ifaceType != nil && ifaceType.Methods != nil {
+						for _, field := range ifaceType.Methods.List {
+							if len(field.Names) == 0 {
+								continue // embedded interface or type constraint
+							}
+							if _, isFunc := field.Type.(*ast.FuncType); !isFunc {
+								continue
+							}
+							mStart := fset.PositionFor(field.Pos(), false).Line
+							mEnd := fset.PositionFor(field.End(), false).Line
+							mSig := sliceSrc(field.Pos(), field.End())
+							for _, ident := range field.Names {
+								if ident == nil || ident.Name == "" || ident.Name == "_" {
+									continue
+								}
+								out = append(out, Symbol{
+									Name:          ident.Name,
+									QualifiedName: ts.Name.Name + "." + ident.Name,
+									Kind:          "method",
+									Lang:          "go",
+									StartLine:     mStart,
+									EndLine:       mEnd,
+									Sig:           mSig,
+									IsDef:         false,
+									IsExported:    ast.IsExported(ident.Name),
+								})
+							}
+						}
+					}
 				}
 			case token.CONST, token.VAR:
 				kind := "var"
