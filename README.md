@@ -89,22 +89,25 @@ By default the daemon polls the checked-out branch's upstream remote every `60s`
 
 ### Optional: Enable Semantic Vector + Hybrid RRF Search
 
-Point at any OpenAI-compatible `/v1/embeddings` server (Ollama, vLLM, TEI, or OpenAI):
+Point both `sync` and `daemon` (or `mcp`) at any OpenAI-compatible `/v1/embeddings` server (Ollama, vLLM, TEI, or OpenAI). Because embedding endpoint settings are runtime-configured rather than persisted inside the database directory, pass the same `--embed-*` flags—or export `TREEDB_MCP_EMBED_*` once for both `sync` and `daemon`:
 
 ```bash
 export OPENAI_API_KEY="sk-..."
-treedb-repo-mcp sync \
-  --repo /path/to/your/repo \
-  --embed-provider openai_compat \
-  --embed-url https://api.openai.com \
-  --embed-model text-embedding-3-small \
-  --embed-dims 1536 \
-  --embed-api-key-env OPENAI_API_KEY \
-  --embed-encoding-format base64 \
-  --embed-vector-mode quantized_rerank \
-  --embed-max-tokens 8192 \
-  --embed-query-prefix "Represent this sentence for searching relevant passages: "
+export TREEDB_MCP_EMBED_PROVIDER="openai_compat"
+export TREEDB_MCP_EMBED_URL="https://api.openai.com"
+export TREEDB_MCP_EMBED_MODEL="text-embedding-3-small"
+export TREEDB_MCP_EMBED_DIMS="1536"
+export TREEDB_MCP_EMBED_API_KEY_ENV="OPENAI_API_KEY"
+export TREEDB_MCP_EMBED_ENCODING_FORMAT="base64"
+export TREEDB_MCP_EMBED_VECTOR_MODE="quantized_rerank"
+export TREEDB_MCP_EMBED_MAX_TOKENS="8192"
+export TREEDB_MCP_EMBED_QUERY_PREFIX="Represent this sentence for searching relevant passages: "
+
+treedb-repo-mcp sync --repo /path/to/your/repo --data-dir ~/.local/share/treedb-repo-mcp/myrepo
+treedb-repo-mcp daemon --repo /path/to/your/repo --data-dir ~/.local/share/treedb-repo-mcp/myrepo --http 127.0.0.1:7337
 ```
+
+Supported embedding environment variables (matching `--embed-*` flags): `TREEDB_MCP_EMBED_PROVIDER`, `TREEDB_MCP_EMBED_DIMS`, `TREEDB_MCP_EMBED_URL`, `TREEDB_MCP_EMBED_MODEL`, `TREEDB_MCP_EMBED_API_KEY_ENV`, `TREEDB_MCP_EMBED_BATCH_SIZE` (default `128`), `TREEDB_MCP_EMBED_ENCODING_FORMAT` (`float` or `base64`), `TREEDB_MCP_EMBED_VECTOR_MODE` (`quantized_rerank` default or `exact`), `TREEDB_MCP_EMBED_MAX_TOKENS` (`0` disables), and `TREEDB_MCP_EMBED_QUERY_PREFIX`.
 
 ## Connecting MCP Clients
 
