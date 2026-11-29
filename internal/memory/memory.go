@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -147,16 +148,16 @@ func (s *Service) defaultNamespace() string {
 	}
 	cfg := s.store.Config()
 	if gh := strings.TrimSpace(cfg.GitHubRepo); gh != "" {
-		return "repo:" + gh
+		return "repo:" + strings.ToLower(gh)
 	}
 	if dir := strings.TrimSpace(cfg.RepoDir); dir != "" {
-		return "repo:" + filepath.Base(dir)
+		return "repo:" + strings.ToLower(filepath.Base(dir))
 	}
 	return "global"
 }
 
 // Retain persists a new immutable memory record (or a new version superseding SupersedesID)
-// after running the secret-scanning gate.
+// after running the secret-scanning gate and checkpoints TreeDB for crash durability.
 func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error) {
 	if s == nil || s.store == nil {
 		return MemoryView{}, errors.New("memory store is unavailable")
@@ -189,7 +190,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	if !validKinds[kind] {
 		return MemoryView{}, fmt.Errorf("unsupported memory kind %q (want fact, decision, gotcha, preference, or procedure)", in.Kind)
 	}
-	ns := strings.TrimSpace(in.Namespace)
+	ns := strings.ToLower(strings.TrimSpace(in.Namespace))
 	if ns == "" {
 		ns = s.defaultNamespace()
 	}
@@ -198,12 +199,16 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	}
 
 	tags := normalizeStringSlice(in.Tags, true)
-	linkedPaths := normalizeLinkedPaths(in.LinkedPaths)
+	linkedPaths, err := normalizeLinkedPathsStrict(in.LinkedPaths)
+	if err != nil {
+		return MemoryView{}, fmt.Errorf("invalid linked_paths: %w", err)
+	}
 	linkedSymbols := normalizeStringSlice(in.LinkedSymbols, false)
+	linkedCommitInput := strings.TrimSpace(in.LinkedCommitSHA)
 
-	// Run secret-scanning gate across all user-supplied text fields BEFORE persisting.
-	scanInputs := make([]string, 0, 2+len(tags)+len(linkedPaths)+len(linkedSymbols))
-	scanInputs = append(scanInputs, title, body)
+	// Run secret-scanning gate across ALL persisted user-supplied text fields BEFORE persisting.
+	scanInputs := make([]string, 0, 4+len(tags)+len(linkedPaths)+len(linkedSymbols))
+	scanInputs = append(scanInputs, ns, title, body, linkedCommitInput)
 	scanInputs = append(scanInputs, tags...)
 	scanInputs = append(scanInputs, linkedPaths...)
 	scanInputs = append(scanInputs, linkedSymbols...)
@@ -211,16 +216,23 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		return MemoryView{}, err
 	}
 
-	linkedCommit := strings.TrimSpace(in.LinkedCommitSHA)
+	linkedCommit := ""
 	repoDir := strings.TrimSpace(s.store.Config().RepoDir)
-	if linkedCommit != "" {
-		if err := validateGitRefToken(linkedCommit); err != nil {
+	if linkedCommitInput != "" {
+		if err := validateGitRefToken(linkedCommitInput); err != nil {
 			return MemoryView{}, err
 		}
 		if repoDir != "" {
-			if resolved, err := gitResolveCommit(ctx, repoDir, linkedCommit); err == nil {
-				linkedCommit = resolved
+			resolved, err := gitResolveCommit(ctx, repoDir, linkedCommitInput)
+			if err != nil {
+				return MemoryView{}, fmt.Errorf("invalid linked_commit_sha %q: %w", linkedCommitInput, err)
 			}
+			linkedCommit = resolved
+		} else {
+			if !isStrictHexSHA(linkedCommitInput) {
+				return MemoryView{}, fmt.Errorf("invalid linked_commit_sha %q: must be a 40-char hex git commit SHA", linkedCommitInput)
+			}
+			linkedCommit = strings.ToLower(linkedCommitInput)
 		}
 	} else if (len(linkedPaths) > 0 || len(linkedSymbols) > 0) && repoDir != "" {
 		if head, err := gitResolveCommit(ctx, repoDir, "HEAD"); err == nil {
@@ -232,6 +244,9 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	nowUnix := now.Unix()
 	var expiresAt int64
 	if in.TTLSeconds > 0 {
+		if in.TTLSeconds > math.MaxInt64-nowUnix {
+			return MemoryView{}, fmt.Errorf("ttl_seconds %d overflows timestamp", in.TTLSeconds)
+		}
 		expiresAt = nowUnix + in.TTLSeconds
 	}
 
@@ -243,6 +258,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	version := 1
 	supersedes := strings.TrimSpace(in.SupersedesID)
 	var prevRec MemoryRecord
+	var rawUpdatedPrev []byte
 	hasPrev := false
 	if supersedes != "" {
 		rawPrev, err := s.store.AgentMemories.Get([]byte(supersedes))
@@ -259,6 +275,13 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 			return MemoryView{}, fmt.Errorf("memory %q was already superseded by %q", supersedes, prevRec.SupersededBy)
 		}
 		version = prevRec.Version + 1
+		prevRec.Active = false
+		prevRec.SupersededBy = newID
+		prevRec.UpdatedAt = nowUnix
+		rawUpdatedPrev, err = json.Marshal(&prevRec)
+		if err != nil {
+			return MemoryView{}, fmt.Errorf("encode superseded memory: %w", err)
+		}
 		hasPrev = true
 	}
 
@@ -290,24 +313,24 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	}
 
 	if hasPrev {
-		prevRec.Active = false
-		prevRec.SupersededBy = rec.ID
-		prevRec.UpdatedAt = nowUnix
-		rawUpdatedPrev, err := json.Marshal(&prevRec)
-		if err != nil {
-			return MemoryView{}, fmt.Errorf("encode superseded memory: %w", err)
-		}
 		if _, _, err := s.store.AgentMemories.Update([]byte(prevRec.ID), func([]byte) ([]byte, bool, error) {
 			return rawUpdatedPrev, true, nil
 		}); err != nil {
+			if rbErr := s.store.AgentMemories.Delete([]byte(rec.ID)); rbErr != nil {
+				return MemoryView{}, fmt.Errorf("update superseded memory %q: %w (rollback delete of %q also failed: %v)", prevRec.ID, err, rec.ID, rbErr)
+			}
 			return MemoryView{}, fmt.Errorf("update superseded memory %q: %w", prevRec.ID, err)
 		}
 	}
 
+	if err := s.store.SyncDurable(); err != nil {
+		return MemoryView{}, fmt.Errorf("sync durable memory write: %w", err)
+	}
 	return recordToView(rec, 0), nil
 }
 
-// Invalidate marks an existing memory inactive while preserving audit history.
+// Invalidate marks an existing memory inactive while preserving audit history,
+// then checkpoints TreeDB for crash durability.
 func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryView, error) {
 	if s == nil || s.store == nil {
 		return MemoryView{}, errors.New("memory store is unavailable")
@@ -329,7 +352,8 @@ func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryVie
 		return MemoryView{}, errors.New("id is required")
 	}
 	reason := strings.TrimSpace(in.Reason)
-	if err := ScanSecrets(reason); err != nil {
+	supBy := strings.TrimSpace(in.SupersededBy)
+	if err := ScanSecrets(reason, supBy); err != nil {
 		return MemoryView{}, err
 	}
 
@@ -351,8 +375,8 @@ func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryVie
 	if reason != "" {
 		rec.InvalidatedReason = reason
 	}
-	if sup := strings.TrimSpace(in.SupersededBy); sup != "" {
-		rec.SupersededBy = sup
+	if supBy != "" {
+		rec.SupersededBy = supBy
 	}
 	rec.UpdatedAt = time.Now().UTC().Unix()
 	updatedRaw, err := json.Marshal(&rec)
@@ -363,6 +387,9 @@ func (s *Service) Invalidate(ctx context.Context, in InvalidateInput) (MemoryVie
 		return updatedRaw, true, nil
 	}); err != nil {
 		return MemoryView{}, fmt.Errorf("update memory %q: %w", id, err)
+	}
+	if err := s.store.SyncDurable(); err != nil {
+		return MemoryView{}, fmt.Errorf("sync durable memory invalidation: %w", err)
 	}
 	return recordToView(rec, 0), nil
 }
@@ -395,13 +422,20 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 	if topK > maxRecallTopK {
 		topK = maxRecallTopK
 	}
-	nsFilter := strings.TrimSpace(opts.Namespace)
+	nsFilter := strings.ToLower(strings.TrimSpace(opts.Namespace))
 	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
 	if kindFilter != "" && !validKinds[kindFilter] {
 		return RecallResponse{}, fmt.Errorf("unsupported memory kind %q", opts.Kind)
 	}
 	tagFilter := strings.ToLower(strings.TrimSpace(opts.Tag))
-	linkedPathFilter := normalizeOnePath(opts.LinkedPath)
+	linkedPathFilter := ""
+	if strings.TrimSpace(opts.LinkedPath) != "" {
+		normPath, err := normalizeOnePathStrict(opts.LinkedPath)
+		if err != nil {
+			return RecallResponse{}, fmt.Errorf("invalid linked_path: %w", err)
+		}
+		linkedPathFilter = normPath
+	}
 
 	repoDir := strings.TrimSpace(s.store.Config().RepoDir)
 	targetSHA := ""
@@ -473,20 +507,61 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 
 	q := strings.TrimSpace(opts.Query)
 	if q != "" {
-		tResp, err := s.store.AgentMemories.SearchText(collections.TextSearchOptions{
-			IndexName:        store.TextIndexName,
-			Query:            q,
-			Operator:         collections.TextSearchOperatorOR,
-			Fuzzy:            collections.TextSearchFuzzyAuto,
-			TopK:             max(topK*6, 64),
-			CandidateLimit:   2048,
+		// Push scalar filters (active, namespace, kind, tags, linked_paths) into
+		// TreeDB HybridSearch Filter BEFORE top-K truncation so superseded/inactive
+		// or other-namespace memories never crowd out matching active memories.
+		var leaves []collections.HybridScalarFilter
+		if !opts.IncludeInactive {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "active", Value: true})
+		}
+		if nsFilter != "" {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "namespace", Value: nsFilter})
+		}
+		if kindFilter != "" {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "kind", Value: kindFilter})
+		}
+		if tagFilter != "" {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "tags", Value: tagFilter})
+		}
+		if linkedPathFilter != "" {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "linked_paths", Value: linkedPathFilter})
+		}
+		var filter *collections.HybridScalarFilter
+		if len(leaves) == 1 {
+			leaf := leaves[0]
+			filter = &leaf
+		} else if len(leaves) > 1 {
+			filter = &collections.HybridScalarFilter{And: leaves}
+		}
+
+		// Overfetch slightly only to accommodate runtime TTL expiration filtering.
+		fetchK := max(topK*2, 32)
+		if opts.IncludeExpired {
+			fetchK = topK
+		}
+		hOpts := collections.HybridSearchOptions{
+			Context:          ctx,
+			TopK:             fetchK,
 			IncludeDocuments: true,
-		})
+			Text: &collections.HybridTextQuery{
+				IndexName:          store.TextIndexName,
+				Query:              q,
+				Operator:           collections.TextSearchOperatorOR,
+				Fuzzy:              collections.TextSearchFuzzyAuto,
+				CandidateLimit:     4096,
+				MaxPostingsScanned: 262144,
+			},
+		}
+		if filter != nil {
+			hOpts.ScalarFilter = filter
+			hOpts.ScalarFilterStrategy = collections.HybridScalarFilterStrategyIndexStatePostfilter
+		}
+		hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
 		if err != nil {
 			return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
 		}
-		for _, r := range tResp.Results {
-			if len(r.Document) == 0 {
+		for _, r := range hResp.Results {
+			if !r.DocumentFound || len(r.Document) == 0 {
 				continue
 			}
 			var rec MemoryRecord
@@ -496,7 +571,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			if !matchesFilters(rec) {
 				continue
 			}
-			matched = append(matched, scoredRec{rec: rec, score: r.Score})
+			matched = append(matched, scoredRec{rec: rec, score: r.FusedScore})
 		}
 	} else {
 		// Metadata-only listing: prefer the narrowest scalar index, falling back to full scan.
@@ -574,6 +649,9 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 
 	views := make([]MemoryView, 0, len(matched))
 	for _, m := range matched {
+		if err := ctx.Err(); err != nil {
+			return RecallResponse{}, err
+		}
 		sc := m.score
 		if q == "" {
 			sc = 0
@@ -588,7 +666,11 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				}
 				dc, ok := diffCache[m.rec.LinkedCommitSHA]
 				if !ok {
-					dc = computeCommitDrift(ctx, repoDir, subdirPrefix, m.rec.LinkedCommitSHA, targetSHA)
+					var driftErr error
+					dc, driftErr = computeCommitDrift(ctx, repoDir, subdirPrefix, m.rec.LinkedCommitSHA, targetSHA)
+					if driftErr != nil {
+						return RecallResponse{}, driftErr
+					}
 					diffCache[m.rec.LinkedCommitSHA] = dc
 				}
 				if dc.unreachable {
@@ -622,7 +704,10 @@ type commitDriftCheck struct {
 	changed     map[string]struct{}
 }
 
-func computeCommitDrift(ctx context.Context, repoDir, subdirPrefix, fromSHA, toSHA string) commitDriftCheck {
+func computeCommitDrift(ctx context.Context, repoDir, subdirPrefix, fromSHA, toSHA string) (commitDriftCheck, error) {
+	if !isStrictHexSHA(fromSHA) || !isStrictHexSHA(toSHA) {
+		return commitDriftCheck{unreachable: true}, nil
+	}
 	args := []string{"-C", repoDir, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", fromSHA, toSHA}
 	if subdirPrefix != "" {
 		args = append(args, "--", ".")
@@ -631,7 +716,10 @@ func computeCommitDrift(ctx context.Context, repoDir, subdirPrefix, fromSHA, toS
 	defer cancel()
 	out, err := exec.CommandContext(runCtx, "git", args...).Output()
 	if err != nil {
-		return commitDriftCheck{unreachable: true}
+		if ctx.Err() != nil {
+			return commitDriftCheck{}, ctx.Err()
+		}
+		return commitDriftCheck{unreachable: true}, nil
 	}
 	changed := make(map[string]struct{})
 	for _, tok := range bytes.Split(out, []byte{0}) {
@@ -647,7 +735,20 @@ func computeCommitDrift(ctx context.Context, repoDir, subdirPrefix, fromSHA, toS
 		}
 		changed[p] = struct{}{}
 	}
-	return commitDriftCheck{changed: changed}
+	return commitDriftCheck{changed: changed}, nil
+}
+
+func isStrictHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func gitResolveCommit(ctx context.Context, repoDir, ref string) (string, error) {
@@ -758,31 +859,36 @@ func normalizeStringSlice(items []string, lower bool) []string {
 	return out
 }
 
-func normalizeOnePath(raw string) string {
+func normalizeOnePathStrict(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
-		return ""
+		return "", errors.New("empty path")
+	}
+	if strings.ContainsRune(p, '\x00') {
+		return "", fmt.Errorf("path %q contains NUL byte", raw)
 	}
 	p = strings.ReplaceAll(p, "\\", "/")
-	p = strings.TrimPrefix(p, "./")
-	p = strings.TrimPrefix(p, "/")
-	cleaned := path.Clean(p)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return ""
+	if strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("path %q must be repository-relative, not absolute", raw)
 	}
-	return cleaned
+	p = strings.TrimPrefix(p, "./")
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("path %q escapes repository root", raw)
+	}
+	return cleaned, nil
 }
 
-func normalizeLinkedPaths(items []string) []string {
+func normalizeLinkedPathsStrict(items []string) ([]string, error) {
 	if len(items) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(items))
 	out := make([]string, 0, len(items))
 	for _, raw := range items {
-		p := normalizeOnePath(raw)
-		if p == "" {
-			continue
+		p, err := normalizeOnePathStrict(raw)
+		if err != nil {
+			return nil, err
 		}
 		if _, dup := seen[p]; dup {
 			continue
@@ -790,10 +896,7 @@ func normalizeLinkedPaths(items []string) []string {
 		seen[p] = struct{}{}
 		out = append(out, p)
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return out, nil
 }
 
 func shortSHA(sha string) string {

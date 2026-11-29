@@ -37,6 +37,7 @@ func TestSecretScanningGate(t *testing.T) {
 		"api_key = \"sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\"",
 		"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
 		"password = \"Xy7!kL9mQp2vRz8W\"",
+		`{"api_key": "Xy7!kL9mQp2vRz8W"}`,
 	}
 	for _, s := range bad {
 		if err := memory.ScanSecrets(s); err == nil {
@@ -216,5 +217,71 @@ func TestAgentMemoryRetainRecallDriftVersioningAndReopen(t *testing.T) {
 	}
 	if len(afterInv.Memories) != 0 {
 		t.Fatalf("expected 0 active memories after invalidate, got %+v", afterInv.Memories)
+	}
+
+	// 8. Additional security & filter correctness regressions:
+	// - Secret in namespace rejected
+	if _, err := svc2.Retain(ctx, memory.RetainInput{
+		Namespace: "ghp_1234567890abcdef1234567890abcdef1234",
+		Body:      "benign body",
+	}); err == nil {
+		t.Fatal("expected secret in namespace to be rejected")
+	}
+	// - Invalid git range in linked_commit_sha rejected fail-closed
+	if _, err := svc2.Retain(ctx, memory.RetainInput{
+		Body:            "benign body",
+		LinkedPaths:     []string{"wal.go"},
+		LinkedCommitSHA: "HEAD..HEAD",
+	}); err == nil {
+		t.Fatal("expected invalid linked_commit_sha range to be rejected")
+	}
+	// - Traversal / absolute linked_paths rejected on Retain and Recall
+	if _, err := svc2.Retain(ctx, memory.RetainInput{
+		Body:        "benign body",
+		LinkedPaths: []string{"../etc/passwd"},
+	}); err == nil {
+		t.Fatal("expected traversal linked_path to be rejected")
+	}
+	if _, err := svc2.Recall(ctx, memory.RecallOptions{LinkedPath: "//etc/passwd"}); err == nil {
+		t.Fatal("expected absolute linked_path filter to be rejected")
+	}
+	// - Case-insensitive namespace consistency between Retain and metadata-only Recall
+	nsMem, err := svc2.Retain(ctx, memory.RetainInput{
+		Namespace: "repo:Acme/Project",
+		Body:      "mixed case namespace recall check",
+	})
+	if err != nil {
+		t.Fatalf("Retain mixed-case ns: %v", err)
+	}
+	nsRec, err := svc2.Recall(ctx, memory.RecallOptions{Namespace: "repo:acme/project"})
+	if err != nil {
+		t.Fatalf("Recall lowercase ns: %v", err)
+	}
+	if len(nsRec.Memories) != 1 || nsRec.Memories[0].ID != nsMem.ID {
+		t.Fatalf("expected mixed-case namespace recall hit, got %+v", nsRec.Memories)
+	}
+	// - Scalar pre-filtering in lexical Recall: 70 inactive versions must NOT crowd out active memory
+	var prevID string
+	for i := 0; i < 70; i++ {
+		m, err := svc2.Retain(ctx, memory.RetainInput{
+			Namespace:    "crowdtest",
+			Body:         "crowded_token_shared invariant detail",
+			SupersedesID: prevID,
+		})
+		if err != nil {
+			t.Fatalf("crowdtest retain %d: %v", i, err)
+		}
+		prevID = m.ID
+	}
+	crowdRec, err := svc2.Recall(ctx, memory.RecallOptions{
+		Namespace: "crowdtest",
+		Query:     "crowded_token_shared",
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("crowdtest Recall: %v", err)
+	}
+	if len(crowdRec.Memories) != 1 || crowdRec.Memories[0].ID != prevID || crowdRec.Memories[0].Version != 70 {
+		t.Fatalf("expected active v70 memory despite 69 inactive predecessors, got %+v", crowdRec.Memories)
 	}
 }

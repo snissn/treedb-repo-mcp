@@ -24,7 +24,7 @@ var secretRules = []secretRule{
 	{name: "jwt_token", re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)},
 }
 
-var genericSecretAssignRe = regexp.MustCompile(`(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|bearer)\s*(?:[:=]|\s+)\s*["']?([A-Za-z0-9+/=._!@#$%^&*-]{16,})["']?`)
+var genericSecretAssignRe = regexp.MustCompile(`(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|bearer)["']?\s*(?:[:=]|\s+)\s*["']?([A-Za-z0-9+/=._!@#$%^&*-]{16,})["']?`)
 
 // ScanSecrets inspects candidate memory text fields and rejects likely credentials,
 // tokens, or private keys before persistence. Never echoes the matched secret value.

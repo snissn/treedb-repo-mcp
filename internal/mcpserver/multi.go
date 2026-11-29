@@ -507,7 +507,7 @@ func (s *Server) runFanOutMemories(
 		Query:    strings.TrimSpace(opts.Query),
 		Memories: []memory.MemoryView{},
 	}
-	var all []memory.MemoryView
+	all := make([]memory.MemoryView, 0)
 	var errs []string
 	for _, p := range parts {
 		if p.err != nil {

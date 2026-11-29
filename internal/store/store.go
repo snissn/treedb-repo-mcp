@@ -394,6 +394,24 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
+// SyncDurable flushes all pending collection writes and checkpoints the TreeDB
+// backend so authoritative state (such as agent_memories) is crash-durable even
+// under ProfileNoWALFast.
+func (s *Store) SyncDurable() error {
+	if s.readOnly {
+		return nil
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	if s.backend != nil {
+		if err := s.backend.Checkpoint(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Maintain runs TreeDB text-v2 logical rewrite (sealing posting blocks for
 // optimal Block-Max WAND pruning + purging tombstones) and optional storage compaction.
 func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
