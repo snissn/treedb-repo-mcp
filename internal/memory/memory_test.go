@@ -220,12 +220,25 @@ func TestAgentMemoryRetainRecallDriftVersioningAndReopen(t *testing.T) {
 	}
 
 	// 8. Additional security & filter correctness regressions:
-	// - Secret in namespace rejected
+	// - Secret in namespace rejected (both lowercase and case-sensitive tokens)
 	if _, err := svc2.Retain(ctx, memory.RetainInput{
 		Namespace: "ghp_1234567890abcdef1234567890abcdef1234",
 		Body:      "benign body",
 	}); err == nil {
 		t.Fatal("expected secret in namespace to be rejected")
+	}
+	if _, err := svc2.Retain(ctx, memory.RetainInput{
+		Namespace: "AKIAIOSFODNN7EXAMPLE",
+		Body:      "benign body",
+	}); err == nil {
+		t.Fatal("expected case-sensitive AWS key in namespace to be rejected")
+	}
+	// - Case-sensitive secret in tags rejected before lowercasing
+	if _, err := svc2.Retain(ctx, memory.RetainInput{
+		Body: "benign body",
+		Tags: []string{"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"},
+	}); err == nil {
+		t.Fatal("expected case-sensitive JWT in tags to be rejected")
 	}
 	// - Invalid git range in linked_commit_sha rejected fail-closed
 	if _, err := svc2.Retain(ctx, memory.RetainInput{

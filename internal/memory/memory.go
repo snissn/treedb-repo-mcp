@@ -190,7 +190,8 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	if !validKinds[kind] {
 		return MemoryView{}, fmt.Errorf("unsupported memory kind %q (want fact, decision, gotcha, preference, or procedure)", in.Kind)
 	}
-	ns := strings.ToLower(strings.TrimSpace(in.Namespace))
+	rawNamespace := strings.TrimSpace(in.Namespace)
+	ns := strings.ToLower(rawNamespace)
 	if ns == "" {
 		ns = s.defaultNamespace()
 	}
@@ -207,9 +208,11 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 	linkedCommitInput := strings.TrimSpace(in.LinkedCommitSHA)
 
 	// Run secret-scanning gate across ALL persisted user-supplied text fields BEFORE persisting.
-	scanInputs := make([]string, 0, 4+len(tags)+len(linkedPaths)+len(linkedSymbols))
-	scanInputs = append(scanInputs, ns, title, body, linkedCommitInput)
-	scanInputs = append(scanInputs, tags...)
+	// Use raw pre-lowercased Namespace and Tags so case-sensitive rules (AWS AKIA, Google AIza,
+	// JWT, PEM headers, mixed-case generic secrets) cannot be bypassed by case folding.
+	scanInputs := make([]string, 0, 5+len(in.Tags)+len(linkedPaths)+len(linkedSymbols))
+	scanInputs = append(scanInputs, rawNamespace, ns, title, body, linkedCommitInput)
+	scanInputs = append(scanInputs, in.Tags...)
 	scanInputs = append(scanInputs, linkedPaths...)
 	scanInputs = append(scanInputs, linkedSymbols...)
 	if err := ScanSecrets(scanInputs...); err != nil {
@@ -230,7 +233,7 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 			linkedCommit = resolved
 		} else {
 			if !isStrictHexSHA(linkedCommitInput) {
-				return MemoryView{}, fmt.Errorf("invalid linked_commit_sha %q: must be a 40-char hex git commit SHA", linkedCommitInput)
+				return MemoryView{}, fmt.Errorf("invalid linked_commit_sha %q: must be a 40- or 64-char hex git commit SHA", linkedCommitInput)
 			}
 			linkedCommit = strings.ToLower(linkedCommitInput)
 		}
