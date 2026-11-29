@@ -431,3 +431,49 @@ func TestSearchSymbols_Over256MatchesRanksDefAbovePrototypes(t *testing.T) {
 		t.Fatalf("expected defs_only to return zz/impl.c across >256 candidates, got %+v err=%v", defsOnly.Hits, err)
 	}
 }
+
+func TestSearchCode_DefBoostPromotesDeclarationStartChunkOverRecursiveBodyChunk(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	// Create a long C function spanning multiple chunks where the declaration is
+	// on line 1 and heavy recursive calls appear in a later chunk.
+	var sb strings.Builder
+	sb.WriteString("int walk_reclaim_tree(int depth)\n{\n\tint acc = 0;\n")
+	for i := 0; i < 120; i++ {
+		sb.WriteString("\tacc += 1; /* padding filler lines to push recursive tail into a later chunk */\n")
+	}
+	for i := 0; i < 20; i++ {
+		sb.WriteString("\tacc += walk_reclaim_tree(depth - 1);\n")
+	}
+	sb.WriteString("\treturn acc;\n}\n")
+	writeFixtureFile(t, repoDir, "mm/walk.c", sb.String())
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+	cfg.ChunkSizeRunes = 1500
+	cfg.ChunkOverlapRunes = 100
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := NewEngine(st)
+	res, err := eng.SearchCode(ctx, CodeOptions{Query: "walk_reclaim_tree", TopK: 3, MaxChunksPerFile: 1})
+	if err != nil || len(res.Hits) == 0 {
+		t.Fatalf("SearchCode failed: hits=%d err=%v", len(res.Hits), err)
+	}
+	if res.Hits[0].StartLine != 1 {
+		t.Fatalf("expected def-boost to promote declaration-start chunk (StartLine=1), got StartLine=%d..%d", res.Hits[0].StartLine, res.Hits[0].EndLine)
+	}
+}

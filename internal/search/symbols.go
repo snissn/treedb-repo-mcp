@@ -490,7 +490,7 @@ func (e *Engine) boostSingleIdentifierDefs(
 		}
 		boostScore := maxScore + float64(len(defs)-idx)*0.25 + 1.0
 
-		// 1. Prefer an existing decoded hit whose line range overlaps the symbol definition.
+		// 1. Prefer an existing decoded hit whose line range contains the symbol definition's start line.
 		matchedIdx := -1
 		for i, h := range hits {
 			if h.Path != def.Path {
@@ -499,7 +499,7 @@ func (e *Engine) boostSingleIdentifierDefs(
 			if _, used := promotedIDs[h.ID]; used {
 				continue
 			}
-			if h.StartLine <= def.EndLine && h.EndLine >= def.StartLine {
+			if h.StartLine <= def.StartLine && def.StartLine <= h.EndLine {
 				matchedIdx = i
 				break
 			}

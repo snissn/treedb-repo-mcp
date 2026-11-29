@@ -341,6 +341,8 @@ export function normalizeQuery(q: string): string {
 }
 
 export const buildFilter = (dir: string) => ({ dir });
+
+export declare function ambientFlush(limit: number): void;
 `)
 	tsSyms, err := Extract("typescript", "engine.ts", tsSrc)
 	if err != nil {
@@ -360,6 +362,9 @@ export const buildFilter = (dir: string) => ({ dir });
 	}
 	if arrow := findSym(t, tsSyms, "buildFilter"); arrow.Kind != "func" || !arrow.IsDef || !arrow.IsExported {
 		t.Fatalf("unexpected TS arrow func: %+v", arrow)
+	}
+	if amb := findSym(t, tsSyms, "ambientFlush"); amb.Kind != "func" || amb.IsDef || !amb.IsExported {
+		t.Fatalf("unexpected TS ambient declare function: %+v", amb)
 	}
 
 	jsSrc := []byte(`export class Router {

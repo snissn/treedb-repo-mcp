@@ -793,6 +793,9 @@ func walkJSOrTS(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, l
 		case "export_statement":
 			walkJSOrTS(ch, lang, src, langName, scope, true, out)
 
+		case "ambient_declaration":
+			walkJSOrTS(ch, lang, src, langName, scope, exported, out)
+
 		case "function_declaration", "generator_function_declaration":
 			emitJSTSFunc(ch, lang, src, langName, scope, true, exported, out)
 
