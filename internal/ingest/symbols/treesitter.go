@@ -73,9 +73,9 @@ func extractTreeSitter(langName, _ string, src []byte) ([]Symbol, error) {
 	var out []Symbol
 	switch langName {
 	case "c":
-		walkCCpp(root, lang, src, "c", nil, &out)
+		walkCCpp(root, lang, src, "c", nil, false, &out)
 	case "cpp":
-		walkCCpp(root, lang, src, "cpp", nil, &out)
+		walkCCpp(root, lang, src, "cpp", nil, false, &out)
 	case "rust":
 		walkRust(root, lang, src, "", &out)
 	case "python":
@@ -126,7 +126,7 @@ func firstLineOfNode(n *gotreesitter.Node, src []byte) string {
 
 // --- C and C++ ---
 
-func walkCCpp(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, langName string, scope []string, out *[]Symbol) {
+func walkCCpp(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, langName string, scope []string, inClass bool, out *[]Symbol) {
 	if n == nil {
 		return
 	}
@@ -140,7 +140,7 @@ func walkCCpp(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, lan
 		case "translation_unit", "declaration_list", "linkage_specification",
 			"preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif",
 			"template_declaration":
-			walkCCpp(ch, lang, src, langName, scope, out)
+			walkCCpp(ch, lang, src, langName, scope, inClass, out)
 
 		case "namespace_definition":
 			nextScope := scope
@@ -150,14 +150,14 @@ func walkCCpp(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, lan
 				}
 			}
 			if body := ch.ChildByFieldName("body", lang); body != nil {
-				walkCCpp(body, lang, src, langName, nextScope, out)
+				walkCCpp(body, lang, src, langName, nextScope, false, out)
 			}
 
 		case "function_definition":
-			emitCCppFunctionDef(ch, lang, src, langName, scope, out)
+			emitCCppFunctionDef(ch, lang, src, langName, scope, inClass, out)
 
 		case "declaration", "field_declaration":
-			emitCCppDeclaration(ch, lang, src, langName, scope, out)
+			emitCCppDeclaration(ch, lang, src, langName, scope, inClass, out)
 
 		case "struct_specifier", "union_specifier", "class_specifier":
 			emitCCppAggregate(ch, lang, src, langName, scope, out)
@@ -212,7 +212,7 @@ func walkCCpp(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, lan
 	}
 }
 
-func emitCCppFunctionDef(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, langName string, scope []string, out *[]Symbol) {
+func emitCCppFunctionDef(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, langName string, scope []string, inClass bool, out *[]Symbol) {
 	decl := n.ChildByFieldName("declarator", lang)
 	if decl == nil {
 		return
@@ -232,7 +232,7 @@ func emitCCppFunctionDef(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 		fullScope = append(append([]string(nil), scope...), qualPrefix)
 	}
 	kind := "func"
-	if len(fullScope) > 0 && langName == "cpp" {
+	if langName == "cpp" && (inClass || qualPrefix != "") {
 		kind = "method"
 	}
 	sLine, eLine := nodeLineRange(n)
@@ -249,7 +249,7 @@ func emitCCppFunctionDef(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 	})
 }
 
-func emitCCppDeclaration(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, langName string, scope []string, out *[]Symbol) {
+func emitCCppDeclaration(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, langName string, scope []string, inClass bool, out *[]Symbol) {
 	// Also inspect embedded type definitions like `struct foo { ... } bar;`
 	for i := 0; i < n.ChildCount(); i++ {
 		ch := n.Child(i)
@@ -285,7 +285,7 @@ func emitCCppDeclaration(n *gotreesitter.Node, lang *gotreesitter.Language, src 
 			fullScope = append(append([]string(nil), scope...), qualPrefix)
 		}
 		kind := "func"
-		if len(fullScope) > 0 && langName == "cpp" {
+		if langName == "cpp" && (inClass || qualPrefix != "") {
 			kind = "method"
 		}
 		sLine, eLine := nodeLineRange(n)
@@ -337,7 +337,7 @@ func emitCCppAggregate(n *gotreesitter.Node, lang *gotreesitter.Language, src []
 		if name != "" {
 			nextScope = append(append([]string(nil), scope...), name)
 		}
-		walkCCpp(body, lang, src, langName, nextScope, out)
+		walkCCpp(body, lang, src, langName, nextScope, true, out)
 	}
 }
 

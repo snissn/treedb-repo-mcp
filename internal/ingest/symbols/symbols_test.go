@@ -181,6 +181,12 @@ int balance_pgdat(struct pglist_data *pgdat, int order)
 func TestExtract_Cpp(t *testing.T) {
 	src := []byte(`namespace storage {
 
+void free_sync_proto(int n);
+
+void free_sync(int n) {
+	return;
+}
+
 class Engine {
 public:
 	int flush(int flags);
@@ -197,6 +203,14 @@ int Engine::flush(int flags) {
 	if err != nil {
 		t.Fatalf("Extract cpp: %v", err)
 	}
+	freeProto := findSym(t, syms, "free_sync_proto")
+	if freeProto.Kind != "func" || freeProto.QualifiedName != "storage::free_sync_proto" || freeProto.IsDef {
+		t.Fatalf("expected namespace free prototype kind=func IsDef=false, got %+v", freeProto)
+	}
+	freeDef := findSym(t, syms, "free_sync")
+	if freeDef.Kind != "func" || freeDef.QualifiedName != "storage::free_sync" || !freeDef.IsDef {
+		t.Fatalf("expected namespace free function kind=func IsDef=true, got %+v", freeDef)
+	}
 	cls := findSym(t, syms, "Engine")
 	if cls.Kind != "class" || cls.QualifiedName != "storage::Engine" || !cls.IsDef {
 		t.Fatalf("unexpected C++ class: %+v", cls)
@@ -204,6 +218,9 @@ int Engine::flush(int flags) {
 	var foundProto, foundDef bool
 	for _, s := range syms {
 		if s.Name == "flush" {
+			if s.Kind != "method" {
+				t.Fatalf("expected class member flush kind=method, got %+v", s)
+			}
 			if s.IsDef {
 				foundDef = true
 				if s.QualifiedName != "storage::Engine::flush" {

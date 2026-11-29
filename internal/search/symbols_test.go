@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -343,5 +344,90 @@ func TestSearchSymbols_NilRepoSymbolsLegacyGraceful(t *testing.T) {
 	}
 	if _, err := eng.SearchSymbols(context.Background(), SymbolOptions{Name: "   "}); err == nil {
 		t.Fatalf("expected error for empty symbol name")
+	}
+}
+
+func TestSearchSymbols_Over256MatchesRanksDefAbovePrototypes(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Insert 270 header prototypes sorting lexicographically before "zz/impl.c" so
+	// the single true definition sits past the 256-doc batch boundary.
+	ids := make([][]byte, 0, 271)
+	docs := make([][]byte, 0, 271)
+	for i := 0; i < 270; i++ {
+		path := fmt.Sprintf("include/hdr_%03d.h", i)
+		parent := store.EncodeParentID(path)
+		id := parent + "#0"
+		raw, _ := json.Marshal(map[string]any{
+			"id":             id,
+			"name":           "common_hook",
+			"qualified_name": "common_hook",
+			"kind":           "func",
+			"lang":           "c",
+			"path":           path,
+			"top_dir":        "include",
+			"start_line":     1,
+			"end_line":       1,
+			"sig":            "extern int common_hook(void)",
+			"is_def":         false,
+			"is_exported":    true,
+			"chunk_parent":   parent,
+			"chunk_ordinal":  0,
+			"chunk_kind":     "chunk",
+		})
+		ids = append(ids, []byte(id))
+		docs = append(docs, raw)
+	}
+	defParent := store.EncodeParentID("zz/impl.c")
+	defID := defParent + "#0"
+	defRaw, _ := json.Marshal(map[string]any{
+		"id":             defID,
+		"name":           "common_hook",
+		"qualified_name": "common_hook",
+		"kind":           "func",
+		"lang":           "c",
+		"path":           "zz/impl.c",
+		"top_dir":        "zz",
+		"start_line":     10,
+		"end_line":       20,
+		"sig":            "int common_hook(void)",
+		"is_def":         true,
+		"is_exported":    true,
+		"chunk_parent":   defParent,
+		"chunk_ordinal":  0,
+		"chunk_kind":     "chunk",
+	})
+	ids = append(ids, []byte(defID))
+	docs = append(docs, defRaw)
+	if _, err := st.RepoSymbols.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	eng := NewEngine(st)
+	res, err := eng.SearchSymbols(ctx, SymbolOptions{Name: "common_hook", TopK: 5})
+	if err != nil {
+		t.Fatalf("SearchSymbols: %v", err)
+	}
+	if len(res.Hits) == 0 || res.Hits[0].Path != "zz/impl.c" || !res.Hits[0].IsDef {
+		t.Fatalf("expected zz/impl.c definition ranked #1 across >256 candidates, got %+v", res.Hits)
+	}
+	defsOnly, err := eng.SearchSymbols(ctx, SymbolOptions{Name: "common_hook", DefsOnly: true, TopK: 5})
+	if err != nil || len(defsOnly.Hits) != 1 || defsOnly.Hits[0].Path != "zz/impl.c" {
+		t.Fatalf("expected defs_only to return zz/impl.c across >256 candidates, got %+v err=%v", defsOnly.Hits, err)
 	}
 }

@@ -68,9 +68,48 @@ type storedSymbolDoc struct {
 }
 
 const (
-	maxSymbolScalarFetch = 256
+	symbolFetchBatchSize = 256
 	maxSingleIdentBoost  = 3
 )
+
+func forEachSymbolDoc(ctx context.Context, col *collections.Collection, ids [][]byte, fn func(storedSymbolDoc)) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		return err
+	}
+	defer view.Close()
+	fetchOpts := excludeEmbeddingFetchOpts(ctx)
+	for start := 0; start < len(ids); start += symbolFetchBatchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(start+symbolFetchBatchSize, len(ids))
+		resp, err := view.FetchDocumentsByID(ids[start:end], fetchOpts)
+		if err != nil {
+			return err
+		}
+		for _, r := range resp.Results {
+			if !r.Found || len(r.Document) == 0 {
+				continue
+			}
+			var doc storedSymbolDoc
+			if json.Unmarshal(r.Document, &doc) != nil {
+				continue
+			}
+			if doc.ID == "" {
+				doc.ID = string(r.ID)
+			}
+			fn(doc)
+		}
+	}
+	return nil
+}
 
 // SearchSymbols looks up AST-extracted symbols in repo_symbols using a 3-tier
 // strategy: exact scalar index ("name" / "qualified_name") -> case-insensitive
@@ -138,27 +177,9 @@ func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolR
 		if err != nil || len(ids) == 0 {
 			return err
 		}
-		if len(ids) > maxSymbolScalarFetch {
-			ids = ids[:maxSymbolScalarFetch]
-		}
-		fetched, _, err := fetchProjectedDocs(ctx, e.store.RepoSymbols, ids)
-		if err != nil {
-			return err
-		}
-		for _, r := range fetched {
-			if !r.Found || len(r.Document) == 0 {
-				continue
-			}
-			var doc storedSymbolDoc
-			if json.Unmarshal(r.Document, &doc) != nil {
-				continue
-			}
-			if doc.ID == "" {
-				doc.ID = string(r.ID)
-			}
+		return forEachSymbolDoc(ctx, e.store.RepoSymbols, ids, func(doc storedSymbolDoc) {
 			addCand(doc, matchKind, baseScore)
-		}
-		return nil
+		})
 	}
 
 	// Tier 1: Exact scalar lookups on name (and qualified_name when scoped).
@@ -422,30 +443,18 @@ func (e *Engine) boostSingleIdentifierDefs(
 	if err != nil || len(ids) == 0 {
 		return hits
 	}
-	if len(ids) > maxSymbolScalarFetch {
-		ids = ids[:maxSymbolScalarFetch]
-	}
-	fetched, _, err := fetchProjectedDocs(ctx, e.store.RepoSymbols, ids)
-	if err != nil {
-		return hits
-	}
 	type rankedDef struct {
 		doc   storedSymbolDoc
 		score float64
 	}
 	defs := make([]rankedDef, 0, 8)
-	for _, r := range fetched {
-		if !r.Found || len(r.Document) == 0 {
-			continue
-		}
-		var doc storedSymbolDoc
-		if json.Unmarshal(r.Document, &doc) != nil || !doc.IsDef {
-			continue
-		}
-		if !symbolMatchesCodeOpts(doc, opts) {
-			continue
+	if err := forEachSymbolDoc(ctx, e.store.RepoSymbols, ids, func(doc storedSymbolDoc) {
+		if !doc.IsDef || !symbolMatchesCodeOpts(doc, opts) {
+			return
 		}
 		defs = append(defs, rankedDef{doc: doc, score: scoreSymbolCandidate(doc, 100.0)})
+	}); err != nil {
+		return hits
 	}
 	if len(defs) == 0 {
 		return hits
@@ -643,26 +652,12 @@ func (e *Engine) defaultEnclosingSpan(path string, line int) (int, int, string, 
 	if err != nil || len(ids) == 0 {
 		return 0, 0, "", false
 	}
-	if len(ids) > maxSymbolScalarFetch {
-		ids = ids[:maxSymbolScalarFetch]
-	}
-	fetched, _, err := fetchProjectedDocs(context.Background(), e.store.RepoSymbols, ids)
-	if err != nil {
-		return 0, 0, "", false
-	}
 	var best storedSymbolDoc
 	bestFound := false
 	bestSpan := 1 << 30
-	for _, r := range fetched {
-		if !r.Found || len(r.Document) == 0 {
-			continue
-		}
-		var doc storedSymbolDoc
-		if json.Unmarshal(r.Document, &doc) != nil || !doc.IsDef {
-			continue
-		}
-		if doc.StartLine <= 0 || doc.StartLine > line || line > doc.EndLine {
-			continue
+	if err := forEachSymbolDoc(context.Background(), e.store.RepoSymbols, ids, func(doc storedSymbolDoc) {
+		if !doc.IsDef || doc.StartLine <= 0 || doc.StartLine > line || line > doc.EndLine {
+			return
 		}
 		span := doc.EndLine - doc.StartLine
 		if !bestFound || span < bestSpan || (span == bestSpan && doc.StartLine > best.StartLine) {
@@ -670,6 +665,8 @@ func (e *Engine) defaultEnclosingSpan(path string, line int) (int, int, string, 
 			bestFound = true
 			bestSpan = span
 		}
+	}); err != nil {
+		return 0, 0, "", false
 	}
 	if !bestFound {
 		return 0, 0, "", false
