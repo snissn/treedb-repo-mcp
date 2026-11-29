@@ -1324,6 +1324,7 @@ func (e *Engine) searchOverlayPhrase(
 				MatchFields:  []string{matchField},
 				MatchedTerms: matchedTerms,
 				Snippet:      snip,
+				contentHash:  contentBodyHash(ch.Body),
 			}
 			if matchField == "body" {
 				ml, me, ex := lineSpanAndExcerpt(ch.Body, ch.StartLine, startB, endB)

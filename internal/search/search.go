@@ -60,6 +60,7 @@ type Hit struct {
 	MatchEndLine     int                           `json:"match_end_line,omitempty"`
 	MatchExcerpt     string                        `json:"match_excerpt,omitempty"`
 	DuplicatePaths   []string                      `json:"duplicate_paths,omitempty"`
+	contentHash      string
 }
 
 // SnapshotInfo identifies the indexed repository and sync watermarks attached
@@ -1830,19 +1831,14 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				seen := make(map[string]int, len(merged))
 				deduped := make([]Hit, 0, len(merged))
 				for _, h := range merged {
-					keyText := strings.TrimSpace(h.MatchExcerpt)
-					if keyText == "" {
-						keyText = strings.TrimSpace(h.Snippet)
-					}
-					if keyText != "" {
-						bh := contentBodyHash(keyText)
-						if prevIdx, dup := seen[bh]; dup {
+					if h.contentHash != "" {
+						if prevIdx, dup := seen[h.contentHash]; dup {
 							if h.Path != "" && deduped[prevIdx].Path != h.Path {
 								deduped[prevIdx].DuplicatePaths = appendUniqueString(deduped[prevIdx].DuplicatePaths, h.Path)
 							}
 							continue
 						}
-						seen[bh] = len(deduped)
+						seen[h.contentHash] = len(deduped)
 					}
 					deduped = append(deduped, h)
 				}
@@ -3060,14 +3056,17 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 	}
 
 	var bodyHash string
-	if c.opts.DedupeContent && h.Source == "repo" && strings.TrimSpace(body) != "" {
+	if h.Source == "repo" && strings.TrimSpace(body) != "" {
 		bodyHash = contentBodyHash(body)
-		if prevIdx, exists := c.seenBodies[bodyHash]; exists {
-			if h.Path != "" && c.out[prevIdx].Path != h.Path {
-				c.out[prevIdx].DuplicatePaths = appendUniqueString(c.out[prevIdx].DuplicatePaths, h.Path)
+		h.contentHash = bodyHash
+		if c.opts.DedupeContent {
+			if prevIdx, exists := c.seenBodies[bodyHash]; exists {
+				if h.Path != "" && c.out[prevIdx].Path != h.Path {
+					c.out[prevIdx].DuplicatePaths = appendUniqueString(c.out[prevIdx].DuplicatePaths, h.Path)
+				}
+				c.omittedPost++
+				return
 			}
-			c.omittedPost++
-			return
 		}
 	}
 
