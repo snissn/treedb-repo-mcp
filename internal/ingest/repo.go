@@ -693,10 +693,17 @@ func syncFileList(
 		return nil
 	}
 
+	invalidatedBase := false
 	submitBatch := func() error {
 		if len(batchChunks) == 0 && len(batchParentsToReplace) == 0 &&
 			len(batchSymbols) == 0 && len(batchSymbolParentsToReplace) == 0 && len(batchMetas) == 0 {
 			return nil
+		}
+		if !invalidatedBase {
+			if err := invalidateRepoBaseClean(st); err != nil {
+				return err
+			}
+			invalidatedBase = true
 		}
 		// Transfer ownership of freshly allocated slices to the worker.
 		raw := repoRawBatch{
@@ -1071,9 +1078,29 @@ func syncFileList(
 	return nil
 }
 
+func invalidateRepoBaseClean(st *store.Store) error {
+	if st == nil || st.ReadOnly() {
+		return nil
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		return nil
+	}
+	if rec.WorkingTreeClean != nil && !*rec.WorkingTreeClean {
+		return nil
+	}
+	dirty := false
+	rec.WorkingTreeClean = &dirty
+	rec.SyncedAt = time.Now().UTC()
+	return st.PutSyncState("repo", rec)
+}
+
 func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]RepoFileMeta) (int, error) {
 	if len(paths) == 0 {
 		return 0, nil
+	}
+	if err := invalidateRepoBaseClean(st); err != nil {
+		return 0, err
 	}
 	const batchSize = 256
 	deleted := 0

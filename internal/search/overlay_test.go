@@ -327,7 +327,62 @@ func TestCommitPinnedOverlaySearchEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 hits for excluded NOT term in boolean mode, got %+v", boolMiss.Hits)
 	}
 
-	// 11. Untracked file in live working tree must NOT leak into GetFileContextAtRef
+	// 11. Fuzzy typo query matches overlay chunk when fuzzy=auto (and misses when fuzzy=off)
+	fuzzyRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "CommitExactLookp", // 1-char deletion typo of CommitExactLookup
+		Ref:   featSHA,
+		Fuzzy: "auto",
+	})
+	if err != nil {
+		t.Fatalf("fuzzy overlay search: %v", err)
+	}
+	if len(fuzzyRes.Hits) != 1 || fuzzyRes.Hits[0].Path != "feature/cache.go" {
+		t.Fatalf("expected fuzzy overlay hit for 1-edit typo, got %+v", fuzzyRes.Hits)
+	}
+	fuzzyOffRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "CommitExactLookp",
+		Ref:   featSHA,
+		Fuzzy: "off",
+	})
+	if err != nil {
+		t.Fatalf("fuzzy=off overlay search: %v", err)
+	}
+	if len(fuzzyOffRes.Hits) != 0 {
+		t.Fatalf("expected 0 hits when fuzzy=off for typo, got %+v", fuzzyOffRes.Hits)
+	}
+
+	// 12. Querying a commit OLDER than the indexed commit (sync at featSHA, query older baseSHA)
+	runGitCommit(t, repoDir, "checkout", "feat/overlay")
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo at featSHA: %v", err)
+	}
+	olderRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "legacy_token_alpha",
+		Ref:   baseSHA,
+	})
+	if err != nil {
+		t.Fatalf("older commit SearchCode: %v", err)
+	}
+	if len(olderRes.Hits) != 1 || olderRes.Hits[0].Path != "core.go" || olderRes.Snapshot.VerifiedCommit != baseSHA || olderRes.Snapshot.BaseCommit != featSHA {
+		t.Fatalf("expected legacy_token_alpha at older baseSHA, got hits=%+v snap=%+v", olderRes.Hits, olderRes.Snapshot)
+	}
+	olderNewMiss, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "CommitExactLookup",
+		Ref:   baseSHA,
+	})
+	if err != nil {
+		t.Fatalf("older commit masked new file: %v", err)
+	}
+	if len(olderNewMiss.Hits) != 0 {
+		t.Fatalf("expected 0 hits for future file at older baseSHA, got %+v", olderNewMiss.Hits)
+	}
+	// Restore base sync at main for remaining tests
+	runGitCommit(t, repoDir, "checkout", "main")
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo back at main: %v", err)
+	}
+
+	// 13. Untracked file in live working tree must NOT leak into GetFileContextAtRef
 	writeFile("live_only_untracked.go", "package demo\nfunc LiveOnly() {}\n")
 	ctxLive, err := eng.GetFileContextAtRef(ctx, "live_only_untracked.go", baseSHA, -1, 0, 0)
 	if err != nil {

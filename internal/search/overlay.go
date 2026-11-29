@@ -448,7 +448,7 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 	for _, c := range candidates {
 		sz, ok := sizes[c.oid]
 		if !ok {
-			continue
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q is missing at %s", c.oid, c.path, targetSHA)
 		}
 		topDir, subDir := overlayTopAndSubDir(c.path)
 		if sz == 0 {
@@ -501,7 +501,7 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 	for _, c := range toRead {
 		blob, exists := blobsByOID[c.oid]
 		if !exists {
-			continue
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q could not be read at %s", c.oid, c.path, targetSHA)
 		}
 		ov.Files[c.path] = buildOverlayFile(cfg, spec, c.path, blob)
 	}
@@ -988,6 +988,10 @@ func (e *Engine) searchOverlayCode(
 		return nil
 	}
 	requireAll := effectiveOperator(opts.Operator, opts.Query, qMode, spec) == collections.TextSearchOperatorAND
+	fuzzyMode := strings.ToLower(strings.TrimSpace(opts.Fuzzy))
+	if fuzzyMode == "" {
+		fuzzyMode = "auto"
+	}
 
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
 	subDirFilter := normalizeTopDirFilter(opts.SubDir)
@@ -1076,17 +1080,25 @@ func (e *Engine) searchOverlayCode(
 				continue
 			}
 
-			// If boolean query consists solely of shouldPhrases (e.g. `"alpha beta"`),
-			// require at least one phrase match rather than matching individual words.
-			if len(shouldPhrases) > 0 && len(mustTerms) == 0 && len(shouldTerms) == 0 && len(mustPhrases) == 0 {
-				anyPhrase := false
+			// When boolean query has shouldPhrases alongside or without shouldTerms,
+			// ensure chunks without any must-clauses match at least one shouldPhrase or shouldTerm.
+			if len(shouldPhrases) > 0 && len(mustTerms) == 0 && len(mustPhrases) == 0 {
+				anyClause := false
 				for _, sp := range shouldPhrases {
 					if phraseMatchesChunk(ch, sp) {
-						anyPhrase = true
+						anyClause = true
 						break
 					}
 				}
-				if !anyPhrase {
+				if !anyClause {
+					for _, stTerm := range shouldTerms {
+						if ch.BodyTerms[stTerm] > 0 || ch.PathTerms[stTerm] > 0 {
+							anyClause = true
+							break
+						}
+					}
+				}
+				if !anyClause {
 					continue
 				}
 			}
@@ -1100,16 +1112,25 @@ func (e *Engine) searchOverlayCode(
 			for _, term := range uniqueTerms {
 				tfBody := ch.BodyTerms[term]
 				tfPath := ch.PathTerms[term]
+				fuzzyHit := false
+				if tfBody == 0 && tfPath == 0 && fuzzyMode != "off" && len(term) >= 5 {
+					tfBody, tfPath = fuzzyOverlayTermFreq(ch.BodyTerms, ch.PathTerms, term)
+					fuzzyHit = tfBody > 0 || tfPath > 0
+				}
 				if tfBody == 0 && tfPath == 0 {
 					continue
 				}
 				matched = append(matched, term)
+				weight := 1.0
+				if fuzzyHit {
+					weight = 0.75
+				}
 				if tfBody > 0 {
 					tf := float64(tfBody)
-					score += 4.0 * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*(dl/avgDL)))
+					score += weight * 4.0 * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*(dl/avgDL)))
 				}
 				if tfPath > 0 {
-					score += 3.0 * (1.0 + math.Log(float64(tfPath)))
+					score += weight * 3.0 * (1.0 + math.Log(float64(tfPath)))
 				}
 			}
 			if len(matched) == 0 {
@@ -1366,21 +1387,87 @@ type boolOperand struct {
 	negated  bool
 }
 
+func fuzzyOverlayTermFreq(bodyTerms, pathTerms map[string]int, queryTerm string) (int, int) {
+	bestBody, bestPath := 0, 0
+	for tok, tf := range bodyTerms {
+		if withinEditDistance1(tok, queryTerm) && tf > bestBody {
+			bestBody = tf
+		}
+	}
+	for tok, tf := range pathTerms {
+		if withinEditDistance1(tok, queryTerm) && tf > bestPath {
+			bestPath = tf
+		}
+	}
+	return bestBody, bestPath
+}
+
+func withinEditDistance1(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ra := []rune(a)
+	rb := []rune(b)
+	la, lb := len(ra), len(rb)
+	diff := la - lb
+	if diff < -1 || diff > 1 {
+		return false
+	}
+	if la == 0 || lb == 0 {
+		return true
+	}
+	// Require same first rune for bounded prefix-style fuzzy match matching TreeDB lexicon behavior.
+	if ra[0] != rb[0] {
+		return false
+	}
+	i, j, edits := 0, 0, 0
+	for i < la && j < lb {
+		if ra[i] == rb[j] {
+			i++
+			j++
+			continue
+		}
+		edits++
+		if edits > 1 {
+			return false
+		}
+		if la > lb {
+			i++
+		} else if lb > la {
+			j++
+		} else {
+			i++
+			j++
+		}
+	}
+	if i < la || j < lb {
+		edits++
+	}
+	return edits <= 1
+}
+
 func tokenizeBooleanOperands(raw string) []boolOperand {
 	var out []boolOperand
 	i := 0
 	n := len(raw)
 	for i < n {
-		for i < n && unicode.IsSpace(rune(raw[i])) {
-			i++
+		for i < n {
+			r, sz := utf8.DecodeRuneInString(raw[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += sz
 		}
 		if i >= n {
 			break
 		}
 		neg := false
-		if raw[i] == '-' && i+1 < n && !unicode.IsSpace(rune(raw[i+1])) {
-			neg = true
-			i++
+		if raw[i] == '-' && i+1 < n {
+			nextR, _ := utf8.DecodeRuneInString(raw[i+1:])
+			if !unicode.IsSpace(nextR) {
+				neg = true
+				i++
+			}
 		}
 		if raw[i] == '"' {
 			i++
@@ -1398,8 +1485,12 @@ func tokenizeBooleanOperands(raw string) []boolOperand {
 			continue
 		}
 		start := i
-		for i < n && !unicode.IsSpace(rune(raw[i])) {
-			i++
+		for i < n {
+			r, sz := utf8.DecodeRuneInString(raw[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += sz
 		}
 		tok := raw[start:i]
 		if tok != "" {

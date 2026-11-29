@@ -657,7 +657,7 @@ func toolDefinitions(hasEmbedder bool) []toolDefinition {
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string", "description": "Optional repository name when running in multi-repo mode (e.g. \"snissn/gomap\"). Omit to search all mounted repos."},
 					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of repository names for cross-repo fan-out search."},
-					"ref":               map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search (zero drift vs base index)."},
+					"ref":               map[string]any{"type": "string", "description": "Optional git commit SHA, branch, or HEAD for commit-exact fail-closed overlay search (pins the repo source only; GitHub issues/PRs/comments are unversioned)."},
 					"query":             map[string]any{"type": "string", "description": "Search query text."},
 					"sources":           map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"repo", "issues", "prs", "comments"}}, "description": "Subset of sources to search (default: all four)."},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
