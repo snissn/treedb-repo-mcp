@@ -119,6 +119,10 @@ func forEachSymbolDoc(ctx context.Context, col *collections.Collection, ids [][]
 // scalar index ("name_lower") -> lexical BM25 fallback, ranking definitions
 // (is_def=true) above prototypes and implementation files above headers/tests.
 func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolResponse, error) {
+	return e.searchSymbolsWithMask(ctx, opts, nil)
+}
+
+func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, excludePaths map[string]struct{}) (SymbolResponse, error) {
 	start := time.Now()
 	query := strings.TrimSpace(opts.Name)
 	if query == "" {
@@ -138,82 +142,85 @@ func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolR
 
 	topK := normalizeTopK(opts.TopK)
 	if strings.TrimSpace(opts.Ref) != "" {
-		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
-		if ovErr != nil {
-			return SymbolResponse{}, ovErr
-		}
-		if e == nil || e.store == nil || e.store.RepoSymbols == nil {
-			ovHits := e.searchOverlaySymbols(ov, opts)
-			sort.SliceStable(ovHits, func(i, j int) bool {
-				if ovHits[i].Score != ovHits[j].Score {
-					return ovHits[i].Score > ovHits[j].Score
-				}
-				if ovHits[i].Path != ovHits[j].Path {
-					return ovHits[i].Path < ovHits[j].Path
-				}
-				return ovHits[i].StartLine < ovHits[j].StartLine
-			})
-			if len(ovHits) > topK {
-				ovHits = ovHits[:topK]
+		for attempt := 0; attempt < 2; attempt++ {
+			ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+			if ovErr != nil {
+				return SymbolResponse{}, ovErr
 			}
-			for i := range ovHits {
-				ovHits[i].Rank = i + 1
+			if e == nil || e.store == nil || e.store.RepoSymbols == nil {
+				ovHits := e.searchOverlaySymbols(ov, opts)
+				sort.SliceStable(ovHits, func(i, j int) bool {
+					if ovHits[i].Score != ovHits[j].Score {
+						return ovHits[i].Score > ovHits[j].Score
+					}
+					if ovHits[i].Path != ovHits[j].Path {
+						return ovHits[i].Path < ovHits[j].Path
+					}
+					return ovHits[i].StartLine < ovHits[j].StartLine
+				})
+				if len(ovHits) > topK {
+					ovHits = ovHits[:topK]
+				}
+				for i := range ovHits {
+					ovHits[i].Rank = i + 1
+				}
+				resp.Hits = ovHits
+				resp.Snapshot = ov.stampSnapshot(resp.Snapshot)
+				resp.Notes = append(resp.Notes, "repo_symbols collection unavailable (legacy read-only store); returned overlay symbols only")
+				resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+				return resp, nil
 			}
-			resp.Hits = ovHits
-			resp.Snapshot = ov.stampSnapshot(resp.Snapshot)
-			resp.Notes = append(resp.Notes, "repo_symbols collection unavailable (legacy read-only store); returned overlay symbols only")
-			resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-			return resp, nil
-		}
-		if ov.isFastPath() {
+			if ov.isFastPath() {
+				baseOpts := opts
+				baseOpts.Ref = ""
+				res, err := e.searchSymbolsWithMask(ctx, baseOpts, nil)
+				if err != nil {
+					return SymbolResponse{}, err
+				}
+				if !e.verifyOverlayBaseStable(ov) {
+					if attempt == 0 {
+						continue
+					}
+					return SymbolResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+				}
+				res.Snapshot = ov.stampSnapshot(res.Snapshot)
+				return res, nil
+			}
 			baseOpts := opts
 			baseOpts.Ref = ""
-			res, err := e.SearchSymbols(ctx, baseOpts)
+			baseRes, err := e.searchSymbolsWithMask(ctx, baseOpts, ov.MaskedPaths)
 			if err != nil {
 				return SymbolResponse{}, err
 			}
-			res.Snapshot = ov.stampSnapshot(res.Snapshot)
-			return res, nil
-		}
-		baseOpts := opts
-		baseOpts.Ref = ""
-		overfetch := topK + min(len(ov.MaskedPaths)*4, 80)
-		if overfetch > 100 {
-			overfetch = 100
-		}
-		baseOpts.TopK = overfetch
-		baseRes, err := e.SearchSymbols(ctx, baseOpts)
-		if err != nil {
-			return SymbolResponse{}, err
-		}
-		filtered := make([]SymbolHit, 0, len(baseRes.Hits))
-		for _, h := range baseRes.Hits {
-			if _, masked := ov.MaskedPaths[h.Path]; masked {
-				continue
+			if !e.verifyOverlayBaseStable(ov) {
+				if attempt == 0 {
+					continue
+				}
+				return SymbolResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
 			}
-			filtered = append(filtered, h)
-		}
-		ovHits := e.searchOverlaySymbols(ov, opts)
-		merged := append(filtered, ovHits...)
-		sort.SliceStable(merged, func(i, j int) bool {
-			if merged[i].Score != merged[j].Score {
-				return merged[i].Score > merged[j].Score
+			ovHits := e.searchOverlaySymbols(ov, opts)
+			merged := append(baseRes.Hits, ovHits...)
+			sort.SliceStable(merged, func(i, j int) bool {
+				if merged[i].Score != merged[j].Score {
+					return merged[i].Score > merged[j].Score
+				}
+				if merged[i].Path != merged[j].Path {
+					return merged[i].Path < merged[j].Path
+				}
+				return merged[i].StartLine < merged[j].StartLine
+			})
+			if len(merged) > topK {
+				merged = merged[:topK]
 			}
-			if merged[i].Path != merged[j].Path {
-				return merged[i].Path < merged[j].Path
+			for i := range merged {
+				merged[i].Rank = i + 1
 			}
-			return merged[i].StartLine < merged[j].StartLine
-		})
-		if len(merged) > topK {
-			merged = merged[:topK]
+			baseRes.Hits = merged
+			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
+			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			return baseRes, nil
 		}
-		for i := range merged {
-			merged[i].Rank = i + 1
-		}
-		baseRes.Hits = merged
-		baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
-		baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-		return baseRes, nil
+		return SymbolResponse{}, errors.New("commit-pinned ref failed closed: unable to obtain stable base snapshot")
 	}
 
 	if e == nil || e.store == nil || e.store.RepoSymbols == nil {
@@ -232,6 +239,11 @@ func (e *Engine) SearchSymbols(ctx context.Context, opts SymbolOptions) (SymbolR
 	}
 	byID := make(map[string]scoredCand, 32)
 	addCand := func(doc storedSymbolDoc, matchKind string, baseScore float64) {
+		if len(excludePaths) > 0 {
+			if _, masked := excludePaths[doc.Path]; masked {
+				return
+			}
+		}
 		if kindFilter != "" && strings.ToLower(doc.Kind) != kindFilter {
 			return
 		}

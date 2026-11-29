@@ -120,8 +120,9 @@ type CodeOptions struct {
 	TopK             int    `json:"top_k,omitempty"`
 	MaxChunksPerFile int    `json:"max_chunks_per_file,omitempty"`
 	ResponseMode     string `json:"response_mode,omitempty"`     // "compact" (default), "passage", "chunk"
-	MaxPassageRunes  int    `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
-	Explain          bool   `json:"explain,omitempty"`
+	MaxPassageRunes   int    `json:"max_passage_runes,omitempty"` // default 900 (clamped 120..4000)
+	Explain           bool   `json:"explain,omitempty"`
+	internalFetchTopK int
 }
 
 // GitHubOptions filters gh_items and/or gh_comments search.
@@ -163,8 +164,9 @@ type PhraseOptions struct {
 	ExactLiteral  bool   `json:"exact_literal,omitempty"`
 	DedupeContent bool   `json:"dedupe_content,omitempty"`
 	TopK          int    `json:"top_k,omitempty"`
-	MaxPerParent  int    `json:"max_per_parent,omitempty"`
-	Explain       bool   `json:"explain,omitempty"`
+	MaxPerParent      int    `json:"max_per_parent,omitempty"`
+	Explain           bool   `json:"explain,omitempty"`
+	internalFetchTopK int
 }
 
 // UnifiedOptions searches across repo files, GitHub issues, PRs, and comments concurrently.
@@ -547,12 +549,13 @@ func normalizeOperator(op string) collections.TextSearchOperator {
 
 // effectiveOperator resolves the query boolean operator. When the caller leaves
 // operator unset in literal mode and supplies a single whitespace-free compound
-// identifier that the collection's persisted analyzer splits into >= 2 distinct
-// terms (e.g. "ComputeBellCHSH" or "nested_dir_token_44201"), default to AND so
-// the search requires all parts of the identifier instead of matching every
-// document with any single subtoken. Single-term / duplicate-stem inputs (e.g.
-// "test_testing") and multi-word natural-language queries keep OR by default so
-// fuzzy expansion and Block-Max WAND remain active.
+// identifier (without pipe '|' alternation) that the collection's persisted analyzer
+// splits into >= 2 distinct terms (e.g. "ComputeBellCHSH" or "nested_dir_token_44201"),
+// default to AND so the search requires all parts of the identifier instead of
+// matching every document with any single subtoken. Single-term / duplicate-stem
+// inputs (e.g. "test_testing"), pipe-separated queries ("a|b|c"), and multi-word
+// natural-language queries keep OR by default so fuzzy expansion and Block-Max WAND
+// remain active.
 func effectiveOperator(rawOp, query string, qMode collections.TextSearchQueryMode, spec store.TextAnalyzerSpec) collections.TextSearchOperator {
 	if strings.TrimSpace(rawOp) != "" {
 		return normalizeOperator(rawOp)
@@ -1115,12 +1118,15 @@ func extractSnippet(body, query string, analyzer collections.TextAnalyzer, analy
 // SearchCode searches repo_chunks using TreeDB Text-v2, IndexStatePostfilter,
 // MaxChunksPerParent, and optional vector RRF.
 func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, error) {
-	return e.searchCodeWithVec(ctx, opts, nil, false)
+	return e.searchCodeWithVec(ctx, opts, nil, false, nil)
 }
 
-func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precomputedVec []float32, scopeVerified bool) (Response, error) {
+func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precomputedVec []float32, scopeVerified bool, preResolvedOv *commitOverlay) (Response, error) {
 	start := time.Now()
 	topK := normalizeTopK(opts.TopK)
+	if opts.internalFetchTopK > 0 {
+		topK = opts.internalFetchTopK
+	}
 	maxPerFile := opts.MaxChunksPerFile
 	if maxPerFile <= 0 {
 		maxPerFile = 2
@@ -1138,89 +1144,106 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return Response{}, err
 	}
 
-	if strings.TrimSpace(opts.Ref) != "" {
-		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
-		if ovErr != nil {
-			return Response{}, ovErr
-		}
-		if ov.isFastPath() {
+	if preResolvedOv != nil || strings.TrimSpace(opts.Ref) != "" {
+		for attempt := 0; attempt < 2; attempt++ {
+			ov := preResolvedOv
+			if ov == nil || attempt > 0 {
+				var ovErr error
+				ov, ovErr = e.resolveCommitOverlay(ctx, opts.Ref)
+				if ovErr != nil {
+					return Response{}, ovErr
+				}
+			}
+			if ov.isFastPath() {
+				baseOpts := opts
+				baseOpts.Ref = ""
+				res, err := e.searchCodeWithVec(ctx, baseOpts, precomputedVec, scopeVerified, nil)
+				if err != nil {
+					return Response{}, err
+				}
+				if !e.verifyOverlayBaseStable(ov) {
+					if attempt == 0 && preResolvedOv == nil {
+						continue
+					}
+					return Response{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+				}
+				res.Snapshot = ov.stampSnapshot(res.Snapshot)
+				return res, nil
+			}
+			if mode == "vector" {
+				return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
+			}
 			baseOpts := opts
 			baseOpts.Ref = ""
-			res, err := e.searchCodeWithVec(ctx, baseOpts, precomputedVec, scopeVerified)
+			overfetch := min(topK+len(ov.MaskedPaths)*maxPerFile+16, 2000)
+			baseOpts.internalFetchTopK = overfetch
+			baseRes, err := e.searchCodeWithVec(ctx, baseOpts, precomputedVec, scopeVerified, nil)
 			if err != nil {
 				return Response{}, err
 			}
-			res.Snapshot = ov.stampSnapshot(res.Snapshot)
-			return res, nil
-		}
-		if mode == "vector" {
-			return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
-		}
-		baseOpts := opts
-		baseOpts.Ref = ""
-		overfetch := topK + min(len(ov.MaskedPaths)*maxPerFile, 80)
-		if overfetch > 100 {
-			overfetch = 100
-		}
-		baseOpts.TopK = overfetch
-		baseRes, err := e.searchCodeWithVec(ctx, baseOpts, precomputedVec, scopeVerified)
-		if err != nil {
-			return Response{}, err
-		}
-		filtered := make([]Hit, 0, len(baseRes.Hits))
-		for _, h := range baseRes.Hits {
-			if _, masked := ov.MaskedPaths[h.Path]; masked {
-				continue
+			if !e.verifyOverlayBaseStable(ov) {
+				if attempt == 0 && preResolvedOv == nil {
+					continue
+				}
+				return Response{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
 			}
-			filtered = append(filtered, h)
-		}
-		spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-		ovHits := e.searchOverlayCode(ov, opts, df, spec, maxPerFile)
-		if mode == "hybrid" && len(ovHits) > 0 {
-			sort.SliceStable(ovHits, func(i, j int) bool {
-				if ovHits[i].Score != ovHits[j].Score {
-					return ovHits[i].Score > ovHits[j].Score
+			filtered := make([]Hit, 0, len(baseRes.Hits))
+			for _, h := range baseRes.Hits {
+				if _, masked := ov.MaskedPaths[h.Path]; masked {
+					continue
 				}
-				if ovHits[i].Path != ovHits[j].Path {
-					return ovHits[i].Path < ovHits[j].Path
+				filtered = append(filtered, h)
+			}
+			spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+			ovHits := e.searchOverlayCode(ov, opts, df, spec, maxPerFile)
+			if mode == "hybrid" && len(ovHits) > 0 {
+				sort.SliceStable(ovHits, func(i, j int) bool {
+					if ovHits[i].Score != ovHits[j].Score {
+						return ovHits[i].Score > ovHits[j].Score
+					}
+					if ovHits[i].Path != ovHits[j].Path {
+						return ovHits[i].Path < ovHits[j].Path
+					}
+					return ovHits[i].StartLine < ovHits[j].StartLine
+				})
+				for i := range ovHits {
+					ovHits[i].Score = 1.0 / (60.0 + float64(i+1))
+					ovHits[i].ScoreKind = "overlay_rrf"
 				}
-				return ovHits[i].StartLine < ovHits[j].StartLine
+			}
+			merged := append(filtered, ovHits...)
+			sort.SliceStable(merged, func(i, j int) bool {
+				if merged[i].Score != merged[j].Score {
+					return merged[i].Score > merged[j].Score
+				}
+				if merged[i].Path != merged[j].Path {
+					return merged[i].Path < merged[j].Path
+				}
+				return merged[i].StartLine < merged[j].StartLine
 			})
-			for i := range ovHits {
-				ovHits[i].Score = 1.0 / (60.0 + float64(i+1))
-				ovHits[i].ScoreKind = "overlay_rrf"
+			hasMore := len(merged) > topK
+			if hasMore {
+				merged = merged[:topK]
 			}
-		}
-		merged := append(filtered, ovHits...)
-		sort.SliceStable(merged, func(i, j int) bool {
-			if merged[i].Score != merged[j].Score {
-				return merged[i].Score > merged[j].Score
+			for i := range merged {
+				merged[i].Rank = i + 1
 			}
-			if merged[i].Path != merged[j].Path {
-				return merged[i].Path < merged[j].Path
+			baseRes.Hits = merged
+			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
+			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			var budgetHit, baseTruncated bool
+			var cands, omitCap, omitPost int
+			if baseRes.Stats != nil {
+				budgetHit = baseRes.Stats.CandidateBudgetExhausted
+				baseTruncated = baseRes.Stats.Truncated
+				cands = baseRes.Stats.CandidatesEvaluated
+				omitCap = baseRes.Stats.OmittedByParentCap
+				omitPost = baseRes.Stats.OmittedByPostFilter
 			}
-			return merged[i].StartLine < merged[j].StartLine
-		})
-		hasMore := len(merged) > topK
-		if hasMore {
-			merged = merged[:topK]
+			baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap, omitPost, hasMore || baseTruncated, budgetHit)
+			projectResponseForMode(&baseRes, df)
+			return baseRes, nil
 		}
-		for i := range merged {
-			merged[i].Rank = i + 1
-		}
-		baseRes.Hits = merged
-		baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
-		baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-		var budgetHit bool
-		var cands, omitCap, omitPost int
-		if baseRes.Stats != nil {
-			budgetHit = baseRes.Stats.CandidateBudgetExhausted
-			cands = baseRes.Stats.CandidatesEvaluated
-			omitCap = baseRes.Stats.OmittedByParentCap
-			omitPost = baseRes.Stats.OmittedByPostFilter
-		}
-		baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap, omitPost, hasMore, budgetHit)
-		return baseRes, nil
 	}
 
 	var leaves []collections.HybridScalarFilter
@@ -1731,6 +1754,9 @@ func (e *Engine) searchGitHubWithVec(ctx context.Context, opts GitHubOptions, pr
 func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response, error) {
 	start := time.Now()
 	topK := normalizeTopK(opts.TopK)
+	if opts.internalFetchTopK > 0 {
+		topK = opts.internalFetchTopK
+	}
 	colName := strings.ToLower(strings.TrimSpace(opts.Collection))
 	if colName == "" {
 		colName = "repo"
@@ -1740,74 +1766,110 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 		if colName != "repo" && colName != store.ColRepoChunks {
 			return Response{}, fmt.Errorf("commit-pinned ref is only supported for collection=repo (got %q)", opts.Collection)
 		}
-		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
-		if ovErr != nil {
-			return Response{}, ovErr
-		}
-		if ov.isFastPath() {
+		for attempt := 0; attempt < 2; attempt++ {
+			ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+			if ovErr != nil {
+				return Response{}, ovErr
+			}
+			if ov.isFastPath() {
+				baseOpts := opts
+				baseOpts.Ref = ""
+				res, err := e.PhraseSearch(ctx, baseOpts)
+				if err != nil {
+					return Response{}, err
+				}
+				if !e.verifyOverlayBaseStable(ov) {
+					if attempt == 0 {
+						continue
+					}
+					return Response{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+				}
+				res.Snapshot = ov.stampSnapshot(res.Snapshot)
+				return res, nil
+			}
+			maxPerParent := opts.MaxPerParent
+			if maxPerParent <= 0 {
+				maxPerParent = 2
+			}
 			baseOpts := opts
 			baseOpts.Ref = ""
-			res, err := e.PhraseSearch(ctx, baseOpts)
+			// Defer content deduplication until after masking and merging overlay hits
+			// so deleted duplicates neither hide surviving files nor leak in DuplicatePaths.
+			baseOpts.DedupeContent = false
+			baseOpts.internalFetchTopK = min(topK+len(ov.MaskedPaths)*maxPerParent+16, 2000)
+			baseRes, err := e.PhraseSearch(ctx, baseOpts)
 			if err != nil {
 				return Response{}, err
 			}
-			res.Snapshot = ov.stampSnapshot(res.Snapshot)
-			return res, nil
-		}
-		maxPerParent := opts.MaxPerParent
-		if maxPerParent <= 0 {
-			maxPerParent = 2
-		}
-		baseOpts := opts
-		baseOpts.Ref = ""
-		overfetch := topK + min(len(ov.MaskedPaths)*maxPerParent, 80)
-		if overfetch > 100 {
-			overfetch = 100
-		}
-		baseOpts.TopK = overfetch
-		baseRes, err := e.PhraseSearch(ctx, baseOpts)
-		if err != nil {
-			return Response{}, err
-		}
-		filtered := make([]Hit, 0, len(baseRes.Hits))
-		for _, h := range baseRes.Hits {
-			if _, masked := ov.MaskedPaths[h.Path]; masked {
-				continue
+			if !e.verifyOverlayBaseStable(ov) {
+				if attempt == 0 {
+					continue
+				}
+				return Response{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
 			}
-			filtered = append(filtered, h)
-		}
-		spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-		ovHits := e.searchOverlayPhrase(ov, opts, spec, maxPerParent)
-		merged := append(filtered, ovHits...)
-		sort.SliceStable(merged, func(i, j int) bool {
-			if merged[i].Score != merged[j].Score {
-				return merged[i].Score > merged[j].Score
+			filtered := make([]Hit, 0, len(baseRes.Hits))
+			for _, h := range baseRes.Hits {
+				if _, masked := ov.MaskedPaths[h.Path]; masked {
+					continue
+				}
+				filtered = append(filtered, h)
 			}
-			if merged[i].Path != merged[j].Path {
-				return merged[i].Path < merged[j].Path
+			spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+			ovHits := e.searchOverlayPhrase(ov, opts, spec, maxPerParent)
+			merged := append(filtered, ovHits...)
+			sort.SliceStable(merged, func(i, j int) bool {
+				if merged[i].Score != merged[j].Score {
+					return merged[i].Score > merged[j].Score
+				}
+				if merged[i].Path != merged[j].Path {
+					return merged[i].Path < merged[j].Path
+				}
+				return merged[i].StartLine < merged[j].StartLine
+			})
+			if opts.DedupeContent && len(merged) > 1 {
+				seen := make(map[string]int, len(merged))
+				deduped := make([]Hit, 0, len(merged))
+				for _, h := range merged {
+					keyText := strings.TrimSpace(h.MatchExcerpt)
+					if keyText == "" {
+						keyText = strings.TrimSpace(h.Snippet)
+					}
+					if keyText != "" {
+						bh := contentBodyHash(keyText)
+						if prevIdx, dup := seen[bh]; dup {
+							if h.Path != "" && deduped[prevIdx].Path != h.Path {
+								deduped[prevIdx].DuplicatePaths = appendUniqueString(deduped[prevIdx].DuplicatePaths, h.Path)
+							}
+							continue
+						}
+						seen[bh] = len(deduped)
+					}
+					deduped = append(deduped, h)
+				}
+				merged = deduped
 			}
-			return merged[i].StartLine < merged[j].StartLine
-		})
-		hasMore := len(merged) > topK
-		if hasMore {
-			merged = merged[:topK]
+			hasMore := len(merged) > topK
+			if hasMore {
+				merged = merged[:topK]
+			}
+			for i := range merged {
+				merged[i].Rank = i + 1
+			}
+			baseRes.Hits = merged
+			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
+			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			var budgetHit, baseTruncated bool
+			var cands, omitCap, omitPost int
+			if baseRes.Stats != nil {
+				budgetHit = baseRes.Stats.CandidateBudgetExhausted
+				baseTruncated = baseRes.Stats.Truncated
+				cands = baseRes.Stats.CandidatesEvaluated
+				omitCap = baseRes.Stats.OmittedByParentCap
+				omitPost = baseRes.Stats.OmittedByPostFilter
+			}
+			baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap, omitPost, hasMore || baseTruncated, budgetHit)
+			return baseRes, nil
 		}
-		for i := range merged {
-			merged[i].Rank = i + 1
-		}
-		baseRes.Hits = merged
-		baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
-		baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
-		var budgetHit bool
-		var cands, omitCap, omitPost int
-		if baseRes.Stats != nil {
-			budgetHit = baseRes.Stats.CandidateBudgetExhausted
-			cands = baseRes.Stats.CandidatesEvaluated
-			omitCap = baseRes.Stats.OmittedByParentCap
-			omitPost = baseRes.Stats.OmittedByPostFilter
-		}
-		baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap, omitPost, hasMore, budgetHit)
-		return baseRes, nil
 	}
 
 	var col *collections.Collection
@@ -2096,7 +2158,6 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 			defer wg.Done()
 			r, err := e.searchCodeWithVec(ctx, CodeOptions{
 				Query:            opts.Query,
-				Ref:              opts.Ref,
 				Mode:             mode,
 				VectorMode:       vectorMode,
 				Operator:         opts.Operator,
@@ -2107,7 +2168,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				ResponseMode:     df.mode,
 				MaxPassageRunes:  df.maxPassageRunes,
 				Explain:          opts.Explain,
-			}, qVec, scopeVerified)
+			}, qVec, scopeVerified, pinnedOverlay)
 			addResp(r, err)
 		}()
 	}
@@ -2187,73 +2248,113 @@ func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordi
 	if strings.TrimSpace(ref) == "" {
 		return e.GetFileContextDetailed(path, ordinal, startLine, endLine)
 	}
-	ov, err := e.resolveCommitOverlay(ctx, ref)
-	if err != nil {
-		return FileContextResponse{}, err
-	}
-	trimmed := strings.TrimSpace(path)
-	lookupPath := trimmed
-	if norm, ok := normalizeSafeRelPath(trimmed); ok {
-		lookupPath = norm
-	}
-	if !ov.isFastPath() {
-		if ovFile, masked := ov.Files[lookupPath]; masked {
-			resp := FileContextResponse{
-				Path:     lookupPath,
-				Snapshot: ov.stampSnapshot(e.currentSnapshot()),
-				Chunks:   []FileChunkView{},
-			}
-			if ovFile == nil || ovFile.Status == "deleted" {
-				resp.Status = "not_found"
-				resp.SkipReason = "not_found"
-				if ovFile != nil && ovFile.Detail != "" {
-					resp.Detail = ovFile.Detail
-				} else {
-					resp.Detail = fmt.Sprintf("file does not exist at commit %s", ov.TargetSHA)
-				}
-				return resp, nil
-			}
-			if ovFile.Status != "indexed" {
-				resp.Status = ovFile.Status
-				resp.SkipReason = ovFile.SkipReason
-				resp.Detail = ovFile.Detail
-				return resp, nil
-			}
-			resp.Status = "indexed"
-			out := make([]FileChunkView, 0, len(ovFile.Chunks))
-			for idx, ch := range ovFile.Chunks {
-				if ordinal >= 0 && (idx < ordinal-1 || idx > ordinal+1) {
-					continue
-				}
-				if startLine > 0 && ch.EndLine < startLine {
-					continue
-				}
-				if endLine > 0 && ch.StartLine > endLine {
-					continue
-				}
-				out = append(out, FileChunkView{
-					Path:         ch.Path,
-					ChunkOrdinal: ch.ChunkOrdinal,
-					ChunkCount:   ch.ChunkCount,
-					Heading:      ch.Heading,
-					StartLine:    ch.StartLine,
-					EndLine:      ch.EndLine,
-					Body:         ch.Body,
-				})
-			}
-			resp.Chunks = out
-			if len(out) == 0 {
-				resp.Detail = "file is indexed at commit but no chunks match the requested ordinal or line range"
-			}
-			return resp, nil
+	for attempt := 0; attempt < 2; attempt++ {
+		ov, err := e.resolveCommitOverlay(ctx, ref)
+		if err != nil {
+			return FileContextResponse{}, err
 		}
+		trimmed := strings.TrimSpace(path)
+		lookupPath := trimmed
+		if norm, ok := normalizeSafeRelPath(trimmed); ok {
+			lookupPath = norm
+		}
+		if !ov.isFastPath() {
+			if ovFile, masked := ov.Files[lookupPath]; masked {
+				resp := FileContextResponse{
+					Path:     lookupPath,
+					Snapshot: ov.stampSnapshot(e.currentSnapshot()),
+					Chunks:   []FileChunkView{},
+				}
+				if ovFile == nil || ovFile.Status == "deleted" {
+					resp.Status = "not_found"
+					resp.SkipReason = "not_found"
+					if ovFile != nil && ovFile.Detail != "" {
+						resp.Detail = ovFile.Detail
+					} else {
+						resp.Detail = fmt.Sprintf("file does not exist at commit %s", ov.TargetSHA)
+					}
+					return resp, nil
+				}
+				if ovFile.Status != "indexed" {
+					resp.Status = ovFile.Status
+					resp.SkipReason = ovFile.SkipReason
+					resp.Detail = ovFile.Detail
+					return resp, nil
+				}
+				resp.Status = "indexed"
+				out := make([]FileChunkView, 0, len(ovFile.Chunks))
+				for idx, ch := range ovFile.Chunks {
+					if ordinal >= 0 && (idx < ordinal-1 || idx > ordinal+1) {
+						continue
+					}
+					if startLine > 0 && ch.EndLine < startLine {
+						continue
+					}
+					if endLine > 0 && ch.StartLine > endLine {
+						continue
+					}
+					out = append(out, FileChunkView{
+						Path:         ch.Path,
+						ChunkOrdinal: ch.ChunkOrdinal,
+						ChunkCount:   ch.ChunkCount,
+						Heading:      ch.Heading,
+						StartLine:    ch.StartLine,
+						EndLine:      ch.EndLine,
+						Body:         ch.Body,
+					})
+				}
+				resp.Chunks = out
+				if len(out) == 0 {
+					resp.Detail = "file is indexed at commit but no chunks match the requested ordinal or line range"
+				}
+				return resp, nil
+			}
+		}
+
+		// Query base TreeDB directly without falling back to live filesystem classification.
+		parentID := store.EncodeParentID(lookupPath)
+		ids, err := e.store.RepoChunks.ChunkChildren([]byte(parentID))
+		if err != nil {
+			return FileContextResponse{}, err
+		}
+		if len(ids) == 0 && lookupPath != trimmed {
+			if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
+				ids = rawIDs
+				lookupPath = trimmed
+			}
+		}
+		if !e.verifyOverlayBaseStable(ov) {
+			if attempt == 0 {
+				continue
+			}
+			return FileContextResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+		}
+		if len(ids) == 0 {
+			cfg := e.store.Config()
+			status, skipReason, detail := classifyCommitPath(ctx, cfg, cfg.RepoDir, ov.TargetSHA, lookupPath)
+			return FileContextResponse{
+				Path:       lookupPath,
+				Status:     status,
+				SkipReason: skipReason,
+				Detail:     detail,
+				Snapshot:   ov.stampSnapshot(e.currentSnapshot()),
+				Chunks:     []FileChunkView{},
+			}, nil
+		}
+		resp, err := e.GetFileContextDetailed(lookupPath, ordinal, startLine, endLine)
+		if err != nil {
+			return FileContextResponse{}, err
+		}
+		if !e.verifyOverlayBaseStable(ov) {
+			if attempt == 0 {
+				continue
+			}
+			return FileContextResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+		}
+		resp.Snapshot = ov.stampSnapshot(resp.Snapshot)
+		return resp, nil
 	}
-	resp, err := e.GetFileContextDetailed(path, ordinal, startLine, endLine)
-	if err != nil {
-		return FileContextResponse{}, err
-	}
-	resp.Snapshot = ov.stampSnapshot(resp.Snapshot)
-	return resp, nil
+	return FileContextResponse{}, errors.New("commit-pinned ref failed closed: unable to obtain stable base snapshot")
 }
 
 // GetFileContextDetailed returns indexed chunks for path along with snapshot

@@ -296,4 +296,103 @@ func TestCommitPinnedOverlaySearchEndToEnd(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+
+	// 9. Passage projection strips matched_terms & chunk_count on overlay hits
+	if len(newRes.Hits[0].MatchedTerms) != 0 || newRes.Hits[0].ChunkCount != 0 {
+		t.Fatalf("expected passage projection to strip matched_terms/chunk_count, got %+v", newRes.Hits[0])
+	}
+
+	// 10. Boolean AND / NOT semantics in overlay
+	boolHit, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:     `atomic AND overlay`,
+		Operator:  "and",
+		QueryMode: "boolean",
+		Ref:       featSHA,
+	})
+	if err != nil {
+		t.Fatalf("boolean AND match: %v", err)
+	}
+	if len(boolHit.Hits) != 1 || boolHit.Hits[0].Path != "feature/cache.go" {
+		t.Fatalf("expected boolean AND match in feature/cache.go, got %+v", boolHit.Hits)
+	}
+	boolMiss, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:     `atomic NOT overlay`,
+		QueryMode: "boolean",
+		Ref:       featSHA,
+	})
+	if err != nil {
+		t.Fatalf("boolean NOT miss: %v", err)
+	}
+	if len(boolMiss.Hits) != 0 {
+		t.Fatalf("expected 0 hits for excluded NOT term in boolean mode, got %+v", boolMiss.Hits)
+	}
+
+	// 11. Untracked file in live working tree must NOT leak into GetFileContextAtRef
+	writeFile("live_only_untracked.go", "package demo\nfunc LiveOnly() {}\n")
+	ctxLive, err := eng.GetFileContextAtRef(ctx, "live_only_untracked.go", baseSHA, -1, 0, 0)
+	if err != nil {
+		t.Fatalf("GetFileContextAtRef untracked: %v", err)
+	}
+	if ctxLive.Status != "not_found" || ctxLive.SkipReason != "not_found" {
+		t.Fatalf("expected not_found for untracked live file at baseSHA, got %+v", ctxLive)
+	}
+
+	// 12. Dirty working tree synced into base index MUST fail closed for commit-pinned ref
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("dirty SyncRepo: %v", err)
+	}
+	if _, err := eng.SearchCode(ctx, search.CodeOptions{Query: "legacy_token_alpha", Ref: baseSHA}); err == nil {
+		t.Fatal("expected fail-closed error when base index was synced from a dirty working tree")
+	}
+}
+
+func TestCommitPinnedOverlayExcludesSymlinks(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "real.go"), []byte("package demo\nfunc Real() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit a symlink whose target string contains a unique token
+	runGitCommit(t, repoDir, "checkout", "-b", "feat/symlink")
+	if err := os.Symlink("unique_symlink_target_token.go", filepath.Join(repoDir, "link.go")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "add symlink")
+	symSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+	runGitCommit(t, repoDir, "checkout", "main")
+
+	eng := search.NewEngine(st)
+	res, err := eng.SearchCode(context.Background(), search.CodeOptions{
+		Query: "unique_symlink_target_token",
+		Ref:   symSHA,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode symlink commit: %v", err)
+	}
+	if len(res.Hits) != 0 {
+		t.Fatalf("symlink target path must not be indexed as file content, got %+v", res.Hits)
+	}
 }

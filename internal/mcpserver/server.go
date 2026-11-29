@@ -213,7 +213,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, strings.TrimSpace(opts.Ref) != "", func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.SearchUnified(c, opts)
 		})
 		if err != nil {
@@ -234,7 +234,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, strings.TrimSpace(opts.Ref) != "", func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.SearchCode(c, opts)
 		})
 		if err != nil {
@@ -255,7 +255,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, false, func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.SearchGitHub(c, opts)
 		})
 		if err != nil {
@@ -276,7 +276,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args json.RawMes
 		if err != nil {
 			return errToolResult(err.Error())
 		}
-		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, func(c context.Context, t RepoTarget) (search.Response, error) {
+		res, err := s.runFanOutResponse(ctx, targets, opts.TopK, strings.TrimSpace(opts.Ref) != "", func(c context.Context, t RepoTarget) (search.Response, error) {
 			return t.Engine.PhraseSearch(c, opts)
 		})
 		if err != nil {
