@@ -88,9 +88,8 @@ type Store struct {
 
 	// Immutable snapshots populated once during Open/ensureCollections so
 	// concurrent searches never race with collection metadata updates during writes.
-	textAnalyzers  map[*collections.Collection]TextAnalyzerSpec
-	colNames       map[*collections.Collection]string
-	templateV1Cols map[*collections.Collection]bool
+	textAnalyzers map[*collections.Collection]TextAnalyzerSpec
+	colNames      map[*collections.Collection]string
 }
 
 // TextAnalyzerSpec holds a collection's immutable lexical analyzer configuration.
@@ -160,9 +159,9 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) t
 	// runs deterministically inside explicit Maintain() -> CompactStorage.
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if bulkSync {
-		// Bound bulk-ingest memtable and read/frame cache memory so one-shot
-		// syncs keep peak RSS low without shrinking daemon/query serving caches.
-		opts.FlushThreshold = 16 << 20
+		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
+		// RSS low without shrinking daemon/query serving caches or lowering
+		// TreeDB's default FlushThreshold (which would amplify COW leaf rewrites).
 		opts.LeafPageReadCacheEntries = 2048
 		opts.ValueLog.GroupedFrameCacheEntries = 512
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
@@ -440,11 +439,7 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 		return fmt.Errorf("store: InsertBatchWithVectors id/doc count mismatch (%d vs %d)", len(ids), len(retainedDocs))
 	}
 	if !s.HasEmbedder() {
-		docs, err := s.EncodeDocumentsForCollection(col, retainedDocs)
-		if err != nil {
-			return err
-		}
-		_, err = col.InsertBatch(ids, docs)
+		_, err := col.InsertBatch(ids, retainedDocs)
 		return err
 	}
 	if len(vecs) == 0 {
@@ -520,6 +515,20 @@ func (s *Store) SyncDurable() error {
 	return nil
 }
 
+// CompactStorage flushes all pending collection writes and runs TreeDB storage
+// compaction (reclaiming dead COW leaf_vlog/value_vlog segments) without
+// running text-v2 logical rewrites.
+func (s *Store) CompactStorage(ctx context.Context) error {
+	if s.readOnly {
+		return errors.New("store: cannot compact read-only store")
+	}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
+	}
+	_, err := s.manager.CompactStorage(ctx, collections.CompactStorageOptions{})
+	return err
+}
+
 // Maintain runs TreeDB text-v2 logical rewrite (sealing posting blocks for
 // optimal Block-Max WAND pruning + purging tombstones) and optional storage compaction.
 func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collections.TextIndexMaintenanceManagerStats, error) {
@@ -588,41 +597,6 @@ func (s *Store) CollectionName(col *collections.Collection) string {
 		}
 	}
 	return ""
-}
-
-// IsTemplateV1 reports whether col uses TreeDB's template-v1 document format.
-func (s *Store) IsTemplateV1(col *collections.Collection) bool {
-	if s == nil || col == nil {
-		return false
-	}
-	return s.templateV1Cols[col]
-}
-
-// EncodeDocumentForCollection converts a JSON document payload into the input
-// format required by col (a zero-cost pass-through for JSON collections, or
-// template-v1 envelope encoding when col uses DocumentFormatTemplateV1).
-func (s *Store) EncodeDocumentForCollection(col *collections.Collection, jsonRaw []byte) ([]byte, error) {
-	if !s.IsTemplateV1(col) {
-		return jsonRaw, nil
-	}
-	return collections.EncodeTemplateV1DocumentJSON(jsonRaw)
-}
-
-// EncodeDocumentsForCollection converts a batch of JSON document payloads into
-// the input format required by col (returning jsonDocs unchanged for JSON collections).
-func (s *Store) EncodeDocumentsForCollection(col *collections.Collection, jsonDocs [][]byte) ([][]byte, error) {
-	if !s.IsTemplateV1(col) || len(jsonDocs) == 0 {
-		return jsonDocs, nil
-	}
-	out := make([][]byte, len(jsonDocs))
-	for i, raw := range jsonDocs {
-		enc, err := collections.EncodeTemplateV1DocumentJSON(raw)
-		if err != nil {
-			return nil, fmt.Errorf("encode template-v1 doc %d for %s: %w", i, s.CollectionName(col), err)
-		}
-		out[i] = enc
-	}
-	return out, nil
 }
 
 func snapshotCollectionTextAnalyzer(col *collections.Collection) TextAnalyzerSpec {
@@ -763,28 +737,15 @@ func upgradeRepoEdgesToV2(col *collections.Collection) error {
 	return nil
 }
 
-func templateV1Enabled() bool {
-	v := strings.TrimSpace(strings.ToLower(os.Getenv("TREEDB_MCP_TEMPLATE_V1")))
-	return v == "1" || v == "true" || v == "yes" || v == "on"
-}
-
-func (s *Store) documentFormatForCollection(colStore *collections.ColumnStoreConfig, allowArrayValues bool) collections.DocumentFormat {
-	if templateV1Enabled() && colStore == nil && !allowArrayValues {
-		return collections.DocumentFormatTemplateV1
-	}
-	return collections.DocumentFormatJSON
-}
-
 func (s *Store) ensureCollections() error {
-	repoChunksColStore := s.optionalColumnStore()
 	metas := []*collections.CollectionMeta{
 		{
 			Name: ColRepoChunks,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          s.documentFormatForCollection(repoChunksColStore, false),
+				DocumentFormat:          collections.DocumentFormatJSON,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             repoChunksColStore,
+				ColumnStore:             s.optionalColumnStore(),
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "top_dir", Field: "meta.top_dir", ValueType: collections.IndexValueString},
@@ -813,7 +774,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoSymbols,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          s.documentFormatForCollection(nil, false),
+				DocumentFormat:          collections.DocumentFormatJSON,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -1037,12 +998,6 @@ func (s *Store) ensureCollections() error {
 	}
 	if s.MemoryEdges != nil {
 		s.colNames[s.MemoryEdges] = ColMemoryEdges
-	}
-	s.templateV1Cols = make(map[*collections.Collection]bool, len(opened))
-	for _, col := range opened {
-		if col != nil && col.Meta().Options.DocumentFormat == collections.DocumentFormatTemplateV1 {
-			s.templateV1Cols[col] = true
-		}
 	}
 
 	if s.HasEmbedder() {

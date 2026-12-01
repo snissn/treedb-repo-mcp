@@ -82,7 +82,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		if useEmbeddings {
 			opts.BatchChunks = 512
 		} else {
-			opts.BatchChunks = 1024
+			opts.BatchChunks = 8192
 		}
 	}
 	var stats RepoSyncStats
@@ -813,17 +813,13 @@ func applyPreparedRepoBatch(
 			}
 		}
 		if len(prep.symbolIDs) > 0 {
-			symbolDocs, err := st.EncodeDocumentsForCollection(st.RepoSymbols, prep.symbolDocs)
-			if err != nil {
-				return fmt.Errorf("encode repo symbols batch: %w", err)
-			}
-			if _, err := st.RepoSymbols.InsertBatch(prep.symbolIDs, symbolDocs); err != nil {
+			if _, err := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); err != nil {
 				if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
 					allParents := uniqueBatchParents(prep.metas)
 					if _, delErr := st.RepoSymbols.DeleteChunkedDocuments(allParents); delErr != nil {
 						return fmt.Errorf("delete orphaned repo symbols after exists conflict: %w", delErr)
 					}
-					if _, retryErr := st.RepoSymbols.InsertBatch(prep.symbolIDs, symbolDocs); retryErr != nil {
+					if _, retryErr := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); retryErr != nil {
 						return fmt.Errorf("insert repo symbols batch (retry after orphan cleanup): %w", retryErr)
 					}
 				} else {
@@ -1160,10 +1156,10 @@ func syncFileList(
 		}
 		title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
 		lineStarts := buildLineByteOffsets(text)
-		var runeToByte []int
 		ascii := isASCII(text)
+		var runeCursor runeByteCursor
 		if !ascii {
-			runeToByte = buildRuneToByteOffsets(text)
+			runeCursor = runeByteCursor{text: text}
 		}
 		updatedAt := info.ModTime().UTC().Unix()
 		var mdHeadings *markdownHeadingIndex
@@ -1178,8 +1174,9 @@ func syncFileList(
 				startByte = ch.StartOffset
 				endByte = ch.EndOffset
 			} else {
-				startByte = runeToByte[ch.StartOffset]
-				endByte = runeToByte[ch.EndOffset]
+				startByte = runeCursor.byteOffset(ch.StartOffset)
+				runeCursor.setMark(ch.StartOffset, startByte)
+				endByte = runeCursor.byteOffset(ch.EndOffset)
 			}
 			startLine := byteOffsetToLine(lineStarts, startByte)
 			endLine := byteOffsetToLine(lineStarts, max(startByte, endByte-1))
@@ -1637,13 +1634,46 @@ func byteOffsetToLine(lineStarts []int, byteOff int) int {
 	return lo + 1
 }
 
-func buildRuneToByteOffsets(s string) []int {
-	offs := make([]int, 0, utf8.RuneCountInString(s)+1)
-	for i := range s {
-		offs = append(offs, i)
+// runeByteCursor maps rune offsets to UTF-8 byte offsets in O(1) memory across
+// monotonically advancing (and optionally overlapping) chunk ranges.
+type runeByteCursor struct {
+	text     string
+	markRune int
+	markByte int
+	curRune  int
+	curByte  int
+}
+
+func (c *runeByteCursor) byteOffset(targetRune int) int {
+	if targetRune <= 0 {
+		return 0
 	}
-	offs = append(offs, len(s))
-	return offs
+	r, b := 0, 0
+	if c.curRune <= targetRune {
+		r, b = c.curRune, c.curByte
+	} else if c.markRune <= targetRune {
+		r, b = c.markRune, c.markByte
+	}
+	for r < targetRune && b < len(c.text) {
+		if c.text[b] < utf8.RuneSelf {
+			b++
+		} else {
+			_, sz := utf8.DecodeRuneInString(c.text[b:])
+			b += sz
+		}
+		r++
+	}
+	if r > c.curRune {
+		c.curRune, c.curByte = r, b
+	}
+	return b
+}
+
+func (c *runeByteCursor) setMark(runeOff, byteOff int) {
+	if runeOff >= c.markRune {
+		c.markRune = runeOff
+		c.markByte = byteOff
+	}
 }
 
 func gitIgnoredPaths(repoDir string, relPaths []string) map[string]bool {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
 	"strings"
@@ -420,21 +421,29 @@ func isFreshColdSyncStore(st *store.Store) bool {
 	return true
 }
 
-func resolveSyncMaintainPlan(mode string, freshBefore bool, filesDeleted int, st *store.Store) (runMaintain bool, runCompact bool, resolvedMode string) {
+type syncMaintainAction string
+
+const (
+	syncMaintainSkip        syncMaintainAction = "skip"
+	syncMaintainCompactOnly syncMaintainAction = "compact"
+	syncMaintainFull        syncMaintainAction = "full"
+)
+
+func resolveSyncMaintainPlan(mode string, freshBefore bool, filesDeleted int, st *store.Store) (action syncMaintainAction, resolvedMode string) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "skip":
-		return false, false, "skip"
+		return syncMaintainSkip, "skip"
 	case "full":
-		return true, true, "full"
-	case "seal":
-		return true, false, "seal"
+		return syncMaintainFull, "full"
+	case "compact":
+		return syncMaintainCompactOnly, "compact"
 	default:
 		needsCompact, err := st.NeedsStorageCompaction()
 		freshCleanSync := freshBefore && filesDeleted == 0 && err == nil && !needsCompact
 		if freshCleanSync {
-			return true, false, "auto:seal"
+			return syncMaintainCompactOnly, "auto:compact"
 		}
-		return true, true, "auto:full"
+		return syncMaintainFull, "auto:full"
 	}
 }
 
@@ -462,6 +471,13 @@ func runSync(args []string) error {
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
+
+	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
+		prevGC := debug.SetGCPercent(50)
+		prevLimit := debug.SetMemoryLimit(700 << 20)
+		defer debug.SetGCPercent(prevGC)
+		defer debug.SetMemoryLimit(prevLimit)
+	}
 
 	if path := strings.TrimSpace(*cpuProfile); path != "" {
 		f, err := os.Create(path)
@@ -538,21 +554,29 @@ func runSync(args []string) error {
 	}
 
 	if !*noMaintain {
-		runMaintain, runCompact, resolvedMode := resolveSyncMaintainPlan(
+		action, resolvedMode := resolveSyncMaintainPlan(
 			os.Getenv("TREEDB_MCP_SYNC_MAINTAIN_MODE"),
 			freshBefore,
 			filesDeleted,
 			st,
 		)
-		if runMaintain {
+		switch action {
+		case syncMaintainCompactOnly:
 			start := time.Now()
-			mStats, err := st.Maintain(ctx, true, runCompact)
+			if err := st.CompactStorage(ctx); err != nil {
+				return fmt.Errorf("treedb compact storage: %w", err)
+			}
+			logf("[sync] treedb storage compaction complete in %s: mode=%s",
+				time.Since(start).Round(time.Millisecond), resolvedMode)
+		case syncMaintainFull:
+			start := time.Now()
+			mStats, err := st.Maintain(ctx, true, true)
 			if err != nil {
 				return fmt.Errorf("treedb maintain: %w", err)
 			}
 			logf("[sync] treedb maintenance complete in %s: mode=%s collections=%d rewritten=%d compacted=%v",
 				time.Since(start).Round(time.Millisecond), resolvedMode, mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
-		} else {
+		default:
 			logf("[sync] treedb maintenance skipped (mode=%s)", resolvedMode)
 		}
 	}

@@ -380,28 +380,28 @@ func TestSyncMaintainPlanFreshVsIncrementalAndModes(t *testing.T) {
 		t.Fatalf("expected isFreshColdSyncStore=true on empty store")
 	}
 
-	// 2. Cold sync with 0 deletions -> auto mode selects seal-only (compact=false).
+	// 2. Cold sync with 0 deletions -> auto mode selects compact-only (no 10s text-v2 rewrite).
 	rStats1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
 	if err != nil {
 		t.Fatalf("initial SyncRepo: %v", err)
 	}
-	runMaint, runCompact, mode := resolveSyncMaintainPlan("", freshBefore, rStats1.FilesDeleted, st)
-	if !runMaint || runCompact || mode != "auto:seal" {
-		t.Fatalf("cold sync plan = (%v, %v, %q), want (true, false, \"auto:seal\")", runMaint, runCompact, mode)
+	action, mode := resolveSyncMaintainPlan("", freshBefore, rStats1.FilesDeleted, st)
+	if action != syncMaintainCompactOnly || mode != "auto:compact" {
+		t.Fatalf("cold sync plan = (%q, %q), want (%q, \"auto:compact\")", action, mode, syncMaintainCompactOnly)
 	}
 
 	// 3. Explicit overrides work as expected.
-	if rm, rc, m := resolveSyncMaintainPlan("full", freshBefore, 0, st); !rm || !rc || m != "full" {
-		t.Fatalf("full override = (%v, %v, %q), want (true, true, \"full\")", rm, rc, m)
+	if a, m := resolveSyncMaintainPlan("full", freshBefore, 0, st); a != syncMaintainFull || m != "full" {
+		t.Fatalf("full override = (%q, %q), want (%q, \"full\")", a, m, syncMaintainFull)
 	}
-	if rm, rc, m := resolveSyncMaintainPlan("seal", false, 5, st); !rm || rc || m != "seal" {
-		t.Fatalf("seal override = (%v, %v, %q), want (true, false, \"seal\")", rm, rc, m)
+	if a, m := resolveSyncMaintainPlan("compact", false, 5, st); a != syncMaintainCompactOnly || m != "compact" {
+		t.Fatalf("compact override = (%q, %q), want (%q, \"compact\")", a, m, syncMaintainCompactOnly)
 	}
-	if rm, rc, m := resolveSyncMaintainPlan("skip", false, 5, st); rm || rc || m != "skip" {
-		t.Fatalf("skip override = (%v, %v, %q), want (false, false, \"skip\")", rm, rc, m)
+	if a, m := resolveSyncMaintainPlan("skip", false, 5, st); a != syncMaintainSkip || m != "skip" {
+		t.Fatalf("skip override = (%q, %q), want (%q, \"skip\")", a, m, syncMaintainSkip)
 	}
 
-	// 4. Subsequent sync sees isFreshColdSyncStore == false -> auto mode compacts.
+	// 4. Subsequent sync sees isFreshColdSyncStore == false -> auto mode runs full maintain.
 	if isFreshColdSyncStore(st) {
 		t.Fatalf("expected isFreshColdSyncStore=false after initial sync")
 	}
@@ -415,12 +415,12 @@ func TestSyncMaintainPlanFreshVsIncrementalAndModes(t *testing.T) {
 	if rStats2.FilesDeleted != 1 {
 		t.Fatalf("expected FilesDeleted=1, got %d", rStats2.FilesDeleted)
 	}
-	// Both freshBefore=false and freshBefore=true with tombstones must select compact=true.
-	if rm, rc, m := resolveSyncMaintainPlan("auto", false, rStats2.FilesDeleted, st); !rm || !rc || m != "auto:full" {
-		t.Fatalf("incremental delete plan = (%v, %v, %q), want (true, true, \"auto:full\")", rm, rc, m)
+	// Both freshBefore=false and freshBefore=true with tombstones must select full maintain.
+	if a, m := resolveSyncMaintainPlan("auto", false, rStats2.FilesDeleted, st); a != syncMaintainFull || m != "auto:full" {
+		t.Fatalf("incremental delete plan = (%q, %q), want (%q, \"auto:full\")", a, m, syncMaintainFull)
 	}
-	if rm, rc, m := resolveSyncMaintainPlan("auto", true, 0, st); !rm || !rc || m != "auto:full" {
-		t.Fatalf("tombstone fallback plan = (%v, %v, %q), want (true, true, \"auto:full\")", rm, rc, m)
+	if a, m := resolveSyncMaintainPlan("auto", true, 0, st); a != syncMaintainFull || m != "auto:full" {
+		t.Fatalf("tombstone fallback plan = (%q, %q), want (%q, \"auto:full\")", a, m, syncMaintainFull)
 	}
 }
 
