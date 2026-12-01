@@ -3533,9 +3533,26 @@ func isArchiveOrMirrorPath(p string) bool {
 	return false
 }
 
-func normalizedPassageHash(passage string) string {
+func isProsePath(p string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
+	case ".md", ".mdx", ".markdown", ".txt", ".rst", ".tex", ".org", ".adoc":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizedPassageHash(path, passage string) string {
 	if utf8.RuneCountInString(passage) < minPassageDedupRunes {
 		return ""
+	}
+	if !isProsePath(path) {
+		norm := strings.TrimSpace(strings.ReplaceAll(passage, "\r\n", "\n"))
+		if utf8.RuneCountInString(norm) < minPassageDedupRunes {
+			return ""
+		}
+		sum := sha256.Sum256([]byte("code\x00" + norm))
+		return hex.EncodeToString(sum[:16])
 	}
 	var b strings.Builder
 	b.Grow(len(passage))
@@ -3562,7 +3579,7 @@ func normalizedPassageHash(passage string) string {
 	if runeCount < minPassageDedupRunes {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(norm))
+	sum := sha256.Sum256([]byte("prose\x00" + norm))
 	return hex.EncodeToString(sum[:16])
 }
 
@@ -3609,7 +3626,7 @@ func dedupeCodeHits(hits []Hit, usePassageHash bool) ([]Hit, int) {
 		ch := h.contentHash
 		var ph string
 		if usePassageHash {
-			ph = normalizedPassageHash(h.Passage)
+			ph = normalizedPassageHash(h.Path, h.Passage)
 		}
 		prevIdx := -1
 		if ch != "" {

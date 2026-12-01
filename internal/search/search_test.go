@@ -3695,3 +3695,78 @@ func TestSearchCodePassageDedupPreservesCase(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchCodePassageDedupPreservesCodeWhitespace(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Two >= 80-rune Go passages differing only in internal string-literal whitespace ("hello  world" vs "hello world").
+	writeFile("pkg_a/msg.go", "package pkga\n\n// whitespace_sensitive_code_marker_w4 verifies literal spacing is preserved in code passages.\nfunc Banner() string {\n\treturn \"hello  world\"\n}\n")
+	writeFile("pkg_b/msg.go", "package pkgb\n\n// whitespace_sensitive_code_marker_w4 verifies literal spacing is preserved in code passages.\nfunc Banner() string {\n\treturn \"hello world\"\n}\n")
+
+	// Two >= 80-rune Markdown prose passages differing only in line wrapping / spacing should still collapse.
+	writeFile("docs/prose_ws.md", "# Prose Invariant\n\nThe prose_whitespace_mirror_w8 invariant guarantees that wrapped markdown documentation paragraphs collapse cleanly across mirror copies.\n")
+	writeFile("sources/prose_ws.md", "# Prose Invariant\n\nThe prose_whitespace_mirror_w8   invariant\nguarantees that wrapped   markdown documentation paragraphs collapse cleanly across mirror copies.\n")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	// 1. Code passages differing only in whitespace must NOT collapse.
+	codeRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:           "whitespace_sensitive_code_marker_w4",
+		Mode:            "lexical",
+		ResponseMode:    "passage",
+		MaxPassageRunes: 240,
+		TopK:            5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode code whitespace: %v", err)
+	}
+	if len(codeRes.Hits) != 2 {
+		t.Fatalf("expected both whitespace-distinct code passages to be preserved, got %d: %+v", len(codeRes.Hits), codeRes.Hits)
+	}
+	for _, h := range codeRes.Hits {
+		if len(h.DuplicatePaths) != 0 {
+			t.Fatalf("whitespace-distinct code passage %s should not have DuplicatePaths, got %v", h.Path, h.DuplicatePaths)
+		}
+	}
+
+	// 2. Prose passages differing only in whitespace/line-wrapping MUST still collapse.
+	proseRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:           "prose_whitespace_mirror_w8",
+		Mode:            "lexical",
+		ResponseMode:    "passage",
+		MaxPassageRunes: 240,
+		TopK:            5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode prose whitespace: %v", err)
+	}
+	if len(proseRes.Hits) != 1 || proseRes.Hits[0].Path != "docs/prose_ws.md" || len(proseRes.Hits[0].DuplicatePaths) != 1 || proseRes.Hits[0].DuplicatePaths[0] != "sources/prose_ws.md" {
+		t.Fatalf("expected prose mirror to collapse into docs/prose_ws.md with DuplicatePaths=[sources/prose_ws.md], got %+v", proseRes.Hits)
+	}
+}
