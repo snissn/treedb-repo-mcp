@@ -3146,3 +3146,366 @@ func TestSearchSymbols_IncludeBody(t *testing.T) {
 		t.Fatalf("expected Body containing 'return 42', got %+v", res.Hits[0])
 	}
 }
+
+func TestSearchCodeArchiveMirrorDedupAndRanking(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	modelBody := "# Contract Model\n\nThe holonomic_mirror_contract_v9 specification defines the canonical boundary invariants and carrier conservation laws across all layers.\n"
+	theoryBody := "# Unified Theory\n\nThe spacetime_foliation_axiom_z4 establishes causal invariance and energy-momentum conservation on discrete hypersurfaces.\n"
+	sharedPassage := "The passage_dedup_anchor_q7 invariant requires every boundary flux term to conserve local symplectic structure across all refined spacetime triangulations without introducing spurious gauge modes."
+
+	writeFile("c01-contract/MODEL.md", modelBody)
+	writeFile("g02-native-carrier/sources/MODEL.md", modelBody)
+	writeFile("THEORY.md", theoryBody)
+	writeFile("sources/M9.md", theoryBody)
+	writeFile("docs/diverse_alpha.md", "# Alpha Notes\n\nIndependent analysis of holonomic_mirror_contract_v9 focusing on alpha lattice discretization.\n")
+	writeFile("docs/diverse_beta.md", "# Beta Notes\n\nIndependent analysis of holonomic_mirror_contract_v9 focusing on beta boundary stability.\n")
+	writeFile("docs/passage_canon.md", "# Canonical Header\n\n"+sharedPassage+"\n")
+	writeFile("historical/passage_copy.md", "# Archived Snapshot Header v0\n\n"+sharedPassage+"\n")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	containsStr := func(xs []string, want string) bool {
+		for _, x := range xs {
+			if x == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Lexical SearchHybrid path: canonical wins over archive even when archive path matches extra query token ("carrier").
+	res, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "holonomic_mirror_contract_v9 carrier",
+		Mode:  "lexical",
+		TopK:  2,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode lexical: %v", err)
+	}
+	if len(res.Hits) != 2 {
+		t.Fatalf("expected 2 diverse hits, got %d: %+v", len(res.Hits), res.Hits)
+	}
+	if res.Hits[0].Path != "c01-contract/MODEL.md" {
+		t.Fatalf("expected canonical c01-contract/MODEL.md at rank 1, got %q (hits=%+v)", res.Hits[0].Path, res.Hits)
+	}
+	if !containsStr(res.Hits[0].DuplicatePaths, "g02-native-carrier/sources/MODEL.md") {
+		t.Fatalf("expected g02-native-carrier/sources/MODEL.md in DuplicatePaths, got %v", res.Hits[0].DuplicatePaths)
+	}
+	if res.Hits[1].Path != "docs/diverse_alpha.md" && res.Hits[1].Path != "docs/diverse_beta.md" {
+		t.Fatalf("expected freed top_k slot to be filled by diverse doc, got %q", res.Hits[1].Path)
+	}
+	if res.Stats == nil || res.Stats.ReturnedHits != 2 || res.Stats.OmittedByPostFilter < 1 || !res.Stats.Truncated {
+		t.Fatalf("expected ReturnedHits=2, OmittedByPostFilter>=1, Truncated=true; got %+v", res.Stats)
+	}
+
+	// 2. When all unique files fit in top_k, Truncated must be false.
+	resAll, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "holonomic_mirror_contract_v9",
+		Mode:  "lexical",
+		TopK:  3,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode lexical topK=3: %v", err)
+	}
+	if len(resAll.Hits) != 3 {
+		t.Fatalf("expected 3 unique hits, got %d", len(resAll.Hits))
+	}
+	if resAll.Stats == nil || resAll.Stats.Truncated {
+		t.Fatalf("expected Truncated=false when all 3 unique hits fit in topK=3, got %+v", resAll.Stats)
+	}
+
+	// 3. THEORY.md vs sources/M9.md collapse cleanly.
+	resTheory, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "spacetime_foliation_axiom_z4",
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode theory: %v", err)
+	}
+	if len(resTheory.Hits) != 1 || resTheory.Hits[0].Path != "THEORY.md" || !containsStr(resTheory.Hits[0].DuplicatePaths, "sources/M9.md") {
+		t.Fatalf("expected THEORY.md with DuplicatePaths=[sources/M9.md], got %+v", resTheory.Hits)
+	}
+	if resTheory.Stats == nil || resTheory.Stats.Truncated {
+		t.Fatalf("expected Truncated=false for THEORY.md, got %+v", resTheory.Stats)
+	}
+
+	// 4. dedupe_content=false preserves raw duplicate hits while keeping 0.85x archive down-weighting.
+	falseVal := false
+	resRaw, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:         "holonomic_mirror_contract_v9",
+		Mode:          "lexical",
+		TopK:          5,
+		DedupeContent: &falseVal,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode dedupe_content=false: %v", err)
+	}
+	if len(resRaw.Hits) != 4 {
+		t.Fatalf("expected all 4 raw hits when dedupe_content=false, got %d: %+v", len(resRaw.Hits), resRaw.Hits)
+	}
+	canonIdx, archIdx := -1, -1
+	for i, h := range resRaw.Hits {
+		if len(h.DuplicatePaths) != 0 {
+			t.Fatalf("expected empty DuplicatePaths when dedupe_content=false, got %v on %s", h.DuplicatePaths, h.Path)
+		}
+		if h.Path == "c01-contract/MODEL.md" {
+			canonIdx = i
+		}
+		if h.Path == "g02-native-carrier/sources/MODEL.md" {
+			archIdx = i
+		}
+	}
+	if canonIdx < 0 || archIdx < 0 || canonIdx >= archIdx {
+		t.Fatalf("expected canonical c01-contract/MODEL.md (%d) to rank ahead of archive g02-native-carrier/sources/MODEL.md (%d)", canonIdx, archIdx)
+	}
+
+	// 5. Direct SearchText Explain path.
+	resExplain, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:   "holonomic_mirror_contract_v9 carrier",
+		Mode:    "lexical",
+		TopK:    2,
+		Explain: true,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode explain: %v", err)
+	}
+	if len(resExplain.Hits) != 2 || resExplain.Hits[0].Path != "c01-contract/MODEL.md" || !containsStr(resExplain.Hits[0].DuplicatePaths, "g02-native-carrier/sources/MODEL.md") {
+		t.Fatalf("explain path failed canonical-over-archive dedup: %+v", resExplain.Hits)
+	}
+	if resExplain.Stats == nil || resExplain.Stats.OmittedByPostFilter < 1 || !resExplain.Stats.Truncated {
+		t.Fatalf("explain path stats mismatch: %+v", resExplain.Stats)
+	}
+
+	// 6. response_mode="passage": contentHash is populated before Body is cleared, AND normalized passage dedup works.
+	resPassage, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:        "holonomic_mirror_contract_v9 carrier",
+		Mode:         "lexical",
+		ResponseMode: "passage",
+		TopK:         2,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode passage: %v", err)
+	}
+	if len(resPassage.Hits) != 2 || resPassage.Hits[0].Path != "c01-contract/MODEL.md" || !containsStr(resPassage.Hits[0].DuplicatePaths, "g02-native-carrier/sources/MODEL.md") {
+		t.Fatalf("passage mode failed contentHash dedup: %+v", resPassage.Hits)
+	}
+	if resPassage.Hits[0].Body != "" || resPassage.Hits[0].Passage == "" {
+		t.Fatalf("expected passage mode to clear Body and set Passage, got body=%q passage=%q", resPassage.Hits[0].Body, resPassage.Hits[0].Passage)
+	}
+
+	resPassageDedup, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:           "passage_dedup_anchor_q7",
+		Mode:            "lexical",
+		ResponseMode:    "passage",
+		MaxPassageRunes: 220,
+		TopK:            5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode passage dedup: %v", err)
+	}
+	if len(resPassageDedup.Hits) != 1 || resPassageDedup.Hits[0].Path != "docs/passage_canon.md" || !containsStr(resPassageDedup.Hits[0].DuplicatePaths, "historical/passage_copy.md") {
+		t.Fatalf("expected normalized passage dedup to collapse historical/passage_copy.md into docs/passage_canon.md, got %+v", resPassageDedup.Hits)
+	}
+
+	// 7. SearchUnified forwards DedupeContent.
+	uniDefault, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "spacetime_foliation_axiom_z4",
+		Sources: []string{"repo"},
+		Mode:    "lexical",
+		TopK:    5,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified default: %v", err)
+	}
+	if len(uniDefault.Hits) != 1 || uniDefault.Hits[0].Path != "THEORY.md" {
+		t.Fatalf("expected SearchUnified default to dedupe to THEORY.md, got %+v", uniDefault.Hits)
+	}
+	uniRaw, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:         "spacetime_foliation_axiom_z4",
+		Sources:       []string{"repo"},
+		Mode:          "lexical",
+		TopK:          5,
+		DedupeContent: &falseVal,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified dedupe_content=false: %v", err)
+	}
+	if len(uniRaw.Hits) != 2 {
+		t.Fatalf("expected SearchUnified dedupe_content=false to return 2 hits, got %+v", uniRaw.Hits)
+	}
+}
+
+func TestSearchCodeCommitOverlayDedupMasksDeletedDuplicates(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	modelBody := "# Overlay Model\n\nThe overlay_mirror_invariant_k3 contract guarantees commit-exact deduplication without leaking deleted copies.\n"
+	writeFile("c01-contract/MODEL.md", modelBody)
+	writeFile("g02-native-carrier/sources/MODEL.md", modelBody)
+	writeFile("docs/diverse.md", "# Diverse\n\nIndependent discussion of overlay_mirror_invariant_k3 boundary conditions.\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base commit")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Branch A: delete the archive mirror copy without re-syncing TreeDB.
+	runGitCommit(t, repoDir, "checkout", "-b", "del-archive", baseSHA)
+	if err := os.Remove(filepath.Join(repoDir, "g02-native-carrier/sources/MODEL.md")); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", "-A")
+	runGitCommit(t, repoDir, "commit", "-m", "delete archive mirror")
+	delArchiveSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Branch B: delete the canonical copy while keeping the archive copy.
+	runGitCommit(t, repoDir, "checkout", "-b", "del-canon", baseSHA)
+	if err := os.Remove(filepath.Join(repoDir, "c01-contract/MODEL.md")); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", "-A")
+	runGitCommit(t, repoDir, "commit", "-m", "delete canonical copy")
+	delCanonSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Branch C: add a third archive mirror in the overlay.
+	runGitCommit(t, repoDir, "checkout", "-b", "add-mirror", baseSHA)
+	writeFile("archive/MODEL.md", modelBody)
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "add archive mirror")
+	addMirrorSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	runGitCommit(t, repoDir, "checkout", "main")
+	eng := search.NewEngine(st)
+
+	// Deleted archive duplicate must NOT leak into DuplicatePaths.
+	resDelArch, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "overlay_mirror_invariant_k3",
+		Ref:   delArchiveSHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode delArchiveSHA: %v", err)
+	}
+	if len(resDelArch.Hits) != 2 {
+		t.Fatalf("expected 2 hits at delArchiveSHA, got %d: %+v", len(resDelArch.Hits), resDelArch.Hits)
+	}
+	for _, h := range resDelArch.Hits {
+		if h.Path == "g02-native-carrier/sources/MODEL.md" {
+			t.Fatalf("deleted archive copy must not appear in hits: %+v", resDelArch.Hits)
+		}
+		if len(h.DuplicatePaths) != 0 {
+			t.Fatalf("deleted archive copy leaked into DuplicatePaths for %s: %v", h.Path, h.DuplicatePaths)
+		}
+	}
+
+	// Deleted canonical copy must NOT hide the surviving archive copy.
+	resDelCanon, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "overlay_mirror_invariant_k3",
+		Ref:   delCanonSHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode delCanonSHA: %v", err)
+	}
+	foundArchive := false
+	for _, h := range resDelCanon.Hits {
+		if h.Path == "c01-contract/MODEL.md" {
+			t.Fatalf("deleted canonical copy must not appear in hits: %+v", resDelCanon.Hits)
+		}
+		if h.Path == "g02-native-carrier/sources/MODEL.md" {
+			foundArchive = true
+			if len(h.DuplicatePaths) != 0 {
+				t.Fatalf("deleted canonical copy leaked into DuplicatePaths: %v", h.DuplicatePaths)
+			}
+		}
+	}
+	if !foundArchive {
+		t.Fatalf("surviving archive copy hidden by deleted canonical copy: %+v", resDelCanon.Hits)
+	}
+
+	// Overlay-added mirror collapses cleanly into canonical hit (including in passage mode).
+	resAddMirror, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:        "overlay_mirror_invariant_k3",
+		Ref:          addMirrorSHA,
+		Mode:         "lexical",
+		ResponseMode: "passage",
+		TopK:         5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode addMirrorSHA: %v", err)
+	}
+	if len(resAddMirror.Hits) != 2 {
+		t.Fatalf("expected 2 unique hits at addMirrorSHA, got %d: %+v", len(resAddMirror.Hits), resAddMirror.Hits)
+	}
+	var canonHit *search.Hit
+	for i := range resAddMirror.Hits {
+		if resAddMirror.Hits[i].Path == "c01-contract/MODEL.md" {
+			canonHit = &resAddMirror.Hits[i]
+		}
+	}
+	if canonHit == nil {
+		t.Fatalf("expected c01-contract/MODEL.md in hits, got %+v", resAddMirror.Hits)
+	}
+	if len(canonHit.DuplicatePaths) != 2 {
+		t.Fatalf("expected 2 collapsed archive paths in DuplicatePaths, got %v", canonHit.DuplicatePaths)
+	}
+}
