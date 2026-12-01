@@ -781,3 +781,114 @@ func TestStitchChunkContents_RepeatedBoundaryLinesAndSeparatorPlacement(t *testi
 		}
 	}
 }
+
+func TestStitchChunkContents_IntraLineSplits(t *testing.T) {
+	cases := []struct {
+		name   string
+		chunks []FileChunkView
+		want   string
+	}{
+		{
+			name: "codex_p2_overlapping_same_single_line",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 1, Body: "abcdef"},
+				{StartLine: 1, EndLine: 1, Body: "efghij"},
+			},
+			want: "abcdefghij",
+		},
+		{
+			name: "non_overlapping_same_single_line",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 1, Body: "abcdef"},
+				{StartLine: 1, EndLine: 1, Body: "ghij"},
+			},
+			want: "abcdefghij",
+		},
+		{
+			name: "three_overlapping_chunks_same_line",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 1, Body: "abcd"},
+				{StartLine: 1, EndLine: 1, Body: "cdef"},
+				{StartLine: 1, EndLine: 1, Body: "efgh"},
+			},
+			want: "abcdefgh",
+		},
+		{
+			name: "utf8_overlapping_same_line",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 1, Body: "αβγδ"},
+				{StartLine: 1, EndLine: 1, Body: "γδεζ"},
+			},
+			want: "αβγδεζ",
+		},
+		{
+			name: "multiline_chunk_ending_midline_then_overlapping_continuation",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 2, Body: "line1\nabcdef"},
+				{StartLine: 2, EndLine: 3, Body: "efghij\nline3\n"},
+			},
+			want: "line1\nabcdefghij\nline3\n",
+		},
+		{
+			name: "multiline_chunk_ending_midline_then_non_overlapping_continuation",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 2, Body: "line1\nabcdef"},
+				{StartLine: 2, EndLine: 3, Body: "ghij\nline3\n"},
+			},
+			want: "line1\nabcdefghij\nline3\n",
+		},
+		{
+			name: "prev_prefix_contained_in_next_on_same_line",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 1, Body: "abcdef"},
+				{StartLine: 1, EndLine: 2, Body: "abcdefghij\nline2\n"},
+			},
+			want: "abcdefghij\nline2\n",
+		},
+		{
+			name: "exact_duplicate_single_line_chunk",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 1, Body: "abcdef"},
+				{StartLine: 1, EndLine: 1, Body: "abcdef"},
+			},
+			want: "abcdef",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := stitchChunkContents(tc.chunks)
+			if got != tc.want {
+				t.Fatalf("stitchChunkContents mismatch:\ngot:  %q\nwant: %q", got, tc.want)
+			}
+		})
+	}
+
+	// Real chunkOverlayText round-trip for a single ultra-long non-periodic line (with and without overlap).
+	var longSB strings.Builder
+	for j := 0; j < 24; j++ {
+		longSB.WriteString("seg")
+		longSB.WriteByte(byte('A' + j))
+		longSB.WriteString("_0123456789_")
+	}
+	longLine := longSB.String()
+	for _, overlap := range []int{0, 12} {
+		cfg := config.Config{ChunkSizeRunes: 40, ChunkOverlapRunes: overlap}
+		raw := chunkOverlayText(cfg, "text", longLine)
+		if len(raw) < 2 {
+			t.Fatalf("overlap=%d: expected >= 2 chunks, got %d", overlap, len(raw))
+		}
+		views := make([]FileChunkView, 0, len(raw))
+		for ord, c := range raw {
+			views = append(views, FileChunkView{
+				StartLine:    c.startLine,
+				EndLine:      c.endLine,
+				ChunkOrdinal: ord,
+				Body:         c.text,
+			})
+		}
+		if got := stitchChunkContents(views); got != longLine {
+			t.Fatalf("overlap=%d chunkOverlayText single-line round-trip mismatch:\ngot:  %q\nwant: %q", overlap, got, longLine)
+		}
+	}
+}

@@ -448,3 +448,123 @@ func TestMultiDaemonRegisterRepoInheritedDefaultIncludeExtensions(t *testing.T) 
 		t.Fatalf("expected fail-closed conflict error for [csv yaml] vs [csv json], got %v", err)
 	}
 }
+
+func TestMultiDaemonBackfillWorkerRequeuesWhenActiveStoreNil(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	repoEmb := filepath.Join(tmp, "repo-emb")
+	repoLex := filepath.Join(tmp, "repo-lex")
+	for _, d := range []string{repoEmb, repoLex} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoEmb, "a.go"), []byte("package a\nfunc AlphaBackfillTarget() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoLex, "b.go"), []byte("package b\nfunc LexOnlyFunc() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	makeCfg := func(repoDir, dataDir string, withEmbedder bool) config.Config {
+		cfg, err := config.DefaultConfig(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = dataDir
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitPollInterval = 0
+		cfg.MaintainInterval = 0
+		if withEmbedder {
+			cfg.Embedding = config.EmbeddingConfig{
+				Provider:   "hashing",
+				Dimensions: 64,
+				Normalize:  true,
+			}
+		}
+		return cfg
+	}
+
+	md, err := NewMulti([]config.NamedRepoConfig{
+		{Name: "org/emb", Config: makeCfg(repoEmb, filepath.Join(tmp, "data-emb"), true)},
+		{Name: "org/lex", Config: makeCfg(repoLex, filepath.Join(tmp, "data-lex"), false)},
+	}, "", "", Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	md.backfillRequeueDelay = 10 * time.Millisecond
+
+	mrEmb, err := md.GetRepo("org/emb")
+	if err != nil {
+		_ = md.Close()
+		t.Fatalf("GetRepo org/emb: %v", err)
+	}
+
+	// Simulate transient ActiveStore() == nil window (e.g. during recoverStoreLocked).
+	mrEmb.Daemon.storeMu.Lock()
+	savedRT := mrEmb.Daemon.runtime
+	mrEmb.Daemon.runtime = &daemonRuntime{}
+	mrEmb.Daemon.storeMu.Unlock()
+
+	var restored sync.Once
+	restoreRuntime := func() {
+		restored.Do(func() {
+			mrEmb.Daemon.storeMu.Lock()
+			if !mrEmb.Daemon.closed {
+				mrEmb.Daemon.runtime = savedRT
+			} else if savedRT != nil && savedRT.store != nil {
+				_ = savedRT.store.Close()
+			}
+			mrEmb.Daemon.storeMu.Unlock()
+		})
+	}
+	t.Cleanup(func() {
+		restoreRuntime()
+		_ = md.Close()
+	})
+
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		md.runBackfillWorker(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-workerDone
+	}()
+
+	mrEmb.EmbedStatus.SetState("pending", "")
+	md.enqueueBackfill("org/lex")
+	md.enqueueBackfill("org/emb")
+
+	// Wait across multiple requeue cycles: org/lex (HasEmbedder()==false) should be skipped/dropped,
+	// while org/emb (ActiveStore()==nil) must remain queued and not move out of pending.
+	time.Sleep(60 * time.Millisecond)
+	q := md.BackfillQueueSnapshot()
+	if len(q) != 1 || q[0] != "org/emb" {
+		t.Fatalf("expected queue=[org/emb] during transient nil store, got %v", q)
+	}
+	if st, _, _, _, _ := mrEmb.EmbedStatus.Snapshot(); st != "pending" {
+		t.Fatalf("expected org/emb EmbedStatus=pending while store is nil, got %q", st)
+	}
+
+	// Restore active store: worker must pick up the requeued repo and complete backfill.
+	restoreRuntime()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _, _, _, errMsg := mrEmb.EmbedStatus.Snapshot()
+		if st == "error" {
+			t.Fatalf("unexpected backfill error after store restored: %s", errMsg)
+		}
+		if st == "ready" && len(md.BackfillQueueSnapshot()) == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st, _, _, _, errMsg := mrEmb.EmbedStatus.Snapshot()
+	t.Fatalf("timed out waiting for requeued backfill to finish (status=%q err=%q queue=%v)", st, errMsg, md.BackfillQueueSnapshot())
+}

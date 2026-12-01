@@ -623,3 +623,62 @@ func TestDaemonAutoReopenGitPollAndMaintenanceRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestDaemonAutoReopenPersistsStoreNeedsReopenOnCanceledContext(t *testing.T) {
+	t.Run("runStoreWriteLocked_cancels_before_recoverStoreLocked", func(t *testing.T) {
+		d, _ := newReopenTestDaemon(t, true)
+		d.reopenCooldown = 0
+		var openCalls atomic.Int32
+		d.openStoreFn = func(cfg config.Config, ro bool) (*store.Store, error) {
+			openCalls.Add(1)
+			return store.Open(cfg, ro)
+		}
+
+		syncCtx, cancel := context.WithCancel(context.Background())
+		var syncCalls atomic.Int32
+		d.syncRepoFn = func(ctx context.Context, st *store.Store, opts ingest.RepoSyncOptions) (ingest.RepoSyncStats, error) {
+			if syncCalls.Add(1) == 1 {
+				cancel()
+				return ingest.RepoSyncStats{}, errors.New("collectionwal: recovery required: command wal post-append failure; reopen required")
+			}
+			return ingest.SyncRepo(ctx, st, opts)
+		}
+
+		if _, err := d.TriggerSync(syncCtx, true, false, false); err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+			t.Fatalf("expected context canceled error from TriggerSync when ctx cancels before reopen, got %v", err)
+		}
+		if openCalls.Load() != 0 {
+			t.Fatalf("expected openCalls=0 while ctx was canceled, got %d", openCalls.Load())
+		}
+		if !d.storeNeedsReopen.Load() {
+			t.Fatal("expected storeNeedsReopen=true to persist after canceled recovery")
+		}
+
+		// Subsequent tick with a fresh context must observe storeNeedsReopen=true, reopen, and clear it.
+		if _, err := d.TriggerSync(context.Background(), true, false, false); err != nil {
+			t.Fatalf("follow-up TriggerSync failed: %v", err)
+		}
+		if openCalls.Load() != 1 {
+			t.Fatalf("expected follow-up TriggerSync to reopen once, got openCalls=%d", openCalls.Load())
+		}
+		if d.storeNeedsReopen.Load() {
+			t.Fatal("expected storeNeedsReopen cleared after follow-up recovery")
+		}
+	})
+
+	t.Run("direct_recoverStoreLocked_canceled_ctx_persists_flag", func(t *testing.T) {
+		d, _ := newReopenTestDaemon(t, true)
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		d.syncMu.Lock()
+		err := d.recoverStoreLocked(canceledCtx)
+		d.syncMu.Unlock()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !d.storeNeedsReopen.Load() {
+			t.Fatal("expected storeNeedsReopen=true when recoverStoreLocked exits early on canceled ctx")
+		}
+	})
+}

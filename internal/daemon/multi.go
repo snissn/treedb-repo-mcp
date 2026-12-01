@@ -420,11 +420,12 @@ type MultiDaemon struct {
 	bgMu  sync.Mutex
 	bgCtx context.Context
 
-	backfillMu     sync.Mutex
-	backfillCh     chan string
-	backfillQueued map[string]bool
-	backfillOrder  []string
-	backfillActive string
+	backfillMu           sync.Mutex
+	backfillCh           chan string
+	backfillQueued       map[string]bool
+	backfillOrder        []string
+	backfillActive       string
+	backfillRequeueDelay time.Duration
 }
 
 // NewMulti opens an isolated RW Store and Daemon for every entry in configs.
@@ -791,6 +792,16 @@ func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
 	return wg.Wait
 }
 
+func (m *MultiDaemon) removeBackfillOrderLocked(name string) {
+	filtered := m.backfillOrder[:0]
+	for _, item := range m.backfillOrder {
+		if !strings.EqualFold(item, name) {
+			filtered = append(filtered, item)
+		}
+	}
+	m.backfillOrder = filtered
+}
+
 func (m *MultiDaemon) enqueueBackfill(name string) {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	if lower == "" {
@@ -808,7 +819,38 @@ func (m *MultiDaemon) enqueueBackfill(name string) {
 	select {
 	case m.backfillCh <- name:
 	default:
+		m.backfillMu.Lock()
+		delete(m.backfillQueued, lower)
+		m.removeBackfillOrderLocked(name)
+		m.backfillMu.Unlock()
 		m.logf("[backfill] queue full; skipping enqueue for %s", name)
+	}
+}
+
+func (m *MultiDaemon) requeueBackfillAfterDelay(ctx context.Context, name string) {
+	delay := m.backfillRequeueDelay
+	if delay <= 0 {
+		delay = 50 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return
+	case <-timer.C:
+	}
+
+	select {
+	case <-ctx.Done():
+		return
+	case m.backfillCh <- name:
+	default:
+		lower := strings.ToLower(strings.TrimSpace(name))
+		m.backfillMu.Lock()
+		delete(m.backfillQueued, lower)
+		m.removeBackfillOrderLocked(name)
+		m.backfillMu.Unlock()
+		m.logf("[backfill] queue full; deferring requeue for %s", name)
 	}
 }
 
@@ -837,13 +879,7 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 			lower := strings.ToLower(strings.TrimSpace(name))
 			m.backfillMu.Lock()
 			delete(m.backfillQueued, lower)
-			filtered := m.backfillOrder[:0]
-			for _, item := range m.backfillOrder {
-				if !strings.EqualFold(item, name) {
-					filtered = append(filtered, item)
-				}
-			}
-			m.backfillOrder = filtered
+			m.removeBackfillOrderLocked(name)
 			m.backfillActive = name
 			m.backfillMu.Unlock()
 
@@ -852,26 +888,44 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 			if err == nil && mr != nil {
 				st = mr.ActiveStore()
 			}
-			if err == nil && mr != nil && st != nil && st.HasEmbedder() {
-				m.logf("[%s] starting background GPU embedding backfill", mr.Name)
-				mr.EmbedStatus.SetState("backfilling", "")
-				err := mr.Daemon.RunEmbeddingBackfill(ctx, func(done, total int) {
-					mr.EmbedStatus.SetProgress(done, total)
-				})
-				if err != nil {
-					if ctx.Err() == nil {
-						m.logf("[%s] background GPU embedding backfill error: %v", mr.Name, err)
-						mr.EmbedStatus.SetState("error", err.Error())
+			requeue := false
+			if err == nil && mr != nil {
+				if st == nil {
+					if mr.Daemon != nil && !mr.Daemon.IsClosed() {
+						requeue = true
 					}
-				} else {
-					m.logf("[%s] background GPU embedding backfill complete; hybrid/vector search active", mr.Name)
-					mr.EmbedStatus.SetState("ready", "")
+				} else if st.HasEmbedder() && mr.Daemon != nil {
+					m.logf("[%s] starting background GPU embedding backfill", mr.Name)
+					mr.EmbedStatus.SetState("backfilling", "")
+					err := mr.Daemon.RunEmbeddingBackfill(ctx, func(done, total int) {
+						mr.EmbedStatus.SetProgress(done, total)
+					})
+					if err != nil {
+						if ctx.Err() == nil {
+							m.logf("[%s] background GPU embedding backfill error: %v", mr.Name, err)
+							mr.EmbedStatus.SetState("error", err.Error())
+						}
+					} else {
+						m.logf("[%s] background GPU embedding backfill complete; hybrid/vector search active", mr.Name)
+						mr.EmbedStatus.SetState("ready", "")
+					}
 				}
 			}
 
 			m.backfillMu.Lock()
 			m.backfillActive = ""
+			if requeue {
+				requeueLower := strings.ToLower(strings.TrimSpace(mr.Name))
+				if requeueLower != "" && !m.backfillQueued[requeueLower] {
+					m.backfillQueued[requeueLower] = true
+					m.backfillOrder = append(m.backfillOrder, mr.Name)
+				}
+			}
 			m.backfillMu.Unlock()
+
+			if requeue {
+				m.requeueBackfillAfterDelay(ctx, mr.Name)
+			}
 		}
 	}
 }

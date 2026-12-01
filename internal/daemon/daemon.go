@@ -297,6 +297,17 @@ func (d *Daemon) Close() error {
 	return nil
 }
 
+// IsClosed reports whether the daemon has been closed.
+func (d *Daemon) IsClosed() bool {
+	if d == nil {
+		return true
+	}
+	d.storeMu.RLock()
+	closed := d.closed
+	d.storeMu.RUnlock()
+	return closed
+}
+
 func (d *Daemon) now() time.Time {
 	if d != nil && d.nowFn != nil {
 		return d.nowFn().UTC()
@@ -325,18 +336,17 @@ func (d *Daemon) invalidateStorageCache() {
 // LOCK) and reopens it read-write while holding d.syncMu, enforcing a bounded
 // cooldown between reopen attempts.
 func (d *Daemon) recoverStoreLocked(ctx context.Context) error {
+	d.storeNeedsReopen.Store(true)
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	now := d.now()
 	if d.reopenCooldown > 0 && !d.lastReopenAttempt.IsZero() {
 		if elapsed := now.Sub(d.lastReopenAttempt); elapsed >= 0 && elapsed < d.reopenCooldown {
-			d.storeNeedsReopen.Store(true)
 			return fmt.Errorf("store reopen cooldown active (%s remaining)", (d.reopenCooldown - elapsed).Round(time.Millisecond))
 		}
 	}
 	d.lastReopenAttempt = now
-	d.storeNeedsReopen.Store(true)
 
 	d.storeMu.Lock()
 	if d.closed {
@@ -409,6 +419,7 @@ func (d *Daemon) runStoreWriteLocked(ctx context.Context, fn func(st *store.Stor
 	if err == nil || !store.IsReopenRequiredError(err) {
 		return err
 	}
+	d.storeNeedsReopen.Store(true)
 	if recErr := d.recoverStoreLocked(ctx); recErr != nil {
 		return fmt.Errorf("%w (reopen failed: %v)", err, recErr)
 	}

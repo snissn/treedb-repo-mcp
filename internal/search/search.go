@@ -2727,14 +2727,19 @@ func stitchChunkContents(chunks []FileChunkView) string {
 			continue
 		}
 		if next.StartLine > 0 && prevEnd > 0 && next.StartLine <= prevEnd {
-			overlapLines := prevEnd - next.StartLine + 1
-			trimmed := dropMatchingOverlapPrefix(b.String(), body, overlapLines)
-			if trimmed != "" {
-				cur := b.String()
-				if cur != "" && !strings.HasSuffix(cur, "\n") && !strings.HasPrefix(trimmed, "\n") {
-					b.WriteByte('\n')
+			cur := b.String()
+			if next.StartLine == prevEnd && cur != "" && !strings.HasSuffix(cur, "\n") && !strings.HasPrefix(body, "\n") && lastLineOf(cur) != firstLineOf(body) {
+				overlap := longestSuffixPrefixOverlap(lastLineOf(cur), firstLineOf(body))
+				b.WriteString(body[overlap:])
+			} else {
+				overlapLines := prevEnd - next.StartLine + 1
+				trimmed := dropMatchingOverlapPrefix(cur, body, overlapLines)
+				if trimmed != "" {
+					if cur != "" && !strings.HasSuffix(cur, "\n") && !strings.HasPrefix(trimmed, "\n") {
+						b.WriteByte('\n')
+					}
+					b.WriteString(trimmed)
 				}
-				b.WriteString(trimmed)
 			}
 		} else {
 			cur := b.String()
@@ -2748,6 +2753,30 @@ func stitchChunkContents(chunks []FileChunkView) string {
 		}
 	}
 	return b.String()
+}
+
+func lastLineOf(s string) string {
+	if idx := strings.LastIndexByte(s, '\n'); idx >= 0 {
+		return s[idx+1:]
+	}
+	return s
+}
+
+func firstLineOf(s string) string {
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+func longestSuffixPrefixOverlap(a, b string) int {
+	limit := min(len(a), len(b))
+	for n := limit; n >= 1; n-- {
+		if (n == len(b) || utf8.RuneStart(b[n])) && a[len(a)-n:] == b[:n] {
+			return n
+		}
+	}
+	return 0
 }
 
 func dropMatchingOverlapPrefix(prevText, nextText string, maxOverlapLines int) string {
