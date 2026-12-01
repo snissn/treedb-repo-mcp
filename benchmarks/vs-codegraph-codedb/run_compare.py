@@ -248,6 +248,29 @@ def add_unindexed_branch_commit(repo_dir: Path, pkg_rel: str, pkg_name: str, tar
     subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "bench: add unindexed branch caller"], check=True, env=env)
 
 
+def add_second_unindexed_branch_commit(repo_dir: Path, pkg_rel: str, pkg_name: str, target_sym: str):
+    env = os.environ.copy()
+    env.update(
+        {
+            "GIT_AUTHOR_NAME": "Bench",
+            "GIT_AUTHOR_EMAIL": "bench@treedb.dev",
+            "GIT_COMMITTER_NAME": "Bench",
+            "GIT_COMMITTER_EMAIL": "bench@treedb.dev",
+        }
+    )
+    new_file = repo_dir / pkg_rel
+    new_file.write_text(
+        f"package {pkg_name}\n\n"
+        f"// BenchFreshnessBranchCaller is committed on a feature branch without re-indexing.\n"
+        f"func BenchFreshnessBranchCaller() {{ _ = {target_sym} }}\n"
+        f"func BenchFreshnessBranchCallSite() {{ {target_sym}() }}\n"
+        f"func BenchFreshnessBranchCallSite2() {{ {target_sym}() }}\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo_dir), "add", pkg_rel], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "bench: add second unindexed branch caller"], check=True, env=env)
+
+
 def stop_codedb_daemon(cdb_bin: str, cdb_env: dict):
     try:
         subprocess.run(
@@ -372,20 +395,27 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         }
         daemon_rss = read_proc_rss_mib(daemon_proc.pid)
 
-        # Commit unindexed feature-branch caller and verify live freshness on warm daemon + RPC
+        # Commit unindexed feature-branch caller and verify live freshness on warm RPC FIRST
+        # (warmup=0, iters=1) so the daemon's commit-overlay cache is cold for this new commit.
         add_unindexed_branch_commit(repo_tdb, fresh_rel, fresh_pkg, sym)
-        w_cli_f = run_timed([tdb_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "callers", "--symbol", sym, "--ref", "HEAD"])
-        warm_cli_fresh = {
-            "found_new_caller": "BenchFreshnessBranchCallSite" in w_cli_f["stdout"],
-            "elapsed_ms": round(w_cli_f["elapsed_s"] * 1000.0, 2),
-            "drift_false_proven": '"drift": false' in w_cli_f["stdout"],
-        }
-        w_rpc_f = bench_unix_rpc(sock_path, "/cli/graph", {"symbol": sym, "mode": "callers", "ref": "HEAD", "top_k": 25}, warmup=1, iters=min(iters, 10))
-        w_rpc_out = w_rpc_f.get("_last_stdout", "")
+        w_rpc_cold = bench_unix_rpc(sock_path, "/cli/graph", {"symbol": sym, "mode": "callers", "ref": "HEAD", "top_k": 25}, warmup=0, iters=1)
+        w_rpc_out = w_rpc_cold.get("_last_stdout", "")
+        w_rpc_cached = bench_unix_rpc(sock_path, "/cli/graph", {"symbol": sym, "mode": "callers", "ref": "HEAD", "top_k": 25}, warmup=1, iters=min(iters, 10))
         warm_rpc_fresh = {
             "found_new_caller": "BenchFreshnessBranchCallSite" in w_rpc_out,
-            "elapsed_ms": w_rpc_f.get("p50_ms"),
+            "elapsed_ms": w_rpc_cold.get("p50_ms"),
+            "cached_overlay_p50_ms": w_rpc_cached.get("p50_ms"),
             "drift_false_proven": ('"drift":false' in w_rpc_out) or ('"drift": false' in w_rpc_out),
+        }
+
+        # Add a second distinct unindexed commit before measuring warm CLI freshness so CLI
+        # also measures uncached first-query new-commit overlay discovery.
+        add_second_unindexed_branch_commit(repo_tdb, fresh_rel, fresh_pkg, sym)
+        w_cli_f = run_timed([tdb_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "callers", "--symbol", sym, "--ref", "HEAD"])
+        warm_cli_fresh = {
+            "found_new_caller": "BenchFreshnessBranchCallSite2" in w_cli_f["stdout"],
+            "elapsed_ms": round(w_cli_f["elapsed_s"] * 1000.0, 2),
+            "drift_false_proven": '"drift": false' in w_cli_f["stdout"],
         }
     finally:
         daemon_proc.terminate()
