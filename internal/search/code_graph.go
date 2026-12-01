@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 // CodeGraphOptions configures Engine.CodeGraph / the code_graph MCP tool.
@@ -104,6 +106,59 @@ type storedEdgeDoc struct {
 	Snippet             string `json:"snippet"`
 }
 
+type storedFileEdgesDoc struct {
+	Path    string             `json:"path"`
+	Lang    string             `json:"lang"`
+	TopDir  string             `json:"top_dir"`
+	Callees []string           `json:"callees"`
+	Callers []string           `json:"callers"`
+	Edges   []storedPackedEdge `json:"edges"`
+}
+
+type storedPackedEdge struct {
+	CallerName          string `json:"caller_name"`
+	CallerQualifiedName string `json:"caller_qualified_name"`
+	CallerKind          string `json:"caller_kind"`
+	CallerStartLine     int    `json:"caller_start_line"`
+	CallerEndLine       int    `json:"caller_end_line"`
+	CalleeName          string `json:"callee_name"`
+	CalleeQualifiedName string `json:"callee_qualified_name"`
+	Kind                string `json:"kind"`
+	Line                int    `json:"line"`
+	Snippet             string `json:"snippet"`
+}
+
+type edgeQueryCtx struct {
+	view      *collections.CollectionReadView
+	packedV2  bool
+	masked    map[string]struct{}
+	maskedIDs map[string]struct{}
+	ov        *commitOverlay
+}
+
+func isPackedEdgesV2(col *collections.Collection) bool {
+	if col == nil {
+		return false
+	}
+	hasCallees, hasCallers := false, false
+	for _, idx := range col.Meta().Indexes {
+		switch idx.Name {
+		case "callees":
+			hasCallees = true
+		case "callers":
+			hasCallers = true
+		}
+	}
+	return hasCallees && hasCallers
+}
+
+func matchesPathFilter(path, pathFilter string) bool {
+	if pathFilter == "" {
+		return true
+	}
+	return path == pathFilter || strings.HasSuffix(path, "/"+pathFilter)
+}
+
 const (
 	edgeFetchBatchSize     = 256
 	defaultCodeGraphTopK   = 25
@@ -148,18 +203,13 @@ func bareSymbolName(sym string) string {
 	return sym
 }
 
-func forEachEdgeDoc(ctx context.Context, col *collections.Collection, ids [][]byte, fn func(storedEdgeDoc)) error {
-	if len(ids) == 0 {
+func forEachEdgeDocWithView(ctx context.Context, view *collections.CollectionReadView, ids [][]byte, fn func(storedEdgeDoc)) error {
+	if len(ids) == 0 || view == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	view, err := col.OpenCollectionReadView()
-	if err != nil {
-		return err
-	}
-	defer view.Close()
 	fetchOpts := excludeEmbeddingFetchOpts(ctx)
 	for start := 0; start < len(ids); start += edgeFetchBatchSize {
 		if err := ctx.Err(); err != nil {
@@ -274,8 +324,30 @@ func (e *Engine) codeGraphWithOverlay(
 	}
 
 	var masked map[string]struct{}
+	var maskedIDs map[string]struct{}
 	if ov != nil && !ov.isFastPath() {
 		masked = ov.MaskedPaths
+		if len(masked) > 0 {
+			maskedIDs = make(map[string]struct{}, len(masked))
+			for p := range masked {
+				maskedIDs[store.EncodeParentID(p)] = struct{}{}
+			}
+		}
+	}
+
+	eqc := &edgeQueryCtx{
+		masked:    masked,
+		maskedIDs: maskedIDs,
+		ov:        ov,
+	}
+	if e.store.RepoEdges != nil {
+		eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
+		view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
+		if viewErr != nil {
+			return resp, viewErr
+		}
+		defer view.Close()
+		eqc.view = view
 	}
 
 	// Fetch target symbol definitions for summary / blast_radius / callees disambiguation.
@@ -289,7 +361,7 @@ func (e *Engine) codeGraphWithOverlay(
 		}
 		if symRes, err := e.SearchSymbols(ctx, defOpts); err == nil && len(symRes.Hits) > 0 {
 			for _, h := range symRes.Hits {
-				if pathFilter != "" && h.Path != pathFilter && !strings.HasSuffix(h.Path, "/"+pathFilter) {
+				if !matchesPathFilter(h.Path, pathFilter) {
 					continue
 				}
 				resp.Definitions = append(resp.Definitions, h)
@@ -302,7 +374,7 @@ func (e *Engine) codeGraphWithOverlay(
 
 	switch mode {
 	case "callers":
-		callers, err := e.lookupCallers(ctx, sym, includeTests, masked, ov)
+		callers, err := e.lookupCallers(ctx, sym, includeTests, eqc)
 		if err != nil {
 			return resp, err
 		}
@@ -312,7 +384,7 @@ func (e *Engine) codeGraphWithOverlay(
 		resp.Callers = callers
 
 	case "callees":
-		callees, err := e.lookupCallees(ctx, sym, pathFilter, masked, ov)
+		callees, err := e.lookupCallees(ctx, sym, pathFilter, eqc)
 		if err != nil {
 			return resp, err
 		}
@@ -330,7 +402,7 @@ func (e *Engine) codeGraphWithOverlay(
 		if depth > maxBlastRadiusDepth {
 			depth = maxBlastRadiusDepth
 		}
-		nodes, summary, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, masked, ov)
+		nodes, summary, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, eqc)
 		if err != nil {
 			return resp, err
 		}
@@ -345,7 +417,7 @@ func (e *Engine) codeGraphWithOverlay(
 		if depth > maxCallPathDepth {
 			depth = maxCallPathDepth
 		}
-		steps, found, err := e.computeCallPath(ctx, sym, target, pathFilter, depth, masked, ov)
+		steps, found, err := e.computeCallPath(ctx, sym, target, pathFilter, depth, eqc)
 		if err != nil {
 			return resp, err
 		}
@@ -353,11 +425,11 @@ func (e *Engine) codeGraphWithOverlay(
 		resp.PathFound = &found
 
 	case "summary":
-		callers, err := e.lookupCallers(ctx, sym, includeTests, masked, ov)
+		callers, err := e.lookupCallers(ctx, sym, includeTests, eqc)
 		if err != nil {
 			return resp, err
 		}
-		callees, err := e.lookupCallees(ctx, sym, pathFilter, masked, ov)
+		callees, err := e.lookupCallees(ctx, sym, pathFilter, eqc)
 		if err != nil {
 			return resp, err
 		}
@@ -379,7 +451,7 @@ func (e *Engine) codeGraphWithOverlay(
 		if depth > maxBlastRadiusDepth {
 			depth = maxBlastRadiusDepth
 		}
-		_, impact, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, masked, ov)
+		_, impact, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, eqc)
 		if err == nil {
 			resp.Impact = impact
 		}
@@ -389,12 +461,106 @@ func (e *Engine) codeGraphWithOverlay(
 	return resp, nil
 }
 
-func (e *Engine) queryEdgesByIndex(ctx context.Context, exactIdx, lowerIdx, key string, masked map[string]struct{}) ([]storedEdgeDoc, error) {
-	if e.store == nil || e.store.RepoEdges == nil {
+func (e *Engine) queryEdgesByIndex(ctx context.Context, eqc *edgeQueryCtx, v2Idx, exactIdx, lowerIdx, key string) ([]storedEdgeDoc, error) {
+	if e.store == nil || e.store.RepoEdges == nil || eqc == nil || eqc.view == nil {
 		return nil, nil
 	}
 	bare := bareSymbolName(key)
 	lower := strings.ToLower(bare)
+
+	if eqc.packedV2 {
+		rawIDs, err := e.store.RepoEdges.FindByIndex(v2Idx, lower)
+		if err != nil || len(rawIDs) == 0 {
+			return nil, nil
+		}
+		idSet := make(map[string]struct{}, len(rawIDs))
+		ids := make([][]byte, 0, len(rawIDs))
+		for _, id := range rawIDs {
+			s := string(id)
+			if len(eqc.maskedIDs) > 0 {
+				if _, skip := eqc.maskedIDs[s]; skip {
+					continue
+				}
+			}
+			if _, ok := idSet[s]; ok {
+				continue
+			}
+			idSet[s] = struct{}{}
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		fetchOpts := excludeEmbeddingFetchOpts(ctx)
+		out := make([]storedEdgeDoc, 0, len(ids))
+		matchCallee := v2Idx == "callees"
+		for start := 0; start < len(ids); start += edgeFetchBatchSize {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := min(start+edgeFetchBatchSize, len(ids))
+			resp, err := eqc.view.FetchDocumentsByID(ids[start:end], fetchOpts)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range resp.Results {
+				if !r.Found || len(r.Document) == 0 {
+					continue
+				}
+				var fileDoc storedFileEdgesDoc
+				if json.Unmarshal(r.Document, &fileDoc) != nil {
+					continue
+				}
+				if len(eqc.masked) > 0 {
+					if _, skip := eqc.masked[fileDoc.Path]; skip {
+						continue
+					}
+				}
+				for _, pe := range fileDoc.Edges {
+					if pe.Kind != "calls" {
+						continue
+					}
+					callerQual := pe.CallerQualifiedName
+					if callerQual == "" {
+						callerQual = pe.CallerName
+					}
+					calleeQual := pe.CalleeQualifiedName
+					if calleeQual == "" {
+						calleeQual = pe.CalleeName
+					}
+					if matchCallee {
+						if !strings.EqualFold(pe.CalleeName, bare) && !strings.EqualFold(calleeQual, key) {
+							continue
+						}
+					} else {
+						if !strings.EqualFold(pe.CallerName, bare) && !strings.EqualFold(callerQual, key) {
+							continue
+						}
+					}
+					out = append(out, storedEdgeDoc{
+						CallerName:          pe.CallerName,
+						CallerQualifiedName: callerQual,
+						CallerKind:          pe.CallerKind,
+						CallerStartLine:     pe.CallerStartLine,
+						CallerEndLine:       pe.CallerEndLine,
+						CalleeName:          pe.CalleeName,
+						CalleeQualifiedName: calleeQual,
+						Kind:                pe.Kind,
+						Lang:                fileDoc.Lang,
+						Path:                fileDoc.Path,
+						TopDir:              fileDoc.TopDir,
+						Line:                pe.Line,
+						Snippet:             pe.Snippet,
+					})
+				}
+			}
+		}
+		return out, nil
+	}
+
 	idSet := make(map[string]struct{}, 32)
 	var ids [][]byte
 	addIDs := func(raw [][]byte) {
@@ -426,9 +592,9 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, exactIdx, lowerIdx, key 
 		return nil, nil
 	}
 	out := make([]storedEdgeDoc, 0, len(ids))
-	err := forEachEdgeDoc(ctx, e.store.RepoEdges, ids, func(doc storedEdgeDoc) {
-		if len(masked) > 0 {
-			if _, skip := masked[doc.Path]; skip {
+	err := forEachEdgeDocWithView(ctx, eqc.view, ids, func(doc storedEdgeDoc) {
+		if len(eqc.masked) > 0 {
+			if _, skip := eqc.masked[doc.Path]; skip {
 				return
 			}
 		}
@@ -437,18 +603,18 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, exactIdx, lowerIdx, key 
 	return out, err
 }
 
-func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests bool, masked map[string]struct{}, ov *commitOverlay) ([]CodeGraphEdgeHit, error) {
+func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests bool, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
 	bare := bareSymbolName(sym)
 	lowerSym := strings.ToLower(sym)
 	lowerBare := strings.ToLower(bare)
 	isQualified := strings.ContainsAny(sym, ".:")
 
-	docs, err := e.queryEdgesByIndex(ctx, "callee_name", "callee_lower", sym, masked)
+	docs, err := e.queryEdgesByIndex(ctx, eqc, "callees", "callee_name", "callee_lower", sym)
 	if err != nil {
 		return nil, err
 	}
-	if ov != nil && !ov.isFastPath() {
-		for _, f := range ov.Files {
+	if eqc != nil && eqc.ov != nil && !eqc.ov.isFastPath() {
+		for _, f := range eqc.ov.Files {
 			if f == nil || f.Status != "indexed" {
 				continue
 			}
@@ -527,16 +693,16 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 	return out, nil
 }
 
-func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, masked map[string]struct{}, ov *commitOverlay) ([]CodeGraphEdgeHit, error) {
+func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc *edgeQueryCtx) ([]CodeGraphEdgeHit, error) {
 	bare := bareSymbolName(sym)
 	isQualified := strings.ContainsAny(sym, ".:")
 
-	docs, err := e.queryEdgesByIndex(ctx, "caller_name", "caller_lower", sym, masked)
+	docs, err := e.queryEdgesByIndex(ctx, eqc, "callers", "caller_name", "caller_lower", sym)
 	if err != nil {
 		return nil, err
 	}
-	if ov != nil && !ov.isFastPath() {
-		for _, f := range ov.Files {
+	if eqc != nil && eqc.ov != nil && !eqc.ov.isFastPath() {
+		for _, f := range eqc.ov.Files {
 			if f == nil || f.Status != "indexed" {
 				continue
 			}
@@ -565,7 +731,7 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, mask
 		if !isQualified && !strings.EqualFold(d.CallerName, bare) {
 			continue
 		}
-		if pathFilter != "" && d.Path != pathFilter && !strings.HasSuffix(d.Path, "/"+pathFilter) {
+		if !matchesPathFilter(d.Path, pathFilter) {
 			continue
 		}
 		dk := dedupKey{calleeQual: d.CalleeQualifiedName, path: d.Path, line: d.Line}
@@ -637,8 +803,7 @@ func (e *Engine) computeBlastRadius(
 	sym string,
 	maxDepth, topK int,
 	includeTests bool,
-	masked map[string]struct{},
-	ov *commitOverlay,
+	eqc *edgeQueryCtx,
 ) ([]CodeGraphEdgeHit, *ImpactSummary, error) {
 	visitedSym := map[string]struct{}{
 		strings.ToLower(sym):                 {},
@@ -658,7 +823,7 @@ func (e *Engine) computeBlastRadius(
 		}
 		var nextFrontier []string
 		for _, cur := range frontier {
-			callers, err := e.lookupCallers(ctx, cur, includeTests, masked, ov)
+			callers, err := e.lookupCallers(ctx, cur, includeTests, eqc)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -710,74 +875,222 @@ func (e *Engine) computeBlastRadius(
 	}, nil
 }
 
+func combineCallPathSteps(fwd, bwdRev []CallPathStep) []CallPathStep {
+	total := len(fwd) + len(bwdRev)
+	out := make([]CallPathStep, 0, total)
+	for _, s := range fwd {
+		s.Hop = len(out) + 1
+		out = append(out, s)
+	}
+	for i := len(bwdRev) - 1; i >= 0; i-- {
+		s := bwdRev[i]
+		s.Hop = len(out) + 1
+		out = append(out, s)
+	}
+	return out
+}
+
 func (e *Engine) computeCallPath(
 	ctx context.Context,
 	fromSym, toSym, pathFilter string,
 	maxDepth int,
-	masked map[string]struct{},
-	ov *commitOverlay,
+	eqc *edgeQueryCtx,
 ) ([]CallPathStep, bool, error) {
-	targetBare := strings.ToLower(bareSymbolName(toSym))
-	targetLower := strings.ToLower(toSym)
-	matchesTarget := func(h CodeGraphEdgeHit) bool {
-		return strings.EqualFold(h.CalleeQualifiedName, toSym) ||
-			strings.ToLower(h.CalleeName) == targetBare ||
-			strings.ToLower(h.CalleeQualifiedName) == targetLower
-	}
+	fromBare := bareSymbolName(fromSym)
+	fromLower := strings.ToLower(fromSym)
+	fromBareLower := strings.ToLower(fromBare)
+	fromIsQualified := strings.ContainsAny(fromSym, ".:")
 
-	type queueItem struct {
+	targetBareLower := strings.ToLower(bareSymbolName(toSym))
+	targetLower := strings.ToLower(toSym)
+
+	type bfsNode struct {
 		sym   string
 		steps []CallPathStep
 	}
-	visited := map[string]struct{}{
-		strings.ToLower(fromSym): {},
-	}
-	queue := []queueItem{{sym: fromSym}}
 
-	for len(queue) > 0 {
+	fwdVisitedQual := map[string][]CallPathStep{fromLower: nil}
+	fwdVisitedBare := map[string][]CallPathStep{}
+	if !fromIsQualified {
+		fwdVisitedBare[fromBareLower] = nil
+	}
+	bwdVisitedQual := map[string][]CallPathStep{targetLower: nil}
+	bwdVisitedBare := map[string][]CallPathStep{targetBareLower: nil}
+
+	fwdFrontier := []bfsNode{{sym: fromSym}}
+	bwdFrontier := []bfsNode{{sym: toSym}}
+	fwdDepth, bwdDepth := 0, 0
+
+	for (len(fwdFrontier) > 0 || len(bwdFrontier) > 0) && fwdDepth+bwdDepth < maxDepth {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		cur := queue[0]
-		queue = queue[1:]
-		if len(cur.steps) >= maxDepth {
-			continue
+
+		var bestSteps []CallPathStep
+		bestExact := false
+		considerCandidate := func(fwd, bwdRev []CallPathStep, exact bool) {
+			total := len(fwd) + len(bwdRev)
+			if total == 0 || total > maxDepth {
+				return
+			}
+			if len(bestSteps) == 0 || total < len(bestSteps) || (total == len(bestSteps) && exact && !bestExact) {
+				bestSteps = combineCallPathSteps(fwd, bwdRev)
+				bestExact = exact
+			}
 		}
-		pf := ""
-		if len(cur.steps) == 0 {
-			pf = pathFilter
+
+		var expandForward bool
+		switch {
+		case len(fwdFrontier) == 0:
+			expandForward = false
+		case len(bwdFrontier) == 0:
+			expandForward = true
+		case len(fwdFrontier) < len(bwdFrontier):
+			expandForward = true
+		case len(bwdFrontier) < len(fwdFrontier):
+			expandForward = false
+		default:
+			expandForward = fwdDepth <= bwdDepth
 		}
-		callees, err := e.lookupCallees(ctx, cur.sym, pf, masked, ov)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, c := range callees {
-			step := CallPathStep{
-				Hop:     len(cur.steps) + 1,
-				From:    c.CallerQualifiedName,
-				To:      c.CalleeQualifiedName,
-				Path:    c.Path,
-				Line:    c.Line,
-				Snippet: c.Snippet,
+
+		if expandForward {
+			nextFrontier := make([]bfsNode, 0, len(fwdFrontier)*2)
+			for _, cur := range fwdFrontier {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+				pf := ""
+				if fwdDepth == 0 {
+					pf = pathFilter
+				}
+				callees, err := e.lookupCallees(ctx, cur.sym, pf, eqc)
+				if err != nil {
+					return nil, false, err
+				}
+				if len(callees) == 0 && fwdDepth > 0 && strings.ContainsAny(cur.sym, ".:") {
+					callees, err = e.lookupCallees(ctx, bareSymbolName(cur.sym), "", eqc)
+					if err != nil {
+						return nil, false, err
+					}
+				}
+				for _, c := range callees {
+					step := CallPathStep{
+						Hop:     len(cur.steps) + 1,
+						From:    c.CallerQualifiedName,
+						To:      c.CalleeQualifiedName,
+						Path:    c.Path,
+						Line:    c.Line,
+						Snippet: c.Snippet,
+					}
+					nextSteps := make([]CallPathStep, len(cur.steps)+1)
+					copy(nextSteps, cur.steps)
+					nextSteps[len(cur.steps)] = step
+
+					qualKey := strings.ToLower(c.CalleeQualifiedName)
+					bareKey := strings.ToLower(c.CalleeName)
+					if bwdSteps, ok := bwdVisitedQual[qualKey]; ok {
+						considerCandidate(nextSteps, bwdSteps, true)
+					} else if bwdSteps, ok := bwdVisitedBare[bareKey]; ok {
+						considerCandidate(nextSteps, bwdSteps, false)
+					}
+
+					if _, seen := fwdVisitedQual[qualKey]; seen {
+						continue
+					}
+					if len(fwdVisitedQual)+len(bwdVisitedQual) >= maxCallPathVisited {
+						continue
+					}
+					fwdVisitedQual[qualKey] = nextSteps
+					if _, hasBare := fwdVisitedBare[bareKey]; !hasBare {
+						fwdVisitedBare[bareKey] = nextSteps
+					}
+					nextFrontier = append(nextFrontier, bfsNode{
+						sym:   c.CalleeQualifiedName,
+						steps: nextSteps,
+					})
+				}
 			}
-			nextSteps := make([]CallPathStep, len(cur.steps)+1)
-			copy(nextSteps, cur.steps)
-			nextSteps[len(cur.steps)] = step
-			if matchesTarget(c) {
-				return nextSteps, true, nil
+			if len(bestSteps) > 0 {
+				return bestSteps, true, nil
 			}
-			nextKey := strings.ToLower(c.CalleeQualifiedName)
-			if _, seen := visited[nextKey]; seen {
-				continue
+			fwdFrontier = nextFrontier
+			if len(fwdFrontier) > 0 {
+				fwdDepth++
+			} else if fwdDepth == 0 {
+				// No outgoing edges from fromSym (matching pathFilter): unreachable.
+				return nil, false, nil
 			}
-			if len(visited) >= maxCallPathVisited {
-				continue
+		} else {
+			nextFrontier := make([]bfsNode, 0, len(bwdFrontier)*2)
+			for _, cur := range bwdFrontier {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+				callers, err := e.lookupCallers(ctx, cur.sym, true, eqc)
+				if err != nil {
+					return nil, false, err
+				}
+				for _, c := range callers {
+					step := CallPathStep{
+						From:    c.CallerQualifiedName,
+						To:      c.CalleeQualifiedName,
+						Path:    c.Path,
+						Line:    c.Line,
+						Snippet: c.Snippet,
+					}
+					nextBwdSteps := make([]CallPathStep, len(cur.steps)+1)
+					copy(nextBwdSteps, cur.steps)
+					nextBwdSteps[len(cur.steps)] = step
+
+					checkFwdMeet := func(fwdSteps []CallPathStep, exact bool) {
+						if len(fwdSteps) == 0 {
+							if !matchesPathFilter(c.Path, pathFilter) {
+								return
+							}
+							if fromIsQualified && !strings.EqualFold(c.CallerQualifiedName, fromSym) {
+								return
+							}
+							if !fromIsQualified && !strings.EqualFold(c.CallerName, fromBare) {
+								return
+							}
+						}
+						considerCandidate(fwdSteps, nextBwdSteps, exact)
+					}
+
+					qualKey := strings.ToLower(c.CallerQualifiedName)
+					bareKey := strings.ToLower(c.CallerName)
+					if fwdSteps, ok := fwdVisitedQual[qualKey]; ok {
+						checkFwdMeet(fwdSteps, true)
+					} else if fwdSteps, ok := fwdVisitedBare[bareKey]; ok {
+						checkFwdMeet(fwdSteps, false)
+					}
+
+					if _, seen := bwdVisitedQual[qualKey]; seen {
+						continue
+					}
+					if len(fwdVisitedQual)+len(bwdVisitedQual) >= maxCallPathVisited {
+						continue
+					}
+					bwdVisitedQual[qualKey] = nextBwdSteps
+					if _, hasBare := bwdVisitedBare[bareKey]; !hasBare {
+						bwdVisitedBare[bareKey] = nextBwdSteps
+					}
+					nextFrontier = append(nextFrontier, bfsNode{
+						sym:   c.CallerQualifiedName,
+						steps: nextBwdSteps,
+					})
+				}
 			}
-			visited[nextKey] = struct{}{}
-			queue = append(queue, queueItem{
-				sym:   c.CalleeQualifiedName,
-				steps: nextSteps,
-			})
+			if len(bestSteps) > 0 {
+				return bestSteps, true, nil
+			}
+			bwdFrontier = nextFrontier
+			if len(bwdFrontier) > 0 {
+				bwdDepth++
+			} else if bwdDepth == 0 {
+				// No incoming edges to toSym: unreachable.
+				return nil, false, nil
+			}
 		}
 	}
 	return nil, false, nil

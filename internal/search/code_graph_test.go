@@ -189,3 +189,233 @@ func HTTPInsert(k string) error {
 		t.Fatalf("expected ref=HEAD overlay to surface new caller HTTPInsert without re-sync, got %+v", refRes.Callers)
 	}
 }
+
+func TestCodeGraph_BidirectionalCallPathAndPathFilter(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Receiver-unqualified Go call chain: Open -> d.Checkpoint -> FlushWAL -> WriteSegment
+	write("pkg/db.go", `package pkg
+
+type DB struct{}
+
+func Open() *DB {
+	d := &DB{}
+	d.Checkpoint()
+	return d
+}
+
+func (d *DB) Checkpoint() {
+	FlushWAL()
+}
+
+func FlushWAL() {
+	WriteSegment()
+}
+
+func WriteSegment() {}
+`)
+
+	// Same function name HandleInsert in two files:
+	// - pkg/a.go has a 2-hop path: HandleInsert -> MidA -> TargetLeaf
+	// - pkg/b.go has a 1-hop shortcut: HandleInsert -> TargetLeaf
+	write("pkg/a.go", `package pkg
+
+func HandleInsert() {
+	MidA()
+}
+
+func MidA() {
+	TargetLeaf()
+}
+
+func TargetLeaf() {}
+`)
+	write("pkg/b.go", `package pkg
+
+func HandleInsert() {
+	TargetLeaf()
+}
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	ctx := context.Background()
+
+	// 1. Multi-hop bidirectional shortest path across Go receiver-unqualified d.Checkpoint -> DB.Checkpoint.
+	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "Open",
+		Target: "WriteSegment",
+		Mode:   "call_path",
+		Depth:  5,
+	})
+	if err != nil {
+		t.Fatalf("call_path Open->WriteSegment: %v", err)
+	}
+	if res1.PathFound == nil || !*res1.PathFound || len(res1.CallPath) != 3 {
+		t.Fatalf("expected 3-hop path Open->Checkpoint->FlushWAL->WriteSegment, got found=%v steps=%+v", res1.PathFound, res1.CallPath)
+	}
+	for i, step := range res1.CallPath {
+		if step.Hop != i+1 {
+			t.Fatalf("expected sequential hop %d, got %+v", i+1, res1.CallPath)
+		}
+	}
+
+	// 2. pathFilter on hop 1 must reject pkg/b.go's 1-hop shortcut even when backward BFS meets HandleInsert directly.
+	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "HandleInsert",
+		Target: "TargetLeaf",
+		Path:   "pkg/a.go",
+		Mode:   "call_path",
+		Depth:  4,
+	})
+	if err != nil {
+		t.Fatalf("call_path with pathFilter: %v", err)
+	}
+	if res2.PathFound == nil || !*res2.PathFound || len(res2.CallPath) != 2 {
+		t.Fatalf("expected 2-hop path via pkg/a.go, got found=%v steps=%+v", res2.PathFound, res2.CallPath)
+	}
+	if res2.CallPath[0].Path != "pkg/a.go" || res2.CallPath[0].Hop != 1 || res2.CallPath[1].Hop != 2 {
+		t.Fatalf("expected hop 1 in pkg/a.go and sequential hops 1..2, got %+v", res2.CallPath)
+	}
+
+	// 3. Respect maxDepth when pathFilter forces 2 hops but Depth=1.
+	res3, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "HandleInsert",
+		Target: "TargetLeaf",
+		Path:   "pkg/a.go",
+		Mode:   "call_path",
+		Depth:  1,
+	})
+	if err != nil {
+		t.Fatalf("call_path depth=1: %v", err)
+	}
+	if res3.PathFound == nil || *res3.PathFound || len(res3.CallPath) != 0 {
+		t.Fatalf("expected PathFound=false for depth=1 with pathFilter=pkg/a.go, got found=%v steps=%+v", res3.PathFound, res3.CallPath)
+	}
+
+	// 4. Unreachable target.
+	res4, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "Open",
+		Target: "DoesNotExist",
+		Mode:   "call_path",
+		Depth:  5,
+	})
+	if err != nil {
+		t.Fatalf("call_path unreachable: %v", err)
+	}
+	if res4.PathFound == nil || *res4.PathFound || len(res4.CallPath) != 0 {
+		t.Fatalf("expected PathFound=false for unreachable target, got found=%v steps=%+v", res4.PathFound, res4.CallPath)
+	}
+}
+
+func TestCodeGraph_RefOverlayMasksSpecialPathChars(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/leaf.go", `package pkg
+
+func SpecialLeaf() {}
+`)
+	write("pkg/foo#1.go", `package pkg
+
+func StaleHashCaller() {
+	SpecialLeaf()
+}
+`)
+	write("pkg/bar%2.go", `package pkg
+
+func StalePctCaller() {
+	SpecialLeaf()
+}
+`)
+
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base with # and % paths")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Modify both # and % files to remove their calls to SpecialLeaf and add a fresh caller,
+	// committing WITHOUT re-syncing so ref=HEAD must mask the base packed docs.
+	write("pkg/foo#1.go", `package pkg
+
+func StaleHashCaller() {}
+`)
+	write("pkg/bar%2.go", `package pkg
+
+func StalePctCaller() {}
+
+func FreshPctCaller() {
+	SpecialLeaf()
+}
+`)
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "remove stale callers in # and % files")
+
+	eng := search.NewEngine(st)
+	res, err := eng.CodeGraph(context.Background(), search.CodeGraphOptions{
+		Symbol: "SpecialLeaf",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("ref=HEAD callers: %v", err)
+	}
+	if len(res.Callers) != 1 || res.Callers[0].CallerName != "FreshPctCaller" || res.Callers[0].Path != "pkg/bar%2.go" {
+		t.Fatalf("expected ONLY FreshPctCaller from overlay (stale # and %% base docs masked), got %+v", res.Callers)
+	}
+}

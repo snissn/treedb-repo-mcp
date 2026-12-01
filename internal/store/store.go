@@ -60,11 +60,11 @@ type Store struct {
 	cfg      config.Config
 	readOnly bool
 
-	backend       *backenddb.DB
-	closeDB       func() error
-	closeMu       sync.Mutex
-	closed        bool
-	manager       *collections.CollectionManager
+	backend        *backenddb.DB
+	closeDB        func() error
+	closeMu        sync.Mutex
+	closed         bool
+	manager        *collections.CollectionManager
 	embedder       embedding.Embedder
 	embMu          sync.Mutex
 	queryEmbedder  embedding.Embedder
@@ -629,6 +629,65 @@ func (s *Store) optionalColumnStore() *collections.ColumnStoreConfig {
 	}
 }
 
+func repoEdgesV2Indexes() []collections.IndexDefinition {
+	return []collections.IndexDefinition{
+		{Name: "callees", Field: "callees", ValueType: collections.IndexValueString, MultiKey: true},
+		{Name: "callers", Field: "callers", ValueType: collections.IndexValueString, MultiKey: true},
+	}
+}
+
+func needsRepoEdgesV2Upgrade(meta collections.CollectionMeta) bool {
+	hasCallees, hasCallers := false, false
+	for _, idx := range meta.Indexes {
+		switch idx.Name {
+		case "callees":
+			if idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
+				hasCallees = true
+			}
+		case "callers":
+			if idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
+				hasCallers = true
+			}
+		default:
+			return true
+		}
+	}
+	return !(hasCallees && hasCallers)
+}
+
+func upgradeRepoEdgesToV2(col *collections.Collection) error {
+	if _, err := col.DropAllIndexes(); err != nil {
+		return fmt.Errorf("drop legacy repo_edges indexes: %w", err)
+	}
+	const batchSize = 4096
+	for {
+		ids := make([][]byte, 0, batchSize)
+		_, err := col.ScanDocumentIDsFunc(batchSize, func(id []byte) (bool, error) {
+			ids = append(ids, append([]byte(nil), id...))
+			return true, nil
+		})
+		if err != nil {
+			return fmt.Errorf("scan legacy repo_edges docs: %w", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		deleted, err := col.DeleteBatch(ids)
+		if err != nil {
+			return fmt.Errorf("delete legacy repo_edges docs: %w", err)
+		}
+		if deleted == 0 {
+			break
+		}
+	}
+	for _, idx := range repoEdgesV2Indexes() {
+		if _, err := col.CreateIndex(idx); err != nil {
+			return fmt.Errorf("create repo_edges v2 index %q: %w", idx.Name, err)
+		}
+	}
+	return nil
+}
+
 func (s *Store) ensureCollections() error {
 	metas := []*collections.CollectionMeta{
 		{
@@ -692,17 +751,11 @@ func (s *Store) ensureCollections() error {
 			Name: ColRepoEdges,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatJSON,
+				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
-			Indexes: []collections.IndexDefinition{
-				{Name: "callee_name", Field: "callee_name", ValueType: collections.IndexValueString},
-				{Name: "callee_lower", Field: "callee_lower", ValueType: collections.IndexValueString},
-				{Name: "caller_name", Field: "caller_name", ValueType: collections.IndexValueString},
-				{Name: "caller_lower", Field: "caller_lower", ValueType: collections.IndexValueString},
-				{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
-				{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
-			},
+			Indexes: repoEdgesV2Indexes(),
 		},
 		{
 			Name: ColRepoFilesMeta,
@@ -859,6 +912,11 @@ func (s *Store) ensureCollections() error {
 		if err != nil {
 			return fmt.Errorf("open collection %q: %w", meta.Name, err)
 		}
+		if !s.readOnly && meta.Name == ColRepoEdges && needsRepoEdgesV2Upgrade(col.Meta()) {
+			if err := upgradeRepoEdgesToV2(col); err != nil {
+				return fmt.Errorf("upgrade collection %q to v2: %w", meta.Name, err)
+			}
+		}
 		opened[meta.Name] = col
 	}
 
@@ -886,6 +944,9 @@ func (s *Store) ensureCollections() error {
 	if s.RepoSymbols != nil {
 		s.colNames[s.RepoSymbols] = ColRepoSymbols
 		s.textAnalyzers[s.RepoSymbols] = snapshotCollectionTextAnalyzer(s.RepoSymbols)
+	}
+	if s.RepoEdges != nil {
+		s.colNames[s.RepoEdges] = ColRepoEdges
 	}
 	if s.AgentMemories != nil {
 		s.colNames[s.AgentMemories] = ColAgentMemories

@@ -1536,3 +1536,183 @@ func TestStoreEmptiedVectorCollectionMaintainAndGC(t *testing.T) {
 		t.Fatalf("post-delete hybrid search expected 0 hits, got hits=%d err=%v", len(resAfter.Hits), err)
 	}
 }
+
+func TestStoreRepoEdgesV1ToV2UpgradeAndBackfill(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	srcPath := filepath.Join(repoDir, "pkg/engine.go")
+	if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcPath, []byte(`package pkg
+
+func Entry() {
+	Helper()
+}
+
+func Helper() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-edges-v1-v2")
+	cfg.DisableGitHub = true
+
+	// 1. Create store, verify ColRepoEdges is registered in CollectionName, and sync once.
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if got := st.CollectionName(st.RepoEdges); got != store.ColRepoEdges {
+		t.Fatalf("CollectionName(RepoEdges) = %q, want %q", got, store.ColRepoEdges)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close initial store: %v", err)
+	}
+
+	// 2. Rewrite repo_edges to legacy v1 schema (6 scalar indexes, per-edge doc) and
+	//    mark repo_files_meta with edges_version="v1".
+	rawOpts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, cfg.DBDir())
+	rawOpts.IndexOuterLeavesInValueLog = true
+	rawOpts.ValueLog.PointerThreshold = 512
+	rawOpts.BackgroundCheckpointInterval = -1
+	rawOpts.BackgroundCheckpointIdleDuration = -1
+	rawOpts.BackgroundIndexVacuumInterval = -1
+	rawOpts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	backend, closeFn, err := treedb.OpenBackendWithCachedLeafLog(rawOpts)
+	if err != nil {
+		t.Fatalf("open raw backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	edgesCol, err := mgr.OpenCollection(store.ColRepoEdges)
+	if err != nil {
+		t.Fatalf("open raw repo_edges: %v", err)
+	}
+	if _, err := edgesCol.DropAllIndexes(); err != nil {
+		t.Fatalf("drop v2 indexes: %v", err)
+	}
+	if _, err := edgesCol.DeleteBatch([][]byte{[]byte("pkg/engine.go")}); err != nil {
+		t.Fatalf("delete v2 doc: %v", err)
+	}
+	v1Indexes := []collections.IndexDefinition{
+		{Name: "callee_name", Field: "callee_name", ValueType: collections.IndexValueString},
+		{Name: "callee_lower", Field: "callee_lower", ValueType: collections.IndexValueString},
+		{Name: "caller_name", Field: "caller_name", ValueType: collections.IndexValueString},
+		{Name: "caller_lower", Field: "caller_lower", ValueType: collections.IndexValueString},
+		{Name: "kind", Field: "kind", ValueType: collections.IndexValueString},
+		{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
+	}
+	for _, idx := range v1Indexes {
+		if _, err := edgesCol.CreateIndex(idx); err != nil {
+			t.Fatalf("create legacy v1 index %q: %v", idx.Name, err)
+		}
+	}
+	legacyEdgeDoc, err := json.Marshal(map[string]any{
+		"id":                    "pkg/engine.go#0",
+		"caller_name":           "Entry",
+		"caller_lower":          "entry",
+		"caller_qualified_name": "Entry",
+		"caller_kind":           "func",
+		"callee_name":           "Helper",
+		"callee_lower":          "helper",
+		"callee_qualified_name": "Helper",
+		"kind":                  "calls",
+		"lang":                  "go",
+		"path":                  "pkg/engine.go",
+		"top_dir":               "pkg",
+		"line":                  4,
+		"chunk_parent":          "pkg/engine.go",
+		"chunk_ordinal":         0,
+		"chunk_kind":            "chunk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := edgesCol.Insert([]byte("pkg/engine.go#0"), legacyEdgeDoc); err != nil {
+		t.Fatalf("insert legacy v1 edge doc: %v", err)
+	}
+	metaCol, err := mgr.OpenCollection(store.ColRepoFilesMeta)
+	if err != nil {
+		t.Fatalf("open raw repo_files_meta: %v", err)
+	}
+	if _, _, err := metaCol.Update([]byte("pkg/engine.go"), func(cur []byte) ([]byte, bool, error) {
+		var m ingest.RepoFileMeta
+		if err := json.Unmarshal(cur, &m); err != nil {
+			return nil, false, err
+		}
+		m.EdgesVersion = "v1"
+		raw, err := json.Marshal(m)
+		return raw, true, err
+	}); err != nil {
+		t.Fatalf("downgrade repo_files_meta edges_version to v1: %v", err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		t.Fatalf("flush raw manager: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("close raw manager: %v", err)
+	}
+	if err := closeFn(); err != nil {
+		t.Fatalf("close raw backend: %v", err)
+	}
+
+	// 3. Read-only open against untouched legacy v1 store must still serve CodeGraph queries.
+	roSt, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("open legacy v1 store RO: %v", err)
+	}
+	roEng := search.NewEngine(roSt)
+	roRes, err := roEng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "Helper", Mode: "callers"})
+	if err != nil {
+		t.Fatalf("RO CodeGraph on legacy v1 store: %v", err)
+	}
+	if len(roRes.Callers) != 1 || roRes.Callers[0].CallerName != "Entry" {
+		t.Fatalf("expected 1 legacy v1 caller Entry, got %+v", roRes.Callers)
+	}
+	if err := roSt.Close(); err != nil {
+		t.Fatalf("close RO store: %v", err)
+	}
+
+	// 4. RW open must auto-upgrade repo_edges from v1 to v2 (2 multi-key indexes, old v1 docs purged).
+	rwSt, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open RW store for v1->v2 upgrade: %v", err)
+	}
+	defer rwSt.Close()
+
+	gotIdxs := rwSt.RepoEdges.Meta().Indexes
+	if len(gotIdxs) != 2 {
+		t.Fatalf("expected exactly 2 v2 indexes after upgrade, got %d: %+v", len(gotIdxs), gotIdxs)
+	}
+	if rawLegacy, err := rwSt.RepoEdges.Get([]byte("pkg/engine.go#0")); err != nil || len(rawLegacy) != 0 {
+		t.Fatalf("expected legacy v1 doc purged on upgrade, got len=%d err=%v", len(rawLegacy), err)
+	}
+
+	// 5. Incremental SyncRepo must backfill v2 packed edges without re-chunking.
+	backfillStats, err := ingest.SyncRepo(ctx, rwSt, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("backfill SyncRepo: %v", err)
+	}
+	if backfillStats.ChunksWritten != 0 {
+		t.Fatalf("expected 0 chunks rewritten during edge backfill, got %d", backfillStats.ChunksWritten)
+	}
+	if backfillStats.EdgesWritten == 0 {
+		t.Fatalf("expected EdgesWritten > 0 during v2 backfill, got 0")
+	}
+
+	rwEng := search.NewEngine(rwSt)
+	v2Res, err := rwEng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "Helper", Mode: "callers"})
+	if err != nil {
+		t.Fatalf("v2 CodeGraph after backfill: %v", err)
+	}
+	if len(v2Res.Callers) != 1 || v2Res.Callers[0].CallerName != "Entry" {
+		t.Fatalf("expected 1 v2 caller Entry after backfill, got %+v", v2Res.Callers)
+	}
+}
