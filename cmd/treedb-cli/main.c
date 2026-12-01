@@ -10,6 +10,8 @@
  * socket is listening.
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -221,6 +223,8 @@ static const char *find_bytes(const char *hay, size_t hlen, const char *needle, 
 
 /* Fallback exec to full treedb-repo-mcp binary, preserving argv[1..] unmodified. */
 static void fallback_exec(int argc, char **argv) {
+    (void)signal(SIGPIPE, SIG_DFL);
+
     const char *env_bin = getenv("TREEDB_REPO_MCP_BIN");
     if (env_bin != NULL && env_bin[0] != '\0') {
         execvp(env_bin, argv);
@@ -382,6 +386,62 @@ static bool headers_have_chunked(const char *hdrs, size_t hdr_len) {
     return false;
 }
 
+/*
+ * Parse Content-Length header if present.
+ * Returns: 1 if present and valid (*out_len set), 0 if absent, -1 if malformed.
+ */
+static int headers_get_content_length(const char *hdrs, size_t hdr_len, size_t *out_len) {
+    size_t pos = 0;
+    int found = 0;
+    size_t parsed = 0;
+    const char *prefix = "content-length:";
+    size_t plen = strlen(prefix);
+
+    while (pos < hdr_len) {
+        const char *eol = find_bytes(hdrs + pos, hdr_len - pos, "\r\n", 2);
+        size_t line_len = eol ? (size_t)(eol - (hdrs + pos)) : (hdr_len - pos);
+        if (line_len >= plen && ascii_ieq_n(hdrs + pos, prefix, plen)) {
+            const char *val = hdrs + pos + plen;
+            size_t vlen = line_len - plen;
+            while (vlen > 0 && (*val == ' ' || *val == '\t')) {
+                val++;
+                vlen--;
+            }
+            while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
+                vlen--;
+            }
+            if (vlen == 0) {
+                return -1;
+            }
+            size_t n = 0;
+            for (size_t i = 0; i < vlen; i++) {
+                if (!isdigit((unsigned char)val[i])) {
+                    return -1;
+                }
+                size_t d = (size_t)(val[i] - '0');
+                if (n > (SIZE_MAX - d) / 10u) {
+                    return -1;
+                }
+                n = n * 10u + d;
+            }
+            if (found && n != parsed) {
+                return -1;
+            }
+            found = 1;
+            parsed = n;
+        }
+        if (!eol) {
+            break;
+        }
+        pos = (size_t)(eol - hdrs) + 2;
+    }
+    if (found) {
+        *out_len = parsed;
+        return 1;
+    }
+    return 0;
+}
+
 /* Best-effort extraction of "error" string from {"error":"..."} JSON body. */
 static bool extract_json_error(const char *body, size_t len, buf_t *out) {
     const char *key = "\"error\"";
@@ -423,7 +483,6 @@ typedef struct {
     const char *repo;
     const char *data_dir;
     const char *socket_path;
-    const char *log_level;
     bool direct;
     bool has_config;
 } common_opts_t;
@@ -540,10 +599,6 @@ static bool try_parse_common_flag(
     }
     if (name_is(name, nlen, "socket")) {
         *ok = consume_string_flag(argc, argv, idx, eq_val, &common->socket_path);
-        return true;
-    }
-    if (name_is(name, nlen, "log-level")) {
-        *ok = consume_string_flag(argc, argv, idx, eq_val, &common->log_level);
         return true;
     }
     if (name_is(name, nlen, "direct")) {
@@ -910,6 +965,7 @@ int main(int argc, char **argv) {
     buf_init(&resp);
     char tmp[READ_CHUNK_BYTES];
     bool read_err = false;
+    int saved_read_errno = 0;
     for (;;) {
         ssize_t n = read(fd, tmp, sizeof(tmp));
         if (n < 0) {
@@ -917,6 +973,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             read_err = true;
+            saved_read_errno = errno;
             break;
         }
         if (n == 0) {
@@ -936,6 +993,12 @@ int main(int argc, char **argv) {
         }
     }
     close(fd);
+
+    if (read_err) {
+        buf_free(&resp);
+        fprintf(stderr, "error: reading daemon response: %s\n", strerror(saved_read_errno));
+        return 1;
+    }
 
     const char *sep = resp.data ? find_bytes(resp.data, resp.len, "\r\n\r\n", 4) : NULL;
     if (sep == NULL) {
@@ -966,12 +1029,6 @@ int main(int argc, char **argv) {
     }
     int status = (sp[0] - '0') * 100 + (sp[1] - '0') * 10 + (sp[2] - '0');
 
-    if (read_err) {
-        buf_free(&resp);
-        fprintf(stderr, "error: interrupted reading daemon response\n");
-        return 1;
-    }
-
     const char *resp_body = sep + 4;
     size_t resp_body_len = resp.len - (size_t)(resp_body - resp.data);
 
@@ -989,6 +1046,22 @@ int main(int argc, char **argv) {
         }
         out_body = decoded.data ? decoded.data : "";
         out_len = decoded.len;
+    } else {
+        size_t expected_len = 0;
+        int cl_res = headers_get_content_length(resp.data, hdr_len, &expected_len);
+        if (cl_res < 0) {
+            buf_free(&decoded);
+            buf_free(&resp);
+            fprintf(stderr, "error: invalid Content-Length header from daemon\n");
+            return 1;
+        }
+        if (cl_res > 0 && resp_body_len != expected_len) {
+            buf_free(&decoded);
+            buf_free(&resp);
+            fprintf(stderr, "error: truncated daemon response (got %zu of %zu bytes)\n",
+                    resp_body_len, expected_len);
+            return 1;
+        }
     }
 
     if (status >= 200 && status < 300) {
