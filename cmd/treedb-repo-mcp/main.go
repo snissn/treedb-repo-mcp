@@ -447,21 +447,36 @@ func detectCgroupMemoryLimitBytes() int64 {
 		}
 		return v
 	}
-	// Try cgroup v2 relative path from /proc/self/cgroup first (works in
-	// systemd-run scopes and containers), then fall back to root cgroup v2.
+	const cgroupRoot = "/sys/fs/cgroup"
+	var minLimit int64
+	updateMin := func(v int64) {
+		if v > 0 && (minLimit == 0 || v < minLimit) {
+			minLimit = v
+		}
+	}
+	// Walk the process's cgroup v2 path and all visible ancestors up to
+	// /sys/fs/cgroup, taking the smallest positive memory.max.
 	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil {
 		for _, line := range strings.Split(string(raw), "\n") {
 			if strings.HasPrefix(line, "0::") {
 				rel := strings.TrimPrefix(strings.TrimSpace(line), "0::")
-				if rel != "" && rel != "/" {
-					if v := parseLimit(filepath.Join("/sys/fs/cgroup", rel, "memory.max")); v > 0 {
-						return v
+				dir := filepath.Clean(filepath.Join(cgroupRoot, rel))
+				for {
+					updateMin(parseLimit(filepath.Join(dir, "memory.max")))
+					if dir == cgroupRoot || dir == "/" || dir == "." {
+						break
 					}
+					parent := filepath.Dir(dir)
+					if parent == dir || !strings.HasPrefix(parent, cgroupRoot) {
+						break
+					}
+					dir = parent
 				}
 			}
 		}
 	}
-	return parseLimit("/sys/fs/cgroup/memory.max")
+	updateMin(parseLimit(filepath.Join(cgroupRoot, "memory.max")))
+	return minLimit
 }
 
 func applyAutoMemoryLimit(syncMode bool) func() {
