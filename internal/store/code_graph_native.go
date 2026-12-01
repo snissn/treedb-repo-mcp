@@ -19,7 +19,11 @@ const (
 	nativeCGRevPrefix         = "\x00cg/r/"
 	nativeCGFwdPrefix         = "\x00cg/f/"
 	nativeCGParentPrefix      = "\x00cg/p/"
+	nativeCGChunkPrefix       = "\x00cg/c/"
 	nativeCGFlagIsTest   byte = 1 << 0
+	nativeCGFlagChunked  byte = 1 << 1
+	nativeCGMaxInline         = 448
+	nativeCGChunkPayload      = 440
 )
 
 // NativeCodeGraphEdge is a compact, zero-JSON AST call-graph edge stored
@@ -144,65 +148,102 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 func encodeNativeCodeGraphEdgeValue(dst []byte, e NativeCodeGraphEdge) []byte {
-	// Keep every encoded edge strictly inline inside TreeDB's B+Tree outer
-	// leaves (<= 448 bytes, safely below PointerThreshold=512) so prefix scans
-	// never require value-log pointer indirection and backenddb.Batch.Set
-	// never hits ErrValueTooLarge on deeply nested paths/identifiers.
-	const maxInlineEdgeBytes = 448
 	const maxSnippetBytes = 120
-	callerName := e.CallerName
-	callerQual := e.CallerQualifiedName
-	callerKind := e.CallerKind
-	calleeName := e.CalleeName
-	calleeQual := e.CalleeQualifiedName
-	lang := e.Lang
-	path := e.Path
-	topDir := e.TopDir
 	snippet := truncateUTF8Bytes(e.Snippet, maxSnippetBytes)
-
-	encode := func() []byte {
-		out := append(dst[:0], nativeCGVersion)
-		var flags byte
-		if e.IsTest {
-			flags |= nativeCGFlagIsTest
-		}
-		out = append(out, flags)
-		var nums [12]byte
-		binary.LittleEndian.PutUint32(nums[0:4], uint32(int32(e.CallerStartLine)))
-		binary.LittleEndian.PutUint32(nums[4:8], uint32(int32(e.CallerEndLine)))
-		binary.LittleEndian.PutUint32(nums[8:12], uint32(int32(e.Line)))
-		out = append(out, nums[:]...)
-		out = appendUvarintString(out, callerName)
-		out = appendUvarintString(out, callerQual)
-		out = appendUvarintString(out, callerKind)
-		out = appendUvarintString(out, calleeName)
-		out = appendUvarintString(out, calleeQual)
-		out = appendUvarintString(out, lang)
-		out = appendUvarintString(out, path)
-		out = appendUvarintString(out, topDir)
-		out = appendUvarintString(out, snippet)
-		return out
+	out := append(dst[:0], nativeCGVersion)
+	var flags byte
+	if e.IsTest {
+		flags |= nativeCGFlagIsTest
 	}
-	out := encode()
-	if len(out) > maxInlineEdgeBytes && snippet != "" {
-		snippet = ""
-		out = encode()
-	}
-	if len(out) > maxInlineEdgeBytes {
-		callerQual = ""
-		calleeQual = ""
-		out = encode()
-	}
-	if len(out) > maxInlineEdgeBytes {
-		callerName = truncateUTF8Bytes(callerName, 80)
-		calleeName = truncateUTF8Bytes(calleeName, 80)
-		callerKind = truncateUTF8Bytes(callerKind, 16)
-		lang = truncateUTF8Bytes(lang, 16)
-		topDir = truncateUTF8Bytes(topDir, 32)
-		path = truncateUTF8Bytes(path, 160)
-		out = encode()
-	}
+	out = append(out, flags)
+	var nums [12]byte
+	binary.LittleEndian.PutUint32(nums[0:4], uint32(int32(e.CallerStartLine)))
+	binary.LittleEndian.PutUint32(nums[4:8], uint32(int32(e.CallerEndLine)))
+	binary.LittleEndian.PutUint32(nums[8:12], uint32(int32(e.Line)))
+	out = append(out, nums[:]...)
+	out = appendUvarintString(out, e.CallerName)
+	out = appendUvarintString(out, e.CallerQualifiedName)
+	out = appendUvarintString(out, e.CallerKind)
+	out = appendUvarintString(out, e.CalleeName)
+	out = appendUvarintString(out, e.CalleeQualifiedName)
+	out = appendUvarintString(out, e.Lang)
+	out = appendUvarintString(out, e.Path)
+	out = appendUvarintString(out, e.TopDir)
+	out = appendUvarintString(out, snippet)
 	return out
+}
+
+func encodeNativeChunkKey(ownerKey []byte, chunkIdx uint16) []byte {
+	k := make([]byte, 0, len(nativeCGChunkPrefix)+len(ownerKey)+3)
+	k = append(k, nativeCGChunkPrefix...)
+	k = append(k, ownerKey...)
+	k = append(k, 0)
+	var idxBuf [2]byte
+	binary.BigEndian.PutUint16(idxBuf[:], chunkIdx)
+	k = append(k, idxBuf[:]...)
+	return k
+}
+
+// writeNativeEdgeRecord writes an edge under ownerKey. Edges <= nativeCGMaxInline
+// are stored directly inline; oversized edges (e.g. deeply nested paths/symbols)
+// are split losslessly into inline continuation chunks under \x00cg/c/ so
+// identity fields are never truncated and backenddb.Batch.Set never exceeds
+// PointerThreshold.
+func writeNativeEdgeRecord(batch interface {
+	Set(key, value []byte) error
+}, pPrefix, ownerKey, fullVal []byte) error {
+	if len(fullVal) <= nativeCGMaxInline {
+		valCopy := append([]byte(nil), fullVal...)
+		if err := batch.Set(ownerKey, valCopy); err != nil {
+			return err
+		}
+		return batch.Set(encodeNativeParentEntryKey(pPrefix, ownerKey), nil)
+	}
+	// Chunked lossless envelope: [version(1)][flags|chunked(1)][numExtraChunks(2)][first chunk...]
+	firstLen := min(len(fullVal), nativeCGChunkPayload)
+	rem := fullVal[firstLen:]
+	numExtra := (len(rem) + nativeCGChunkPayload - 1) / nativeCGChunkPayload
+	head := make([]byte, 4+firstLen)
+	head[0] = nativeCGVersion
+	head[1] = nativeCGFlagChunked
+	binary.BigEndian.PutUint16(head[2:4], uint16(numExtra))
+	copy(head[4:], fullVal[:firstLen])
+	if err := batch.Set(ownerKey, head); err != nil {
+		return err
+	}
+	if err := batch.Set(encodeNativeParentEntryKey(pPrefix, ownerKey), nil); err != nil {
+		return err
+	}
+	for ci := 0; ci < numExtra; ci++ {
+		start := ci * nativeCGChunkPayload
+		end := min(start+nativeCGChunkPayload, len(rem))
+		cKey := encodeNativeChunkKey(ownerKey, uint16(ci))
+		cVal := append([]byte(nil), rem[start:end]...)
+		if err := batch.Set(cKey, cVal); err != nil {
+			return err
+		}
+		if err := batch.Set(encodeNativeParentEntryKey(pPrefix, cKey), nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *NativeGraphView) decodeEdgeRecord(ownerKey, raw []byte) (NativeCodeGraphEdge, error) {
+	if len(raw) >= 4 && raw[0] == nativeCGVersion && raw[1]&nativeCGFlagChunked != 0 {
+		numExtra := int(binary.BigEndian.Uint16(raw[2:4]))
+		buf := make([]byte, 0, len(raw)-4+numExtra*nativeCGChunkPayload)
+		buf = append(buf, raw[4:]...)
+		for ci := 0; ci < numExtra; ci++ {
+			cVal, err := v.snap.Get(encodeNativeChunkKey(ownerKey, uint16(ci)))
+			if err != nil {
+				return NativeCodeGraphEdge{}, err
+			}
+			buf = append(buf, cVal...)
+		}
+		return decodeNativeCodeGraphEdgeValue(buf)
+	}
+	return decodeNativeCodeGraphEdgeValue(raw)
 }
 
 func decodeNativeCodeGraphEdgeValue(raw []byte) (NativeCodeGraphEdge, error) {
@@ -415,28 +456,18 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 				continue
 			}
 			valScratch = encodeNativeCodeGraphEdgeValue(valScratch, e)
-			valCopy := append([]byte(nil), valScratch...)
 			seq := uint32(idx)
 			rKey := encodeNativeRevKey(calleeLower, e.IsTest, parentID, callerLower, e.Line, seq)
 			fKey := encodeNativeFwdKey(callerLower, parentID, calleeLower, e.Line, seq)
-			if err := batch.Set(rKey, valCopy); err != nil {
+			if err := writeNativeEdgeRecord(batch, pPrefix, rKey, valScratch); err != nil {
 				return err
 			}
-			if err := batch.Set(fKey, valCopy); err != nil {
-				return err
-			}
-			if err := batch.Set(encodeNativeParentEntryKey(pPrefix, rKey), nil); err != nil {
-				return err
-			}
-			if err := batch.Set(encodeNativeParentEntryKey(pPrefix, fKey), nil); err != nil {
+			if err := writeNativeEdgeRecord(batch, pPrefix, fKey, valScratch); err != nil {
 				return err
 			}
 		}
 	}
 
-	if err := batch.Set([]byte(nativeCGMetaKey), []byte{nativeCGVersion}); err != nil {
-		return err
-	}
 	return batch.Write()
 }
 
@@ -565,7 +596,7 @@ func (v *NativeGraphView) scanCallerPartition(
 				}
 			}
 		}
-		edge, decErr := decodeNativeCodeGraphEdgeValue(it.Value())
+		edge, decErr := v.decodeEdgeRecord(k, it.Value())
 		if decErr == nil {
 			if !fn(edge) {
 				return false, nil
@@ -609,7 +640,7 @@ func (v *NativeGraphView) ScanCallees(
 				}
 			}
 		}
-		edge, decErr := decodeNativeCodeGraphEdgeValue(it.Value())
+		edge, decErr := v.decodeEdgeRecord(k, it.Value())
 		if decErr == nil {
 			if !fn(edge) {
 				return nil

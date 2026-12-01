@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -89,8 +90,14 @@ func TestNativeCodeGraph_DurabilityReopenIncrementalAndCompact(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
 			}
+			if st.HasNativeCodeGraph() {
+				t.Fatalf("expected HasNativeCodeGraph=false before MarkNativeCodeGraphReady")
+			}
+			if err := st.MarkNativeCodeGraphReady(); err != nil {
+				t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+			}
 			if !st.HasNativeCodeGraph() {
-				t.Fatalf("expected HasNativeCodeGraph=true")
+				t.Fatalf("expected HasNativeCodeGraph=true after MarkNativeCodeGraphReady")
 			}
 
 			// Verify compaction + checkpoint preserves all native adjacency keys.
@@ -221,5 +228,124 @@ func TestNativeCodeGraph_DurabilityReopenIncrementalAndCompact(t *testing.T) {
 				t.Fatalf("expected 1 caller for helperthree, got %d", count3)
 			}
 		})
+	}
+}
+
+func TestNativeCodeGraph_OversizedLosslessEdgeChunkingAndCleanup(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	rw, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	// Construct an edge whose encoded payload is well over 512 bytes (PointerThreshold)
+	// with deeply nested path and long qualified names to verify lossless chunking.
+	longPath := strings.Repeat("deeply/nested/module/", 12) + "very_long_source_file_name.go"
+	longCaller := "VeryLongPackagePrefix_" + strings.Repeat("NestedScope_", 10) + "CallerFunc"
+	longCallee := "VeryLongTargetPrefix_" + strings.Repeat("NestedTarget_", 10) + "CalleeFunc"
+	parentID := "file:" + longPath
+
+	edge := store.NativeCodeGraphEdge{
+		CallerName:          longCaller,
+		CallerLower:         strings.ToLower(longCaller),
+		CallerQualifiedName: longPath + "::" + longCaller,
+		CallerKind:          "func",
+		CallerStartLine:     100,
+		CallerEndLine:       145,
+		CalleeName:          longCallee,
+		CalleeLower:         strings.ToLower(longCallee),
+		CalleeQualifiedName: longPath + "::" + longCallee,
+		Lang:                "go",
+		Path:                longPath,
+		TopDir:              "deeply",
+		ParentID:            parentID,
+		Line:                120,
+		IsTest:              false,
+		Snippet:             longCallee + "(arg1, arg2, arg3)",
+	}
+
+	if err := rw.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{
+		parentID: {edge},
+	}, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch oversized: %v", err)
+	}
+	if rw.HasNativeCodeGraph() {
+		t.Fatalf("expected HasNativeCodeGraph=false before MarkNativeCodeGraphReady")
+	}
+	if err := rw.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+	if !rw.HasNativeCodeGraph() {
+		t.Fatalf("expected HasNativeCodeGraph=true after MarkNativeCodeGraphReady")
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("rw.Close: %v", err)
+	}
+
+	// Reopen read-only and verify lossless round-trip for both ScanCallers and ScanCallees.
+	ro, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("store.Open ro: %v", err)
+	}
+	view, err := ro.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	var callers []store.NativeCodeGraphEdge
+	if err := view.ScanCallers(edge.CalleeLower, true, nil, func(e store.NativeCodeGraphEdge) bool {
+		callers = append(callers, e)
+		return true
+	}); err != nil {
+		t.Fatalf("ScanCallers: %v", err)
+	}
+	if len(callers) != 1 {
+		t.Fatalf("expected 1 caller, got %d", len(callers))
+	}
+	got := callers[0]
+	if got.Path != longPath || got.CallerName != longCaller || got.CalleeName != longCallee || got.CallerQualifiedName != edge.CallerQualifiedName || got.CalleeQualifiedName != edge.CalleeQualifiedName {
+		t.Fatalf("lossy round-trip on oversized edge:\ngot:  %+v\nwant: %+v", got, edge)
+	}
+
+	var callees []store.NativeCodeGraphEdge
+	if err := view.ScanCallees(edge.CallerLower, nil, func(e store.NativeCodeGraphEdge) bool {
+		callees = append(callees, e)
+		return true
+	}); err != nil {
+		t.Fatalf("ScanCallees: %v", err)
+	}
+	if len(callees) != 1 || callees[0].Path != longPath || callees[0].CalleeName != longCallee {
+		t.Fatalf("unexpected oversized ScanCallees result: %+v", callees)
+	}
+	_ = view.Close()
+	_ = ro.Close()
+
+	// Delete parentID and verify both adjacency entries and continuation chunks are removed.
+	rw2, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen rw2: %v", err)
+	}
+	defer func() { _ = rw2.Close() }()
+	if err := rw2.ReplaceFileCodeGraphEdgesBatch(nil, []string{parentID}); err != nil {
+		t.Fatalf("delete oversized parent: %v", err)
+	}
+	view2, err := rw2.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot 2: %v", err)
+	}
+	defer func() { _ = view2.Close() }()
+	remaining := 0
+	if err := view2.ScanCallers(edge.CalleeLower, true, nil, func(store.NativeCodeGraphEdge) bool {
+		remaining++
+		return true
+	}); err != nil {
+		t.Fatalf("ScanCallers after delete: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 callers after deleting oversized parent, got %d", remaining)
 	}
 }
