@@ -320,8 +320,9 @@ aliases = [
 	if !reflect.DeepEqual(resolved[0].Aliases, []string{"snissn/kpx-work"}) {
 		t.Fatalf("astra-work aliases = %v, want [snissn/kpx-work]", resolved[0].Aliases)
 	}
-	// Manual aliases normalized: trimmed, empty dropped, self-aliases matching name/github_repo dropped, deduped case-insensitively.
-	wantManual := []string{"snissn/old-name", "snissn/legacy-v1"}
+	// Manual aliases normalized: trimmed, empty dropped, self-alias matching name dropped,
+	// differing github_repo kept (deduplicated case-insensitively).
+	wantManual := []string{"snissn/old-name", "SNISSN/CANONICAL-GH", "snissn/legacy-v1"}
 	if !reflect.DeepEqual(resolved[1].Aliases, wantManual) {
 		t.Fatalf("manual aliases = %v, want %v", resolved[1].Aliases, wantManual)
 	}
@@ -342,8 +343,27 @@ aliases = [
 	if !reflect.DeepEqual(resolvedBack[0].Aliases, []string{"snissn/kpx-work"}) {
 		t.Fatalf("round-trip astra-work aliases = %v", resolvedBack[0].Aliases)
 	}
-	if len(resolvedBack[1].Aliases) != 2 {
-		t.Fatalf("round-trip manual aliases = %v, want 2 entries", resolvedBack[1].Aliases)
+	if len(resolvedBack[1].Aliases) != 3 {
+		t.Fatalf("round-trip manual aliases = %v, want 3 entries", resolvedBack[1].Aliases)
+	}
+
+	// Regression: RepoEntry with custom name and omitted github_repo must still include
+	// the origin-detected GitHubRepo slug ("snissn/kpx-work") in Aliases.
+	omitGHReg := RegistryConfig{
+		Repos: []RepoEntry{
+			{
+				Name:    "snissn/astra-work",
+				Path:    repoAstra,
+				DataDir: filepath.Join(tmp, "data-astra-omit-gh"),
+			},
+		},
+	}
+	omitResolved, _, _, err := ResolveRepoConfigs(omitGHReg, regPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs omitted github_repo: %v", err)
+	}
+	if !reflect.DeepEqual(omitResolved[0].Aliases, []string{"snissn/kpx-work"}) {
+		t.Fatalf("omitted github_repo aliases = %v, want [snissn/kpx-work]", omitResolved[0].Aliases)
 	}
 
 	// JSON registry parsing with aliases + explicit alias matching auto-detected origin is deduplicated.

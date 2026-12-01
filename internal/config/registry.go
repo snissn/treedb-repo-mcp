@@ -302,6 +302,7 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 	if err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
 	}
+	detectedGH := strings.TrimSpace(cfg.GitHubRepo)
 	if err := applyRepoSettings(&cfg, reg.Defaults); err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("defaults: %w", err)
 	}
@@ -348,12 +349,17 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 		}
 	}
 	rawAliases := append([]string(nil), entry.Aliases...)
-	if detectedGH, err := DetectGitHubRepo(cfg.RepoDir); err == nil {
+	if strings.TrimSpace(cfg.GitHubRepo) != "" {
+		if valid, vErr := ValidateGitHubRepoSlug(cfg.GitHubRepo); vErr == nil {
+			rawAliases = append(rawAliases, valid)
+		}
+	}
+	if detectedGH != "" {
 		if valid, vErr := ValidateGitHubRepoSlug(detectedGH); vErr == nil {
 			rawAliases = append(rawAliases, valid)
 		}
 	}
-	aliases := normalizeRepoAliases(rawAliases, name, cfg.GitHubRepo)
+	aliases := normalizeRepoAliases(rawAliases, name)
 	return NamedRepoConfig{
 		Name:        name,
 		Aliases:     aliases,
@@ -365,12 +371,11 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 	}, nil
 }
 
-func normalizeRepoAliases(raw []string, name, githubRepo string) []string {
+func normalizeRepoAliases(raw []string, name string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
 	nameLower := strings.ToLower(strings.TrimSpace(name))
-	ghLower := strings.ToLower(strings.TrimSpace(githubRepo))
 	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, a := range raw {
@@ -379,7 +384,7 @@ func normalizeRepoAliases(raw []string, name, githubRepo string) []string {
 			continue
 		}
 		lower := strings.ToLower(a)
-		if lower == nameLower || (ghLower != "" && lower == ghLower) {
+		if lower == nameLower {
 			continue
 		}
 		if _, dup := seen[lower]; dup {

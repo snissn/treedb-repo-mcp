@@ -478,6 +478,9 @@ func (m *MultiDaemon) unregisterAliasesLocked(mr *MountedRepo) {
 				kept = append(kept, r)
 			}
 		}
+		for i := len(kept); i < len(list); i++ {
+			list[i] = nil
+		}
 		if len(kept) == 0 {
 			delete(m.aliasToRepos, lower)
 		} else {
