@@ -399,9 +399,11 @@ func (e *Engine) codeGraphWithOverlay(
 				return resp, csrErr
 			}
 			if csr != nil {
-				eqc.csr = csr
-				if len(masked) > 0 {
-					eqc.maskedPathID = csr.maskPaths(masked)
+				if ov == nil || (csr.baseHeadSHA != "" && csr.baseHeadSHA == ov.BaseSHA && csr.baseSyncedAt.Equal(ov.BaseSyncedAt)) {
+					eqc.csr = csr
+					if len(masked) > 0 {
+						eqc.maskedPathID = csr.maskPaths(masked)
+					}
 				}
 			}
 		}
@@ -1045,7 +1047,10 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 			if out[i].Path != out[j].Path {
 				return out[i].Path < out[j].Path
 			}
-			return out[i].Line < out[j].Line
+			if out[i].Line != out[j].Line {
+				return out[i].Line < out[j].Line
+			}
+			return out[i].CalleeQualifiedName < out[j].CalleeQualifiedName
 		})
 		return out, nil
 	}

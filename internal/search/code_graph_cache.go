@@ -3,9 +3,13 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 const csrNoSymID = ^uint32(0)
@@ -36,6 +40,8 @@ type csrEdge struct {
 // short-circuit test edges in O(1).
 type csrCallGraph struct {
 	gen          uint64
+	baseHeadSHA  string
+	baseSyncedAt time.Time
 	strings      []string
 	pathToID     map[string]uint32
 	symLowerToID map[string]uint32
@@ -110,7 +116,7 @@ func (e *Engine) getOrBuildGraphCache(ctx context.Context) (*csrCallGraph, error
 		return g, nil
 	}
 
-	built, err := buildCSRCallGraph(ctx, e.store.RepoEdges, genBefore)
+	built, err := buildCSRCallGraph(ctx, e.store, genBefore)
 	if err != nil {
 		return nil, err
 	}
@@ -131,13 +137,27 @@ func (e *Engine) getOrBuildGraphCache(ctx context.Context) (*csrCallGraph, error
 	return nil, nil
 }
 
-func buildCSRCallGraph(ctx context.Context, col *collections.Collection, gen uint64) (*csrCallGraph, error) {
-	if col == nil {
+func readRepoSyncWatermark(st *store.Store) (string, time.Time, bool) {
+	if st == nil {
+		return "", time.Time{}, false
+	}
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		return "", time.Time{}, false
+	}
+	return strings.TrimSpace(rec.HeadSHA), rec.SyncedAt, true
+}
+
+func buildCSRCallGraph(ctx context.Context, st *store.Store, gen uint64) (*csrCallGraph, error) {
+	if st == nil || st.RepoEdges == nil {
 		return nil, nil
 	}
+	col := st.RepoEdges
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	headBefore, syncedBefore, okBefore := readRepoSyncWatermark(st)
 
 	strs := make([]string, 1, 1024) // index 0 is ""
 	strMap := make(map[string]uint32, 1024)
@@ -216,7 +236,14 @@ func buildCSRCallGraph(ctx context.Context, col *collections.Collection, gen uin
 			isTest := isTestSourcePath(doc.Path)
 			callerSymID := internSymLower(callerLower)
 
-			for calleeLowerKey, calls := range doc.Calls {
+			calleeKeys := make([]string, 0, len(doc.Calls))
+			for k := range doc.Calls {
+				calleeKeys = append(calleeKeys, k)
+			}
+			sort.Strings(calleeKeys)
+
+			for _, calleeLowerKey := range calleeKeys {
+				calls := doc.Calls[calleeLowerKey]
 				for _, call := range calls {
 					calleeQual := call.CalleeQualifiedName
 					if calleeQual == "" {
@@ -303,8 +330,15 @@ func buildCSRCallGraph(ctx context.Context, col *collections.Collection, gen uin
 		}
 	}
 
+	headAfter, syncedAfter, okAfter := readRepoSyncWatermark(st)
+	if okBefore != okAfter || headBefore != headAfter || !syncedBefore.Equal(syncedAfter) {
+		return nil, nil
+	}
+
 	return &csrCallGraph{
 		gen:          gen,
+		baseHeadSHA:  headBefore,
+		baseSyncedAt: syncedBefore,
 		strings:      strs,
 		pathToID:     pathToID,
 		symLowerToID: symLowerToID,

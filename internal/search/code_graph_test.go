@@ -922,3 +922,161 @@ func CallerIter%d() {
 		t.Fatalf("expected ONLY %s after concurrent invalidations, got %+v", wantCaller, finalRes.Callers)
 	}
 }
+
+func TestCodeGraph_CSRCacheRefWatermarkFallbackOnStaleCache(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/wm.go", `package pkg
+
+func TargetWM() {}
+
+func CallerC1() {
+	TargetWM()
+}
+`)
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "commit C1")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	eng.EnableGraphCache()
+
+	// Warm CSR cache at commit C1.
+	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "TargetWM",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("C1 CodeGraph: %v", err)
+	}
+	if len(res1.Callers) != 1 || res1.Callers[0].CallerName != "CallerC1" {
+		t.Fatalf("expected CallerC1 at C1, got %+v", res1.Callers)
+	}
+
+	// Commit C2 replacing CallerC1 with CallerC2 and SyncRepo WITHOUT calling
+	// eng.InvalidateGraphCache(), simulating the race window between SyncRepo
+	// updating sync_state and daemon invalidation.
+	write("pkg/wm.go", `package pkg
+
+func TargetWM() {}
+
+func CallerC2() {
+	TargetWM()
+}
+`)
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "commit C2")
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("C2 SyncRepo: %v", err)
+	}
+
+	// Commit-pinned query at HEAD (C2) must detect CSR watermark mismatch and
+	// fall back to DB instead of returning stale C1 edges stamped with C2.
+	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "TargetWM",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("C2 CodeGraph: %v", err)
+	}
+	if len(res2.Callers) != 1 || res2.Callers[0].CallerName != "CallerC2" {
+		t.Fatalf("expected fallback to DB returning ONLY CallerC2 at C2, got %+v", res2.Callers)
+	}
+}
+
+func TestCodeGraph_CSRCacheSameLineCalleesDeterministicParity(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	full := filepath.Join(repoDir, "pkg/sameline.go")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(`package pkg
+
+func Zeta() {}
+func Alpha() {}
+func Middle() {}
+
+func SameLineCaller() {
+	Zeta(); Alpha(); Middle()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	uncached := search.NewEngine(st)
+	cached := search.NewEngine(st)
+	cached.EnableGraphCache()
+
+	opts := search.CodeGraphOptions{
+		Symbol: "SameLineCaller",
+		Mode:   "callees",
+	}
+	want, err := uncached.CodeGraph(ctx, opts)
+	if err != nil {
+		t.Fatalf("uncached callees: %v", err)
+	}
+	got, err := cached.CodeGraph(ctx, opts)
+	if err != nil {
+		t.Fatalf("cached callees: %v", err)
+	}
+	want.ElapsedMs = 0
+	got.ElapsedMs = 0
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("same-line callees CSR vs uncached mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	if len(got.Callees) != 3 || got.Callees[0].CalleeQualifiedName != "Alpha" || got.Callees[1].CalleeQualifiedName != "Middle" || got.Callees[2].CalleeQualifiedName != "Zeta" {
+		t.Fatalf("expected deterministic [Alpha, Middle, Zeta] order on same line, got %+v", got.Callees)
+	}
+}
