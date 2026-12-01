@@ -682,13 +682,13 @@ var vectorSearchBufPool = sync.Pool{
 
 func defaultVectorCandidateBudget(reqTopK int, hasFilter bool) (candLimit, efSearch, rerankCands int) {
 	if hasFilter {
-		candLimit = min(2048, max(512, reqTopK*16))
-		efSearch = min(2048, max(512, candLimit))
+		candLimit = max(reqTopK, min(2048, max(512, reqTopK*16)))
+		efSearch = max(candLimit, min(2048, max(512, candLimit)))
 		rerankCands = candLimit
 		return candLimit, efSearch, rerankCands
 	}
-	candLimit = min(256, max(64, reqTopK*4))
-	efSearch = min(384, max(128, candLimit*2))
+	candLimit = max(reqTopK, min(256, max(64, reqTopK*4)))
+	efSearch = max(candLimit, min(384, max(128, candLimit*2)))
 	rerankCands = candLimit
 	return candLimit, efSearch, rerankCands
 }

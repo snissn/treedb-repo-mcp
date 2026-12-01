@@ -117,16 +117,21 @@ func TestDefaultVectorCandidateBudget(t *testing.T) {
 	}{
 		{reqTopK: 0, hasFilter: false, wantCand: 64, wantEf: 128, wantRer: 64},
 		{reqTopK: 1, hasFilter: false, wantCand: 64, wantEf: 128, wantRer: 64},
+		{reqTopK: 10, hasFilter: false, wantCand: 64, wantEf: 128, wantRer: 64},
 		{reqTopK: 19, hasFilter: false, wantCand: 76, wantEf: 152, wantRer: 76},
 		{reqTopK: 30, hasFilter: false, wantCand: 120, wantEf: 240, wantRer: 120},
 		{reqTopK: 64, hasFilter: false, wantCand: 256, wantEf: 384, wantRer: 256},
 		{reqTopK: 100, hasFilter: false, wantCand: 256, wantEf: 384, wantRer: 256},
+		{reqTopK: 256, hasFilter: false, wantCand: 256, wantEf: 384, wantRer: 256},
+		{reqTopK: 600, hasFilter: false, wantCand: 600, wantEf: 600, wantRer: 600},
 		{reqTopK: 0, hasFilter: true, wantCand: 512, wantEf: 512, wantRer: 512},
 		{reqTopK: 10, hasFilter: true, wantCand: 512, wantEf: 512, wantRer: 512},
 		{reqTopK: 30, hasFilter: true, wantCand: 512, wantEf: 512, wantRer: 512},
 		{reqTopK: 50, hasFilter: true, wantCand: 800, wantEf: 800, wantRer: 800},
 		{reqTopK: 100, hasFilter: true, wantCand: 1600, wantEf: 1600, wantRer: 1600},
 		{reqTopK: 200, hasFilter: true, wantCand: 2048, wantEf: 2048, wantRer: 2048},
+		{reqTopK: 2048, hasFilter: true, wantCand: 2048, wantEf: 2048, wantRer: 2048},
+		{reqTopK: 2500, hasFilter: true, wantCand: 2500, wantEf: 2500, wantRer: 2500},
 	}
 	for _, tc := range cases {
 		cand, ef, rer := defaultVectorCandidateBudget(tc.reqTopK, tc.hasFilter)
@@ -134,14 +139,14 @@ func TestDefaultVectorCandidateBudget(t *testing.T) {
 			t.Fatalf("defaultVectorCandidateBudget(%d, %v) = (%d, %d, %d), want (%d, %d, %d)",
 				tc.reqTopK, tc.hasFilter, cand, ef, rer, tc.wantCand, tc.wantEf, tc.wantRer)
 		}
-		if rer < cand {
-			t.Fatalf("defaultVectorCandidateBudget(%d, %v) violated rerankCands>=candLimit: %d < %d", tc.reqTopK, tc.hasFilter, rer, cand)
+		if cand < tc.reqTopK || ef < cand || rer != cand {
+			t.Fatalf("defaultVectorCandidateBudget(%d, %v) violated budget invariants: cand=%d ef=%d rer=%d", tc.reqTopK, tc.hasFilter, cand, ef, rer)
 		}
 	}
 	for _, hasFilter := range []bool{false, true} {
-		for k := 0; k <= 300; k++ {
+		for k := 0; k <= 3000; k++ {
 			cand, ef, rer := defaultVectorCandidateBudget(k, hasFilter)
-			if rer < cand || ef < cand || cand <= 0 {
+			if cand < k || rer != cand || ef < cand || cand <= 0 {
 				t.Fatalf("invariant broken at k=%d hasFilter=%v: cand=%d ef=%d rer=%d", k, hasFilter, cand, ef, rer)
 			}
 		}
