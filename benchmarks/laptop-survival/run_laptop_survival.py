@@ -30,6 +30,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 MAX_RSS_RE = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
@@ -44,12 +45,16 @@ def parse_mem_limit_mb(mem_limit: str) -> int:
     return int(s)
 
 
-def cgroup_wrap(cmd, mem_limit: str):
-    return [
+def cgroup_wrap(cmd, mem_limit: str, unit_name: str = ""):
+    prefix = [
         "systemd-run",
         "--user",
         "--scope",
         "--quiet",
+    ]
+    if unit_name:
+        prefix += ["--unit", f"{unit_name}.scope"]
+    return prefix + [
         "-p",
         f"MemoryMax={mem_limit}",
         "-p",
@@ -58,17 +63,48 @@ def cgroup_wrap(cmd, mem_limit: str):
     ] + cmd
 
 
-def detect_oom(returncode: int, stderr: str) -> bool:
+def stop_scope_unit(unit_name: str):
+    if not unit_name:
+        return
+    scope = f"{unit_name}.scope"
+    for action in (["kill", "-s", "SIGKILL", scope], ["stop", scope]):
+        try:
+            subprocess.run(
+                ["systemctl", "--user"] + action,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+
+def detect_oom(returncode: int, stderr: str, oom_kills=None) -> bool:
+    if oom_kills is not None:
+        return oom_kills > 0
     if returncode in (137, -9):
         return True
     low = (stderr or "").lower()
     return (
-        "terminated by signal 9" in low
-        or "command terminated by signal 9" in low
-        or "out of memory" in low
+        "out of memory" in low
         or "cannot allocate memory" in low
-        or "oom" in low
     )
+
+
+def read_cgroup_oom_kill_count(pid: int):
+    try:
+        with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    rel = line.strip()[3:]
+                    p = f"/sys/fs/cgroup{rel}/memory.events"
+                    if os.path.exists(p):
+                        for ev in Path(p).read_text().splitlines():
+                            if ev.startswith("oom_kill "):
+                                return int(ev.split()[1])
+    except OSError:
+        pass
+    return None
 
 
 def read_proc_rss_mib(pid: int) -> dict:
@@ -121,7 +157,8 @@ def find_descendants(root_pid: int):
 
 
 def run_timed_capped(cmd, mem_limit: str, cwd=None, env=None, timeout=1800, poll_proc=True):
-    full_cmd = cgroup_wrap(["/usr/bin/time", "-v"] + cmd, mem_limit)
+    unit_name = f"bench-surv-{uuid.uuid4().hex[:10]}"
+    full_cmd = cgroup_wrap(["/usr/bin/time", "-v"] + cmd, mem_limit, unit_name=unit_name)
     t0 = time.perf_counter()
     if not poll_proc:
         try:
@@ -147,6 +184,7 @@ def run_timed_capped(cmd, mem_limit: str, cwd=None, env=None, timeout=1800, poll
                 "stderr": proc.stderr,
             }
         except subprocess.TimeoutExpired as exc:
+            stop_scope_unit(unit_name)
             elapsed_s = time.perf_counter() - t0
             return {
                 "returncode": 124,
@@ -157,7 +195,10 @@ def run_timed_capped(cmd, mem_limit: str, cwd=None, env=None, timeout=1800, poll
                 "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
                 "stderr": f"timeout after {timeout}s",
             }
+        finally:
+            stop_scope_unit(unit_name)
 
+    oom_kills_seen = None
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f, \
          tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f:
         p = subprocess.Popen(
@@ -172,36 +213,47 @@ def run_timed_capped(cmd, mem_limit: str, cwd=None, env=None, timeout=1800, poll
         cg_peak = 0.0
         deadline = t0 + timeout
         timed_out = False
-        while p.poll() is None:
-            if time.perf_counter() > deadline:
-                timed_out = True
-                for cp in reversed(find_descendants(p.pid)):
+        try:
+            while p.poll() is None:
+                if time.perf_counter() > deadline:
+                    timed_out = True
+                    stop_scope_unit(unit_name)
+                    for cp in reversed(find_descendants(p.pid)):
+                        try:
+                            os.kill(cp, signal.SIGKILL)
+                        except OSError:
+                            pass
                     try:
-                        os.kill(cp, signal.SIGKILL)
+                        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
                     except OSError:
                         pass
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+                    break
+                for cp in find_descendants(p.pid):
+                    st = read_proc_rss_mib(cp)
+                    for k in peaks:
+                        if st.get(k, 0.0) > peaks[k]:
+                            peaks[k] = st[k]
+                    cg = read_cgroup_peak_mib(cp)
+                    if cg and cg > cg_peak:
+                        cg_peak = cg
+                    okc = read_cgroup_oom_kill_count(cp)
+                    if okc is not None:
+                        oom_kills_seen = max(oom_kills_seen or 0, okc)
+                time.sleep(0.2)
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                stop_scope_unit(unit_name)
                 try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except OSError:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
                     pass
-                try:
-                    p.kill()
-                except OSError:
-                    pass
-                break
-            for cp in find_descendants(p.pid):
-                st = read_proc_rss_mib(cp)
-                for k in peaks:
-                    if st.get(k, 0.0) > peaks[k]:
-                        peaks[k] = st[k]
-                cg = read_cgroup_peak_mib(cp)
-                if cg and cg > cg_peak:
-                    cg_peak = cg
-            time.sleep(0.2)
-        try:
-            p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+        finally:
+            stop_scope_unit(unit_name)
         elapsed_s = time.perf_counter() - t0
         out_f.seek(0)
         err_f.seek(0)
@@ -224,7 +276,7 @@ def run_timed_capped(cmd, mem_limit: str, cwd=None, env=None, timeout=1800, poll
     return {
         "returncode": p.returncode,
         "timed_out": False,
-        "oom_killed": detect_oom(p.returncode, stderr),
+        "oom_killed": detect_oom(p.returncode, stderr, oom_kills=oom_kills_seen),
         "elapsed_s": round(elapsed_s, 3),
         "peak_rss_mib": rss_mib,
         "cgroup_peak_mib": round(cg_peak, 2) if cg_peak > 0 else None,
@@ -237,29 +289,38 @@ def run_timed_capped(cmd, mem_limit: str, cwd=None, env=None, timeout=1800, poll
 def run_timed_direct(cmd, cwd=None, env=None, timeout=120):
     full_cmd = ["/usr/bin/time", "-v"] + cmd
     t0 = time.perf_counter()
+    p = subprocess.Popen(
+        full_cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            full_cmd,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-        )
+        stdout, stderr = p.communicate(timeout=timeout)
         elapsed_s = time.perf_counter() - t0
-        m = MAX_RSS_RE.search(proc.stderr)
+        m = MAX_RSS_RE.search(stderr)
         rss_mib = round(int(m.group(1)) / 1024.0, 2) if m else None
         return {
-            "returncode": proc.returncode,
+            "returncode": p.returncode,
             "timed_out": False,
-            "oom_killed": detect_oom(proc.returncode, proc.stderr),
+            "oom_killed": detect_oom(p.returncode, stderr),
             "elapsed_s": round(elapsed_s, 3),
             "peak_rss_mib": rss_mib,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
+            "stdout": stdout,
+            "stderr": stderr,
         }
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except OSError:
+            p.kill()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         return {
             "returncode": 124,
             "timed_out": True,
@@ -464,11 +525,13 @@ def bench_query_runner(runner_fn, warmup: int = 2, iters: int = 10):
 
 
 def bench_query_capped(cmd, mem_limit: str, cwd=None, env=None, warmup: int = 2, iters: int = 10, timeout: int = 120):
-    return bench_query_runner(
+    res = bench_query_runner(
         lambda: run_timed_capped(cmd, mem_limit, cwd=cwd, env=env, timeout=timeout, poll_proc=False),
         warmup=warmup,
         iters=iters,
     )
+    res["timing_boundary"] = "includes_systemd_scope"
+    return res
 
 
 def bench_query_direct(cmd, cwd=None, env=None, warmup: int = 2, iters: int = 10, timeout: int = 120):
@@ -567,6 +630,8 @@ def run_xerj_under_cap(corpus_cfg: dict, xerj_bin: str, c_root: Path, mem_limit:
     # it via a sentinel file, so queries also run against the capped server.
     done_flag = c_root / "xerj_done.flag"
     idx_meta = c_root / "xerj_idx_meta.json"
+    srv_err_log = c_root / "xerj_srv.stderr"
+    time_log = c_root / "xerj_idx.time"
     scope_script = f"""
 import json, os, re, subprocess, sys, time, http.client
 url = {url!r}
@@ -576,9 +641,12 @@ data = {str(xerj_data)!r}
 repo = {str(repo_xerj)!r}
 done_flag = {str(done_flag)!r}
 idx_meta = {str(idx_meta)!r}
+srv_err_log = {str(srv_err_log)!r}
+time_log = {str(time_log)!r}
+srv_err_fh = open(srv_err_log, "w", encoding="utf-8")
 srv = subprocess.Popen(
     [xerj, "--insecure", "--port", str(port), "-d", data, "--embed-mode", "lexical", "--disable-feedback"],
-    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+    stdout=subprocess.DEVNULL, stderr=srv_err_fh
 )
 try:
     ready = False
@@ -597,25 +665,30 @@ try:
             pass
         time.sleep(0.1)
     if not ready:
-        meta = {{"rc": srv.returncode or 1, "oom": srv.returncode in (137, -9), "elapsed_s": 0.0, "stderr": "xerj server failed to start"}}
+        srv_err_fh.flush()
+        srv_tail = open(srv_err_log, "r", encoding="utf-8", errors="replace").read()[-500:]
+        meta = {{"rc": srv.returncode or 1, "oom": srv.returncode in (137, -9), "elapsed_s": 0.0, "stderr": srv_tail or "xerj server failed to start"}}
         open(idx_meta, "w").write(json.dumps(meta))
         sys.exit(meta["rc"])
     t0 = time.perf_counter()
     p = subprocess.run(
-        ["/usr/bin/time", "-v", xerj, "autoindex", repo, "--url", url, "--prefix", "ax", "--yes", "--disable-feedback"],
+        ["/usr/bin/time", "-v", "-o", time_log, xerj, "autoindex", repo, "--url", url, "--prefix", "ax", "--yes", "--disable-feedback"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout={index_timeout}
     )
     dt = time.perf_counter() - t0
-    m = re.search(r"Maximum resident set size \\(kbytes\\):\\s*(\\d+)", p.stderr)
+    time_txt = open(time_log, "r", encoding="utf-8", errors="replace").read() if os.path.exists(time_log) else ""
+    m = re.search(r"Maximum resident set size \\(kbytes\\):\\s*(\\d+)", time_txt)
     cli_rss = round(int(m.group(1)) / 1024.0, 2) if m else None
     srv_alive = (srv.poll() is None)
+    srv_err_fh.flush()
+    srv_tail = open(srv_err_log, "r", encoding="utf-8", errors="replace").read()[-400:]
     meta = {{
         "rc": p.returncode if srv_alive else (srv.returncode or 137),
         "srv_alive": srv_alive,
         "srv_pid": srv.pid,
         "elapsed_s": round(dt, 3),
         "cli_ru_maxrss_mib": cli_rss,
-        "stderr": p.stderr[-500:],
+        "stderr": (p.stderr[-400:] + ("\\n[server] " + srv_tail if srv_tail else "")).strip(),
     }}
     open(idx_meta, "w").write(json.dumps(meta))
     if meta["rc"] == 0 and srv_alive:
@@ -623,6 +696,7 @@ try:
             time.sleep(0.1)
     sys.exit(meta["rc"])
 finally:
+    srv_err_fh.close()
     if srv.poll() is None:
         srv.terminate()
         try:
@@ -632,17 +706,20 @@ finally:
             srv.wait()
 """
 
-    scope_cmd = cgroup_wrap(["python3", "-u", "-c", scope_script], mem_limit)
+    xerj_unit = f"bench-xerj-{uuid.uuid4().hex[:10]}"
+    scope_cmd = cgroup_wrap(["python3", "-u", "-c", scope_script], mem_limit, unit_name=xerj_unit)
     t0 = time.perf_counter()
     sp = subprocess.Popen(scope_cmd, env=xerj_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     peaks = {"vm_hwm_mib": 0.0, "vm_rss_mib": 0.0, "rss_anon_mib": 0.0, "rss_file_mib": 0.0}
     cg_peak = 0.0
+    oom_kills_seen = None
     deadline = t0 + index_timeout + 30
     timed_out = False
     try:
         while sp.poll() is None and not idx_meta.exists():
             if time.perf_counter() > deadline:
                 timed_out = True
+                stop_scope_unit(xerj_unit)
                 sp.kill()
                 break
             for cp in find_descendants(sp.pid):
@@ -653,6 +730,9 @@ finally:
                 cg = read_cgroup_peak_mib(cp)
                 if cg and cg > cg_peak:
                     cg_peak = cg
+                okc = read_cgroup_oom_kill_count(cp)
+                if okc is not None:
+                    oom_kills_seen = max(oom_kills_seen or 0, okc)
             time.sleep(0.25)
 
         xerj_disk = dir_size_mib(xerj_data)
@@ -671,7 +751,7 @@ finally:
 
         if not idx_meta.exists():
             out, err = sp.communicate()
-            oom = detect_oom(sp.returncode, err)
+            oom = detect_oom(sp.returncode, err, oom_kills=oom_kills_seen)
             return {
                 "survived_cap": False,
                 "fail_stage": "cold_index",
@@ -738,12 +818,20 @@ finally:
         cg_final = read_cgroup_peak_mib(meta["srv_pid"])
         if cg_final and cg_final > cg_peak:
             cg_peak = cg_final
+        oom_kills_final = read_cgroup_oom_kill_count(meta["srv_pid"])
         done_flag.write_text("stop")
         sp.wait(timeout=15)
-        all_ok = srv_still_alive and rpc_queries["symbol"].get("ok") and rpc_queries["search"].get("ok")
+        all_ok = (
+            srv_still_alive
+            and rpc_queries["symbol"].get("ok")
+            and rpc_queries["search"].get("ok")
+            and cli_queries["symbol"].get("ok")
+            and cli_queries["search"].get("ok")
+            and x_fresh["returncode"] == 0
+        )
         return {
             "survived_cap": bool(all_ok),
-            "oom_killed": not srv_still_alive,
+            "oom_killed": bool(oom_kills_final and oom_kills_final > 0),
             "cold_index_s": meta["elapsed_s"],
             "cgroup_peak_mib": round(cg_peak, 2) if cg_peak > 0 else None,
             "proc_peaks_mib": {k: round(v, 2) for k, v in peaks.items() if v > 0},
@@ -770,6 +858,7 @@ finally:
             except Exception:
                 sp.kill()
                 sp.wait()
+        stop_scope_unit(xerj_unit)
         try:
             subprocess.run(["pkill", "-f", str(xerj_data)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         except Exception:
@@ -846,6 +935,7 @@ def run_corpus(corpus_cfg: dict, bins: dict, work_root: Path, mem_limit: str, it
         sock_path = str(c_root / "tdb.sock")
         if os.path.exists(sock_path):
             os.unlink(sock_path)
+        tdb_daemon_unit = f"bench-tdb-{uuid.uuid4().hex[:10]}"
         daemon_cmd = cgroup_wrap(
             [
                 tdb_bin,
@@ -865,13 +955,16 @@ def run_corpus(corpus_cfg: dict, bins: dict, work_root: Path, mem_limit: str, it
                 "--skip-initial-sync",
             ],
             mem_limit=mem_limit,
+            unit_name=tdb_daemon_unit,
         )
-        daemon_proc = subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        daemon_proc = subprocess.Popen(daemon_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         warm_rpc_queries = {}
         thin_cli_queries = {}
         daemon_rss = {}
+        w_rpc_cold = {}
+        w_rpc_cached = {}
         warm_rpc_fresh = {"found_new_caller": False, "elapsed_ms": None, "drift_false_proven": False}
-        thin_cli_fresh = {"found_new_caller": False, "elapsed_ms": None, "drift_false_proven": False}
+        thin_cli_fresh = {"ok": False, "found_new_caller": False, "elapsed_ms": None, "drift_false_proven": False}
         daemon_ok = True
         try:
             if not wait_for_socket(sock_path, timeout_s=30.0):
@@ -927,14 +1020,20 @@ def run_corpus(corpus_cfg: dict, bins: dict, work_root: Path, mem_limit: str, it
             except subprocess.TimeoutExpired:
                 daemon_proc.kill()
                 daemon_proc.wait()
+            stop_scope_unit(tdb_daemon_unit)
 
-        all_ok = (
+        warm_rpc_ok = (
             daemon_ok
             and all(q.get("ok") for q in warm_rpc_queries.values())
-            and (not tdb_cli_bin or all(q.get("ok") for q in thin_cli_queries.values()))
+            and bool(w_rpc_cold.get("ok"))
+            and bool(w_rpc_cached.get("ok"))
+        )
+        thin_cli_ok = (
+            warm_rpc_ok
+            and (not tdb_cli_bin or (all(q.get("ok") for q in thin_cli_queries.values()) and bool(thin_cli_fresh.get("ok"))))
         )
         out["tools"]["treedb_warm_rpc"] = {
-            "survived_cap": all_ok,
+            "survived_cap": warm_rpc_ok,
             "oom_killed": False,
             "cold_index_s": tdb_idx["elapsed_s"],
             "index_peak_rss_mib": tdb_idx["peak_rss_mib"],
@@ -947,7 +1046,7 @@ def run_corpus(corpus_cfg: dict, bins: dict, work_root: Path, mem_limit: str, it
         }
         if tdb_cli_bin:
             out["tools"]["treedb_thin_cli"] = {
-                "survived_cap": all_ok,
+                "survived_cap": thin_cli_ok,
                 "oom_killed": False,
                 "cold_index_s": tdb_idx["elapsed_s"],
                 "index_peak_rss_mib": tdb_idx["peak_rss_mib"],

@@ -722,6 +722,11 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         xerj_env["XERJ_NO_AUTOSTART"] = "1"
         port = 19210 if name == "treedb-repo-mcp" else 19211
         url = f"http://127.0.0.1:{port}"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                raise RuntimeError(f"port {port} is already in use; refusing to benchmark an existing XERJ instance")
+        srv_err_path = c_root / "xerj_srv.stderr"
+        srv_err_fh = open(srv_err_path, "w", encoding="utf-8")
         xerj_proc = subprocess.Popen(
             [
                 xerj_bin,
@@ -736,12 +741,14 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
             ],
             env=xerj_env,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
+            stderr=srv_err_fh,
+            start_new_session=True,
         )
         try:
             if not wait_for_http("127.0.0.1", port, timeout_s=20.0):
                 raise RuntimeError(f"xerj node failed to start on {url}")
+            if xerj_proc.poll() is not None:
+                raise RuntimeError(f"xerj node exited during startup with code {xerj_proc.returncode}")
             idx_err_path = c_root / "xerj_idx.stderr"
             with open(idx_err_path, "w", encoding="utf-8") as idx_err_fh:
                 idx_p = subprocess.Popen(
@@ -761,11 +768,27 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
                     env=xerj_env,
                     stdout=subprocess.DEVNULL,
                     stderr=idx_err_fh,
-                    text=True,
+                    start_new_session=True,
                 )
                 t0 = time.perf_counter()
+                idx_deadline = t0 + 1800
                 srv_peaks = {"VmHWM": 0.0, "VmRSS": 0.0, "RssAnon": 0.0, "RssFile": 0.0}
                 while idx_p.poll() is None:
+                    if time.perf_counter() > idx_deadline:
+                        for cp in reversed(find_descendants(idx_p.pid)):
+                            try:
+                                os.kill(cp, signal.SIGKILL)
+                            except OSError:
+                                pass
+                        try:
+                            os.killpg(os.getpgid(idx_p.pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            idx_p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        raise subprocess.TimeoutExpired(["xerj", "autoindex"], 1800)
                     st = read_proc_rss_mib(xerj_proc.pid)
                     for k in srv_peaks:
                         if st.get(k, 0.0) > srv_peaks[k]:
@@ -839,12 +862,19 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
                 "branch_freshness_without_reindex": xerj_fresh_obj,
             }
         finally:
-            xerj_proc.terminate()
+            try:
+                os.killpg(os.getpgid(xerj_proc.pid), signal.SIGTERM)
+            except OSError:
+                xerj_proc.terminate()
             try:
                 xerj_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                xerj_proc.kill()
+                try:
+                    os.killpg(os.getpgid(xerj_proc.pid), signal.SIGKILL)
+                except OSError:
+                    xerj_proc.kill()
                 xerj_proc.wait()
+            srv_err_fh.close()
 
     return out
 
