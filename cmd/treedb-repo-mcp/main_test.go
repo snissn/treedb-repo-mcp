@@ -380,14 +380,14 @@ func TestSyncMaintainPlanFreshVsIncrementalAndModes(t *testing.T) {
 		t.Fatalf("expected isFreshColdSyncStore=true on empty store")
 	}
 
-	// 2. Cold sync with 0 deletions -> auto mode selects compact-only (no 10s text-v2 rewrite).
+	// 2. Cold sync with 0 deletions -> auto mode skips redundant post-sync maintenance (auto:skip).
 	rStats1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
 	if err != nil {
 		t.Fatalf("initial SyncRepo: %v", err)
 	}
 	action, mode := resolveSyncMaintainPlan("", freshBefore, rStats1.FilesDeleted, st)
-	if action != syncMaintainCompactOnly || mode != "auto:compact" {
-		t.Fatalf("cold sync plan = (%q, %q), want (%q, \"auto:compact\")", action, mode, syncMaintainCompactOnly)
+	if action != syncMaintainSkip || mode != "auto:skip" {
+		t.Fatalf("cold sync plan = (%q, %q), want (%q, \"auto:skip\")", action, mode, syncMaintainSkip)
 	}
 
 	// 3. Explicit overrides work as expected.

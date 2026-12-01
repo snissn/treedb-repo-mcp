@@ -441,7 +441,7 @@ func resolveSyncMaintainPlan(mode string, freshBefore bool, filesDeleted int, st
 		needsCompact, err := st.NeedsStorageCompaction()
 		freshCleanSync := freshBefore && filesDeleted == 0 && err == nil && !needsCompact
 		if freshCleanSync {
-			return syncMaintainCompactOnly, "auto:compact"
+			return syncMaintainSkip, "auto:skip"
 		}
 		return syncMaintainFull, "auto:full"
 	}
