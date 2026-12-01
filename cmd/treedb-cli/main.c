@@ -926,7 +926,7 @@ int main(int argc, char **argv) {
         fallback_exec(argc, argv);
     }
 
-    /* Ignore SIGPIPE so a dropped connection triggers fallback instead of killing us. */
+    /* Ignore SIGPIPE so a dropped connection returns an error instead of killing us. */
     (void)signal(SIGPIPE, SIG_IGN);
 
     /* Build HTTP/1.1 request headers + body. */
@@ -949,14 +949,17 @@ int main(int argc, char **argv) {
         close(fd);
         buf_free(&req);
         buf_free(&body);
-        fallback_exec(argc, argv);
+        fprintf(stderr, "error: out of memory building daemon request\n");
+        return 1;
     }
     buf_free(&body);
 
     if (!write_all(fd, req.data, req.len)) {
+        int saved_write_errno = errno;
         close(fd);
         buf_free(&req);
-        fallback_exec(argc, argv);
+        fprintf(stderr, "error: writing request to daemon: %s\n", strerror(saved_write_errno));
+        return 1;
     }
     buf_free(&req);
 
@@ -1003,20 +1006,23 @@ int main(int argc, char **argv) {
     const char *sep = resp.data ? find_bytes(resp.data, resp.len, "\r\n\r\n", 4) : NULL;
     if (sep == NULL) {
         buf_free(&resp);
-        fallback_exec(argc, argv);
+        fprintf(stderr, "error: invalid or incomplete response from daemon\n");
+        return 1;
     }
 
     size_t hdr_len = (size_t)(sep - resp.data);
     if (hdr_len < 12 || memcmp(resp.data, "HTTP/1.", 7) != 0) {
         buf_free(&resp);
-        fallback_exec(argc, argv);
+        fprintf(stderr, "error: invalid or incomplete response from daemon\n");
+        return 1;
     }
 
     /* Parse HTTP status code after first space on status line. */
     const char *sp = (const char *)memchr(resp.data, ' ', hdr_len);
     if (sp == NULL || (size_t)(sp - resp.data) + 4 > hdr_len) {
         buf_free(&resp);
-        fallback_exec(argc, argv);
+        fprintf(stderr, "error: invalid or incomplete response from daemon\n");
+        return 1;
     }
     sp++;
     while (sp < resp.data + hdr_len && *sp == ' ') sp++;
@@ -1025,7 +1031,8 @@ int main(int argc, char **argv) {
         !isdigit((unsigned char)sp[1]) ||
         !isdigit((unsigned char)sp[2])) {
         buf_free(&resp);
-        fallback_exec(argc, argv);
+        fprintf(stderr, "error: invalid or incomplete response from daemon\n");
+        return 1;
     }
     int status = (sp[0] - '0') * 100 + (sp[1] - '0') * 10 + (sp[2] - '0');
 

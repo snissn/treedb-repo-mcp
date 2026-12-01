@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -327,6 +328,39 @@ func OverlayEntry(x string) error {
 		}
 		if !strings.Contains(stderr, "unsupported --target") {
 			t.Fatalf("expected daemon error message on stderr, got: %q", stderr)
+		}
+	})
+
+	// 7. Premature EOF after connect() must report a live-daemon error WITHOUT falling back.
+	t.Run("PrematureDaemonEOFDoesNotFallback", func(t *testing.T) {
+		eofSock := filepath.Join(os.TempDir(), fmt.Sprintf("tdcli-eof-%d.sock", time.Now().UnixNano()))
+		t.Cleanup(func() { _ = os.Remove(eofSock) })
+
+		ln, err := net.Listen("unix", eofSock)
+		if err != nil {
+			t.Fatalf("net.Listen unix: %v", err)
+		}
+		defer ln.Close()
+
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			conn, err := ln.Accept()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}()
+
+		stdout, stderr, err := runShim("query", "--socket", eofSock, "LeafAction")
+		<-doneCh
+		if err == nil {
+			t.Fatalf("expected non-zero exit on premature daemon EOF, got nil (stdout=%q)", stdout)
+		}
+		if strings.Contains(stdout, "FALLBACK_ARGS:") {
+			t.Fatalf("must NOT fall back on premature daemon EOF, got stdout: %s", stdout)
+		}
+		if !strings.Contains(stderr, "error:") {
+			t.Fatalf("expected error message on stderr, got: %q", stderr)
 		}
 	})
 }
