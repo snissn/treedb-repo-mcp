@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
@@ -47,6 +48,7 @@ type NativeCodeGraphEdge struct {
 // zero-sidecar B+Tree prefix scans over grouped binary adjacency records.
 type NativeGraphView struct {
 	col *collections.Collection
+	mu  *sync.RWMutex
 }
 
 // HasNativeData reports whether the readiness marker exists in code_graph_adj.
@@ -62,6 +64,10 @@ func (v *NativeGraphView) HasNativeData() bool {
 func (v *NativeGraphView) Close() error {
 	if v == nil {
 		return nil
+	}
+	if v.mu != nil {
+		v.mu.RUnlock()
+		v.mu = nil
 	}
 	v.col = nil
 	return nil
@@ -98,7 +104,8 @@ func (s *Store) AcquireNativeGraphSnapshot() (*NativeGraphView, error) {
 	if s == nil || s.CodeGraphAdj == nil {
 		return nil, errors.New("store: code_graph_adj collection is nil")
 	}
-	return &NativeGraphView{col: s.CodeGraphAdj}, nil
+	s.codeGraphMu.RLock()
+	return &NativeGraphView{col: s.CodeGraphAdj, mu: &s.codeGraphMu}, nil
 }
 
 // sanitizeKeyToken injectively escapes '~' and control bytes < 0x20 so
@@ -397,11 +404,11 @@ func encodeNativeParentManifestID(parentID string) []byte {
 	return k
 }
 
-func (s *Store) deleteNativeParentManifests(parents map[string]struct{}) error {
+func (s *Store) collectNativeParentOwnedIDs(parents map[string]struct{}) ([][]byte, error) {
 	if len(parents) == 0 {
-		return nil
+		return nil, nil
 	}
-	var toDelete [][]byte
+	var out [][]byte
 	for p := range parents {
 		if p == "" {
 			continue
@@ -409,7 +416,7 @@ func (s *Store) deleteNativeParentManifests(parents map[string]struct{}) error {
 		mID := encodeNativeParentManifestID(p)
 		doc, found, err := getIntoWithRetry(s.CodeGraphAdj, mID)
 		if err != nil {
-			return fmt.Errorf("read native code graph parent manifest %q: %w", p, err)
+			return nil, fmt.Errorf("read native code graph parent manifest %q: %w", p, err)
 		}
 		if !found {
 			continue
@@ -417,20 +424,23 @@ func (s *Store) deleteNativeParentManifests(parents map[string]struct{}) error {
 		payload, err := unwrapBSONBinary(doc)
 		if err == nil {
 			if owned, decErr := decodeNativeParentManifest(payload); decErr == nil {
-				toDelete = append(toDelete, owned...)
+				out = append(out, owned...)
 			}
 		}
-		toDelete = append(toDelete, mID)
+		out = append(out, mID)
 	}
-	if len(toDelete) == 0 {
+	return out, nil
+}
+
+func (s *Store) deleteNativeIDsSorted(ids [][]byte) error {
+	if len(ids) == 0 {
 		return nil
 	}
-	sort.Slice(toDelete, func(i, j int) bool {
-		return bytes.Compare(toDelete[i], toDelete[j]) < 0
+	sort.Slice(ids, func(i, j int) bool {
+		return bytes.Compare(ids[i], ids[j]) < 0
 	})
-	// Deduplicate sorted IDs before DeleteBatch.
-	unique := toDelete[:0]
-	for _, id := range toDelete {
+	unique := ids[:0]
+	for _, id := range ids {
 		if len(unique) == 0 || !bytes.Equal(unique[len(unique)-1], id) {
 			unique = append(unique, id)
 		}
@@ -444,34 +454,20 @@ func (s *Store) deleteNativeParentManifests(parents map[string]struct{}) error {
 // ReplaceFileCodeGraphEdgesBatch replaces grouped binary call-graph adjacency
 // documents in TreeDB's `code_graph_adj` collection for all updated, replaced,
 // and deleted parent files. On cold syncs (replaceParents and deletedParents
-// empty), zero pre-read manifest lookups occur.
+// empty), zero pre-read manifest lookups occur. On incremental updates, writes
+// and in-place updates commit before stale IDs are deleted while holding
+// codeGraphMu so concurrent readers and crashes never observe missing edges.
 func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGraphEdge, replaceParents []string, deletedParents []string) error {
-	if s == nil || s.CodeGraphAdj == nil {
+	if s == nil {
 		return nil
 	}
 	if s.readOnly {
 		return errors.New("store: cannot write native code graph in read-only mode")
 	}
-	if len(updates) == 0 && len(replaceParents) == 0 && len(deletedParents) == 0 {
+	if s.CodeGraphAdj == nil {
 		return nil
 	}
-
-	cleanupParents := make(map[string]struct{}, len(replaceParents)+len(deletedParents))
-	for _, p := range replaceParents {
-		if p != "" {
-			cleanupParents[p] = struct{}{}
-		}
-	}
-	for _, p := range deletedParents {
-		if p != "" {
-			cleanupParents[p] = struct{}{}
-		}
-	}
-	if err := s.deleteNativeParentManifests(cleanupParents); err != nil {
-		return err
-	}
-
-	if len(updates) == 0 {
+	if len(updates) == 0 && len(replaceParents) == 0 && len(deletedParents) == 0 {
 		return nil
 	}
 
@@ -486,7 +482,6 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 
 	items := make([]kvDoc, 0, len(updates)*8)
 	var payloadScratch []byte
-
 	for parentID, edges := range updates {
 		if parentID == "" || len(edges) == 0 {
 			continue
@@ -529,61 +524,193 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 		payloadScratch = encodeNativeParentManifest(payloadScratch, ownedIDs)
 		items = append(items, kvDoc{id: mID, doc: wrapBSONBinary(payloadScratch)})
 	}
-
-	if len(items) == 0 {
-		return nil
-	}
-
 	sort.Slice(items, func(i, j int) bool {
 		return bytes.Compare(items[i].id, items[j].id) < 0
 	})
-	ids := make([][]byte, len(items))
-	docs := make([][]byte, len(items))
-	for i, it := range items {
-		ids[i] = it.id
-		docs[i] = it.doc
+
+	cleanupParents := make(map[string]struct{}, len(replaceParents)+len(deletedParents))
+	for _, p := range replaceParents {
+		if p != "" {
+			cleanupParents[p] = struct{}{}
+		}
+	}
+	for _, p := range deletedParents {
+		if p != "" {
+			cleanupParents[p] = struct{}{}
+		}
 	}
 
-	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs); err != nil {
-		if errors.Is(err, collections.ErrDocumentExists) {
-			// Self-heal after an interrupted prior sync that wrote code_graph_adj
-			// before persisting repo_files_meta: clear any pre-existing manifests
-			// and conflicting IDs for all updated parents and retry once.
-			allParents := make(map[string]struct{}, len(updates))
-			for p := range updates {
-				if p != "" {
-					allParents[p] = struct{}{}
+	s.codeGraphMu.Lock()
+	defer s.codeGraphMu.Unlock()
+
+	oldIDs, err := s.collectNativeParentOwnedIDs(cleanupParents)
+	if err != nil {
+		return err
+	}
+	oldIDSet := make(map[string]struct{}, len(oldIDs))
+	for _, id := range oldIDs {
+		oldIDSet[string(id)] = struct{}{}
+	}
+	newIDSet := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		newIDSet[string(it.id)] = struct{}{}
+	}
+
+	if len(items) > 0 {
+		var updateItems []collections.UpdateBatchItem
+		var updateSource []kvDoc
+		var insertIDs, insertDocs [][]byte
+		for _, it := range items {
+			if _, existed := oldIDSet[string(it.id)]; existed {
+				docCopy := it.doc
+				updateItems = append(updateItems, collections.UpdateBatchItem{
+					DocumentID: it.id,
+					Update: func([]byte) ([]byte, bool, error) {
+						return docCopy, true, nil
+					},
+				})
+				updateSource = append(updateSource, it)
+			} else {
+				insertIDs = append(insertIDs, it.id)
+				insertDocs = append(insertDocs, it.doc)
+			}
+		}
+
+		if len(updateItems) > 0 {
+			results, err := s.CodeGraphAdj.UpdateBatch(updateItems)
+			if err != nil {
+				return fmt.Errorf("update native code graph batch: %w", err)
+			}
+			for i, res := range results {
+				if !res.Matched {
+					insertIDs = append(insertIDs, updateSource[i].id)
+					insertDocs = append(insertDocs, updateSource[i].doc)
 				}
 			}
-			if delErr := s.deleteNativeParentManifests(allParents); delErr != nil {
-				return fmt.Errorf("self-heal delete native code graph manifests: %w", delErr)
-			}
-			if _, delErr := s.CodeGraphAdj.DeleteBatch(ids); delErr != nil {
-				return fmt.Errorf("self-heal delete conflicting native code graph IDs: %w", delErr)
-			}
-			if retryErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs); retryErr != nil {
-				return fmt.Errorf("insert native code graph batch (retry after orphan cleanup): %w", retryErr)
-			}
-			return nil
 		}
-		return fmt.Errorf("insert native code graph batch: %w", err)
+
+		if len(insertIDs) > 0 {
+			if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(insertIDs, insertDocs); err != nil {
+				if errors.Is(err, collections.ErrDocumentExists) {
+					// Self-heal after an interrupted prior sync: overwrite/insert all
+					// updated parents' records first, then remove stale orphans.
+					allParents := make(map[string]struct{}, len(updates))
+					for p := range updates {
+						if p != "" {
+							allParents[p] = struct{}{}
+						}
+					}
+					extraOld, extraErr := s.collectNativeParentOwnedIDs(allParents)
+					if extraErr != nil {
+						return fmt.Errorf("self-heal read native code graph manifests: %w", extraErr)
+					}
+					oldIDs = append(oldIDs, extraOld...)
+					retryUpdate := make([]collections.UpdateBatchItem, len(insertIDs))
+					for i := range insertIDs {
+						docCopy := insertDocs[i]
+						retryUpdate[i] = collections.UpdateBatchItem{
+							DocumentID: insertIDs[i],
+							Update: func([]byte) ([]byte, bool, error) {
+								return docCopy, true, nil
+							},
+						}
+					}
+					results, upErr := s.CodeGraphAdj.UpdateBatch(retryUpdate)
+					if upErr != nil {
+						return fmt.Errorf("self-heal update native code graph batch: %w", upErr)
+					}
+					var missingIDs, missingDocs [][]byte
+					for i, res := range results {
+						if !res.Matched {
+							missingIDs = append(missingIDs, insertIDs[i])
+							missingDocs = append(missingDocs, insertDocs[i])
+						}
+					}
+					if len(missingIDs) > 0 {
+						if retryErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(missingIDs, missingDocs); retryErr != nil {
+							return fmt.Errorf("insert native code graph batch (retry after orphan cleanup): %w", retryErr)
+						}
+					}
+				} else {
+					return fmt.Errorf("insert native code graph batch: %w", err)
+				}
+			}
+		}
+	}
+
+	if len(oldIDs) > 0 {
+		stale := make([][]byte, 0, len(oldIDs))
+		for _, id := range oldIDs {
+			if _, kept := newIDSet[string(id)]; !kept {
+				stale = append(stale, id)
+			}
+		}
+		if err := s.deleteNativeIDsSorted(stale); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 // MarkNativeCodeGraphReady writes the readiness marker even for repositories
 // with zero extracted edges so queries know the native `code_graph_adj`
-// collection is active and do not fall back to legacy RepoEdges.
+// collection is active and do not fall back to legacy RepoEdges. It also
+// reclaims any legacy v3 `\x00cg/` UserRoot keys on in-place upgrades.
 func (s *Store) MarkNativeCodeGraphReady() error {
 	if s == nil || s.CodeGraphAdj == nil || s.readOnly {
 		return nil
 	}
 	doc := wrapBSONBinary([]byte{nativeCGVersion})
 	err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGMetaDocID}, [][]byte{doc})
-	if errors.Is(err, collections.ErrDocumentExists) {
-		return nil
+	if err != nil && !errors.Is(err, collections.ErrDocumentExists) {
+		return err
 	}
-	return err
+	s.cleanupLegacyUserRootCodeGraph()
+	return nil
+}
+
+func (s *Store) cleanupLegacyUserRootCodeGraph() {
+	if s == nil || s.backend == nil || s.readOnly {
+		return
+	}
+	hasLegacy, err := s.backend.Has([]byte("\x00cg/m"))
+	if err != nil || !hasLegacy {
+		return
+	}
+	prefix := []byte("\x00cg/")
+	end := []byte("\x00cg0")
+	snap := s.backend.AcquireSnapshot()
+	if snap == nil {
+		return
+	}
+	it, err := snap.Iterator(prefix, end)
+	if err != nil {
+		_ = snap.Close()
+		return
+	}
+	var keys [][]byte
+	for it.Valid() {
+		k := it.Key()
+		if !bytes.HasPrefix(k, prefix) {
+			break
+		}
+		keys = append(keys, append([]byte(nil), k...))
+		it.Next()
+	}
+	_ = it.Close()
+	_ = snap.Close()
+	if len(keys) == 0 {
+		return
+	}
+	batch := s.backend.NewBatch()
+	if batch == nil {
+		return
+	}
+	defer func() { _ = batch.Close() }()
+	for _, k := range keys {
+		_ = batch.Delete(k)
+	}
+	_ = batch.Write()
 }
 
 // ClearNativeCodeGraph deletes all records in `code_graph_adj`.

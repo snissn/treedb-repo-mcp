@@ -274,7 +274,13 @@ func TestNativeCodeGraph_OversizedLosslessEdgeChunkingAndCleanup(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatalf("ReplaceFileCodeGraphEdgesBatch oversized: %v", err)
 	}
-	// Verify cold-sync orphan self-heal when re-inserting with replaceParents=nil.
+	// Verify cold-sync orphan self-heal when re-inserting with replaceParents=nil
+	// and a changed callee (same parent & caller so forward+manifest IDs collide).
+	oldCalleeLower := edge.CalleeLower
+	longCallee2 := "VeryLongTargetPrefix_" + strings.Repeat("NestedTarget_", 10) + "CalleeFuncV2"
+	edge.CalleeName = longCallee2
+	edge.CalleeLower = strings.ToLower(longCallee2)
+	edge.CalleeQualifiedName = longPath + "::" + longCallee2
 	if err := rw.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{
 		parentID: {edge},
 	}, nil, nil); err != nil {
@@ -313,8 +319,18 @@ func TestNativeCodeGraph_OversizedLosslessEdgeChunkingAndCleanup(t *testing.T) {
 		t.Fatalf("expected 1 caller, got %d", len(callers))
 	}
 	got := callers[0]
-	if got.Path != longPath || got.CallerName != longCaller || got.CalleeName != longCallee || got.CallerQualifiedName != edge.CallerQualifiedName || got.CalleeQualifiedName != edge.CalleeQualifiedName {
+	if got.Path != longPath || got.CallerName != longCaller || got.CalleeName != longCallee2 || got.CallerQualifiedName != edge.CallerQualifiedName || got.CalleeQualifiedName != edge.CalleeQualifiedName {
 		t.Fatalf("lossy round-trip on oversized edge:\ngot:  %+v\nwant: %+v", got, edge)
+	}
+	oldCount := 0
+	if err := view.ScanCallers(oldCalleeLower, true, nil, func(store.NativeCodeGraphEdge) bool {
+		oldCount++
+		return true
+	}); err != nil {
+		t.Fatalf("ScanCallers old callee: %v", err)
+	}
+	if oldCount != 0 {
+		t.Fatalf("expected 0 stale callers for old callee after self-heal, got %d", oldCount)
 	}
 
 	var callees []store.NativeCodeGraphEdge
@@ -324,7 +340,7 @@ func TestNativeCodeGraph_OversizedLosslessEdgeChunkingAndCleanup(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ScanCallees: %v", err)
 	}
-	if len(callees) != 1 || callees[0].Path != longPath || callees[0].CalleeName != longCallee {
+	if len(callees) != 1 || callees[0].Path != longPath || callees[0].CalleeName != longCallee2 {
 		t.Fatalf("unexpected oversized ScanCallees result: %+v", callees)
 	}
 	_ = view.Close()

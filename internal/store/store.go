@@ -76,6 +76,7 @@ type Store struct {
 	syncStateGen    uint64
 	syncStateCache  map[string]SyncStateRecord
 	syncStateLoaded map[string]bool
+	codeGraphMu     sync.RWMutex
 
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
