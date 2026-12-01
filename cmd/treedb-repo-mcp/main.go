@@ -474,7 +474,7 @@ func runSync(args []string) error {
 
 	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
 		prevGC := debug.SetGCPercent(50)
-		prevLimit := debug.SetMemoryLimit(700 << 20)
+		prevLimit := debug.SetMemoryLimit(1024 << 20)
 		defer debug.SetGCPercent(prevGC)
 		defer debug.SetMemoryLimit(prevLimit)
 	}

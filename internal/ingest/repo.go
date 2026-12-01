@@ -82,7 +82,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		if useEmbeddings {
 			opts.BatchChunks = 512
 		} else {
-			opts.BatchChunks = 8192
+			opts.BatchChunks = 4096
 		}
 	}
 	var stats RepoSyncStats
