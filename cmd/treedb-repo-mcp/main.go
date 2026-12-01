@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
@@ -430,6 +431,70 @@ const (
 	syncMaintainFull        syncMaintainAction = "full"
 )
 
+func detectCgroupMemoryLimitBytes() int64 {
+	parseLimit := func(path string) int64 {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return 0
+		}
+		s := strings.TrimSpace(string(raw))
+		if s == "" || s == "max" {
+			return 0
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || v <= 0 {
+			return 0
+		}
+		return v
+	}
+	// Try cgroup v2 relative path from /proc/self/cgroup first (works in
+	// systemd-run scopes and containers), then fall back to root cgroup v2.
+	if raw, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "0::") {
+				rel := strings.TrimPrefix(strings.TrimSpace(line), "0::")
+				if rel != "" && rel != "/" {
+					if v := parseLimit(filepath.Join("/sys/fs/cgroup", rel, "memory.max")); v > 0 {
+						return v
+					}
+				}
+			}
+		}
+	}
+	return parseLimit("/sys/fs/cgroup/memory.max")
+}
+
+func applyAutoMemoryLimit(syncMode bool) func() {
+	if os.Getenv("GOGC") != "" || os.Getenv("GOMEMLIMIT") != "" {
+		return func() {}
+	}
+	cgroupLimit := detectCgroupMemoryLimitBytes()
+	if syncMode {
+		limit := int64(1024 << 20)
+		if cgroupLimit > 0 {
+			if scaled := (cgroupLimit * 72) / 100; scaled > 128<<20 && scaled < limit {
+				limit = scaled
+			}
+		}
+		prevGC := debug.SetGCPercent(50)
+		prevLimit := debug.SetMemoryLimit(limit)
+		return func() {
+			debug.SetGCPercent(prevGC)
+			debug.SetMemoryLimit(prevLimit)
+		}
+	}
+	if cgroupLimit > 0 {
+		limit := (cgroupLimit * 78) / 100
+		if limit >= 128<<20 {
+			prevLimit := debug.SetMemoryLimit(limit)
+			return func() {
+				debug.SetMemoryLimit(prevLimit)
+			}
+		}
+	}
+	return func() {}
+}
+
 func resolveSyncMaintainPlan(mode string, freshBefore bool, filesDeleted int, st *store.Store) (action syncMaintainAction, resolvedMode string) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "skip":
@@ -442,6 +507,9 @@ func resolveSyncMaintainPlan(mode string, freshBefore bool, filesDeleted int, st
 		needsCompact, err := st.NeedsStorageCompaction()
 		freshCleanSync := freshBefore && filesDeleted == 0 && err == nil && !needsCompact
 		if freshCleanSync {
+			if st != nil && st.NeedsLeafCompaction() {
+				return syncMaintainCompactOnly, "auto:compact"
+			}
 			return syncMaintainSkip, "auto:skip"
 		}
 		return syncMaintainFull, "auto:full"
@@ -490,6 +558,7 @@ func runSync(args []string) error {
 	}
 
 	if strings.TrimSpace(cf.configPath) != "" {
+		defer applyAutoMemoryLimit(true)()
 		ctx, cancel := signalContext()
 		defer cancel()
 		return runMultiSyncWithFormat(ctx, cf.configPath, *fromCacheOnly, *skipRepo, *noMaintain, *asJSON)
@@ -502,12 +571,7 @@ func runSync(args []string) error {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
-		prevGC := debug.SetGCPercent(50)
-		prevLimit := debug.SetMemoryLimit(1024 << 20)
-		defer debug.SetGCPercent(prevGC)
-		defer debug.SetMemoryLimit(prevLimit)
-	}
+	defer applyAutoMemoryLimit(true)()
 
 	st, err := store.OpenForSync(cfg)
 	if err != nil {
@@ -597,6 +661,8 @@ func runDaemon(args []string) error {
 	bindCommonFlags(fs, &cf)
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
 	_ = fs.Parse(args)
+
+	defer applyAutoMemoryLimit(false)()
 
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
