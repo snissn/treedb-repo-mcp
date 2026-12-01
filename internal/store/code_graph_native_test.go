@@ -86,7 +86,7 @@ func TestNativeCodeGraph_DurabilityReopenIncrementalAndCompact(t *testing.T) {
 						Snippet:             "HelperOne()",
 					},
 				},
-			}, nil)
+			}, nil, nil)
 			if err != nil {
 				t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
 			}
@@ -194,7 +194,7 @@ func TestNativeCodeGraph_DurabilityReopenIncrementalAndCompact(t *testing.T) {
 						Snippet:             "HelperThree()",
 					},
 				},
-			}, []string{pTest})
+			}, []string{pA}, []string{pTest})
 			if err != nil {
 				t.Fatalf("incremental ReplaceFileCodeGraphEdgesBatch: %v", err)
 			}
@@ -271,8 +271,14 @@ func TestNativeCodeGraph_OversizedLosslessEdgeChunkingAndCleanup(t *testing.T) {
 
 	if err := rw.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{
 		parentID: {edge},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatalf("ReplaceFileCodeGraphEdgesBatch oversized: %v", err)
+	}
+	// Verify cold-sync orphan self-heal when re-inserting with replaceParents=nil.
+	if err := rw.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{
+		parentID: {edge},
+	}, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch self-heal retry: %v", err)
 	}
 	if rw.HasNativeCodeGraph() {
 		t.Fatalf("expected HasNativeCodeGraph=false before MarkNativeCodeGraphReady")
@@ -330,7 +336,7 @@ func TestNativeCodeGraph_OversizedLosslessEdgeChunkingAndCleanup(t *testing.T) {
 		t.Fatalf("reopen rw2: %v", err)
 	}
 	defer func() { _ = rw2.Close() }()
-	if err := rw2.ReplaceFileCodeGraphEdgesBatch(nil, []string{parentID}); err != nil {
+	if err := rw2.ReplaceFileCodeGraphEdgesBatch(nil, nil, []string{parentID}); err != nil {
 		t.Fatalf("delete oversized parent: %v", err)
 	}
 	view2, err := rw2.AcquireNativeGraphSnapshot()

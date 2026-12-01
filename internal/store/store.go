@@ -28,6 +28,7 @@ const (
 	ColRepoChunks    = "repo_chunks"
 	ColRepoSymbols   = "repo_symbols"
 	ColRepoEdges     = "repo_edges"
+	ColCodeGraphAdj  = "code_graph_adj"
 	ColRepoFilesMeta = "repo_files_meta"
 	ColGHItems       = "gh_items"
 	ColGHComments    = "gh_comments"
@@ -79,6 +80,7 @@ type Store struct {
 	RepoChunks    *collections.Collection
 	RepoSymbols   *collections.Collection
 	RepoEdges     *collections.Collection
+	CodeGraphAdj  *collections.Collection
 	RepoFilesMeta *collections.Collection
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
@@ -165,6 +167,12 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) t
 		opts.LeafPageReadCacheEntries = 2048
 		opts.ValueLog.GroupedFrameCacheEntries = 512
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
+	} else {
+		// Daemon / interactive RW serving mode: keep hot text_v2 and
+		// code_graph_adj pages warm inside TreeDB's own bounded native caches.
+		opts.LeafPageReadCacheEntries = 32768
+		opts.ValueLog.GroupedFrameCacheEntries = 4096
+		opts.ValueLog.GroupedFrameCacheMaxBytes = 64 << 20
 	}
 	return opts
 }
@@ -941,6 +949,14 @@ func (s *Store) ensureCollections() error {
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
 		},
+		{
+			Name: ColCodeGraphAdj,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatBSON,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+		},
 	}
 
 	opened := make(map[string]*collections.Collection, len(metas))
@@ -948,7 +964,7 @@ func (s *Store) ensureCollections() error {
 		col, err := s.manager.OpenCollection(meta.Name)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if s.readOnly {
-				if meta.Name == ColRepoSymbols || meta.Name == ColRepoEdges || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
+				if meta.Name == ColRepoSymbols || meta.Name == ColRepoEdges || meta.Name == ColCodeGraphAdj || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
 					continue
 				}
 				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
@@ -967,6 +983,7 @@ func (s *Store) ensureCollections() error {
 	s.RepoChunks = opened[ColRepoChunks]
 	s.RepoSymbols = opened[ColRepoSymbols]
 	s.RepoEdges = opened[ColRepoEdges]
+	s.CodeGraphAdj = opened[ColCodeGraphAdj]
 	s.RepoFilesMeta = opened[ColRepoFilesMeta]
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
