@@ -702,9 +702,9 @@ func EntryB() {
 		TopDir      string   `json:"td"`
 		ChunkParent string   `json:"chunk_parent"`
 		Callees     []string `json:"callees"`
-		Calls       []struct {
+		Calls       map[string][]struct {
 			CalleeName string `json:"n"`
-		} `json:"calls"`
+		} `json:"m"`
 	}
 	if err := json.Unmarshal(rawA0, &packedA0); err != nil {
 		t.Fatalf("unmarshal packed repo_edges doc: %v", err)
@@ -712,8 +712,12 @@ func EntryB() {
 	if packedA0.Path != "pkg/a.go" || packedA0.Lang != "go" || packedA0.TopDir != "pkg" || packedA0.ChunkParent != "pkg/a.go" {
 		t.Fatalf("unexpected packed doc header: %+v", packedA0)
 	}
-	if packedA0.CallerName != "EntryA" || packedA0.CallerLower != "entrya" || len(packedA0.Calls) != 3 {
-		t.Fatalf("unexpected EntryA packed doc: %+v", packedA0)
+	totalA0Calls := 0
+	for _, list := range packedA0.Calls {
+		totalA0Calls += len(list)
+	}
+	if packedA0.CallerName != "EntryA" || packedA0.CallerLower != "entrya" || totalA0Calls != 3 {
+		t.Fatalf("unexpected EntryA packed doc: %+v (totalCalls=%d)", packedA0, totalA0Calls)
 	}
 	for _, c := range packedA0.Callees {
 		if c == "fmt" {

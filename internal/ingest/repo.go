@@ -381,20 +381,20 @@ type pendingEdge struct {
 }
 
 type repoCallerEdgesDoc struct {
-	CallerName          string           `json:"cn"`
-	CallerLower         string           `json:"cl"`
-	CallerQualifiedName string           `json:"cq,omitempty"`
-	CallerKind          string           `json:"ck,omitempty"`
-	CallerStartLine     int              `json:"cs,omitempty"`
-	CallerEndLine       int              `json:"ce,omitempty"`
-	Lang                string           `json:"lg,omitempty"`
-	Path                string           `json:"p"`
-	TopDir              string           `json:"td,omitempty"`
-	ChunkParent         string           `json:"chunk_parent"`
-	ChunkOrdinal        int              `json:"chunk_ordinal"`
-	ChunkKind           string           `json:"chunk_kind"`
-	Callees             []string         `json:"callees"`
-	Calls               []repoPackedCall `json:"calls"`
+	CallerName          string                      `json:"cn"`
+	CallerLower         string                      `json:"cl"`
+	CallerQualifiedName string                      `json:"cq,omitempty"`
+	CallerKind          string                      `json:"ck,omitempty"`
+	CallerStartLine     int                         `json:"cs,omitempty"`
+	CallerEndLine       int                         `json:"ce,omitempty"`
+	Lang                string                      `json:"lg,omitempty"`
+	Path                string                      `json:"p"`
+	TopDir              string                      `json:"td,omitempty"`
+	ChunkParent         string                      `json:"chunk_parent"`
+	ChunkOrdinal        int                         `json:"chunk_ordinal"`
+	ChunkKind           string                      `json:"chunk_kind"`
+	Callees             []string                    `json:"callees"`
+	Calls               map[string][]repoPackedCall `json:"m"`
 }
 
 type repoPackedCall struct {
@@ -463,6 +463,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 		type callerGroup struct {
 			doc         repoCallerEdgesDoc
 			seenCallees map[string]struct{}
+			callCount   int
 		}
 		groupIdx := make(map[callerGroupKey]int, 16)
 		groups := make([]*callerGroup, 0, 16)
@@ -504,6 +505,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 						Path:                normPath,
 						TopDir:              topDir,
 						ChunkParent:         parentID,
+						Calls:               make(map[string][]repoPackedCall, 4),
 					},
 					seenCallees: make(map[string]struct{}, 4),
 				})
@@ -517,18 +519,20 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 			if calleeQual == calleeName {
 				calleeQual = ""
 			}
-			if cl := strings.ToLower(calleeName); cl != "" {
+			cl := strings.ToLower(calleeName)
+			if cl != "" {
 				if _, dup := g.seenCallees[cl]; !dup {
 					g.seenCallees[cl] = struct{}{}
 					g.doc.Callees = append(g.doc.Callees, cl)
 				}
 			}
-			g.doc.Calls = append(g.doc.Calls, repoPackedCall{
+			g.doc.Calls[cl] = append(g.doc.Calls[cl], repoPackedCall{
 				CalleeName:          calleeName,
 				CalleeQualifiedName: calleeQual,
 				Line:                e.Line,
 				Snippet:             sanitizeUTF8(e.Snippet),
 			})
+			g.callCount++
 		}
 		if len(groups) > 0 {
 			edgeOut = make([]pendingEdge, 0, len(groups))
@@ -543,7 +547,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 				edgeOut = append(edgeOut, pendingEdge{
 					id:        []byte(docID),
 					docRaw:    docRaw,
-					edgeCount: len(g.doc.Calls),
+					edgeCount: g.callCount,
 				})
 			}
 		}

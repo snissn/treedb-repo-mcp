@@ -419,3 +419,106 @@ func FreshPctCaller() {
 		t.Fatalf("expected ONLY FreshPctCaller from overlay (stale # and %% base docs masked), got %+v", res.Callers)
 	}
 }
+
+func TestCodeGraph_CallersTopKShortCircuitAndIncludeTestsFalse(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/core.go", `package pkg
+
+func HotTarget() {}
+
+func ProdCallerA() { HotTarget() }
+func ProdCallerB() { HotTarget() }
+func ProdCallerC() { HotTarget() }
+`)
+	write("pkg/core_test.go", `package pkg
+
+import "testing"
+
+func TestHotTarget1(t *testing.T) { HotTarget() }
+func TestHotTarget2(t *testing.T) { HotTarget() }
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	ctx := context.Background()
+
+	// 1. Full fetch (topK=25) returns 3 non-test callers followed by 2 test callers.
+	fullRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "HotTarget",
+		Mode:   "callers",
+		TopK:   25,
+	})
+	if err != nil {
+		t.Fatalf("full callers: %v", err)
+	}
+	if len(fullRes.Callers) != 5 {
+		t.Fatalf("expected 5 total callers (3 prod + 2 test), got %+v", fullRes.Callers)
+	}
+
+	// 2. topK=2 (< 3 non-test callers) must short-circuit test fetches and match fullRes.Callers[:2] identically.
+	shortRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "HotTarget",
+		Mode:   "callers",
+		TopK:   2,
+	})
+	if err != nil {
+		t.Fatalf("short callers: %v", err)
+	}
+	if len(shortRes.Callers) != 2 {
+		t.Fatalf("expected 2 callers, got %+v", shortRes.Callers)
+	}
+	for i := range shortRes.Callers {
+		if shortRes.Callers[i] != fullRes.Callers[i] {
+			t.Fatalf("short-circuit caller[%d] mismatch: got %+v, want %+v", i, shortRes.Callers[i], fullRes.Callers[i])
+		}
+	}
+
+	// 3. include_tests=false must exclude test callers cleanly.
+	incTests := false
+	noTestRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:       "HotTarget",
+		Mode:         "callers",
+		IncludeTests: &incTests,
+		TopK:         25,
+	})
+	if err != nil {
+		t.Fatalf("include_tests=false callers: %v", err)
+	}
+	if len(noTestRes.Callers) != 3 {
+		t.Fatalf("expected 3 non-test callers, got %+v", noTestRes.Callers)
+	}
+	for _, c := range noTestRes.Callers {
+		if c.IsTest {
+			t.Fatalf("unexpected test caller when include_tests=false: %+v", c)
+		}
+	}
+}

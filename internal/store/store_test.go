@@ -1680,7 +1680,7 @@ func Helper() {}
 		t.Fatalf("close RO store: %v", err)
 	}
 
-	// 4. RW open must auto-upgrade repo_edges from v1 to v2 (2 multi-key indexes, old v1 docs purged).
+	// 4. RW open must auto-upgrade repo_edges from v1 to v2 (3 indexes, old v1 docs purged).
 	rwSt, err := store.Open(cfg, false)
 	if err != nil {
 		t.Fatalf("open RW store for v1->v2 upgrade: %v", err)
