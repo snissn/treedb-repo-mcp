@@ -606,3 +606,87 @@ func RaceFn%d() string {
 		t.Fatalf("concurrent text cache error: %v", err)
 	}
 }
+
+func TestASCIIFoldHelpers(t *testing.T) {
+	if got := indexASCIIFoldBoundary("revalue logging here", "value log"); got != -1 {
+		t.Fatalf("expected partial-word match to be rejected, got %d", got)
+	}
+	if got := indexASCIIFoldBoundary("the Value Log pointer", "value log"); got != 4 {
+		t.Fatalf("expected boundary match at 4, got %d", got)
+	}
+	if got := indexASCIIFoldBoundary("opts.IndexOuterLeavesInValueLog = true", "IndexOuterLeavesInValueLog"); got != 5 {
+		t.Fatalf("expected compound ident match at 5, got %d", got)
+	}
+	if got := countASCIIFold("Value value VALUE", "value"); got != 3 {
+		t.Fatalf("expected count 3, got %d", got)
+	}
+}
+
+func TestCompoundIdentNarrowingAndFastPath(t *testing.T) {
+	if !isCompoundASCIIIdent("IndexOuterLeavesInValueLog") {
+		t.Fatalf("expected IndexOuterLeavesInValueLog to be compound")
+	}
+	if !isCompoundASCIIIdent("value_log") {
+		t.Fatalf("expected value_log to be compound")
+	}
+	if isCompoundASCIIIdent("plainword") || isCompoundASCIIIdent("a_b") {
+		t.Fatalf("unexpected compound ident classification")
+	}
+
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	// Create 20 distractor files that contain all 6 subwords separately, plus 1
+	// true file containing the compound identifier IndexOuterLeavesInValueLog.
+	for i := 0; i < 20; i++ {
+		writeTextCacheFixtureFile(t, repoDir, fmt.Sprintf("pkg/distractor_%d.go", i), fmt.Sprintf(`package pkg
+
+// index note %d: outer section talks about leaves stored in a value and log file.
+func Distractor%d() {}
+`, i, i))
+	}
+	writeTextCacheFixtureFile(t, repoDir, "pkg/real.go", `package pkg
+
+type Config struct {
+	IndexOuterLeavesInValueLog bool
+}
+`)
+
+	runGitForTextCacheTest(t, repoDir, "init", "-b", "main")
+	runGitForTextCacheTest(t, repoDir, "add", ".")
+	runGitForTextCacheTest(t, repoDir, "commit", "-m", "compound fixture")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := NewEngine(st)
+	eng.EnableTextCache()
+
+	res, err := eng.PhraseSearch(ctx, PhraseOptions{Phrase: "IndexOuterLeavesInValueLog", TopK: 10})
+	if err != nil {
+		t.Fatalf("PhraseSearch: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Path != "pkg/real.go" {
+		t.Fatalf("expected 1 hit in pkg/real.go, got %+v", res.Hits)
+	}
+	// Compound identifier posting list should narrow candidates evaluated to 1
+	// (not all 21 docs that contain the 6 subwords).
+	if res.Stats == nil || res.Stats.CandidatesEvaluated != 1 {
+		t.Fatalf("expected CandidatesEvaluated=1 via compound ident narrowing, got %+v", res.Stats)
+	}
+}
