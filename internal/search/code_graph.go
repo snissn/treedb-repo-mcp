@@ -106,26 +106,26 @@ type storedEdgeDoc struct {
 	Snippet             string `json:"snippet"`
 }
 
-type storedFileEdgesDoc struct {
-	Path    string             `json:"path"`
-	Lang    string             `json:"lang"`
-	TopDir  string             `json:"top_dir"`
-	Callees []string           `json:"callees"`
-	Callers []string           `json:"callers"`
-	Edges   []storedPackedEdge `json:"edges"`
+type storedCallerEdgesDoc struct {
+	CallerName          string             `json:"cn"`
+	CallerLower         string             `json:"cl"`
+	CallerQualifiedName string             `json:"cq"`
+	CallerKind          string             `json:"ck"`
+	CallerStartLine     int                `json:"cs"`
+	CallerEndLine       int                `json:"ce"`
+	Lang                string             `json:"lg"`
+	Path                string             `json:"p"`
+	TopDir              string             `json:"td"`
+	ChunkParent         string             `json:"chunk_parent"`
+	Callees             []string           `json:"callees"`
+	Calls               []storedPackedCall `json:"calls"`
 }
 
-type storedPackedEdge struct {
-	CallerName          string `json:"caller_name"`
-	CallerQualifiedName string `json:"caller_qualified_name"`
-	CallerKind          string `json:"caller_kind"`
-	CallerStartLine     int    `json:"caller_start_line"`
-	CallerEndLine       int    `json:"caller_end_line"`
-	CalleeName          string `json:"callee_name"`
-	CalleeQualifiedName string `json:"callee_qualified_name"`
-	Kind                string `json:"kind"`
-	Line                int    `json:"line"`
-	Snippet             string `json:"snippet"`
+type storedPackedCall struct {
+	CalleeName          string `json:"n"`
+	CalleeQualifiedName string `json:"q"`
+	Line                int    `json:"l"`
+	Snippet             string `json:"s"`
 }
 
 type edgeQueryCtx struct {
@@ -134,22 +134,27 @@ type edgeQueryCtx struct {
 	masked    map[string]struct{}
 	maskedIDs map[string]struct{}
 	ov        *commitOverlay
+	docCache  map[string]*storedCallerEdgesDoc
 }
 
 func isPackedEdgesV2(col *collections.Collection) bool {
 	if col == nil {
 		return false
 	}
-	hasCallees, hasCallers := false, false
+	hasCallees, hasCallerLower, hasChunkParent := false, false, false
 	for _, idx := range col.Meta().Indexes {
 		switch idx.Name {
 		case "callees":
 			hasCallees = true
-		case "callers":
-			hasCallers = true
+		case "caller_lower":
+			if idx.Field == "cl" {
+				hasCallerLower = true
+			}
+		case "chunk_parent":
+			hasChunkParent = true
 		}
 	}
-	return hasCallees && hasCallers
+	return hasCallees && hasCallerLower && hasChunkParent
 }
 
 func matchesPathFilter(path, pathFilter string) bool {
@@ -342,6 +347,9 @@ func (e *Engine) codeGraphWithOverlay(
 	}
 	if e.store.RepoEdges != nil {
 		eqc.packedV2 = isPackedEdgesV2(e.store.RepoEdges)
+		if eqc.packedV2 {
+			eqc.docCache = make(map[string]*storedCallerEdgesDoc, 64)
+		}
 		view, viewErr := e.store.RepoEdges.OpenCollectionReadView()
 		if viewErr != nil {
 			return resp, viewErr
@@ -474,11 +482,16 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, eqc *edgeQueryCtx, v2Idx
 			return nil, nil
 		}
 		idSet := make(map[string]struct{}, len(rawIDs))
-		ids := make([][]byte, 0, len(rawIDs))
+		orderedIDs := make([]string, 0, len(rawIDs))
+		missingIDs := make([][]byte, 0, len(rawIDs))
 		for _, id := range rawIDs {
 			s := string(id)
 			if len(eqc.maskedIDs) > 0 {
-				if _, skip := eqc.maskedIDs[s]; skip {
+				parent := s
+				if idx := strings.IndexByte(s, '#'); idx >= 0 {
+					parent = s[:idx]
+				}
+				if _, skip := eqc.maskedIDs[parent]; skip {
 					continue
 				}
 			}
@@ -486,76 +499,88 @@ func (e *Engine) queryEdgesByIndex(ctx context.Context, eqc *edgeQueryCtx, v2Idx
 				continue
 			}
 			idSet[s] = struct{}{}
-			ids = append(ids, id)
+			orderedIDs = append(orderedIDs, s)
+			if eqc.docCache == nil {
+				eqc.docCache = make(map[string]*storedCallerEdgesDoc, len(rawIDs))
+			}
+			if _, cached := eqc.docCache[s]; !cached {
+				missingIDs = append(missingIDs, id)
+			}
 		}
-		if len(ids) == 0 {
+		if len(orderedIDs) == 0 {
 			return nil, nil
 		}
-		if ctx == nil {
-			ctx = context.Background()
+		if len(missingIDs) > 0 {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			fetchOpts := excludeEmbeddingFetchOpts(ctx)
+			for start := 0; start < len(missingIDs); start += edgeFetchBatchSize {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				end := min(start+edgeFetchBatchSize, len(missingIDs))
+				resp, err := eqc.view.FetchDocumentsByID(missingIDs[start:end], fetchOpts)
+				if err != nil {
+					return nil, err
+				}
+				for _, r := range resp.Results {
+					docID := string(r.ID)
+					if !r.Found || len(r.Document) == 0 {
+						eqc.docCache[docID] = nil
+						continue
+					}
+					var callerDoc storedCallerEdgesDoc
+					if json.Unmarshal(r.Document, &callerDoc) != nil {
+						eqc.docCache[docID] = nil
+						continue
+					}
+					eqc.docCache[docID] = &callerDoc
+				}
+			}
 		}
-		fetchOpts := excludeEmbeddingFetchOpts(ctx)
-		out := make([]storedEdgeDoc, 0, len(ids))
+		out := make([]storedEdgeDoc, 0, len(orderedIDs))
 		matchCallee := v2Idx == "callees"
-		for start := 0; start < len(ids); start += edgeFetchBatchSize {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+		for _, docID := range orderedIDs {
+			callerDoc := eqc.docCache[docID]
+			if callerDoc == nil {
+				continue
 			}
-			end := min(start+edgeFetchBatchSize, len(ids))
-			resp, err := eqc.view.FetchDocumentsByID(ids[start:end], fetchOpts)
-			if err != nil {
-				return nil, err
-			}
-			for _, r := range resp.Results {
-				if !r.Found || len(r.Document) == 0 {
+			if len(eqc.masked) > 0 {
+				if _, skip := eqc.masked[callerDoc.Path]; skip {
 					continue
 				}
-				var fileDoc storedFileEdgesDoc
-				if json.Unmarshal(r.Document, &fileDoc) != nil {
+			}
+			callerQual := callerDoc.CallerQualifiedName
+			if callerQual == "" {
+				callerQual = callerDoc.CallerName
+			}
+			if !matchCallee && !strings.EqualFold(callerDoc.CallerName, bare) && !strings.EqualFold(callerQual, key) {
+				continue
+			}
+			for _, call := range callerDoc.Calls {
+				calleeQual := call.CalleeQualifiedName
+				if calleeQual == "" {
+					calleeQual = call.CalleeName
+				}
+				if matchCallee && !strings.EqualFold(call.CalleeName, bare) && !strings.EqualFold(calleeQual, key) {
 					continue
 				}
-				if len(eqc.masked) > 0 {
-					if _, skip := eqc.masked[fileDoc.Path]; skip {
-						continue
-					}
-				}
-				for _, pe := range fileDoc.Edges {
-					if pe.Kind != "calls" {
-						continue
-					}
-					callerQual := pe.CallerQualifiedName
-					if callerQual == "" {
-						callerQual = pe.CallerName
-					}
-					calleeQual := pe.CalleeQualifiedName
-					if calleeQual == "" {
-						calleeQual = pe.CalleeName
-					}
-					if matchCallee {
-						if !strings.EqualFold(pe.CalleeName, bare) && !strings.EqualFold(calleeQual, key) {
-							continue
-						}
-					} else {
-						if !strings.EqualFold(pe.CallerName, bare) && !strings.EqualFold(callerQual, key) {
-							continue
-						}
-					}
-					out = append(out, storedEdgeDoc{
-						CallerName:          pe.CallerName,
-						CallerQualifiedName: callerQual,
-						CallerKind:          pe.CallerKind,
-						CallerStartLine:     pe.CallerStartLine,
-						CallerEndLine:       pe.CallerEndLine,
-						CalleeName:          pe.CalleeName,
-						CalleeQualifiedName: calleeQual,
-						Kind:                pe.Kind,
-						Lang:                fileDoc.Lang,
-						Path:                fileDoc.Path,
-						TopDir:              fileDoc.TopDir,
-						Line:                pe.Line,
-						Snippet:             pe.Snippet,
-					})
-				}
+				out = append(out, storedEdgeDoc{
+					CallerName:          callerDoc.CallerName,
+					CallerQualifiedName: callerQual,
+					CallerKind:          callerDoc.CallerKind,
+					CallerStartLine:     callerDoc.CallerStartLine,
+					CallerEndLine:       callerDoc.CallerEndLine,
+					CalleeName:          call.CalleeName,
+					CalleeQualifiedName: calleeQual,
+					Kind:                "calls",
+					Lang:                callerDoc.Lang,
+					Path:                callerDoc.Path,
+					TopDir:              callerDoc.TopDir,
+					Line:                call.Line,
+					Snippet:             call.Snippet,
+				})
 			}
 		}
 		return out, nil
@@ -697,7 +722,7 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 	bare := bareSymbolName(sym)
 	isQualified := strings.ContainsAny(sym, ".:")
 
-	docs, err := e.queryEdgesByIndex(ctx, eqc, "callers", "caller_name", "caller_lower", sym)
+	docs, err := e.queryEdgesByIndex(ctx, eqc, "caller_lower", "caller_name", "caller_lower", sym)
 	if err != nil {
 		return nil, err
 	}

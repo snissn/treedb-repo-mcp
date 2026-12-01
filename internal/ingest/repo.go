@@ -380,26 +380,28 @@ type pendingEdge struct {
 	edgeCount int
 }
 
-type repoFileEdgesDoc struct {
-	Path    string           `json:"path"`
-	Lang    string           `json:"lang"`
-	TopDir  string           `json:"top_dir"`
-	Callees []string         `json:"callees,omitempty"`
-	Callers []string         `json:"callers,omitempty"`
-	Edges   []repoPackedEdge `json:"edges"`
+type repoCallerEdgesDoc struct {
+	CallerName          string           `json:"cn"`
+	CallerLower         string           `json:"cl"`
+	CallerQualifiedName string           `json:"cq,omitempty"`
+	CallerKind          string           `json:"ck,omitempty"`
+	CallerStartLine     int              `json:"cs,omitempty"`
+	CallerEndLine       int              `json:"ce,omitempty"`
+	Lang                string           `json:"lg,omitempty"`
+	Path                string           `json:"p"`
+	TopDir              string           `json:"td,omitempty"`
+	ChunkParent         string           `json:"chunk_parent"`
+	ChunkOrdinal        int              `json:"chunk_ordinal"`
+	ChunkKind           string           `json:"chunk_kind"`
+	Callees             []string         `json:"callees"`
+	Calls               []repoPackedCall `json:"calls"`
 }
 
-type repoPackedEdge struct {
-	CallerName          string `json:"caller_name"`
-	CallerQualifiedName string `json:"caller_qualified_name,omitempty"`
-	CallerKind          string `json:"caller_kind,omitempty"`
-	CallerStartLine     int    `json:"caller_start_line,omitempty"`
-	CallerEndLine       int    `json:"caller_end_line,omitempty"`
-	CalleeName          string `json:"callee_name"`
-	CalleeQualifiedName string `json:"callee_qualified_name,omitempty"`
-	Kind                string `json:"kind"`
-	Line                int    `json:"line"`
-	Snippet             string `json:"snippet,omitempty"`
+type repoPackedCall struct {
+	CalleeName          string `json:"n"`
+	CalleeQualifiedName string `json:"q,omitempty"`
+	Line                int    `json:"l"`
+	Snippet             string `json:"s,omitempty"`
 }
 
 func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw []byte, wantSymbols, wantEdges bool) ([]pendingSymbol, []pendingEdge, error) {
@@ -453,70 +455,98 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 	}
 	var edgeOut []pendingEdge
 	if wantEdges && len(extractedEdges) > 0 {
-		packed := make([]repoPackedEdge, 0, len(extractedEdges))
-		seenCallees := make(map[string]struct{}, len(extractedEdges))
-		seenCallers := make(map[string]struct{}, len(extractedEdges))
-		callees := make([]string, 0, len(extractedEdges))
-		callers := make([]string, 0, len(extractedEdges))
-		docLang := lang
-		if extractedEdges[0].Lang != "" {
-			docLang = extractedEdges[0].Lang
+		type callerGroupKey struct {
+			callerQual      string
+			callerKind      string
+			callerStartLine int
 		}
+		type callerGroup struct {
+			doc         repoCallerEdgesDoc
+			seenCallees map[string]struct{}
+		}
+		groupIdx := make(map[callerGroupKey]int, 16)
+		groups := make([]*callerGroup, 0, 16)
 		for _, e := range extractedEdges {
-			callerName := sanitizeUTF8(e.CallerName)
-			calleeName := sanitizeUTF8(e.CalleeName)
-			callerQual := sanitizeUTF8(e.CallerQualifiedName)
-			if callerQual == callerName {
-				callerQual = ""
+			if e.Kind != "calls" {
+				continue
 			}
+			callerName := sanitizeUTF8(e.CallerName)
+			callerQual := sanitizeUTF8(e.CallerQualifiedName)
+			if callerQual == "" {
+				callerQual = callerName
+			}
+			gk := callerGroupKey{
+				callerQual:      callerQual,
+				callerKind:      e.CallerKind,
+				callerStartLine: e.CallerStartLine,
+			}
+			idx, ok := groupIdx[gk]
+			if !ok {
+				idx = len(groups)
+				groupIdx[gk] = idx
+				docLang := lang
+				if e.Lang != "" {
+					docLang = e.Lang
+				}
+				storedQual := callerQual
+				if storedQual == callerName {
+					storedQual = ""
+				}
+				groups = append(groups, &callerGroup{
+					doc: repoCallerEdgesDoc{
+						CallerName:          callerName,
+						CallerLower:         strings.ToLower(callerName),
+						CallerQualifiedName: storedQual,
+						CallerKind:          e.CallerKind,
+						CallerStartLine:     e.CallerStartLine,
+						CallerEndLine:       e.CallerEndLine,
+						Lang:                docLang,
+						Path:                normPath,
+						TopDir:              topDir,
+						ChunkParent:         parentID,
+					},
+					seenCallees: make(map[string]struct{}, 4),
+				})
+			}
+			g := groups[idx]
+			if e.CallerEndLine > g.doc.CallerEndLine {
+				g.doc.CallerEndLine = e.CallerEndLine
+			}
+			calleeName := sanitizeUTF8(e.CalleeName)
 			calleeQual := sanitizeUTF8(e.CalleeQualifiedName)
 			if calleeQual == calleeName {
 				calleeQual = ""
 			}
-			if e.Kind == "calls" {
-				if cl := strings.ToLower(calleeName); cl != "" {
-					if _, dup := seenCallees[cl]; !dup {
-						seenCallees[cl] = struct{}{}
-						callees = append(callees, cl)
-					}
-				}
-				if crl := strings.ToLower(callerName); crl != "" {
-					if _, dup := seenCallers[crl]; !dup {
-						seenCallers[crl] = struct{}{}
-						callers = append(callers, crl)
-					}
+			if cl := strings.ToLower(calleeName); cl != "" {
+				if _, dup := g.seenCallees[cl]; !dup {
+					g.seenCallees[cl] = struct{}{}
+					g.doc.Callees = append(g.doc.Callees, cl)
 				}
 			}
-			packed = append(packed, repoPackedEdge{
-				CallerName:          callerName,
-				CallerQualifiedName: callerQual,
-				CallerKind:          e.CallerKind,
-				CallerStartLine:     e.CallerStartLine,
-				CallerEndLine:       e.CallerEndLine,
+			g.doc.Calls = append(g.doc.Calls, repoPackedCall{
 				CalleeName:          calleeName,
 				CalleeQualifiedName: calleeQual,
-				Kind:                e.Kind,
 				Line:                e.Line,
 				Snippet:             sanitizeUTF8(e.Snippet),
 			})
 		}
-		doc := repoFileEdgesDoc{
-			Path:    normPath,
-			Lang:    docLang,
-			TopDir:  topDir,
-			Callees: callees,
-			Callers: callers,
-			Edges:   packed,
+		if len(groups) > 0 {
+			edgeOut = make([]pendingEdge, 0, len(groups))
+			for i, g := range groups {
+				docID := chunking.ChildDocumentID(parentID, i)
+				g.doc.ChunkOrdinal = i
+				g.doc.ChunkKind = chunking.KindChunk
+				docRaw, err := json.Marshal(&g.doc)
+				if err != nil {
+					return nil, nil, err
+				}
+				edgeOut = append(edgeOut, pendingEdge{
+					id:        []byte(docID),
+					docRaw:    docRaw,
+					edgeCount: len(g.doc.Calls),
+				})
+			}
 		}
-		docRaw, err := json.Marshal(&doc)
-		if err != nil {
-			return nil, nil, err
-		}
-		edgeOut = []pendingEdge{{
-			id:        []byte(parentID),
-			docRaw:    docRaw,
-			edgeCount: len(extractedEdges),
-		}}
 	}
 	return symOut, edgeOut, nil
 }
@@ -790,7 +820,7 @@ func applyPreparedRepoBatch(
 	}
 	if st.RepoEdges != nil {
 		if len(prep.edgeParentsToReplace) > 0 {
-			if _, err := st.RepoEdges.DeleteBatch(prep.edgeParentsToReplace); err != nil {
+			if _, err := st.RepoEdges.DeleteChunkedDocuments(prep.edgeParentsToReplace); err != nil {
 				return fmt.Errorf("delete stale repo edges: %w", err)
 			}
 		}
@@ -798,7 +828,7 @@ func applyPreparedRepoBatch(
 			if _, err := st.RepoEdges.InsertBatch(prep.edgeIDs, prep.edgeDocs); err != nil {
 				if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
 					allParents := uniqueBatchParents(prep.metas)
-					if _, delErr := st.RepoEdges.DeleteBatch(allParents); delErr != nil {
+					if _, delErr := st.RepoEdges.DeleteChunkedDocuments(allParents); delErr != nil {
 						return fmt.Errorf("delete orphaned repo edges after exists conflict: %w", delErr)
 					}
 					if _, retryErr := st.RepoEdges.InsertBatch(prep.edgeIDs, prep.edgeDocs); retryErr != nil {
@@ -1384,7 +1414,7 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 			}
 		}
 		if st.RepoEdges != nil {
-			if _, err := st.RepoEdges.DeleteBatch(parentIDs); err != nil {
+			if _, err := st.RepoEdges.DeleteChunkedDocuments(parentIDs); err != nil {
 				return deleted, err
 			}
 		}

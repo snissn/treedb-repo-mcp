@@ -648,6 +648,10 @@ func EntryA() {
 	fmt.Println("hi")
 }
 
+func EntryA2() {
+	HelperTwo()
+}
+
 func HelperOne() {}
 func HelperTwo() {}
 `)
@@ -675,44 +679,49 @@ func EntryB() {
 	if err != nil {
 		t.Fatalf("initial SyncRepo: %v", err)
 	}
-	// pkg/a.go has 1 import ("fmt") + 3 calls (HelperOne, HelperTwo, Println) = 4 edges.
-	// pkg/b.go has 1 call (HelperOne) = 1 edge.
-	if stats1.EdgesWritten < 5 {
-		t.Fatalf("expected EdgesWritten >= 5 (true edge count, not doc count 2), got %d", stats1.EdgesWritten)
+	// pkg/a.go has 2 caller funcs with 4 "calls" edges (HelperOne, HelperTwo, Println, HelperTwo; import "fmt" omitted).
+	// pkg/b.go has 1 caller func with 1 "calls" edge (HelperOne). Total = 5 call edges across 3 caller docs.
+	if stats1.EdgesWritten != 5 {
+		t.Fatalf("expected EdgesWritten == 5 (true call edge count, not doc count 3), got %d", stats1.EdgesWritten)
 	}
 
-	// Verify packed doc ID is parentID (not #0) and callees/callers only index "calls" (not "imports").
-	rawA, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go")))
-	if err != nil || len(rawA) == 0 {
-		t.Fatalf("expected packed repo_edges doc for pkg/a.go, err=%v len=%d", err, len(rawA))
+	// Verify per-(file, caller) packed doc IDs are parentID#0 and parentID#1, and imports are excluded.
+	rawA0, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#0"))
+	if err != nil || len(rawA0) == 0 {
+		t.Fatalf("expected packed repo_edges doc pkg/a.go#0, err=%v len=%d", err, len(rawA0))
 	}
-	var packedA struct {
-		Path    string   `json:"path"`
-		Lang    string   `json:"lang"`
-		TopDir  string   `json:"top_dir"`
-		Callees []string `json:"callees"`
-		Callers []string `json:"callers"`
-		Edges   []struct {
-			Kind       string `json:"kind"`
-			CalleeName string `json:"callee_name"`
-		} `json:"edges"`
+	rawA1, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#1"))
+	if err != nil || len(rawA1) == 0 {
+		t.Fatalf("expected packed repo_edges doc pkg/a.go#1, err=%v len=%d", err, len(rawA1))
 	}
-	if err := json.Unmarshal(rawA, &packedA); err != nil {
+	var packedA0 struct {
+		CallerName  string   `json:"cn"`
+		CallerLower string   `json:"cl"`
+		Lang        string   `json:"lg"`
+		Path        string   `json:"p"`
+		TopDir      string   `json:"td"`
+		ChunkParent string   `json:"chunk_parent"`
+		Callees     []string `json:"callees"`
+		Calls       []struct {
+			CalleeName string `json:"n"`
+		} `json:"calls"`
+	}
+	if err := json.Unmarshal(rawA0, &packedA0); err != nil {
 		t.Fatalf("unmarshal packed repo_edges doc: %v", err)
 	}
-	if packedA.Path != "pkg/a.go" || packedA.Lang != "go" || packedA.TopDir != "pkg" {
-		t.Fatalf("unexpected packed doc header: %+v", packedA)
+	if packedA0.Path != "pkg/a.go" || packedA0.Lang != "go" || packedA0.TopDir != "pkg" || packedA0.ChunkParent != "pkg/a.go" {
+		t.Fatalf("unexpected packed doc header: %+v", packedA0)
 	}
-	if len(packedA.Edges) < 4 {
-		t.Fatalf("expected >=4 packed edges in pkg/a.go, got %d", len(packedA.Edges))
+	if packedA0.CallerName != "EntryA" || packedA0.CallerLower != "entrya" || len(packedA0.Calls) != 3 {
+		t.Fatalf("unexpected EntryA packed doc: %+v", packedA0)
 	}
-	for _, c := range packedA.Callees {
+	for _, c := range packedA0.Callees {
 		if c == "fmt" {
-			t.Fatalf("import edge 'fmt' must not be indexed in callees: %v", packedA.Callees)
+			t.Fatalf("import edge 'fmt' must not be indexed in callees: %v", packedA0.Callees)
 		}
 	}
 
-	// Verify RepoFileMeta.EdgeCount records true edge count and EdgesVersion == v2.
+	// Verify RepoFileMeta.EdgeCount records true call edge count (4) and EdgesVersion == v2.
 	rawMetaA, err := st.RepoFilesMeta.Get([]byte(store.EncodeParentID("pkg/a.go")))
 	if err != nil || len(rawMetaA) == 0 {
 		t.Fatalf("get repo_files_meta pkg/a.go: err=%v len=%d", err, len(rawMetaA))
@@ -721,18 +730,22 @@ func EntryB() {
 	if err := json.Unmarshal(rawMetaA, &metaA); err != nil {
 		t.Fatalf("unmarshal metaA: %v", err)
 	}
-	if metaA.EdgesVersion != symbols.EdgesVersion || metaA.EdgeCount != len(packedA.Edges) {
-		t.Fatalf("metaA mismatch: got version=%q edge_count=%d, want version=%q edge_count=%d",
-			metaA.EdgesVersion, metaA.EdgeCount, symbols.EdgesVersion, len(packedA.Edges))
+	if metaA.EdgesVersion != symbols.EdgesVersion || metaA.EdgeCount != 4 {
+		t.Fatalf("metaA mismatch: got version=%q edge_count=%d, want version=%q edge_count=4",
+			metaA.EdgesVersion, metaA.EdgeCount, symbols.EdgesVersion)
 	}
 
-	// Verify multi-key index lookups.
+	// Verify multi-key callees and scalar caller_lower index lookups.
 	ids, err := st.RepoEdges.FindByIndex("callees", "helperone")
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("FindByIndex(callees, helperone): got %d ids (%v) err=%v, want 2", len(ids), ids, err)
 	}
+	callerIDs, err := st.RepoEdges.FindByIndex("caller_lower", "entrya")
+	if err != nil || len(callerIDs) != 1 {
+		t.Fatalf("FindByIndex(caller_lower, entrya): got %d ids (%v) err=%v, want 1", len(callerIDs), callerIDs, err)
+	}
 
-	// Update pkg/a.go: replace HelperTwo with HelperThree.
+	// Update pkg/a.go: shrink from 2 caller docs to 1 caller doc with 1 call (verifies DeleteChunkedDocuments removes #1).
 	writeFile("pkg/a.go", `package pkg
 
 func EntryA() {
@@ -748,6 +761,9 @@ func HelperThree() {}
 	if stats2.EdgesWritten != 1 {
 		t.Fatalf("expected EdgesWritten == 1 after updating pkg/a.go, got %d", stats2.EdgesWritten)
 	}
+	if rawA1After, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/a.go") + "#1")); err != nil || len(rawA1After) != 0 {
+		t.Fatalf("expected stale pkg/a.go#1 removed on update, got len=%d err=%v", len(rawA1After), err)
+	}
 	if ids, err := st.RepoEdges.FindByIndex("callees", "helpertwo"); err != nil || len(ids) != 0 {
 		t.Fatalf("expected helpertwo removed from callees index, got %d ids err=%v", len(ids), err)
 	}
@@ -756,7 +772,7 @@ func HelperThree() {}
 	}
 
 	// Orphan self-heal: remove pkg/a.go from repo_files_meta, repo_chunks, and repo_symbols,
-	// leaving an orphaned packed doc in repo_edges, then re-sync to trigger ErrDocumentExists + DeleteBatch self-heal.
+	// leaving an orphaned packed doc in repo_edges, then re-sync to trigger ErrDocumentExists + DeleteChunkedDocuments self-heal.
 	parentA := [][]byte{[]byte(store.EncodeParentID("pkg/a.go"))}
 	if _, err := st.RepoChunks.DeleteChunkedDocuments(parentA); err != nil {
 		t.Fatalf("delete repo_chunks for orphan self-heal: %v", err)
@@ -786,8 +802,8 @@ func HelperThree() {}
 	if statsDel.FilesDeleted != 1 {
 		t.Fatalf("expected FilesDeleted=1, got %+v", statsDel)
 	}
-	if rawB, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/b.go"))); err != nil || len(rawB) != 0 {
-		t.Fatalf("expected pkg/b.go deleted from repo_edges, got len=%d err=%v", len(rawB), err)
+	if rawB, err := st.RepoEdges.Get([]byte(store.EncodeParentID("pkg/b.go") + "#0")); err != nil || len(rawB) != 0 {
+		t.Fatalf("expected pkg/b.go#0 deleted from repo_edges, got len=%d err=%v", len(rawB), err)
 	}
 	if ids, err := st.RepoEdges.FindByIndex("callees", "helperone"); err != nil || len(ids) != 0 {
 		t.Fatalf("expected helperone index empty after deleting pkg/b.go, got %d ids err=%v", len(ids), err)

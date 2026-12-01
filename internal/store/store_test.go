@@ -1598,7 +1598,7 @@ func Helper() {}
 	if _, err := edgesCol.DropAllIndexes(); err != nil {
 		t.Fatalf("drop v2 indexes: %v", err)
 	}
-	if _, err := edgesCol.DeleteBatch([][]byte{[]byte("pkg/engine.go")}); err != nil {
+	if _, err := edgesCol.DeleteBatch([][]byte{[]byte("pkg/engine.go#0")}); err != nil {
 		t.Fatalf("delete v2 doc: %v", err)
 	}
 	v1Indexes := []collections.IndexDefinition{
@@ -1688,8 +1688,8 @@ func Helper() {}
 	defer rwSt.Close()
 
 	gotIdxs := rwSt.RepoEdges.Meta().Indexes
-	if len(gotIdxs) != 2 {
-		t.Fatalf("expected exactly 2 v2 indexes after upgrade, got %d: %+v", len(gotIdxs), gotIdxs)
+	if len(gotIdxs) != 3 {
+		t.Fatalf("expected exactly 3 v2 indexes (callees, caller_lower, chunk_parent) after upgrade, got %d: %+v", len(gotIdxs), gotIdxs)
 	}
 	if rawLegacy, err := rwSt.RepoEdges.Get([]byte("pkg/engine.go#0")); err != nil || len(rawLegacy) != 0 {
 		t.Fatalf("expected legacy v1 doc purged on upgrade, got len=%d err=%v", len(rawLegacy), err)
@@ -1714,5 +1714,67 @@ func Helper() {}
 	}
 	if len(v2Res.Callers) != 1 || v2Res.Callers[0].CallerName != "Entry" {
 		t.Fatalf("expected 1 v2 caller Entry after backfill, got %+v", v2Res.Callers)
+	}
+
+	// 6. Also verify upgrading a brand-new raw legacy v1 repo_edges collection created with
+	//    AllowArrayValuesInIndex=false works via MultiKey=true on callees.
+	cfg2, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2.DataDir = filepath.Join(t.TempDir(), "data-edges-v1-noarray")
+	cfg2.DisableGitHub = true
+	if err := os.MkdirAll(cfg2.DBDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawOpts2 := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, cfg2.DBDir())
+	rawOpts2.IndexOuterLeavesInValueLog = true
+	rawOpts2.ValueLog.PointerThreshold = 512
+	rawOpts2.BackgroundCheckpointInterval = -1
+	rawOpts2.BackgroundCheckpointIdleDuration = -1
+	rawOpts2.BackgroundIndexVacuumInterval = -1
+	rawOpts2.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	b2, close2, err := treedb.OpenBackendWithCachedLeafLog(rawOpts2)
+	if err != nil {
+		t.Fatalf("open raw backend 2: %v", err)
+	}
+	mgr2 := collections.NewCollectionManager(b2)
+	if _, err := mgr2.CreateCollection(&collections.CollectionMeta{
+		Name: store.ColRepoEdges,
+		Options: collections.CollectionOptions{
+			DocumentFormat:          collections.DocumentFormatJSON,
+			AllowArrayValuesInIndex: false,
+			DataRootStoragePolicy:   collections.RootStorageDefault,
+			IndexStateStoragePolicy: collections.RootStorageDefault,
+		},
+		Indexes: v1Indexes,
+	}); err != nil {
+		t.Fatalf("create raw legacy v1 repo_edges: %v", err)
+	}
+	if err := mgr2.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := close2(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := store.Open(cfg2, false)
+	if err != nil {
+		t.Fatalf("open upgraded store from AllowArrayValuesInIndex=false v1: %v", err)
+	}
+	defer st2.Close()
+	if _, err := ingest.SyncRepo(ctx, st2, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo on upgraded AllowArrayValuesInIndex=false store: %v", err)
+	}
+	eng2 := search.NewEngine(st2)
+	res2, err := eng2.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "Helper", Mode: "callers"})
+	if err != nil {
+		t.Fatalf("CodeGraph on upgraded AllowArrayValuesInIndex=false store: %v", err)
+	}
+	if len(res2.Callers) != 1 || res2.Callers[0].CallerName != "Entry" {
+		t.Fatalf("expected 1 caller Entry on upgraded store, got %+v", res2.Callers)
 	}
 }

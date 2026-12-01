@@ -632,27 +632,32 @@ func (s *Store) optionalColumnStore() *collections.ColumnStoreConfig {
 func repoEdgesV2Indexes() []collections.IndexDefinition {
 	return []collections.IndexDefinition{
 		{Name: "callees", Field: "callees", ValueType: collections.IndexValueString, MultiKey: true},
-		{Name: "callers", Field: "callers", ValueType: collections.IndexValueString, MultiKey: true},
+		{Name: "caller_lower", Field: "cl", ValueType: collections.IndexValueString},
+		{Name: "chunk_parent", Field: "chunk_parent", ValueType: collections.IndexValueString},
 	}
 }
 
 func needsRepoEdgesV2Upgrade(meta collections.CollectionMeta) bool {
-	hasCallees, hasCallers := false, false
+	hasCallees, hasCallerLower, hasChunkParent := false, false, false
 	for _, idx := range meta.Indexes {
 		switch idx.Name {
 		case "callees":
-			if idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
+			if idx.Field == "callees" && (idx.MultiKey || meta.Options.AllowArrayValuesInIndex) {
 				hasCallees = true
 			}
-		case "callers":
-			if idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
-				hasCallers = true
+		case "caller_lower":
+			if idx.Field == "cl" {
+				hasCallerLower = true
+			}
+		case "chunk_parent":
+			if idx.Field == "chunk_parent" {
+				hasChunkParent = true
 			}
 		default:
 			return true
 		}
 	}
-	return !(hasCallees && hasCallers)
+	return !(hasCallees && hasCallerLower && hasChunkParent)
 }
 
 func upgradeRepoEdgesToV2(col *collections.Collection) error {
