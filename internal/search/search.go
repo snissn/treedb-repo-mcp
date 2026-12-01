@@ -2754,16 +2754,43 @@ func dropMatchingOverlapPrefix(prevText, nextText string, maxOverlapLines int) s
 	if maxOverlapLines <= 0 || prevText == "" || nextText == "" {
 		return nextText
 	}
-	prevTrimmed := strings.TrimSuffix(prevText, "\n")
-	nextTrimmed := strings.TrimSuffix(nextText, "\n")
-	prevLines := strings.Split(prevTrimmed, "\n")
-	nextLines := strings.Split(nextTrimmed, "\n")
-	limit := min(maxOverlapLines+1, min(len(prevLines), len(nextLines)))
+	prevLines := strings.Split(strings.TrimSuffix(prevText, "\n"), "\n")
+
+	// Under SeparatorPlacementStart, a chunk can begin on the trailing '\n'
+	// separator of non-empty line StartLine rather than at the start of line
+	// StartLine. In that layout, nextText[0] belongs to StartLine and only the
+	// lines after it (StartLine+1..prevEnd, i.e. maxOverlapLines-1 lines) can
+	// overlap with prevText.
+	if strings.HasPrefix(nextText, "\n") && maxOverlapLines <= len(prevLines) && prevLines[len(prevLines)-maxOverlapLines] != "" {
+		remOverlap := maxOverlapLines - 1
+		if remOverlap == 0 {
+			if strings.HasSuffix(prevText, "\n") {
+				return nextText[1:]
+			}
+			return nextText
+		}
+		trimmed, matched := dropPrefixLines(prevLines, prevText, nextText[1:], remOverlap)
+		if matched > 0 {
+			return trimmed
+		}
+		return nextText
+	}
+
+	trimmed, _ := dropPrefixLines(prevLines, prevText, nextText, maxOverlapLines)
+	return trimmed
+}
+
+func dropPrefixLines(prevLines []string, prevText, candidate string, maxLines int) (string, int) {
+	if maxLines <= 0 || candidate == "" {
+		return candidate, 0
+	}
+	candLines := strings.Split(strings.TrimSuffix(candidate, "\n"), "\n")
+	limit := min(maxLines, min(len(prevLines), len(candLines)))
 	for k := limit; k >= 1; k-- {
 		match := true
 		prevOff := len(prevLines) - k
 		for j := 0; j < k; j++ {
-			if prevLines[prevOff+j] != nextLines[j] {
+			if prevLines[prevOff+j] != candLines[j] {
 				match = false
 				break
 			}
@@ -2771,16 +2798,19 @@ func dropMatchingOverlapPrefix(prevText, nextText string, maxOverlapLines int) s
 		if match {
 			pos := 0
 			for j := 0; j < k; j++ {
-				nl := strings.IndexByte(nextText[pos:], '\n')
+				nl := strings.IndexByte(candidate[pos:], '\n')
 				if nl < 0 {
-					return ""
+					return "", k
 				}
 				pos += nl + 1
 			}
-			return nextText[pos:]
+			if pos == len(candidate) && !strings.HasSuffix(prevText, "\n") && strings.HasSuffix(candidate, "\n") {
+				return "\n", k
+			}
+			return candidate[pos:], k
 		}
 	}
-	return nextText
+	return candidate, 0
 }
 
 // GetFileContextAtRef returns file chunks pinned to git ref when ref is non-empty,

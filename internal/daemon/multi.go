@@ -1096,6 +1096,8 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		}
 	}
 
+	regSnap := m.RegistryConfigSnapshot()
+
 	// Match already-mounted repositories via name, github_repo, canonical local path,
 	// or primary-name match on req.Aliases so aliases merge instead of mounting duplicates.
 	var existing *MountedRepo
@@ -1115,11 +1117,18 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if existing != nil {
 		existingCfg := existing.ActiveConfig()
 		existingExts := normalizeIncludeExtensions(existingCfg.IncludeExtensions)
-		if len(reqExts) > 0 && !slices.Equal(reqExts, existingExts) {
-			return RegisterRepoResult{}, fmt.Errorf(
-				"repository %q is already mounted with include_extensions=%v, which conflicts with requested %v; remove_repo first to change include_extensions",
-				existing.Name, existingExts, reqExts,
-			)
+		if len(reqExts) > 0 {
+			// ResolveSingleRepoEntry appends defaults.include_extensions before entry.include_extensions.
+			combined := make([]string, 0, len(regSnap.Defaults.IncludeExtensions)+len(reqExts))
+			combined = append(combined, regSnap.Defaults.IncludeExtensions...)
+			combined = append(combined, reqExts...)
+			effectiveReqExts := normalizeIncludeExtensions(combined)
+			if !slices.Equal(effectiveReqExts, existingExts) {
+				return RegisterRepoResult{}, fmt.Errorf(
+					"repository %q is already mounted with include_extensions=%v, which conflicts with requested %v; remove_repo first to change include_extensions",
+					existing.Name, existingExts, effectiveReqExts,
+				)
+			}
 		}
 
 		mergeAliases := make([]string, 0, len(req.Aliases)+2)
@@ -1158,7 +1167,6 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		}, nil
 	}
 
-	regSnap := m.RegistryConfigSnapshot()
 	// Enforce MaxManagedRepos cap on unpinned auto-managed repos.
 	if !req.Pinned {
 		unpinnedManaged := 0

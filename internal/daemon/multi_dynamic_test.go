@@ -349,3 +349,102 @@ func TestMultiDaemonRegisterRepoAliasesIncludeExtAndConcurrency(t *testing.T) {
 		t.Fatalf("GetRepo noreg-alias = (%v, %v), want org/other", mr, err)
 	}
 }
+
+func TestMultiDaemonRegisterRepoInheritedDefaultIncludeExtensions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "repoA")
+	repoB := filepath.Join(tmp, "repoB")
+	for _, d := range []string{repoA, repoB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(repoA, "a.csv"), []byte("col\nalpha_csv_tok\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoB, "b.csv"), []byte("col\nbeta_csv_tok\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoB, "b.json"), []byte(`{"k":"beta_json_tok"}`+"\n"), 0o644)
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:        filepath.Join(tmp, "multi.sock"),
+		ManagedMirrorsDir: filepath.Join(tmp, "mirrors"),
+		ManagedDataDir:    filepath.Join(tmp, "data"),
+		AllowRepoAdmin:    true,
+		Defaults: config.RepoSettings{
+			DisableGitHub:     &noGH,
+			DisableWatch:      &noWatch,
+			IncludeExtensions: []string{".CSV"},
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "org/alpha",
+				Path:    repoA,
+				DataDir: filepath.Join(tmp, "data", "alpha-db"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	waitBG := md.StartBackgroundSync(ctx)
+	defer func() {
+		cancel()
+		waitBG()
+	}()
+
+	// Initial mount passes only ".json", inheriting ".CSV" from reg.Defaults -> effective ["csv", "json"].
+	res1, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		IncludeExtensions: []string{".json"},
+		WaitLexicalSec:    15,
+	})
+	if err != nil {
+		t.Fatalf("initial RegisterRepo: %v", err)
+	}
+	wantExts := []string{"csv", "json"}
+	if !reflect.DeepEqual(res1.IncludeExtensions, wantExts) {
+		t.Fatalf("initial IncludeExtensions = %v, want %v", res1.IncludeExtensions, wantExts)
+	}
+
+	// Idempotent re-registration passing only ["json"] (plus new alias) must match inherited effective extensions.
+	res2, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		IncludeExtensions: []string{"json"},
+		Aliases:           []string{"beta-inherited-ok"},
+	})
+	if err != nil {
+		t.Fatalf("idempotent re-RegisterRepo with inherited defaults failed: %v", err)
+	}
+	if !res2.AlreadyMounted || !reflect.DeepEqual(res2.IncludeExtensions, wantExts) {
+		t.Fatalf("unexpected re-register result: %+v", res2)
+	}
+	if !reflect.DeepEqual(res2.Aliases, []string{"beta-inherited-ok"}) {
+		t.Fatalf("expected merged alias on re-register, got %v", res2.Aliases)
+	}
+
+	// Conflicting extension ["yaml"] -> effective ["csv", "yaml"] != ["csv", "json"] must still fail closed.
+	if _, err := md.RegisterRepo(ctx, RegisterRepoRequest{
+		Name:              "org/beta",
+		Path:              repoB,
+		IncludeExtensions: []string{"yaml"},
+	}); err == nil || !strings.Contains(err.Error(), "include_extensions") {
+		t.Fatalf("expected fail-closed conflict error for [csv yaml] vs [csv json], got %v", err)
+	}
+}

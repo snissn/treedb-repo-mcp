@@ -682,3 +682,102 @@ func BenchmarkExtractFocusedPassage(b *testing.B) {
 		}
 	}
 }
+
+func TestStitchChunkContents_RepeatedBoundaryLinesAndSeparatorPlacement(t *testing.T) {
+	cases := []struct {
+		name   string
+		chunks []FileChunkView
+		want   string
+	}{
+		{
+			name: "codex_p2_repeated_boundary_line_1_line_overlap_with_trailing_nl",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 3, Body: "a\nx\nx\n"},
+				{StartLine: 3, EndLine: 5, Body: "x\nx\nz\n"},
+			},
+			want: "a\nx\nx\nx\nz\n",
+		},
+		{
+			name: "repeated_boundary_line_1_line_overlap_no_trailing_nl_on_prev",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 3, Body: "a\nx\nx"},
+				{StartLine: 3, EndLine: 5, Body: "x\nx\nz\n"},
+			},
+			want: "a\nx\nx\nx\nz\n",
+		},
+		{
+			name: "repeated_blank_lines_at_1_line_overlap_boundary",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 3, Body: "a\n\n\n"},
+				{StartLine: 3, EndLine: 5, Body: "\n\nz\n"},
+			},
+			want: "a\n\n\n\nz\n",
+		},
+		{
+			name: "separator_placement_start_cut_no_content_overlap",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 3, Body: "a\nx\nx"},
+				{StartLine: 3, EndLine: 5, Body: "\nx\nz\n"},
+			},
+			want: "a\nx\nx\nx\nz\n",
+		},
+		{
+			name: "separator_placement_start_cut_when_prev_already_ends_with_nl",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 2, Body: "a\nx\n"},
+				{StartLine: 2, EndLine: 4, Body: "\ny\nz\n"},
+			},
+			want: "a\nx\ny\nz\n",
+		},
+		{
+			name: "separator_placement_start_overlap_repeated_lines",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 3, Body: "a\nx\nx"},
+				{StartLine: 2, EndLine: 5, Body: "\nx\nx\nz\n"},
+			},
+			want: "a\nx\nx\nx\nz\n",
+		},
+		{
+			name: "separator_placement_start_overlap_before_blank_line",
+			chunks: []FileChunkView{
+				{StartLine: 1, EndLine: 2, Body: "a\n\n"},
+				{StartLine: 1, EndLine: 4, Body: "\n\nx\nz\n"},
+			},
+			want: "a\n\nx\nz\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := stitchChunkContents(tc.chunks)
+			if got != tc.want {
+				t.Fatalf("stitchChunkContents mismatch:\ngot:  %q\nwant: %q", got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end round-trip through chunkOverlayText (SeparatorPlacementStart) on repeated boundary lines.
+	docs := []string{
+		"head\n" + strings.Repeat("dup_line\n", 18) + "tail\n",
+		"head\n\n\n" + strings.Repeat("same_token\n", 14) + "\n\ntail_end",
+	}
+	for i, doc := range docs {
+		cfg := config.Config{ChunkSizeRunes: 48, ChunkOverlapRunes: 16}
+		raw := chunkOverlayText(cfg, "markdown", doc)
+		if len(raw) < 2 {
+			t.Fatalf("doc[%d]: expected >= 2 chunks, got %d", i, len(raw))
+		}
+		views := make([]FileChunkView, 0, len(raw))
+		for ord, c := range raw {
+			views = append(views, FileChunkView{
+				StartLine:    c.startLine,
+				EndLine:      c.endLine,
+				ChunkOrdinal: ord,
+				Body:         c.text,
+			})
+		}
+		if got := stitchChunkContents(views); got != doc {
+			t.Fatalf("doc[%d] chunkOverlayText round-trip mismatch:\ngot:  %q\nwant: %q", i, got, doc)
+		}
+	}
+}

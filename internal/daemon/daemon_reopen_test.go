@@ -295,6 +295,8 @@ func TestDaemonAutoReopenFailedOpenRecoversWithoutWedging(t *testing.T) {
 }
 
 func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
+	// Hermetic dummy token so CI runners without gh auth or GITHUB_TOKEN never shell out to gh.
+	t.Setenv("GITHUB_TOKEN", "test-token")
 	ctx := context.Background()
 	reopenErr := errors.New("collectionwal: recovery required: command wal post-append failure; reopen required")
 
@@ -303,7 +305,7 @@ func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
 		d.reopenCooldown = 0
 		d.cfg.DisableGitHub = false
 		d.cfg.GitHubRepo = "org/repo"
-		ghClient, err := ingest.NewGitHubClient("dummy-token")
+		ghClient, err := ingest.NewGitHubClient("https://example.invalid/graphql")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +351,7 @@ func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
 		d.reopenCooldown = 0
 		d.cfg.DisableGitHub = false
 		d.cfg.GitHubRepo = "org/repo"
-		ghClient, err := ingest.NewGitHubClient("dummy-token")
+		ghClient, err := ingest.NewGitHubClient("https://example.invalid/graphql")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -392,7 +394,7 @@ func TestDaemonAutoReopenAllWritePaths(t *testing.T) {
 		d.reopenCooldown = 0
 		d.cfg.DisableGitHub = false
 		d.cfg.GitHubRepo = "org/repo"
-		ghClient, err := ingest.NewGitHubClient("dummy-token")
+		ghClient, err := ingest.NewGitHubClient("https://example.invalid/graphql")
 		if err != nil {
 			t.Fatal(err)
 		}
