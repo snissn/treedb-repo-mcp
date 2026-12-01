@@ -53,36 +53,60 @@ func hitIDSet(hits []Hit) []string {
 	return ids
 }
 
-func TestIntersectSortedUint32_TwoPointerAndGalloping(t *testing.T) {
+func TestIntersectScoredPostings_TwoPointerAndGalloping(t *testing.T) {
+	docs := make([]textHotDoc, 1005)
+	for i := range docs {
+		docs[i].docLen = 100
+	}
+
 	// Two-pointer path (similar lengths).
-	a := []uint32{1, 3, 5, 7, 9, 11}
-	b := []uint32{2, 3, 4, 7, 10, 11, 12}
-	got := intersectSortedUint32(a, b, nil)
-	want := []uint32{3, 7, 11}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("two-pointer mismatch: got %v want %v", got, want)
+	cur := []scoredDoc{
+		{docID: 1, score: 1, fieldMask: fieldBitBody},
+		{docID: 3, score: 1, fieldMask: fieldBitBody},
+		{docID: 5, score: 1, fieldMask: fieldBitPath},
+		{docID: 7, score: 1, fieldMask: fieldBitBody},
+		{docID: 11, score: 1, fieldMask: fieldBitBody},
+	}
+	next := []hotPosting{
+		{docID: 2, tf: 1, fieldMask: fieldBitBody},
+		{docID: 3, tf: 2, fieldMask: fieldBitBody},
+		{docID: 5, tf: 1, fieldMask: fieldBitPath},
+		{docID: 7, tf: 1, fieldMask: fieldBitPath},
+		{docID: 11, tf: 3, fieldMask: fieldBitBody},
+	}
+	got := intersectScoredPostings(append([]scoredDoc(nil), cur...), next, docs, 100, 1.5, false)
+	if len(got) != 4 || got[0].docID != 3 || got[1].docID != 5 || got[2].docID != 7 || got[3].docID != 11 {
+		t.Fatalf("two-pointer mismatch: got %+v", got)
+	}
+	if got[0].score <= 1.0 || got[3].score <= got[0].score {
+		t.Fatalf("expected BM25 accumulation proportional to tf, got %+v", got)
+	}
+	// BodyOnly filters out docs whose combined fieldMask lacks fieldBitBody (5 and 7).
+	gotBody := intersectScoredPostings(append([]scoredDoc(nil), cur...), next, docs, 100, 1.5, true)
+	if len(gotBody) != 2 || gotBody[0].docID != 3 || gotBody[1].docID != 11 {
+		t.Fatalf("two-pointer bodyOnly mismatch: got %+v", gotBody)
 	}
 
 	// Galloping path (len(big) > 8 * len(small)).
-	small := []uint32{0, 17, 100, 999, 1000}
-	big := make([]uint32, 1000)
+	small := []scoredDoc{
+		{docID: 0, score: 1, fieldMask: fieldBitBody},
+		{docID: 17, score: 1, fieldMask: fieldBitBody},
+		{docID: 100, score: 1, fieldMask: fieldBitBody},
+		{docID: 999, score: 1, fieldMask: fieldBitBody},
+		{docID: 1000, score: 1, fieldMask: fieldBitBody},
+	}
+	big := make([]hotPosting, 1000)
 	for i := range big {
-		big[i] = uint32(i)
+		big[i] = hotPosting{docID: uint32(i), tf: 1, fieldMask: fieldBitBody}
 	}
-	got = intersectSortedUint32(small, big, got)
-	want = []uint32{0, 17, 100, 999}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("galloping mismatch: got %v want %v", got, want)
-	}
-	// Reversed argument order.
-	got = intersectSortedUint32(big, small, got)
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("galloping reversed mismatch: got %v want %v", got, want)
+	gotGallop := intersectScoredPostings(append([]scoredDoc(nil), small...), big, docs, 100, 1.0, false)
+	if len(gotGallop) != 4 || gotGallop[0].docID != 0 || gotGallop[1].docID != 17 || gotGallop[2].docID != 100 || gotGallop[3].docID != 999 {
+		t.Fatalf("galloping mismatch: got %+v", gotGallop)
 	}
 	// Empty intersection.
-	got = intersectSortedUint32([]uint32{5000, 6000}, big, got)
-	if len(got) != 0 {
-		t.Fatalf("expected empty intersection, got %v", got)
+	empty := intersectScoredPostings([]scoredDoc{{docID: 5000, fieldMask: fieldBitBody}}, big, docs, 100, 1.0, false)
+	if len(empty) != 0 {
+		t.Fatalf("expected empty intersection, got %+v", empty)
 	}
 }
 
@@ -617,8 +641,73 @@ func TestASCIIFoldHelpers(t *testing.T) {
 	if got := indexASCIIFoldBoundary("opts.IndexOuterLeavesInValueLog = true", "IndexOuterLeavesInValueLog"); got != 5 {
 		t.Fatalf("expected compound ident match at 5, got %d", got)
 	}
-	if got := countASCIIFold("Value value VALUE", "value"); got != 3 {
-		t.Fatalf("expected count 3, got %d", got)
+}
+
+func TestTextHotCache_LazyBatchedFetchStopsEarly(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	// Create 120 matching files so a TopK=5 query should lazily fetch & verify
+	// only the first batch (stopping immediately after collecting 5 + 1 hits).
+	for i := 0; i < 120; i++ {
+		writeTextCacheFixtureFile(t, repoDir, fmt.Sprintf("pkg/lazy_%03d.go", i), fmt.Sprintf(`package pkg
+
+// value log pointer comment %d
+func LazyFn%03d() {}
+`, i, i))
+	}
+
+	runGitForTextCacheTest(t, repoDir, "init", "-b", "main")
+	runGitForTextCacheTest(t, repoDir, "add", ".")
+	runGitForTextCacheTest(t, repoDir, "commit", "-m", "lazy batch fixture")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := NewEngine(st)
+	eng.EnableTextCache()
+
+	res, err := eng.PhraseSearch(ctx, PhraseOptions{Phrase: "value log pointer", TopK: 5})
+	if err != nil {
+		t.Fatalf("PhraseSearch: %v", err)
+	}
+	if len(res.Hits) != 5 {
+		t.Fatalf("expected 5 hits, got %d", len(res.Hits))
+	}
+	if res.Stats == nil || !res.Stats.Truncated {
+		t.Fatalf("expected Stats.Truncated=true, got %+v", res.Stats)
+	}
+	if res.Stats.CandidatesEvaluated > 32 {
+		t.Fatalf("expected lazy batch verification to stop early (<= 32), got CandidatesEvaluated=%d", res.Stats.CandidatesEvaluated)
+	}
+
+	// Verify pointer-free binary search lookupTerm works for indexed and missing terms.
+	eng.textCacheMu.RLock()
+	idx := eng.textCache
+	eng.textCacheMu.RUnlock()
+	if idx == nil {
+		t.Fatalf("expected textCache to be built")
+	}
+	if sp, ok := idx.lookupTerm("pointer"); !ok || sp.len != 120 {
+		t.Fatalf("expected lookupTerm(pointer) len=120, got ok=%v span=%+v", ok, sp)
+	}
+	if _, ok := idx.lookupTerm("definitely_absent_term_xyz"); ok {
+		t.Fatalf("expected missing term lookup to return false")
 	}
 }
 
