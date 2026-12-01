@@ -564,7 +564,13 @@ func sliceRunesAroundSpanBounded(s string, startByte, endByte, maxRunes, maxByte
 	}
 
 	// Size the raw window [winStart, winEnd] respecting both maxRunes and maxBytes,
-	// accounting for ellipsis markers ("… " / " …") inside the budget.
+	// accounting for ellipsis markers ("… " / " …") inside the budget. When the
+	// match anchor itself fits inside (maxRunes, maxBytes), never let ellipsis
+	// reservation shrink the window below the anchor span; drop markers as needed.
+	anchorRunes := endRune - startRune
+	anchorBytes := offsets[endRune] - offsets[startRune]
+	anchorFits := anchorRunes <= maxRunes && anchorBytes <= maxBytes
+
 	needPrefix := false
 	needSuffix := false
 	winStart, winEnd := 0, totalRunes
@@ -576,6 +582,24 @@ func sliceRunesAroundSpanBounded(s string, startByte, endByte, maxRunes, maxByte
 		}
 		if needSuffix {
 			sRunes, sBytes = passageEllipsisSuffixRunes, passageEllipsisSuffixBytes
+		}
+		if anchorFits && (maxRunes-pRunes-sRunes < anchorRunes || maxBytes-pBytes-sBytes < anchorBytes) {
+			switch {
+			case needPrefix && maxRunes-passageEllipsisPrefixRunes >= anchorRunes && maxBytes-passageEllipsisPrefixBytes >= anchorBytes:
+				needSuffix = false
+				pRunes, pBytes = passageEllipsisPrefixRunes, passageEllipsisPrefixBytes
+				sRunes, sBytes = 0, 0
+			case needSuffix && maxRunes-passageEllipsisSuffixRunes >= anchorRunes && maxBytes-passageEllipsisSuffixBytes >= anchorBytes:
+				needPrefix = false
+				pRunes, pBytes = 0, 0
+				sRunes, sBytes = passageEllipsisSuffixRunes, passageEllipsisSuffixBytes
+			default:
+				needPrefix, needSuffix = false, false
+				pRunes, pBytes = 0, 0
+				sRunes, sBytes = 0, 0
+			}
+			winStart, winEnd = fitRuneWindow(offsets, startRune, endRune, maxRunes-pRunes-sRunes, maxBytes-pBytes-sBytes)
+			break
 		}
 		if pRunes+sRunes >= maxRunes || pBytes+sBytes >= maxBytes {
 			// Degenerate tiny budget: drop ellipsis markers and slice raw runes.
@@ -596,10 +620,10 @@ func sliceRunesAroundSpanBounded(s string, startByte, endByte, maxRunes, maxByte
 	// Snap truncated edges to clean word/sentence boundaries while preserving the
 	// match anchor [startRune, endRune] and never expanding past [winStart, winEnd].
 	snappedStart, snappedEnd := winStart, winEnd
-	if needPrefix && snappedStart > 0 {
+	if snappedStart > 0 {
 		snappedStart = snapWindowStart(runes, snappedStart, startRune)
 	}
-	if needSuffix && snappedEnd < totalRunes {
+	if snappedEnd < totalRunes {
 		snappedEnd = snapWindowEnd(runes, snappedEnd, endRune)
 	}
 	if snappedStart >= snappedEnd {

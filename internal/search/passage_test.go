@@ -427,6 +427,24 @@ func TestSliceRunesAroundSpan_WordAndSentenceSnapping(t *testing.T) {
 	if utf8.RuneCountInString(pEnd) > 120 || len(pEnd) > 240 {
 		t.Fatalf("budget exceeded for end slice: runes=%d bytes=%d", utf8.RuneCountInString(pEnd), len(pEnd))
 	}
+
+	// Regression: when a match anchor fits exactly inside max_passage_runes=120
+	// ("alpha " + 109*"x" + " beta" = 120 runes) on a longer line, ellipsis reservation
+	// must drop markers rather than shrinking the window and dropping "beta".
+	exactAnchorLine := "leading context words " + "alpha " + strings.Repeat("x", 109) + " beta" + " trailing context words"
+	pExact, sEx, eEx, _ := extractFocusedPassage(exactAnchorLine, 3, "tight.md", "alpha beta", spec, 120, nil)
+	if sEx != 3 || eEx != 3 {
+		t.Fatalf("expected line range 3..3, got %d..%d", sEx, eEx)
+	}
+	if !strings.Contains(pExact, "alpha") || !strings.Contains(pExact, "beta") {
+		t.Fatalf("expected both alpha and beta to survive intact within 120 runes, got %q", pExact)
+	}
+	if gotRunes := utf8.RuneCountInString(pExact); gotRunes > 120 {
+		t.Fatalf("expected <= 120 runes, got %d (%q)", gotRunes, pExact)
+	}
+	if len(pExact) > 240 {
+		t.Fatalf("expected <= 240 bytes, got %d", len(pExact))
+	}
 }
 
 func TestSliceRunesAroundSpan_MinifiedNoWhitespaceFallback(t *testing.T) {
