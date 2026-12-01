@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -88,6 +89,30 @@ func (e *Engine) InvalidateGraphCache() {
 	e.graphCacheMu.Lock()
 	e.graphCache = nil
 	e.graphCacheMu.Unlock()
+}
+
+// RefreshGraphCacheWatermark updates the cached CSR snapshot's sync watermark
+// after a no-op repository sync that only advanced SyncedAt while HeadSHA
+// stayed unchanged. Clones the small header struct so concurrent readers remain
+// race-free and the CSR cache stays warm for subsequent --ref queries.
+func (e *Engine) RefreshGraphCacheWatermark(headSHA string, syncedAt time.Time) {
+	if e == nil {
+		return
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	e.graphCacheMu.Lock()
+	g := e.graphCache
+	if g != nil && headSHA != "" && g.baseHeadSHA == headSHA {
+		cp := *g
+		cp.baseSyncedAt = syncedAt
+		e.graphCache = &cp
+		e.graphCacheMu.Unlock()
+		return
+	}
+	e.graphCacheMu.Unlock()
+	if g != nil {
+		e.InvalidateGraphCache()
+	}
 }
 
 func (e *Engine) getOrBuildGraphCache(ctx context.Context) (*csrCallGraph, error) {
@@ -199,100 +224,102 @@ func buildCSRCallGraph(ctx context.Context, st *store.Store, gen uint64) (*csrCa
 	var edgeCallerLower []uint32
 	var edgeCalleeLower []uint32
 
-	const pageSize = 4096
-	var afterID []byte
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	// Scan the entire RepoEdges collection in a single consistent snapshot via
+	// ScanDocumentsFunc(math.MaxInt, ...) instead of multi-page cursor scans.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	docsScanned := 0
+	truncated, err := col.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+		docsScanned++
+		if docsScanned&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
-		var lastID []byte
-		more, err := col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
-			lastID = append(lastID[:0], rec.ID...)
-			if len(rec.Document) == 0 {
-				return true, nil
-			}
-			var doc csrScanCallerDoc
-			if json.Unmarshal(rec.Document, &doc) != nil || len(doc.Calls) == 0 {
-				return true, nil
-			}
+		if len(rec.Document) == 0 {
+			return true, nil
+		}
+		var doc csrScanCallerDoc
+		if json.Unmarshal(rec.Document, &doc) != nil || len(doc.Calls) == 0 {
+			return true, nil
+		}
 
-			callerQual := doc.CallerQualifiedName
-			if callerQual == "" {
-				callerQual = doc.CallerName
-			}
-			callerLower := doc.CallerLower
-			if callerLower == "" {
-				callerLower = strings.ToLower(bareSymbolName(doc.CallerName))
-			}
+		callerQual := doc.CallerQualifiedName
+		if callerQual == "" {
+			callerQual = doc.CallerName
+		}
+		callerLower := doc.CallerLower
+		if callerLower == "" {
+			callerLower = strings.ToLower(bareSymbolName(doc.CallerName))
+		}
 
-			callerNameID := intern(doc.CallerName)
-			callerQualID := intern(callerQual)
-			callerKindID := intern(doc.CallerKind)
-			langID := intern(doc.Lang)
-			pathID := intern(doc.Path)
-			if doc.Path != "" {
-				pathToID[doc.Path] = pathID
-			}
-			isTest := isTestSourcePath(doc.Path)
-			callerSymID := internSymLower(callerLower)
+		callerNameID := intern(doc.CallerName)
+		callerQualID := intern(callerQual)
+		callerKindID := intern(doc.CallerKind)
+		langID := intern(doc.Lang)
+		pathID := intern(doc.Path)
+		if doc.Path != "" {
+			pathToID[doc.Path] = pathID
+		}
+		isTest := isTestSourcePath(doc.Path)
+		callerSymID := internSymLower(callerLower)
 
-			calleeKeys := make([]string, 0, len(doc.Calls))
-			for k := range doc.Calls {
-				calleeKeys = append(calleeKeys, k)
-			}
-			sort.Strings(calleeKeys)
+		calleeKeys := make([]string, 0, len(doc.Calls))
+		for k := range doc.Calls {
+			calleeKeys = append(calleeKeys, k)
+		}
+		sort.Strings(calleeKeys)
 
-			for _, calleeLowerKey := range calleeKeys {
-				calls := doc.Calls[calleeLowerKey]
-				for _, call := range calls {
-					calleeQual := call.CalleeQualifiedName
-					if calleeQual == "" {
-						calleeQual = call.CalleeName
-					}
-					cl := calleeLowerKey
-					if cl == "" {
-						cl = strings.ToLower(bareSymbolName(call.CalleeName))
-					}
-					calleeSymID := internSymLower(cl)
+		for _, calleeLowerKey := range calleeKeys {
+			calls := doc.Calls[calleeLowerKey]
+			for _, call := range calls {
+				calleeQual := call.CalleeQualifiedName
+				if calleeQual == "" {
+					calleeQual = call.CalleeName
+				}
+				cl := calleeLowerKey
+				if cl == "" {
+					cl = strings.ToLower(bareSymbolName(call.CalleeName))
+				}
+				calleeSymID := internSymLower(cl)
 
-					edges = append(edges, csrEdge{
-						callerNameID: callerNameID,
-						callerQualID: callerQualID,
-						callerKindID: callerKindID,
-						calleeNameID: intern(call.CalleeName),
-						calleeQualID: intern(calleeQual),
-						langID:       langID,
-						pathID:       pathID,
-						callerStart:  int32(doc.CallerStartLine),
-						callerEnd:    int32(doc.CallerEndLine),
-						line:         int32(call.Line),
-						isTest:       isTest,
-						snippet:      call.Snippet,
-					})
-					edgeCallerLower = append(edgeCallerLower, callerSymID)
-					edgeCalleeLower = append(edgeCalleeLower, calleeSymID)
+				edges = append(edges, csrEdge{
+					callerNameID: callerNameID,
+					callerQualID: callerQualID,
+					callerKindID: callerKindID,
+					calleeNameID: intern(call.CalleeName),
+					calleeQualID: intern(calleeQual),
+					langID:       langID,
+					pathID:       pathID,
+					callerStart:  int32(doc.CallerStartLine),
+					callerEnd:    int32(doc.CallerEndLine),
+					line:         int32(call.Line),
+					isTest:       isTest,
+					snippet:      call.Snippet,
+				})
+				edgeCallerLower = append(edgeCallerLower, callerSymID)
+				edgeCalleeLower = append(edgeCalleeLower, calleeSymID)
 
-					if callerSymID != csrNoSymID {
-						fwdDeg[callerSymID]++
-					}
-					if calleeSymID != csrNoSymID {
-						if isTest {
-							revTestDeg[calleeSymID]++
-						} else {
-							revNonTestDeg[calleeSymID]++
-						}
+				if callerSymID != csrNoSymID {
+					fwdDeg[callerSymID]++
+				}
+				if calleeSymID != csrNoSymID {
+					if isTest {
+						revTestDeg[calleeSymID]++
+					} else {
+						revNonTestDeg[calleeSymID]++
 					}
 				}
 			}
-			return true, nil
-		})
-		if err != nil {
-			return nil, err
 		}
-		if !more || len(lastID) == 0 {
-			break
-		}
-		afterID = append(afterID[:0], lastID...)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, nil
 	}
 
 	numSyms := len(fwdDeg)

@@ -612,4 +612,24 @@ func OverlayEntry(x string) error {
 	if !foundSynced {
 		t.Fatalf("expected OverlayEntry after daemon TriggerSync cache invalidation, got %+v", postSyncRes.Callers)
 	}
+
+	// 6. No-op TriggerSync (unchanged repo advancing SyncedAt) refreshes the CSR watermark cleanly.
+	if _, err := d.TriggerSync(ctx, true, false, false); err != nil {
+		t.Fatalf("no-op TriggerSync: %v", err)
+	}
+	postNoopRaw, err := daemon.GraphOverUnix(ctx, sockPath, search.CodeGraphOptions{
+		Symbol: "LeafAction",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("GraphOverUnix post-noop ref=HEAD: %v", err)
+	}
+	var postNoopRes search.CodeGraphResponse
+	if err := json.Unmarshal(postNoopRaw, &postNoopRes); err != nil {
+		t.Fatalf("decode post-noop graph: %v", err)
+	}
+	if len(postNoopRes.Callers) < 3 {
+		t.Fatalf("expected >=3 callers after no-op watermark refresh, got %+v", postNoopRes.Callers)
+	}
 }

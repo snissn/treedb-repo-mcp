@@ -530,8 +530,14 @@ func (d *Daemon) setRepoSyncResult(err error, changed bool) {
 		d.storageGen++
 	}
 	d.stateMu.Unlock()
-	if changed && d.engine != nil {
-		d.engine.InvalidateGraphCache()
+	if d.engine != nil {
+		if changed {
+			d.engine.InvalidateGraphCache()
+		} else if d.store != nil {
+			if rec, ok, recErr := d.store.GetSyncState("repo"); recErr == nil && ok {
+				d.engine.RefreshGraphCacheWatermark(rec.HeadSHA, rec.SyncedAt)
+			}
+		}
 	}
 }
 

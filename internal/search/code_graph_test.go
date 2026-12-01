@@ -1080,3 +1080,95 @@ func SameLineCaller() {
 		t.Fatalf("expected deterministic [Alpha, Middle, Zeta] order on same line, got %+v", got.Callees)
 	}
 }
+
+func TestCodeGraph_CSRCacheWatermarkRefreshKeepsCacheWarm(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	full := filepath.Join(repoDir, "pkg/warm.go")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(`package pkg
+
+func WarmTarget() {}
+
+func WarmCaller() {
+	WarmTarget()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "base warm")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	eng.EnableGraphCache()
+
+	res1, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "WarmTarget",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("initial ref=HEAD CodeGraph: %v", err)
+	}
+	if len(res1.Callers) != 1 || res1.Callers[0].CallerName != "WarmCaller" {
+		t.Fatalf("expected WarmCaller, got %+v", res1.Callers)
+	}
+
+	// Simulate a watermark-only no-op SyncRepo (same HeadSHA, newer SyncedAt).
+	rec1, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState(repo): ok=%v err=%v", ok, err)
+	}
+	stats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("no-op SyncRepo: %v", err)
+	}
+	if stats2.FilesIndexed != 0 || stats2.FilesDeleted != 0 {
+		t.Fatalf("expected no-op SyncRepo, got %+v", stats2)
+	}
+	rec2, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState(repo) after no-op: ok=%v err=%v", ok, err)
+	}
+	if rec2.HeadSHA != rec1.HeadSHA {
+		t.Fatalf("HeadSHA changed on no-op sync: %s != %s", rec2.HeadSHA, rec1.HeadSHA)
+	}
+
+	// Refresh watermark on the warm CSR cache without invalidating it.
+	eng.RefreshGraphCacheWatermark(rec2.HeadSHA, rec2.SyncedAt)
+
+	res2, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "WarmTarget",
+		Mode:   "callers",
+		Ref:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("post-refresh ref=HEAD CodeGraph: %v", err)
+	}
+	if len(res2.Callers) != 1 || res2.Callers[0].CallerName != "WarmCaller" {
+		t.Fatalf("expected WarmCaller after watermark refresh, got %+v", res2.Callers)
+	}
+}
