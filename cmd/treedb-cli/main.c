@@ -270,7 +270,15 @@ static bool parse_bool_val(const char *s, bool *out) {
 }
 
 static bool parse_int_val(const char *s, int *out) {
-    if (s == NULL || s[0] == '\0') {
+    if (s == NULL || s[0] == '\0' || isspace((unsigned char)s[0])) {
+        return false;
+    }
+    size_t i = (s[0] == '+' || s[0] == '-') ? 1 : 0;
+    if (!isdigit((unsigned char)s[i])) {
+        return false;
+    }
+    /* Fall back to Go's flag.Int (strconv.ParseInt base 0) for 010/0x10/0b10/0o10/etc. */
+    if (s[i] == '0' && s[i + 1] != '\0') {
         return false;
     }
     errno = 0;
