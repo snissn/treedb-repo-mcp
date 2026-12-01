@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -1127,11 +1128,53 @@ func fetchProjectedDocs(ctx context.Context, col *collections.Collection, ids []
 		return nil, collections.DocumentMaterializationStats{}, err
 	}
 	defer view.Close()
+	return fetchProjectedDocsFromView(ctx, view, ids)
+}
+
+func fetchProjectedDocsFromView(ctx context.Context, view *collections.CollectionReadView, ids [][]byte) ([]collections.DocumentFetchResult, collections.DocumentMaterializationStats, error) {
+	if len(ids) == 0 || view == nil {
+		return nil, collections.DocumentMaterializationStats{}, nil
+	}
 	resp, err := view.FetchDocumentsByID(ids, excludeEmbeddingFetchOpts(ctx))
 	if err != nil {
 		return nil, resp.Stats, err
 	}
 	return resp.Results, resp.Stats, nil
+}
+
+func chunkChildrenFromReadView(view *collections.CollectionReadView, parentID string) ([][]byte, error) {
+	if view == nil {
+		return nil, errors.New("collection read view is nil")
+	}
+	if err := chunking.ValidateParentID(parentID); err != nil {
+		return nil, err
+	}
+	type childEntry struct {
+		id  []byte
+		ord int
+	}
+	var children []childEntry
+	if err := view.VisitIndexValueIDs("chunk_parent", parentID, func(id []byte) error {
+		idStr := string(id)
+		parsedParent, ord, ok := chunking.ParseChildID(idStr)
+		if !ok || parsedParent != parentID {
+			return fmt.Errorf("collections: chunk child %q does not match parent %q", idStr, parentID)
+		}
+		cp := make([]byte, len(id))
+		copy(cp, id)
+		children = append(children, childEntry{id: cp, ord: ord})
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	sort.Slice(children, func(i, j int) bool {
+		return children[i].ord < children[j].ord
+	})
+	out := make([][]byte, len(children))
+	for i, ch := range children {
+		out[i] = ch.id
+	}
+	return out, nil
 }
 
 func (e *Engine) embedQuery(ctx context.Context, query string) ([]float32, error) {
@@ -2439,92 +2482,125 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 			}
 		}
 
-		plans := make([]itemPlan, len(reqs))
-		var uniqueIDs [][]byte
-		seenID := make(map[string]struct{})
-		addID := func(id []byte) {
-			k := string(id)
-			if _, ok := seenID[k]; ok {
-				return
+		var plans []itemPlan
+		var docsByID map[string]repoChunkDoc
+		if err := func() error {
+			var view *collections.CollectionReadView
+			ensureView := func() (*collections.CollectionReadView, error) {
+				if view != nil {
+					return view, nil
+				}
+				v, err := e.store.RepoChunks.OpenCollectionReadView()
+				if err != nil {
+					return nil, err
+				}
+				view = v
+				return view, nil
 			}
-			seenID[k] = struct{}{}
-			uniqueIDs = append(uniqueIDs, id)
-		}
+			defer func() {
+				if view != nil {
+					_ = view.Close()
+				}
+			}()
 
-		for i, req := range reqs {
-			trimmed := strings.TrimSpace(req.Path)
-			lookupPath := trimmed
-			if norm, ok := normalizeSafeRelPath(trimmed); ok {
-				lookupPath = norm
-			}
-			plan := itemPlan{
-				trimmed:    trimmed,
-				lookupPath: lookupPath,
+			plans = make([]itemPlan, len(reqs))
+			var uniqueIDs [][]byte
+			seenID := make(map[string]struct{})
+			addID := func(id []byte) {
+				k := string(id)
+				if _, ok := seenID[k]; ok {
+					return
+				}
+				seenID[k] = struct{}{}
+				uniqueIDs = append(uniqueIDs, id)
 			}
 
-			if ov != nil && !ov.isFastPath() {
-				if ovFile, masked := ov.Files[lookupPath]; masked {
-					plan.masked = true
-					plan.ovFile = ovFile
+			for i, req := range reqs {
+				trimmed := strings.TrimSpace(req.Path)
+				lookupPath := trimmed
+				if norm, ok := normalizeSafeRelPath(trimmed); ok {
+					lookupPath = norm
+				}
+				plan := itemPlan{
+					trimmed:    trimmed,
+					lookupPath: lookupPath,
+				}
+
+				if ov != nil && !ov.isFastPath() {
+					if ovFile, masked := ov.Files[lookupPath]; masked {
+						plan.masked = true
+						plan.ovFile = ovFile
+						plans[i] = plan
+						continue
+					}
+				}
+
+				v, err := ensureView()
+				if err != nil {
+					return err
+				}
+				ids, err := chunkChildrenFromReadView(v, store.EncodeParentID(lookupPath))
+				if err != nil {
+					return err
+				}
+				if len(ids) == 0 && lookupPath != trimmed {
+					if rawIDs, rawErr := chunkChildrenFromReadView(v, store.EncodeParentID(trimmed)); rawErr == nil && len(rawIDs) > 0 {
+						ids = rawIDs
+						plan.lookupPath = trimmed
+					}
+				}
+				if len(ids) == 0 {
+					plan.missingBase = true
 					plans[i] = plan
 					continue
 				}
-			}
 
-			ids, err := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(lookupPath)))
-			if err != nil {
-				return BatchFileContextResponse{}, err
-			}
-			if len(ids) == 0 && lookupPath != trimmed {
-				if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
-					ids = rawIDs
-					plan.lookupPath = trimmed
+				plan.baseIDs = ids
+				plan.lastID = ids[len(ids)-1]
+				addID(plan.lastID)
+
+				if req.ChunkOrdinal != nil {
+					ord := *req.ChunkOrdinal
+					for idx, id := range ids {
+						if idx < ord-1 || idx > ord+1 {
+							continue
+						}
+						plan.wantedIDs = append(plan.wantedIDs, id)
+						addID(id)
+					}
+				} else {
+					plan.wantedIDs = ids
+					for _, id := range ids {
+						addID(id)
+					}
 				}
-			}
-			if len(ids) == 0 {
-				plan.missingBase = true
 				plans[i] = plan
-				continue
 			}
 
-			plan.baseIDs = ids
-			plan.lastID = ids[len(ids)-1]
-			addID(plan.lastID)
-
-			if req.ChunkOrdinal != nil {
-				ord := *req.ChunkOrdinal
-				for idx, id := range ids {
-					if idx < ord-1 || idx > ord+1 {
+			docsByID = make(map[string]repoChunkDoc, len(uniqueIDs))
+			if len(uniqueIDs) > 0 {
+				v, err := ensureView()
+				if err != nil {
+					return err
+				}
+				fetched, _, err := fetchProjectedDocsFromView(ctx, v, uniqueIDs)
+				if err != nil {
+					return err
+				}
+				for _, r := range fetched {
+					if !r.Found || len(r.Document) == 0 {
 						continue
 					}
-					plan.wantedIDs = append(plan.wantedIDs, id)
-					addID(id)
-				}
-			} else {
-				plan.wantedIDs = ids
-				for _, id := range ids {
-					addID(id)
+					var doc repoChunkDoc
+					if err := json.Unmarshal(r.Document, &doc); err != nil {
+						continue
+					}
+					docsByID[string(r.ID)] = doc
 				}
 			}
-			plans[i] = plan
-		}
-
-		docsByID := make(map[string]repoChunkDoc, len(uniqueIDs))
-		if len(uniqueIDs) > 0 {
-			fetched, _, err := fetchProjectedDocs(ctx, e.store.RepoChunks, uniqueIDs)
-			if err != nil {
-				return BatchFileContextResponse{}, err
-			}
-			for _, r := range fetched {
-				if !r.Found || len(r.Document) == 0 {
-					continue
-				}
-				var doc repoChunkDoc
-				if err := json.Unmarshal(r.Document, &doc); err != nil {
-					continue
-				}
-				docsByID[string(r.ID)] = doc
-			}
+			return nil
+		}(); err != nil {
+			return BatchFileContextResponse{}, err
 		}
 
 		if ov != nil && !e.verifyOverlayBaseStable(ov) {
@@ -2911,17 +2987,18 @@ func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordi
 			}
 		}
 
-		// Query base TreeDB directly without falling back to live filesystem classification.
-		parentID := store.EncodeParentID(lookupPath)
-		ids, err := e.store.RepoChunks.ChunkChildren([]byte(parentID))
+		// Query base TreeDB directly through a single snapshot without falling back
+		// to live filesystem classification.
+		resolvedPath, chunks, found, err := func() (string, []FileChunkView, bool, error) {
+			view, err := e.store.RepoChunks.OpenCollectionReadView()
+			if err != nil {
+				return "", nil, false, err
+			}
+			defer view.Close()
+			return readFileContextFromView(ctx, view, lookupPath, trimmed, ordinal, startLine, endLine)
+		}()
 		if err != nil {
 			return FileContextResponse{}, err
-		}
-		if len(ids) == 0 && lookupPath != trimmed {
-			if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
-				ids = rawIDs
-				lookupPath = trimmed
-			}
 		}
 		if !e.verifyOverlayBaseStable(ov) {
 			if attempt == 0 {
@@ -2929,7 +3006,7 @@ func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordi
 			}
 			return FileContextResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
 		}
-		if len(ids) == 0 {
+		if !found {
 			cfg := e.store.Config()
 			status, skipReason, detail := classifyCommitPath(ctx, cfg, cfg.RepoDir, ov.TargetSHA, lookupPath)
 			return FileContextResponse{
@@ -2941,17 +3018,15 @@ func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordi
 				Chunks:     []FileChunkView{},
 			}, nil
 		}
-		resp, err := e.GetFileContextDetailed(lookupPath, ordinal, startLine, endLine)
-		if err != nil {
-			return FileContextResponse{}, err
+		resp := FileContextResponse{
+			Path:     resolvedPath,
+			Status:   "indexed",
+			Snapshot: ov.stampSnapshot(e.currentSnapshot()),
+			Chunks:   chunks,
 		}
-		if !e.verifyOverlayBaseStable(ov) {
-			if attempt == 0 {
-				continue
-			}
-			return FileContextResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+		if len(chunks) == 0 {
+			resp.Detail = "file is indexed but no chunks match the requested ordinal or line range"
 		}
-		resp.Snapshot = ov.stampSnapshot(resp.Snapshot)
 		return resp, nil
 	}
 	return FileContextResponse{}, errors.New("commit-pinned ref failed closed: unable to obtain stable base snapshot")
@@ -2970,23 +3045,43 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 	if norm, ok := normalizeSafeRelPath(trimmed); ok {
 		lookupPath = norm
 	}
-	parentID := store.EncodeParentID(lookupPath)
-	ids, err := e.store.RepoChunks.ChunkChildren([]byte(parentID))
+	view, err := e.store.RepoChunks.OpenCollectionReadView()
 	if err != nil {
 		return FileContextResponse{}, err
 	}
+	resolvedPath, chunks, found, err := readFileContextFromView(context.Background(), view, lookupPath, trimmed, ordinal, startLine, endLine)
+	_ = view.Close()
+	if err != nil {
+		return FileContextResponse{}, err
+	}
+	if !found {
+		resp.Status, resp.SkipReason, resp.Detail = classifyUnindexedFile(e.store.Config(), trimmed)
+		return resp, nil
+	}
+	resp.Path = resolvedPath
+	resp.Status = "indexed"
+	resp.Chunks = chunks
+	if len(chunks) == 0 {
+		resp.Detail = "file is indexed but no chunks match the requested ordinal or line range"
+	}
+	return resp, nil
+}
+
+func readFileContextFromView(ctx context.Context, view *collections.CollectionReadView, lookupPath, trimmed string, ordinal, startLine, endLine int) (string, []FileChunkView, bool, error) {
+	parentID := store.EncodeParentID(lookupPath)
+	ids, err := chunkChildrenFromReadView(view, parentID)
+	if err != nil {
+		return "", nil, false, err
+	}
 	if len(ids) == 0 && lookupPath != trimmed {
-		if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
+		if rawIDs, rawErr := chunkChildrenFromReadView(view, store.EncodeParentID(trimmed)); rawErr == nil && len(rawIDs) > 0 {
 			ids = rawIDs
 			lookupPath = trimmed
 		}
 	}
 	if len(ids) == 0 {
-		resp.Status, resp.SkipReason, resp.Detail = classifyUnindexedFile(e.store.Config(), trimmed)
-		return resp, nil
+		return lookupPath, nil, false, nil
 	}
-	resp.Path = lookupPath
-	resp.Status = "indexed"
 	wantedIDs := make([][]byte, 0, len(ids))
 	for idx, id := range ids {
 		if ordinal >= 0 && (idx < ordinal-1 || idx > ordinal+1) {
@@ -2994,9 +3089,9 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 		}
 		wantedIDs = append(wantedIDs, id)
 	}
-	fetched, _, err := fetchProjectedDocs(context.Background(), e.store.RepoChunks, wantedIDs)
+	fetched, _, err := fetchProjectedDocsFromView(ctx, view, wantedIDs)
 	if err != nil {
-		return FileContextResponse{}, err
+		return "", nil, false, err
 	}
 	out := make([]FileChunkView, 0, len(fetched))
 	for _, r := range fetched {
@@ -3023,11 +3118,7 @@ func (e *Engine) GetFileContextDetailed(path string, ordinal int, startLine, end
 			Body:         doc.Body,
 		})
 	}
-	resp.Chunks = out
-	if len(out) == 0 {
-		resp.Detail = "file is indexed but no chunks match the requested ordinal or line range"
-	}
-	return resp, nil
+	return lookupPath, out, true, nil
 }
 
 // GetFileContext returns stored chunk(s) for a repo path, optionally filtered by
