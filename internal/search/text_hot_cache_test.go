@@ -763,6 +763,16 @@ bobcat dogma
 */
 func ExactBoundary() {}
 `)
+	// Case-folded camelCase false-positive guard ("foobar" does NOT split into
+	// ["foo","bar"], while "foo mouse bar" has gap > 0).
+	writeTextCacheFixtureFile(t, repoDir, "pkg/folded_camel.go", `package pkg
+
+/*
+quxquux
+qux mouse quux
+*/
+func FoldedCamel() {}
+`)
 
 	runGitForTextCacheTest(t, repoDir, "init", "-b", "main")
 	runGitForTextCacheTest(t, repoDir, "add", ".")
@@ -818,6 +828,11 @@ func ExactBoundary() {}
 		{
 			name: "exact_literal_rejects_partial_word_substring",
 			opts: PhraseOptions{Phrase: "cat dog", ExactLiteral: true, TopK: 10},
+			min:  0,
+		},
+		{
+			name: "folded_camelcase_rejects_unsplit_lowercase",
+			opts: PhraseOptions{Phrase: "QuxQuux", TopK: 10},
 			min:  0,
 		},
 	} {

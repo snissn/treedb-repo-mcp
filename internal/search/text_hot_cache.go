@@ -715,7 +715,12 @@ func matchHotPhrase(
 		} else {
 			if tryFastASCII {
 				if pos := indexASCIIFoldBoundary(f.text, trimmedPhrase); pos >= 0 {
-					sb, eb, ok = pos, pos+len(trimmedPhrase), true
+					end := pos + len(trimmedPhrase)
+					if f.text[pos:end] == trimmedPhrase {
+						sb, eb, ok = pos, end, true
+					} else if _, _, tokOK := findTokenizedPhraseSpan(f.text[pos:end], qTokens, 0, spec.Analyzer, spec.Options); tokOK {
+						sb, eb, ok = pos, end, true
+					}
 				}
 			}
 			if !ok {
