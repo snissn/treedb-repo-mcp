@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -20,9 +21,6 @@ const (
 	textHotSingleTermMaxPostings = 50000
 	textBodyLRUMaxItems          = 2048
 	textBodyLRUMaxBytes          = 16 << 20
-	compoundIdentPrefix          = "id\x00"
-	compoundIdentMinLen          = 6
-	compoundIdentMaxStackB       = 128
 
 	fieldBitBody    uint8 = 1 << 0
 	fieldBitTitle   uint8 = 1 << 1
@@ -251,8 +249,6 @@ func isASCIILower(b byte) bool { return b >= 'a' && b <= 'z' }
 func isASCIIDigit(b byte) bool { return b >= '0' && b <= '9' }
 func isASCIIAlpha(b byte) bool { return isASCIIUpper(b) || isASCIILower(b) }
 func isASCIIAlnum(b byte) bool { return isASCIIAlpha(b) || isASCIIDigit(b) }
-func isIdentStart(b byte) bool { return isASCIIAlpha(b) || b == '_' }
-func isIdentCont(b byte) bool  { return isASCIIAlnum(b) || b == '_' }
 
 func toLowerASCII(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
@@ -292,88 +288,6 @@ func addPosting(termPostings map[string][]hotPosting, term string, docID uint32,
 	})
 }
 
-// isCompoundASCIIIdent reports whether s is a single ASCII identifier of length
-// >= compoundIdentMinLen that contains an internal '_' or camelCase/digit
-// transition (meaning the code analyzer splits it into >= 2 subtokens).
-func isCompoundASCIIIdent(s string) bool {
-	n := len(s)
-	if n < compoundIdentMinLen || !isIdentStart(s[0]) {
-		return false
-	}
-	hasBoundary := false
-	for i := 0; i < n; i++ {
-		c := s[i]
-		if !isIdentCont(c) {
-			return false
-		}
-		if i > 0 && !hasBoundary {
-			prev := s[i-1]
-			if c == '_' && i < n-1 && isASCIIAlnum(prev) && isASCIIAlnum(s[i+1]) {
-				hasBoundary = true
-			} else if isASCIILower(prev) && isASCIIUpper(c) {
-				hasBoundary = true
-			} else if i+1 < n && isASCIIUpper(prev) && isASCIIUpper(c) && isASCIILower(s[i+1]) {
-				hasBoundary = true
-			} else if (isASCIIAlpha(prev) && isASCIIDigit(c)) || (isASCIIDigit(prev) && isASCIIAlpha(c)) {
-				hasBoundary = true
-			}
-		}
-	}
-	return hasBoundary
-}
-
-// indexCompoundIdents scans text for ASCII compound identifiers (len >= 6 with
-// an internal '_' or camelCase/digit transition) and records weighted postings
-// under "id\x00" + lower(ident) with zero allocations on hits.
-func indexCompoundIdents(docID uint32, text string, weight uint16, fieldBit uint8, termPostings map[string][]hotPosting) {
-	n := len(text)
-	var stackBuf [len(compoundIdentPrefix) + compoundIdentMaxStackB]byte
-	copy(stackBuf[:len(compoundIdentPrefix)], compoundIdentPrefix)
-	i := 0
-	for i < n {
-		if !isIdentStart(text[i]) {
-			i++
-			continue
-		}
-		start := i
-		i++
-		for i < n && isIdentCont(text[i]) {
-			i++
-		}
-		identLen := i - start
-		if identLen < compoundIdentMinLen || identLen > compoundIdentMaxStackB {
-			continue
-		}
-		ident := text[start:i]
-		if !isCompoundASCIIIdent(ident) {
-			continue
-		}
-		keyLen := len(compoundIdentPrefix) + identLen
-		for k := 0; k < identLen; k++ {
-			stackBuf[len(compoundIdentPrefix)+k] = toLowerASCII(ident[k])
-		}
-		keyBytes := stackBuf[:keyLen]
-		if list, exists := termPostings[string(keyBytes)]; exists {
-			if ln := len(list); ln > 0 && list[ln-1].docID == docID {
-				list[ln-1].tf = addClampedUint16(list[ln-1].tf, weight)
-				list[ln-1].fieldMask |= fieldBit
-			} else {
-				termPostings[string(keyBytes)] = append(list, hotPosting{
-					docID:     docID,
-					tf:        weight,
-					fieldMask: fieldBit,
-				})
-			}
-		} else {
-			termPostings[string(keyBytes)] = []hotPosting{{
-				docID:     docID,
-				tf:        weight,
-				fieldMask: fieldBit,
-			}}
-		}
-	}
-}
-
 func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textHotIndex, error) {
 	if st == nil || st.RepoChunks == nil {
 		return nil, nil
@@ -406,6 +320,7 @@ func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textH
 	termPostings := make(map[string][]hotPosting, 4096)
 	var totalDocLen uint64
 	docsScanned := 0
+	overflow := false
 
 	addFieldTokens := func(docID uint32, text string, weight uint16, fieldBit uint8) uint32 {
 		if text == "" {
@@ -418,7 +333,6 @@ func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textH
 		for _, tk := range toks {
 			addPosting(termPostings, tk.Term, docID, weight, fieldBit)
 		}
-		indexCompoundIdents(docID, text, weight, fieldBit, termPostings)
 		return uint32(len(toks))
 	}
 
@@ -429,8 +343,12 @@ func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textH
 				return false, err
 			}
 		}
-		if len(rec.Document) == 0 || len(rec.ID) > math.MaxUint16 {
+		if len(rec.Document) == 0 {
 			return true, nil
+		}
+		if len(rec.ID) > math.MaxUint16 || len(docs) >= math.MaxUint32 || len(idArena)+len(rec.ID) > math.MaxUint32 {
+			overflow = true
+			return false, nil
 		}
 		var d repoChunkDoc
 		if json.Unmarshal(rec.Document, &d) != nil {
@@ -472,7 +390,7 @@ func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textH
 	if err != nil {
 		return nil, err
 	}
-	if truncated {
+	if truncated || overflow {
 		return nil, nil
 	}
 
@@ -483,21 +401,27 @@ func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textH
 
 	// Compact temporary map into pointer-free sorted terms[] + termArena + postings[].
 	keys := make([]string, 0, len(termPostings))
-	totalTermBytes := 0
-	totalPostings := 0
+	var totalTermBytes uint64
+	var totalPostings uint64
 	for k, list := range termPostings {
-		if len(k) > math.MaxUint16 || len(list) == 0 {
+		if len(list) == 0 {
 			continue
 		}
+		if len(k) > math.MaxUint16 {
+			return nil, nil
+		}
 		keys = append(keys, k)
-		totalTermBytes += len(k)
-		totalPostings += len(list)
+		totalTermBytes += uint64(len(k))
+		totalPostings += uint64(len(list))
+		if totalTermBytes > math.MaxUint32 || totalPostings > math.MaxUint32 {
+			return nil, nil
+		}
 	}
 	sort.Strings(keys)
 
-	termArena := make([]byte, 0, totalTermBytes)
+	termArena := make([]byte, 0, int(totalTermBytes))
 	terms := make([]termEntry, 0, len(keys))
-	postings := make([]hotPosting, totalPostings)
+	postings := make([]hotPosting, int(totalPostings))
 	postOff := uint32(0)
 	for _, k := range keys {
 		list := termPostings[k]
@@ -514,10 +438,12 @@ func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textH
 		postOff += n
 	}
 
-	// Release temporary build maps eagerly so GC can reclaim them promptly.
+	// Release temporary build maps eagerly and reclaim build-time heap so
+	// steady daemon RSS reflects only the compact pointer-free hot index.
 	termPostings = nil
 	keys = nil
 	internMap = nil
+	runtime.GC()
 
 	avgDocLen := 1.0
 	if len(docs) > 0 && totalDocLen > 0 {
@@ -755,107 +681,6 @@ func indexASCIIFoldBoundary(haystack, needle string) int {
 	return -1
 }
 
-func findTokenizedPhraseSpanFromTokens(docTokens []collections.TextToken, queryTokens []collections.TextToken, slop int) (startByte, endByte int, ok bool) {
-	if len(queryTokens) == 0 || len(docTokens) < len(queryTokens) {
-		return 0, 0, false
-	}
-	if slop < 0 {
-		slop = 0
-	}
-	if len(queryTokens) == 1 {
-		want := queryTokens[0].Term
-		for _, dt := range docTokens {
-			if dt.Term == want {
-				return dt.StartOffset, dt.EndOffset, true
-			}
-		}
-		return 0, 0, false
-	}
-	first := queryTokens[0].Term
-	steps := 0
-	for i := 0; i < len(docTokens); i++ {
-		if steps >= phrasePositionMatchBudget {
-			break
-		}
-		if docTokens[i].Term != first {
-			continue
-		}
-		if endOffset, matched := matchPhraseFrom(docTokens, i, queryTokens, 1, 0, slop, &steps); matched {
-			return docTokens[i].StartOffset, endOffset, true
-		}
-	}
-	return 0, 0, false
-}
-
-// findTokenizedPhraseWindowed runs AnalyzeTextWithOptions only on line windows
-// around lines containing rarestPrefix (plus 1 line before and 1+slop lines
-// after to preserve cross-line phrase matches), avoiding full-chunk
-// tokenization on 4 KB chunks that do not match on the fast path.
-func findTokenizedPhraseWindowed(
-	text string,
-	rarestPrefix string,
-	queryTokens []collections.TextToken,
-	slop int,
-	spec store.TextAnalyzerSpec,
-) (startByte, endByte int, ok bool) {
-	if len(text) == 0 || len(queryTokens) == 0 {
-		return 0, 0, false
-	}
-	if len(rarestPrefix) < 3 || !isPureASCII(rarestPrefix) || len(text) <= 256 {
-		docTokens, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, text)
-		if err != nil {
-			return 0, 0, false
-		}
-		return findTokenizedPhraseSpanFromTokens(docTokens, queryTokens, slop)
-	}
-
-	if indexASCIIFold(text, rarestPrefix) < 0 {
-		return 0, 0, false
-	}
-
-	type lineSpan struct{ start, end int }
-	var lines [64]lineSpan
-	lineSlice := lines[:0]
-	off := 0
-	for off <= len(text) {
-		nl := strings.IndexByte(text[off:], '\n')
-		if nl < 0 {
-			lineSlice = append(lineSlice, lineSpan{start: off, end: len(text)})
-			break
-		}
-		lineSlice = append(lineSlice, lineSpan{start: off, end: off + nl})
-		off += nl + 1
-	}
-
-	afterLines := 1 + slop
-	if afterLines > 4 {
-		afterLines = 4
-	}
-	nLines := len(lineSlice)
-	for li := 0; li < nLines; li++ {
-		if indexASCIIFold(text[lineSlice[li].start:lineSlice[li].end], rarestPrefix) < 0 {
-			continue
-		}
-		wStartLine := li - 1
-		if wStartLine < 0 {
-			wStartLine = 0
-		}
-		wEndLine := li + afterLines
-		if wEndLine >= nLines {
-			wEndLine = nLines - 1
-		}
-		wStart := lineSlice[wStartLine].start
-		wEnd := lineSlice[wEndLine].end
-		docTokens, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, text[wStart:wEnd])
-		if err == nil {
-			if sb, eb, matched := findTokenizedPhraseSpanFromTokens(docTokens, queryTokens, slop); matched {
-				return wStart + sb, wStart + eb, true
-			}
-		}
-	}
-	return 0, 0, false
-}
-
 type hotPhraseField struct {
 	name string
 	text string
@@ -866,7 +691,6 @@ func matchHotPhrase(
 	chunkStartLine int,
 	trimmedPhrase string,
 	qTokens []collections.TextToken,
-	rarestPrefix string,
 	slop int,
 	exactLiteral bool,
 	spec store.TextAnalyzerSpec,
@@ -889,7 +713,7 @@ func matchHotPhrase(
 				}
 			}
 			if !ok {
-				sb, eb, ok = findTokenizedPhraseWindowed(f.text, rarestPrefix, qTokens, slop, spec)
+				sb, eb, ok = findTokenizedPhraseSpan(f.text, qTokens, slop, spec.Analyzer, spec.Options)
 			}
 		}
 		if !ok {
@@ -1012,114 +836,63 @@ func (e *Engine) phraseSearchHotIndex(
 	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
 	hasFilter := topDirFilter != "" || extFilter != ""
 
-	var cands []scoredDoc
-	rarestPrefix := ""
-
-	// Fast compound-identifier posting lookup when slop == 0 and the query is a
-	// single compound ASCII identifier (e.g. "IndexOuterLeavesInValueLog").
-	useCompoundSpan := false
-	if effSlop == 0 && len(qTokens) >= 2 && !strings.ContainsAny(trimmedPhrase, " \t\r\n") && isCompoundASCIIIdent(trimmedPhrase) {
-		if sp, ok := idx.lookupTerm(compoundIdentPrefix + strings.ToLower(trimmedPhrase)); ok && sp.len > 0 {
-			useCompoundSpan = true
-			base := idx.postingSlice(sp)
-			df := float64(sp.len)
-			idf := math.Log(1.0 + (nDocs-df+0.5)/(df+0.5))
-			cands = make([]scoredDoc, 0, len(base))
-			for _, p := range base {
-				if opts.BodyOnly && p.fieldMask&fieldBitBody == 0 {
-					continue
-				}
-				doc := &idx.docs[p.docID]
-				if hasFilter {
-					if topDirFilter != "" && doc.topDir != topDirFilter {
-						continue
-					}
-					if extFilter != "" && doc.ext != extFilter {
-						continue
-					}
-				}
-				score := bm25TermScore(p.tf, doc.docLen, avgDL, idf)
-				if score <= 0 {
-					score = 0.001
-				}
-				cands = append(cands, scoredDoc{
-					docID:     p.docID,
-					score:     score,
-					fieldMask: p.fieldMask,
-				})
-			}
-			rarestPrefix = trimmedPhrase
-			if len(rarestPrefix) > 4 {
-				rarestPrefix = rarestPrefix[:4]
-			}
-		} else if opts.ExactLiteral {
+	spans := make([]postingSpan, len(uniqueTerms))
+	idfs := make([]float64, len(uniqueTerms))
+	for i, term := range uniqueTerms {
+		sp, ok := idx.lookupTerm(term)
+		if !ok || sp.len == 0 {
 			return emptyResp(), true, nil
+		}
+		spans[i] = sp
+		df := float64(sp.len)
+		idfs[i] = math.Log(1.0 + (nDocs-df+0.5)/(df+0.5))
+	}
+
+	// Sort posting lists rarest-term-first for fast intersection.
+	order := make([]int, len(spans))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return spans[order[i]].len < spans[order[j]].len
+	})
+
+	// Only fall back to TreeDB for ultra-broad single-term queries (> 50k postings).
+	if len(order) == 1 && !hasFilter && spans[order[0]].len > textHotSingleTermMaxPostings {
+		return Response{}, false, nil
+	}
+
+	firstIdx := order[0]
+	firstSlice := idx.postingSlice(spans[firstIdx])
+	firstIDF := idfs[firstIdx]
+	cands := make([]scoredDoc, 0, min(len(firstSlice), 4096))
+	for _, p := range firstSlice {
+		if opts.BodyOnly && p.fieldMask&fieldBitBody == 0 {
+			continue
+		}
+		doc := &idx.docs[p.docID]
+		if hasFilter {
+			if topDirFilter != "" && doc.topDir != topDirFilter {
+				continue
+			}
+			if extFilter != "" && doc.ext != extFilter {
+				continue
+			}
+		}
+		cands = append(cands, scoredDoc{
+			docID:     p.docID,
+			score:     bm25TermScore(p.tf, doc.docLen, avgDL, firstIDF),
+			fieldMask: p.fieldMask,
+		})
+		if len(order) == 1 && len(cands) > textHotSingleTermMaxPostings {
+			return Response{}, false, nil
 		}
 	}
 
-	if !useCompoundSpan {
-		spans := make([]postingSpan, len(uniqueTerms))
-		idfs := make([]float64, len(uniqueTerms))
-		for i, term := range uniqueTerms {
-			sp, ok := idx.lookupTerm(term)
-			if !ok || sp.len == 0 {
-				return emptyResp(), true, nil
-			}
-			spans[i] = sp
-			df := float64(sp.len)
-			idfs[i] = math.Log(1.0 + (nDocs-df+0.5)/(df+0.5))
-		}
-
-		// Sort posting lists rarest-term-first for fast intersection.
-		order := make([]int, len(spans))
-		for i := range order {
-			order[i] = i
-		}
-		sort.Slice(order, func(i, j int) bool {
-			return spans[order[i]].len < spans[order[j]].len
-		})
-		rarestPrefix = uniqueTerms[order[0]]
-		if len(rarestPrefix) > 4 {
-			rarestPrefix = rarestPrefix[:4]
-		}
-
-		// Only fall back to TreeDB for ultra-broad single-term queries (> 50k postings).
-		if len(order) == 1 && !hasFilter && spans[order[0]].len > textHotSingleTermMaxPostings {
-			return Response{}, false, nil
-		}
-
-		firstIdx := order[0]
-		firstSlice := idx.postingSlice(spans[firstIdx])
-		firstIDF := idfs[firstIdx]
-		cands = make([]scoredDoc, 0, min(len(firstSlice), 4096))
-		for _, p := range firstSlice {
-			if opts.BodyOnly && p.fieldMask&fieldBitBody == 0 {
-				continue
-			}
-			doc := &idx.docs[p.docID]
-			if hasFilter {
-				if topDirFilter != "" && doc.topDir != topDirFilter {
-					continue
-				}
-				if extFilter != "" && doc.ext != extFilter {
-					continue
-				}
-			}
-			cands = append(cands, scoredDoc{
-				docID:     p.docID,
-				score:     bm25TermScore(p.tf, doc.docLen, avgDL, firstIDF),
-				fieldMask: p.fieldMask,
-			})
-			if len(order) == 1 && len(cands) > textHotSingleTermMaxPostings {
-				return Response{}, false, nil
-			}
-		}
-
-		for step := 1; step < len(order) && len(cands) > 0; step++ {
-			ti := order[step]
-			next := idx.postingSlice(spans[ti])
-			cands = intersectScoredPostings(cands, next, idx.docs, avgDL, idfs[ti], opts.BodyOnly)
-		}
+	for step := 1; step < len(order) && len(cands) > 0; step++ {
+		ti := order[step]
+		next := idx.postingSlice(spans[ti])
+		cands = intersectScoredPostings(cands, next, idx.docs, avgDL, idfs[ti], opts.BodyOnly)
 	}
 
 	if len(cands) == 0 {
@@ -1180,10 +953,10 @@ func (e *Engine) phraseSearchHotIndex(
 				{name: "title", text: doc.title},
 				{name: "path", text: doc.path},
 			}
-			info := matchHotPhrase(fields, doc.startLine, trimmedPhrase, qTokens, rarestPrefix, effSlop, opts.ExactLiteral, spec)
+			info := matchHotPhrase(fields, doc.startLine, trimmedPhrase, qTokens, effSlop, opts.ExactLiteral, spec)
 			if !info.matched {
 				if opts.ExactLiteral {
-					tokInfo := matchHotPhrase(fields, doc.startLine, trimmedPhrase, qTokens, rarestPrefix, effSlop, false, spec)
+					tokInfo := matchHotPhrase(fields, doc.startLine, trimmedPhrase, qTokens, effSlop, false, spec)
 					if tokInfo.matched {
 						omittedPost++
 					}

@@ -711,39 +711,52 @@ func LazyFn%03d() {}
 	}
 }
 
-func TestCompoundIdentNarrowingAndFastPath(t *testing.T) {
-	if !isCompoundASCIIIdent("IndexOuterLeavesInValueLog") {
-		t.Fatalf("expected IndexOuterLeavesInValueLog to be compound")
-	}
-	if !isCompoundASCIIIdent("value_log") {
-		t.Fatalf("expected value_log to be compound")
-	}
-	if isCompoundASCIIIdent("plainword") || isCompoundASCIIIdent("a_b") {
-		t.Fatalf("unexpected compound ident classification")
-	}
-
+func TestTextHotCache_CompoundVariantsAndBlankLineParity(t *testing.T) {
 	repoDir := t.TempDir()
 	dataDir := t.TempDir()
 
-	// Create 20 distractor files that contain all 6 subwords separately, plus 1
-	// true file containing the compound identifier IndexOuterLeavesInValueLog.
-	for i := 0; i < 20; i++ {
-		writeTextCacheFixtureFile(t, repoDir, fmt.Sprintf("pkg/distractor_%d.go", i), fmt.Sprintf(`package pkg
+	// Compound identifier variants that must all match "FooBar" (exact parity with TreeDB):
+	writeTextCacheFixtureFile(t, repoDir, "pkg/exact.go", `package pkg
+func FooBar() {}
+`)
+	writeTextCacheFixtureFile(t, repoDir, "pkg/superstring.go", `package pkg
+func MyFooBarBaz() {}
+`)
+	writeTextCacheFixtureFile(t, repoDir, "pkg/snake.go", `package pkg
+func foo_bar() {}
+`)
+	writeTextCacheFixtureFile(t, repoDir, "pkg/spaced.go", `package pkg
+// foo bar spaced comment
+func Spaced() {}
+`)
+	// Multi-line phrases across blank lines (slop=0 and slop=1):
+	writeTextCacheFixtureFile(t, repoDir, "pkg/blanklines.go", `package pkg
 
-// index note %d: outer section talks about leaves stored in a value and log file.
-func Distractor%d() {}
-`, i, i))
-	}
-	writeTextCacheFixtureFile(t, repoDir, "pkg/real.go", `package pkg
+/*
+alpha
 
-type Config struct {
-	IndexOuterLeavesInValueLog bool
-}
+
+beta
+*/
+func BlankLines() {}
+`)
+	writeTextCacheFixtureFile(t, repoDir, "pkg/blanklines_slop.go", `package pkg
+
+/*
+gamma
+
+
+middle
+
+
+delta
+*/
+func BlankLinesSlop() {}
 `)
 
 	runGitForTextCacheTest(t, repoDir, "init", "-b", "main")
 	runGitForTextCacheTest(t, repoDir, "add", ".")
-	runGitForTextCacheTest(t, repoDir, "commit", "-m", "compound fixture")
+	runGitForTextCacheTest(t, repoDir, "commit", "-m", "variants and blank lines fixture")
 
 	cfg, err := config.DefaultConfig(repoDir)
 	if err != nil {
@@ -763,19 +776,51 @@ type Config struct {
 		t.Fatalf("SyncRepo: %v", err)
 	}
 
-	eng := NewEngine(st)
-	eng.EnableTextCache()
+	uncached := NewEngine(st)
+	cached := NewEngine(st)
+	cached.EnableTextCache()
 
-	res, err := eng.PhraseSearch(ctx, PhraseOptions{Phrase: "IndexOuterLeavesInValueLog", TopK: 10})
-	if err != nil {
-		t.Fatalf("PhraseSearch: %v", err)
-	}
-	if len(res.Hits) != 1 || res.Hits[0].Path != "pkg/real.go" {
-		t.Fatalf("expected 1 hit in pkg/real.go, got %+v", res.Hits)
-	}
-	// Compound identifier posting list should narrow candidates evaluated to 1
-	// (not all 21 docs that contain the 6 subwords).
-	if res.Stats == nil || res.Stats.CandidatesEvaluated != 1 {
-		t.Fatalf("expected CandidatesEvaluated=1 via compound ident narrowing, got %+v", res.Stats)
+	for _, tc := range []struct {
+		name string
+		opts PhraseOptions
+		min  int
+	}{
+		{
+			name: "compound_variants_FooBar",
+			opts: PhraseOptions{Phrase: "FooBar", TopK: 10},
+			min:  4,
+		},
+		{
+			name: "blank_lines_slop0",
+			opts: PhraseOptions{Phrase: "alpha beta", Slop: 0, TopK: 10},
+			min:  1,
+		},
+		{
+			name: "blank_lines_slop1",
+			opts: PhraseOptions{Phrase: "gamma delta", Slop: 1, TopK: 10},
+			min:  1,
+		},
+		{
+			name: "blank_lines_slop0_rejects_gap",
+			opts: PhraseOptions{Phrase: "gamma delta", Slop: 0, TopK: 10},
+			min:  0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := uncached.PhraseSearch(ctx, tc.opts)
+			if err != nil {
+				t.Fatalf("uncached: %v", err)
+			}
+			got, err := cached.PhraseSearch(ctx, tc.opts)
+			if err != nil {
+				t.Fatalf("cached: %v", err)
+			}
+			if len(got.Hits) < tc.min {
+				t.Fatalf("expected >= %d hits, got %d (%v)", tc.min, len(got.Hits), hitIDSet(got.Hits))
+			}
+			if !reflect.DeepEqual(hitIDSet(got.Hits), hitIDSet(want.Hits)) {
+				t.Fatalf("parity mismatch:\ngot:  %v\nwant: %v", hitIDSet(got.Hits), hitIDSet(want.Hits))
+			}
+		})
 	}
 }
