@@ -642,6 +642,9 @@ static bool resolve_socket_path(const common_opts_t *common, buf_t *sock_out) {
         return buf_append_str(sock_out, common->socket_path);
     }
     if (common->data_dir != NULL && common->data_dir[0] != '\0') {
+        if (strstr(common->data_dir, "..") != NULL) {
+            return false;
+        }
         size_t dlen = strlen(common->data_dir);
         while (dlen > 1 && common->data_dir[dlen - 1] == '/') {
             dlen--;

@@ -41,6 +41,10 @@ func runGit(t *testing.T, dir string, args ...string) string {
 
 func compileShim(t *testing.T) string {
 	t.Helper()
+	// Read main.c so Go's test cache tracks edits to the C source file.
+	if _, err := os.ReadFile("main.c"); err != nil {
+		t.Fatalf("read main.c: %v", err)
+	}
 	cc, err := exec.LookPath("cc")
 	if err != nil {
 		t.Skipf("cc not found in PATH: %v", err)
@@ -255,14 +259,16 @@ func OverlayEntry(x string) error {
 			t.Fatalf("treedb-cli graph --ref HEAD failed: %v\nstderr: %s", err, stderr)
 		}
 		var resp struct {
-			Drift   bool                      `json:"drift"`
+			Snapshot struct {
+				Drift *bool `json:"drift"`
+			} `json:"snapshot"`
 			Callers []search.CodeGraphEdgeHit `json:"callers"`
 		}
 		if err := json.Unmarshal([]byte(stdout), &resp); err != nil {
 			t.Fatalf("unmarshal graph --ref HEAD response: %v\nraw:\n%s", err, stdout)
 		}
-		if resp.Drift {
-			t.Fatalf("expected drift=false for --ref HEAD, got true\nraw:\n%s", stdout)
+		if resp.Snapshot.Drift == nil || *resp.Snapshot.Drift {
+			t.Fatalf("expected snapshot.drift=false for --ref HEAD, got %v\nraw:\n%s", resp.Snapshot.Drift, stdout)
 		}
 		foundOverlay := false
 		for _, c := range resp.Callers {
