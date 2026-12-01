@@ -29,8 +29,10 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -78,29 +80,50 @@ def run_timed(cmd, cwd=None, env=None, timeout=600, track_proc_peaks=False):
             "stderr": proc.stderr,
         }
 
-    p = subprocess.Popen(
-        full_cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    peaks = {"VmHWM": 0.0, "VmRSS": 0.0, "RssAnon": 0.0, "RssFile": 0.0}
-    deadline = t0 + timeout
-    while p.poll() is None:
-        if time.perf_counter() > deadline:
-            p.kill()
-            p.wait()
-            raise subprocess.TimeoutExpired(full_cmd, timeout)
-        for cp in find_descendants(p.pid):
-            st = read_proc_rss_mib(cp)
-            for k in peaks:
-                if st.get(k, 0.0) > peaks[k]:
-                    peaks[k] = st[k]
-        time.sleep(0.05)
-    elapsed_s = time.perf_counter() - t0
-    stdout, stderr = p.communicate()
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f, \
+         tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f:
+        p = subprocess.Popen(
+            full_cmd,
+            cwd=cwd,
+            env=env,
+            stdout=out_f,
+            stderr=err_f,
+            start_new_session=True,
+        )
+        peaks = {"VmHWM": 0.0, "VmRSS": 0.0, "RssAnon": 0.0, "RssFile": 0.0}
+        deadline = t0 + timeout
+        while p.poll() is None:
+            if time.perf_counter() > deadline:
+                for cp in reversed(find_descendants(p.pid)):
+                    try:
+                        os.kill(cp, signal.SIGKILL)
+                    except OSError:
+                        pass
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise subprocess.TimeoutExpired(full_cmd, timeout)
+            for cp in find_descendants(p.pid):
+                st = read_proc_rss_mib(cp)
+                for k in peaks:
+                    if st.get(k, 0.0) > peaks[k]:
+                        peaks[k] = st[k]
+            time.sleep(0.05)
+        elapsed_s = time.perf_counter() - t0
+        p.wait()
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read()
+        stderr = err_f.read()
     m = MAX_RSS_RE.search(stderr)
     rss_mib = (int(m.group(1)) / 1024.0) if m else None
     return {
