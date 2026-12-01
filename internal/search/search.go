@@ -2346,6 +2346,443 @@ type FileContextResponse struct {
 	Chunks     []FileChunkView `json:"chunks"`
 }
 
+// MaxFileContextBatch is the maximum number of paths supported by GetFilesContextAtRef.
+const MaxFileContextBatch = 16
+
+// FileContextRequest specifies one file or line/chunk slice inside GetFilesContextAtRef.
+type FileContextRequest struct {
+	Path         string `json:"path"`
+	StartLine    int    `json:"start_line,omitempty"`
+	EndLine      int    `json:"end_line,omitempty"`
+	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
+}
+
+// FileContextItem is one per-file result entry returned by GetFilesContextAtRef.
+type FileContextItem struct {
+	Path         string `json:"path"`
+	StartLine    int    `json:"start_line,omitempty"`
+	EndLine      int    `json:"end_line,omitempty"`
+	TotalLines   int    `json:"total_lines,omitempty"`
+	Content      string `json:"content,omitempty"`
+	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
+	Status       string `json:"status,omitempty"`
+	SkipReason   string `json:"skip_reason,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+// BatchFileContextResponse is returned by GetFilesContextAtRef and batch MCP
+// get_file_context calls.
+type BatchFileContextResponse struct {
+	Repo     string            `json:"repo,omitempty"`
+	Ref      string            `json:"ref,omitempty"`
+	Snapshot *SnapshotInfo     `json:"snapshot,omitempty"`
+	Files    []FileContextItem `json:"files"`
+}
+
+// GetFilesContextAtRef fetches file context for up to MaxFileContextBatch
+// requests under a single consistent snapshot / commit overlay, resolving
+// resolveCommitOverlay once before reading and running verifyOverlayBaseStable
+// once afterward. Missing or excluded files populate per-item Error without
+// discarding valid sibling files, while invalid arguments or bad refs fail upfront.
+func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextRequest, ref string) (BatchFileContextResponse, error) {
+	if e == nil || e.store == nil || e.store.RepoChunks == nil {
+		return BatchFileContextResponse{}, errors.New("search engine store is unavailable")
+	}
+	if len(reqs) == 0 {
+		return BatchFileContextResponse{}, errors.New("paths is required")
+	}
+	if len(reqs) > MaxFileContextBatch {
+		return BatchFileContextResponse{}, fmt.Errorf("paths exceeds maximum batch size of %d (got %d)", MaxFileContextBatch, len(reqs))
+	}
+	for i, req := range reqs {
+		if strings.TrimSpace(req.Path) == "" {
+			return BatchFileContextResponse{}, fmt.Errorf("paths[%d].path is required", i)
+		}
+		if req.StartLine < 0 || req.EndLine < 0 {
+			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: start_line and end_line must be >= 0", i)
+		}
+		if req.StartLine > 0 && req.EndLine > 0 && req.EndLine < req.StartLine {
+			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: end_line (%d) must be >= start_line (%d)", i, req.EndLine, req.StartLine)
+		}
+		if req.ChunkOrdinal != nil && *req.ChunkOrdinal < 0 {
+			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: chunk_ordinal must be >= 0", i)
+		}
+	}
+
+	trimmedRef, err := validateCommitRefArg(ref)
+	if err != nil {
+		return BatchFileContextResponse{}, err
+	}
+
+	maxAttempts := 1
+	if trimmedRef != "" {
+		maxAttempts = 2
+	}
+
+	type itemPlan struct {
+		trimmed     string
+		lookupPath  string
+		masked      bool
+		ovFile      *overlayFile
+		baseIDs     [][]byte
+		wantedIDs   [][]byte
+		lastID      []byte
+		missingBase bool
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var ov *commitOverlay
+		if trimmedRef != "" {
+			ov, err = e.resolveCommitOverlay(ctx, trimmedRef)
+			if err != nil {
+				return BatchFileContextResponse{}, err
+			}
+		}
+
+		plans := make([]itemPlan, len(reqs))
+		var uniqueIDs [][]byte
+		seenID := make(map[string]struct{})
+		addID := func(id []byte) {
+			k := string(id)
+			if _, ok := seenID[k]; ok {
+				return
+			}
+			seenID[k] = struct{}{}
+			uniqueIDs = append(uniqueIDs, id)
+		}
+
+		for i, req := range reqs {
+			trimmed := strings.TrimSpace(req.Path)
+			lookupPath := trimmed
+			if norm, ok := normalizeSafeRelPath(trimmed); ok {
+				lookupPath = norm
+			}
+			plan := itemPlan{
+				trimmed:    trimmed,
+				lookupPath: lookupPath,
+			}
+
+			if ov != nil && !ov.isFastPath() {
+				if ovFile, masked := ov.Files[lookupPath]; masked {
+					plan.masked = true
+					plan.ovFile = ovFile
+					plans[i] = plan
+					continue
+				}
+			}
+
+			ids, err := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(lookupPath)))
+			if err != nil {
+				return BatchFileContextResponse{}, err
+			}
+			if len(ids) == 0 && lookupPath != trimmed {
+				if rawIDs, rawErr := e.store.RepoChunks.ChunkChildren([]byte(store.EncodeParentID(trimmed))); rawErr == nil && len(rawIDs) > 0 {
+					ids = rawIDs
+					plan.lookupPath = trimmed
+				}
+			}
+			if len(ids) == 0 {
+				plan.missingBase = true
+				plans[i] = plan
+				continue
+			}
+
+			plan.baseIDs = ids
+			plan.lastID = ids[len(ids)-1]
+			addID(plan.lastID)
+
+			if req.ChunkOrdinal != nil {
+				ord := *req.ChunkOrdinal
+				for idx, id := range ids {
+					if idx < ord-1 || idx > ord+1 {
+						continue
+					}
+					plan.wantedIDs = append(plan.wantedIDs, id)
+					addID(id)
+				}
+			} else {
+				plan.wantedIDs = ids
+				for _, id := range ids {
+					addID(id)
+				}
+			}
+			plans[i] = plan
+		}
+
+		docsByID := make(map[string]repoChunkDoc, len(uniqueIDs))
+		if len(uniqueIDs) > 0 {
+			fetched, _, err := fetchProjectedDocs(ctx, e.store.RepoChunks, uniqueIDs)
+			if err != nil {
+				return BatchFileContextResponse{}, err
+			}
+			for _, r := range fetched {
+				if !r.Found || len(r.Document) == 0 {
+					continue
+				}
+				var doc repoChunkDoc
+				if err := json.Unmarshal(r.Document, &doc); err != nil {
+					continue
+				}
+				docsByID[string(r.ID)] = doc
+			}
+		}
+
+		if ov != nil && !e.verifyOverlayBaseStable(ov) {
+			if attempt+1 < maxAttempts {
+				continue
+			}
+			return BatchFileContextResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+		}
+
+		cfg := e.store.Config()
+		var subdirPrefix string
+		subdirResolved := false
+
+		files := make([]FileContextItem, len(reqs))
+		for i, req := range reqs {
+			plan := plans[i]
+			if plan.masked {
+				ovFile := plan.ovFile
+				if ovFile == nil || ovFile.Status == "deleted" {
+					detail := ""
+					if ovFile != nil && ovFile.Detail != "" {
+						detail = ovFile.Detail
+					} else {
+						detail = fmt.Sprintf("file does not exist at commit %s", ov.TargetSHA)
+					}
+					files[i] = FileContextItem{
+						Path:       plan.lookupPath,
+						Status:     "not_found",
+						SkipReason: "not_found",
+						Error:      detail,
+					}
+					continue
+				}
+				if ovFile.Status != "indexed" {
+					files[i] = FileContextItem{
+						Path:       plan.lookupPath,
+						Status:     ovFile.Status,
+						SkipReason: ovFile.SkipReason,
+						Error:      formatFileContextError(ovFile.Status, ovFile.SkipReason, ovFile.Detail),
+					}
+					continue
+				}
+				totalLines := 0
+				if len(ovFile.Chunks) > 0 {
+					totalLines = ovFile.Chunks[len(ovFile.Chunks)-1].EndLine
+				}
+				matched := make([]FileChunkView, 0, len(ovFile.Chunks))
+				for idx, ch := range ovFile.Chunks {
+					if req.ChunkOrdinal != nil {
+						ord := *req.ChunkOrdinal
+						if idx < ord-1 || idx > ord+1 {
+							continue
+						}
+					}
+					if req.StartLine > 0 && ch.EndLine < req.StartLine {
+						continue
+					}
+					if req.EndLine > 0 && ch.StartLine > req.EndLine {
+						continue
+					}
+					matched = append(matched, FileChunkView{
+						Path:         ch.Path,
+						ChunkOrdinal: ch.ChunkOrdinal,
+						ChunkCount:   ch.ChunkCount,
+						Heading:      ch.Heading,
+						StartLine:    ch.StartLine,
+						EndLine:      ch.EndLine,
+						Body:         ch.Body,
+					})
+				}
+				files[i] = buildFileContextItem(plan.lookupPath, totalLines, req, matched)
+				continue
+			}
+
+			if plan.missingBase {
+				var status, skipReason, detail string
+				itemPath := plan.lookupPath
+				if ov != nil {
+					if !subdirResolved {
+						subdirPrefix, _ = gitRepoSubdirPrefix(ctx, cfg.RepoDir)
+						subdirResolved = true
+					}
+					status, skipReason, detail = classifyCommitPathWithPrefix(ctx, cfg, cfg.RepoDir, subdirPrefix, ov.TargetSHA, plan.lookupPath)
+				} else {
+					itemPath = plan.trimmed
+					if norm, ok := normalizeSafeRelPath(plan.trimmed); ok {
+						itemPath = norm
+					}
+					status, skipReason, detail = classifyUnindexedFile(cfg, plan.trimmed)
+				}
+				files[i] = FileContextItem{
+					Path:       itemPath,
+					Status:     status,
+					SkipReason: skipReason,
+					Error:      formatFileContextError(status, skipReason, detail),
+				}
+				continue
+			}
+
+			totalLines := 0
+			if lastDoc, ok := docsByID[string(plan.lastID)]; ok {
+				totalLines = lastDoc.Meta.EndLine
+			}
+			matched := make([]FileChunkView, 0, len(plan.wantedIDs))
+			for _, id := range plan.wantedIDs {
+				doc, ok := docsByID[string(id)]
+				if !ok {
+					continue
+				}
+				if req.StartLine > 0 && doc.Meta.EndLine < req.StartLine {
+					continue
+				}
+				if req.EndLine > 0 && doc.Meta.StartLine > req.EndLine {
+					continue
+				}
+				matched = append(matched, FileChunkView{
+					Path:         doc.Path,
+					ChunkOrdinal: doc.ChunkOrdinal,
+					ChunkCount:   doc.Meta.ChunkCount,
+					Heading:      doc.Heading,
+					StartLine:    doc.Meta.StartLine,
+					EndLine:      doc.Meta.EndLine,
+					Body:         doc.Body,
+				})
+			}
+			files[i] = buildFileContextItem(plan.lookupPath, totalLines, req, matched)
+		}
+
+		snap := e.currentSnapshot()
+		if ov != nil {
+			snap = ov.stampSnapshot(snap)
+		}
+		repoName := ""
+		if snap != nil {
+			repoName = snap.Repo
+		}
+		return BatchFileContextResponse{
+			Repo:     repoName,
+			Ref:      trimmedRef,
+			Snapshot: snap,
+			Files:    files,
+		}, nil
+	}
+	return BatchFileContextResponse{}, errors.New("commit-pinned ref failed closed: unable to obtain stable base snapshot")
+}
+
+func formatFileContextError(status, skipReason, detail string) string {
+	switch {
+	case skipReason != "" && detail != "":
+		return skipReason + ": " + detail
+	case detail != "":
+		return detail
+	case skipReason != "":
+		return skipReason
+	case status != "":
+		return status
+	default:
+		return "file context unavailable"
+	}
+}
+
+func buildFileContextItem(path string, totalLines int, req FileContextRequest, matched []FileChunkView) FileContextItem {
+	item := FileContextItem{
+		Path:       path,
+		TotalLines: totalLines,
+		Status:     "indexed",
+	}
+	if len(matched) == 0 {
+		item.Error = "file is indexed but no chunks match the requested ordinal or line range"
+		return item
+	}
+	item.StartLine = matched[0].StartLine
+	item.EndLine = matched[len(matched)-1].EndLine
+	if item.TotalLines < item.EndLine {
+		item.TotalLines = item.EndLine
+	}
+	item.Content = stitchChunkContents(matched)
+	ord := matched[0].ChunkOrdinal
+	if req.ChunkOrdinal != nil {
+		ord = *req.ChunkOrdinal
+	}
+	item.ChunkOrdinal = &ord
+	return item
+}
+
+func stitchChunkContents(chunks []FileChunkView) string {
+	if len(chunks) == 0 {
+		return ""
+	}
+	if len(chunks) == 1 {
+		return chunks[0].Body
+	}
+	var b strings.Builder
+	b.WriteString(chunks[0].Body)
+	prevEnd := chunks[0].EndLine
+	for i := 1; i < len(chunks); i++ {
+		next := chunks[i]
+		body := next.Body
+		if body == "" {
+			continue
+		}
+		if next.StartLine > 0 && prevEnd > 0 && next.StartLine <= prevEnd {
+			overlapLines := prevEnd - next.StartLine + 1
+			trimmed := dropMatchingOverlapPrefix(b.String(), body, overlapLines)
+			if trimmed != "" {
+				cur := b.String()
+				if cur != "" && !strings.HasSuffix(cur, "\n") && !strings.HasPrefix(trimmed, "\n") {
+					b.WriteByte('\n')
+				}
+				b.WriteString(trimmed)
+			}
+		} else {
+			cur := b.String()
+			if cur != "" && !strings.HasSuffix(cur, "\n") && !strings.HasPrefix(body, "\n") {
+				b.WriteByte('\n')
+			}
+			b.WriteString(body)
+		}
+		if next.EndLine > prevEnd {
+			prevEnd = next.EndLine
+		}
+	}
+	return b.String()
+}
+
+func dropMatchingOverlapPrefix(prevText, nextText string, maxOverlapLines int) string {
+	if maxOverlapLines <= 0 || prevText == "" || nextText == "" {
+		return nextText
+	}
+	prevTrimmed := strings.TrimSuffix(prevText, "\n")
+	nextTrimmed := strings.TrimSuffix(nextText, "\n")
+	prevLines := strings.Split(prevTrimmed, "\n")
+	nextLines := strings.Split(nextTrimmed, "\n")
+	limit := min(maxOverlapLines+1, min(len(prevLines), len(nextLines)))
+	for k := limit; k >= 1; k-- {
+		match := true
+		prevOff := len(prevLines) - k
+		for j := 0; j < k; j++ {
+			if prevLines[prevOff+j] != nextLines[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			pos := 0
+			for j := 0; j < k; j++ {
+				nl := strings.IndexByte(nextText[pos:], '\n')
+				if nl < 0 {
+					return ""
+				}
+				pos += nl + 1
+			}
+			return nextText[pos:]
+		}
+	}
+	return nextText
+}
+
 // GetFileContextAtRef returns file chunks pinned to git ref when ref is non-empty,
 // failing closed if ref cannot be resolved, or delegates to GetFileContextDetailed when empty.
 func (e *Engine) GetFileContextAtRef(ctx context.Context, path, ref string, ordinal int, startLine, endLine int) (FileContextResponse, error) {

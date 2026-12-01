@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -82,29 +84,33 @@ type MultiSyncResult struct {
 
 // RegisterRepoRequest specifies parameters for dynamically mounting a repository.
 type RegisterRepoRequest struct {
-	GitHubRepo       string `json:"github_repo,omitempty"`
-	Path             string `json:"path,omitempty"`
-	Name             string `json:"name,omitempty"`
-	Pinned           bool   `json:"pinned,omitempty"`
-	DisableGitHub    *bool  `json:"disable_github,omitempty"`
-	AddedBy          string `json:"added_by,omitempty"`
-	WaitLexicalSec   int    `json:"wait_lexical_sec,omitempty"`
-	SkipSnapshotPull bool   `json:"skip_snapshot_pull,omitempty"`
+	GitHubRepo        string   `json:"github_repo,omitempty"`
+	Path              string   `json:"path,omitempty"`
+	Name              string   `json:"name,omitempty"`
+	Aliases           []string `json:"aliases,omitempty"`
+	IncludeExtensions []string `json:"include_extensions,omitempty"`
+	Pinned            bool     `json:"pinned,omitempty"`
+	DisableGitHub     *bool    `json:"disable_github,omitempty"`
+	AddedBy           string   `json:"added_by,omitempty"`
+	WaitLexicalSec    int      `json:"wait_lexical_sec,omitempty"`
+	SkipSnapshotPull  bool     `json:"skip_snapshot_pull,omitempty"`
 }
 
 // RegisterRepoResult reports the outcome of a dynamic RegisterRepo call.
 type RegisterRepoResult struct {
-	Name                 string `json:"name"`
-	GitHubRepo           string `json:"github_repo,omitempty"`
-	RepoDir              string `json:"repo_dir"`
-	DataDir              string `json:"data_dir"`
-	Pinned               bool   `json:"pinned"`
-	AutoManaged          bool   `json:"auto_managed"`
-	AlreadyMounted       bool   `json:"already_mounted,omitempty"`
-	HydratedFromSnapshot bool   `json:"hydrated_from_snapshot,omitempty"`
-	LexicalReady         bool   `json:"lexical_ready"`
-	EmbeddingState       string `json:"embedding_state"`
-	Message              string `json:"message"`
+	Name                 string   `json:"name"`
+	GitHubRepo           string   `json:"github_repo,omitempty"`
+	Aliases              []string `json:"aliases,omitempty"`
+	IncludeExtensions    []string `json:"include_extensions,omitempty"`
+	RepoDir              string   `json:"repo_dir"`
+	DataDir              string   `json:"data_dir"`
+	Pinned               bool     `json:"pinned"`
+	AutoManaged          bool     `json:"auto_managed"`
+	AlreadyMounted       bool     `json:"already_mounted,omitempty"`
+	HydratedFromSnapshot bool     `json:"hydrated_from_snapshot,omitempty"`
+	LexicalReady         bool     `json:"lexical_ready"`
+	EmbeddingState       string   `json:"embedding_state"`
+	Message              string   `json:"message"`
 }
 
 // BackfillStatus tracks live two-stage backfill state for one MountedRepo.
@@ -287,8 +293,105 @@ type MountedRepo struct {
 	AddedBy     string
 	EmbedStatus BackfillStatus
 
+	mu     *sync.RWMutex
 	cancel context.CancelFunc
 	wait   func()
+}
+
+// ActiveStore returns the live *store.Store for mr, delegating through
+// mr.Daemon when available so store reopens are observed immediately.
+func (mr *MountedRepo) ActiveStore() *store.Store {
+	if mr == nil {
+		return nil
+	}
+	if mr.Daemon != nil {
+		return mr.Daemon.Store()
+	}
+	return mr.Store
+}
+
+// ActiveEngine returns the live *search.Engine for mr, delegating through
+// mr.Daemon when available.
+func (mr *MountedRepo) ActiveEngine() *search.Engine {
+	if mr == nil {
+		return nil
+	}
+	if mr.Daemon != nil {
+		return mr.Daemon.Engine()
+	}
+	return mr.Engine
+}
+
+// ActiveMemory returns the live *memory.Service for mr, delegating through
+// mr.Daemon when available.
+func (mr *MountedRepo) ActiveMemory() *memory.Service {
+	if mr == nil {
+		return nil
+	}
+	if mr.Daemon != nil {
+		return mr.Daemon.Memory()
+	}
+	if mr.Memory != nil {
+		return mr.Memory
+	}
+	if mr.Store != nil {
+		return memory.NewService(mr.Store)
+	}
+	return nil
+}
+
+// ActiveConfig returns the repository's Config via mr.Daemon or mr.Store.
+func (mr *MountedRepo) ActiveConfig() config.Config {
+	if mr == nil {
+		return config.Config{}
+	}
+	if mr.Daemon != nil {
+		return mr.Daemon.Config()
+	}
+	if mr.Store != nil {
+		return mr.Store.Config()
+	}
+	return config.Config{}
+}
+
+// SnapshotAliases returns a race-free copy of mr.Aliases.
+func (mr *MountedRepo) SnapshotAliases() []string {
+	if mr == nil {
+		return nil
+	}
+	if mr.mu != nil {
+		mr.mu.RLock()
+		defer mr.mu.RUnlock()
+	}
+	if len(mr.Aliases) == 0 {
+		return nil
+	}
+	return append([]string(nil), mr.Aliases...)
+}
+
+// IsPinned returns mr.Pinned safely.
+func (mr *MountedRepo) IsPinned() bool {
+	if mr == nil {
+		return false
+	}
+	if mr.mu != nil {
+		mr.mu.RLock()
+		defer mr.mu.RUnlock()
+	}
+	return mr.Pinned
+}
+
+func (mr *MountedRepo) closeRuntime() error {
+	if mr == nil {
+		return nil
+	}
+	if mr.Daemon != nil {
+		return mr.Daemon.Close()
+	}
+	if mr.Store != nil {
+		return mr.Store.Close()
+	}
+	return nil
 }
 
 // MultiDaemon coordinates multiple isolated per-repo Daemons behind a single
@@ -393,7 +496,7 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 		md.mu.Lock()
 		if _, dup := md.byLower[lower]; dup {
 			md.mu.Unlock()
-			_ = mr.Store.Close()
+			_ = mr.closeRuntime()
 			_ = md.Close()
 			return nil, fmt.Errorf("multi-daemon: duplicate repository name %q", mr.Name)
 		}
@@ -516,11 +619,12 @@ func (m *MultiDaemon) openMountedRepo(item config.NamedRepoConfig) (*MountedRepo
 		Store:       st,
 		Daemon:      d,
 		Engine:      d.Engine(),
-		Memory:      memory.NewService(st),
+		Memory:      d.Memory(),
 		Pinned:      item.Pinned,
 		AutoManaged: item.AutoManaged,
 		AddedAt:     addedAt,
 		AddedBy:     item.AddedBy,
+		mu:          &m.mu,
 	}
 	if !st.HasEmbedder() {
 		mr.EmbedStatus.SetState("disabled", "")
@@ -584,10 +688,8 @@ func (m *MultiDaemon) Close() error {
 		if r.wait != nil {
 			r.wait()
 		}
-		if r.Store != nil {
-			if err := r.Store.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", r.Name, err))
-			}
+		if err := r.closeRuntime(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", r.Name, err))
 		}
 	}
 	if m.globalStore != nil {
@@ -664,7 +766,8 @@ func (m *MultiDaemon) StartInitialSync(ctx context.Context) func() {
 	var wg sync.WaitGroup
 	for _, r := range repos {
 		mr := r
-		if lexicalFirst && mr.Store.HasEmbedder() && mr.Store.NeedsEmbeddingBackfill() {
+		st := mr.ActiveStore()
+		if lexicalFirst && st != nil && st.HasEmbedder() && st.NeedsEmbeddingBackfill() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -745,7 +848,11 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 			m.backfillMu.Unlock()
 
 			mr, err := m.resolveRepoHTTP(name)
-			if err == nil && mr != nil && mr.Store.HasEmbedder() {
+			var st *store.Store
+			if err == nil && mr != nil {
+				st = mr.ActiveStore()
+			}
+			if err == nil && mr != nil && st != nil && st.HasEmbedder() {
 				m.logf("[%s] starting background GPU embedding backfill", mr.Name)
 				mr.EmbedStatus.SetState("backfilling", "")
 				err := mr.Daemon.RunEmbeddingBackfill(ctx, func(done, total int) {
@@ -791,7 +898,7 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 			usageMap = m.control.RepoUsageMap()
 		}
 		for _, mr := range m.Repos() {
-			if mr.Pinned || !mr.AutoManaged {
+			if mr.IsPinned() || !mr.AutoManaged {
 				continue
 			}
 			lastActivity := mr.AddedAt
@@ -825,6 +932,138 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 	}
 }
 
+func normalizeIncludeExtensionsStrict(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		ext := strings.ToLower(strings.TrimSpace(item))
+		ext = strings.TrimPrefix(ext, ".")
+		if ext == "" || strings.ContainsAny(ext, "/\\") {
+			return nil, fmt.Errorf("invalid include_extensions entry %q", item)
+		}
+		if _, dup := seen[ext]; dup {
+			continue
+		}
+		seen[ext] = struct{}{}
+		out = append(out, ext)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func normalizeIncludeExtensions(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		ext := strings.ToLower(strings.TrimSpace(item))
+		ext = strings.TrimPrefix(ext, ".")
+		if ext == "" {
+			continue
+		}
+		if _, dup := seen[ext]; dup {
+			continue
+		}
+		seen[ext] = struct{}{}
+		out = append(out, ext)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *MultiDaemon) findMountedByPath(localPath string) *MountedRepo {
+	canon := config.CanonicalPath(localPath)
+	if canon == "" {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, mr := range m.repos {
+		if config.CanonicalPath(mr.ActiveConfig().RepoDir) == canon {
+			return mr
+		}
+	}
+	return nil
+}
+
+func (m *MultiDaemon) findMountedByPrimaryAliases(aliases []string) *MountedRepo {
+	if len(aliases) == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, alias := range aliases {
+		lower := strings.ToLower(strings.TrimSpace(alias))
+		if lower == "" {
+			continue
+		}
+		if mr, ok := m.byLower[lower]; ok && mr != nil {
+			return mr
+		}
+	}
+	return nil
+}
+
+// AddRepoAliases merges aliases onto an existing mounted repository with
+// trimmed, case-insensitive deduplication and persists them to repos.toml.
+func (m *MultiDaemon) AddRepoAliases(name string, aliases []string) error {
+	mr, err := m.resolveRepoHTTP(name)
+	if err != nil {
+		return err
+	}
+	cleaned := normalizeMountedAliases(aliases, mr.Name)
+	if len(cleaned) == 0 {
+		return nil
+	}
+
+	m.mu.Lock()
+	merged := normalizeMountedAliases(append(append([]string(nil), mr.Aliases...), cleaned...), mr.Name)
+	changed := len(merged) != len(mr.Aliases)
+	if !changed {
+		for i := range merged {
+			if !strings.EqualFold(merged[i], mr.Aliases[i]) {
+				changed = true
+				break
+			}
+		}
+	}
+	if changed {
+		mr.Aliases = merged
+		m.registerAliasesLocked(mr)
+	}
+	m.mu.Unlock()
+
+	if !changed {
+		return nil
+	}
+
+	cfg := mr.ActiveConfig()
+	canonPath := config.CanonicalPath(cfg.RepoDir)
+
+	m.regMu.Lock()
+	defer m.regMu.Unlock()
+	for i := range m.regConfig.Repos {
+		if matchesRegistryEntry(m.regConfig.Repos[i], mr.Name, cfg.GitHubRepo, canonPath) {
+			m.regConfig.Repos[i].Aliases = normalizeMountedAliases(
+				append(append([]string(nil), m.regConfig.Repos[i].Aliases...), cleaned...),
+				mr.Name,
+			)
+		}
+	}
+	if m.registryPath != "" {
+		return config.SaveRegistry(m.registryPath, m.regConfig)
+	}
+	return nil
+}
+
 // RegisterRepo dynamically clones (if needed), mounts, persists to repos.toml, runs
 // Stage 1 lexical-first indexing, and enqueues Stage 2 GPU embedding backfill.
 func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest) (RegisterRepoResult, error) {
@@ -844,6 +1083,10 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		}
 		ghSlug = valid
 	}
+	reqExts, err := normalizeIncludeExtensionsStrict(req.IncludeExtensions)
+	if err != nil {
+		return RegisterRepoResult{}, err
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		if ghSlug != "" {
@@ -853,8 +1096,8 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		}
 	}
 
-	// If already mounted (matching primary name or alias via name or github_repo),
-	// touch usage and optionally update pin state instead of cloning a duplicate.
+	// Match already-mounted repositories via name, github_repo, canonical local path,
+	// or primary-name match on req.Aliases so aliases merge instead of mounting duplicates.
 	var existing *MountedRepo
 	if mr, err := m.resolveRepoHTTP(name); err == nil && mr != nil {
 		existing = mr
@@ -863,25 +1106,55 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 			existing = mr
 		}
 	}
+	if existing == nil && localPath != "" {
+		existing = m.findMountedByPath(localPath)
+	}
+	if existing == nil && len(req.Aliases) > 0 {
+		existing = m.findMountedByPrimaryAliases(req.Aliases)
+	}
 	if existing != nil {
+		existingCfg := existing.ActiveConfig()
+		existingExts := normalizeIncludeExtensions(existingCfg.IncludeExtensions)
+		if len(reqExts) > 0 && !slices.Equal(reqExts, existingExts) {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with include_extensions=%v, which conflicts with requested %v; remove_repo first to change include_extensions",
+				existing.Name, existingExts, reqExts,
+			)
+		}
+
+		mergeAliases := make([]string, 0, len(req.Aliases)+2)
+		mergeAliases = append(mergeAliases, req.Aliases...)
+		if trimmedName := strings.TrimSpace(req.Name); trimmedName != "" && !strings.EqualFold(trimmedName, existing.Name) {
+			mergeAliases = append(mergeAliases, trimmedName)
+		}
+		if ghSlug != "" && !strings.EqualFold(ghSlug, existing.Name) {
+			mergeAliases = append(mergeAliases, ghSlug)
+		}
+		if len(mergeAliases) > 0 {
+			if err := m.AddRepoAliases(existing.Name, mergeAliases); err != nil {
+				return RegisterRepoResult{}, err
+			}
+		}
 		if m.control != nil {
 			m.control.TouchRepo(existing.Name, req.AddedBy, "register_repo")
 		}
-		if req.Pinned && !existing.Pinned {
+		if req.Pinned && !existing.IsPinned() {
 			_ = m.SetRepoPinned(existing.Name, true)
 		}
 		embState, _, _, _, _ := existing.EmbedStatus.Snapshot()
 		return RegisterRepoResult{
-			Name:           existing.Name,
-			GitHubRepo:     existing.Store.Config().GitHubRepo,
-			RepoDir:        existing.Store.Config().RepoDir,
-			DataDir:        existing.Store.Config().DataDir,
-			Pinned:         existing.Pinned || req.Pinned,
-			AutoManaged:    existing.AutoManaged,
-			AlreadyMounted: true,
-			LexicalReady:   true,
-			EmbeddingState: embState,
-			Message:        fmt.Sprintf("repository %q is already mounted and ready", existing.Name),
+			Name:              existing.Name,
+			GitHubRepo:        existingCfg.GitHubRepo,
+			Aliases:           existing.SnapshotAliases(),
+			IncludeExtensions: existingExts,
+			RepoDir:           existingCfg.RepoDir,
+			DataDir:           existingCfg.DataDir,
+			Pinned:            existing.IsPinned() || req.Pinned,
+			AutoManaged:       existing.AutoManaged,
+			AlreadyMounted:    true,
+			LexicalReady:      true,
+			EmbeddingState:    embState,
+			Message:           fmt.Sprintf("repository %q is already mounted and ready", existing.Name),
 		}, nil
 	}
 
@@ -890,7 +1163,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if !req.Pinned {
 		unpinnedManaged := 0
 		for _, r := range m.Repos() {
-			if r.AutoManaged && !r.Pinned {
+			if r.AutoManaged && !r.IsPinned() {
 				unpinnedManaged++
 			}
 		}
@@ -946,13 +1219,15 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		Name:        name,
 		Path:        localPath,
 		GitHubRepo:  ghSlug,
+		Aliases:     normalizeMountedAliases(req.Aliases, name),
 		DataDir:     dataDir,
 		Pinned:      req.Pinned,
 		AutoManaged: autoManaged,
 		AddedAt:     now.Format(time.RFC3339),
 		AddedBy:     strings.TrimSpace(req.AddedBy),
 		RepoSettings: config.RepoSettings{
-			DisableGitHub: req.DisableGitHub,
+			DisableGitHub:     req.DisableGitHub,
+			IncludeExtensions: reqExts,
 		},
 	}
 
@@ -987,13 +1262,21 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		return RegisterRepoResult{}, err
 	}
 
-	// Mount under m.mu (check for concurrent duplicate race).
+	// Mount under m.mu (check for concurrent duplicate race by name or canonical path).
 	lower := strings.ToLower(mr.Name)
+	canonRepoDir := config.CanonicalPath(resolved.Config.RepoDir)
 	m.mu.Lock()
 	if _, dup := m.byLower[lower]; dup {
 		m.mu.Unlock()
-		_ = mr.Store.Close()
+		_ = mr.closeRuntime()
 		return RegisterRepoResult{}, fmt.Errorf("repository %q was mounted concurrently", mr.Name)
+	}
+	for _, r := range m.repos {
+		if canonRepoDir != "" && config.CanonicalPath(r.ActiveConfig().RepoDir) == canonRepoDir {
+			m.mu.Unlock()
+			_ = mr.closeRuntime()
+			return RegisterRepoResult{}, fmt.Errorf("repository %q (path %s) was mounted concurrently as %q", mr.Name, canonRepoDir, r.Name)
+		}
 	}
 	m.repos = append(m.repos, mr)
 	m.byLower[lower] = mr
@@ -1031,18 +1314,22 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	lexicalFirst := regSnap.EffectiveLexicalFirstBackfill()
 	go func() {
 		var syncErr error
-		if hydratedFromSnapshot && mr.Store.HasEmbedder() && !mr.Store.NeedsEmbeddingBackfill() {
-			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !mr.Store.Config().DisableGitHub, false)
+		st := mr.ActiveStore()
+		cfg := mr.ActiveConfig()
+		hasEmb := st != nil && st.HasEmbedder()
+		needsBackfill := st != nil && st.NeedsEmbeddingBackfill()
+		if hydratedFromSnapshot && hasEmb && !needsBackfill {
+			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !cfg.DisableGitHub, false)
 			if syncErr == nil {
 				mr.EmbedStatus.SetState("ready", "")
 			}
-		} else if lexicalFirst && mr.Store.HasEmbedder() {
+		} else if lexicalFirst && hasEmb {
 			mr.EmbedStatus.SetState("pending", "")
 			syncErr = mr.Daemon.RunLexicalFirstSync(repoCtx)
 			m.enqueueBackfill(mr.Name)
 		} else {
-			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !mr.Store.Config().DisableGitHub, false)
-			if syncErr == nil && mr.Store.HasEmbedder() {
+			_, syncErr = mr.Daemon.TriggerSync(repoCtx, true, !cfg.DisableGitHub, false)
+			if syncErr == nil && hasEmb {
 				mr.EmbedStatus.SetState("ready", "")
 			}
 		}
@@ -1069,12 +1356,15 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	if embState == "pending" || embState == "backfilling" {
 		msg += " (GPU embedding backfill queued)"
 	}
+	mrCfg := mr.ActiveConfig()
 	return RegisterRepoResult{
 		Name:                 mr.Name,
-		GitHubRepo:           mr.Store.Config().GitHubRepo,
-		RepoDir:              mr.Store.Config().RepoDir,
-		DataDir:              mr.Store.Config().DataDir,
-		Pinned:               mr.Pinned,
+		GitHubRepo:           mrCfg.GitHubRepo,
+		Aliases:              mr.SnapshotAliases(),
+		IncludeExtensions:    normalizeIncludeExtensions(mrCfg.IncludeExtensions),
+		RepoDir:              mrCfg.RepoDir,
+		DataDir:              mrCfg.DataDir,
+		Pinned:               mr.IsPinned(),
 		AutoManaged:          mr.AutoManaged,
 		HydratedFromSnapshot: hydratedFromSnapshot,
 		LexicalReady:         lexicalReady,
@@ -1093,10 +1383,13 @@ func (m *MultiDaemon) SetRepoPinned(name string, pinned bool) error {
 	mr.Pinned = pinned
 	m.mu.Unlock()
 
+	cfg := mr.ActiveConfig()
+	canonPath := config.CanonicalPath(cfg.RepoDir)
+
 	m.regMu.Lock()
 	defer m.regMu.Unlock()
 	for i := range m.regConfig.Repos {
-		if strings.EqualFold(m.regConfig.Repos[i].Name, mr.Name) {
+		if matchesRegistryEntry(m.regConfig.Repos[i], mr.Name, cfg.GitHubRepo, canonPath) {
 			m.regConfig.Repos[i].Pinned = pinned
 		}
 	}
@@ -1116,7 +1409,7 @@ func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteDa
 	if err != nil {
 		return err
 	}
-	if mr.Pinned && !force {
+	if mr.IsPinned() && !force {
 		return fmt.Errorf("repository %q is pinned; pass force=true or unpin it first", mr.Name)
 	}
 
@@ -1139,11 +1432,10 @@ func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteDa
 	if mr.wait != nil {
 		mr.wait()
 	}
-	if mr.Store != nil {
-		_ = mr.Store.Close()
-	}
+	cfg := mr.ActiveConfig()
+	_ = mr.closeRuntime()
 
-	if err := m.persistRegistryRemove(mr.Name); err != nil {
+	if err := m.persistRegistryRemove(mr.Name, cfg.GitHubRepo, config.CanonicalPath(cfg.RepoDir)); err != nil {
 		m.logf("[%s] warning: failed to update repos.toml on remove: %v", mr.Name, err)
 	}
 
@@ -1151,13 +1443,13 @@ func (m *MultiDaemon) RemoveRepo(_ context.Context, name string, force, deleteDa
 		regSnap := m.RegistryConfigSnapshot()
 		dataBase := config.CanonicalPath(regSnap.ManagedDataDir)
 		mirrorsBase := config.CanonicalPath(regSnap.ManagedMirrorsDir)
-		if dataBase != "" && isStrictlyUnderDir(mr.Store.Config().DataDir, dataBase) {
-			if err := os.RemoveAll(mr.Store.Config().DataDir); err != nil {
+		if dataBase != "" && isStrictlyUnderDir(cfg.DataDir, dataBase) {
+			if err := os.RemoveAll(cfg.DataDir); err != nil {
 				m.logf("[%s] warning: remove managed data dir: %v", mr.Name, err)
 			}
 		}
-		if mr.AutoManaged && mirrorsBase != "" && isStrictlyUnderDir(mr.Store.Config().RepoDir, mirrorsBase) {
-			if err := os.RemoveAll(mr.Store.Config().RepoDir); err != nil {
+		if mr.AutoManaged && mirrorsBase != "" && isStrictlyUnderDir(cfg.RepoDir, mirrorsBase) {
+			if err := os.RemoveAll(cfg.RepoDir); err != nil {
 				m.logf("[%s] warning: remove managed mirror dir: %v", mr.Name, err)
 			}
 		}
@@ -1181,12 +1473,34 @@ func isStrictlyUnderDir(target, baseDir string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func matchesRegistryEntry(r config.RepoEntry, targetName, targetGH, targetCanonPath string) bool {
+	if rName := strings.TrimSpace(r.Name); rName != "" {
+		if targetName != "" && strings.EqualFold(rName, targetName) {
+			return true
+		}
+		if targetCanonPath != "" && strings.TrimSpace(r.Path) != "" && config.CanonicalPath(r.Path) == targetCanonPath {
+			return true
+		}
+		return false
+	}
+	if targetCanonPath != "" && strings.TrimSpace(r.Path) != "" && config.CanonicalPath(r.Path) == targetCanonPath {
+		return true
+	}
+	if rGH := strings.TrimSpace(r.GitHubRepo); rGH != "" {
+		if (targetGH != "" && strings.EqualFold(rGH, targetGH)) || (targetName != "" && strings.EqualFold(rGH, targetName)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *MultiDaemon) persistRegistryUpsert(entry config.RepoEntry) error {
+	canonPath := config.CanonicalPath(entry.Path)
 	m.regMu.Lock()
 	defer m.regMu.Unlock()
 	replaced := false
 	for i := range m.regConfig.Repos {
-		if strings.EqualFold(m.regConfig.Repos[i].Name, entry.Name) {
+		if matchesRegistryEntry(m.regConfig.Repos[i], entry.Name, entry.GitHubRepo, canonPath) {
 			m.regConfig.Repos[i] = entry
 			replaced = true
 			break
@@ -1201,12 +1515,12 @@ func (m *MultiDaemon) persistRegistryUpsert(entry config.RepoEntry) error {
 	return config.SaveRegistry(m.registryPath, m.regConfig)
 }
 
-func (m *MultiDaemon) persistRegistryRemove(name string) error {
+func (m *MultiDaemon) persistRegistryRemove(name, ghRepo, canonPath string) error {
 	m.regMu.Lock()
 	defer m.regMu.Unlock()
 	kept := make([]config.RepoEntry, 0, len(m.regConfig.Repos))
 	for _, r := range m.regConfig.Repos {
-		if !strings.EqualFold(r.Name, name) {
+		if !matchesRegistryEntry(r, name, ghRepo, canonPath) {
 			kept = append(kept, r)
 		}
 	}
@@ -1281,10 +1595,8 @@ func (m *MultiDaemon) MultiStatus() MultiStatusReport {
 			defer wg.Done()
 			rep := mr.Daemon.Status()
 			sum := ComputeRepoSummary(mr.Name, rep)
-			if len(mr.Aliases) > 0 {
-				sum.Aliases = append([]string(nil), mr.Aliases...)
-			}
-			sum.Pinned = mr.Pinned
+			sum.Aliases = mr.SnapshotAliases()
+			sum.Pinned = mr.IsPinned()
 			sum.AutoManaged = mr.AutoManaged
 			if !mr.AddedAt.IsZero() {
 				sum.AddedAt = mr.AddedAt.UTC().Format(time.RFC3339)
