@@ -139,20 +139,22 @@ type RepoSettings struct {
 
 // RepoEntry registers one repository inside a RegistryConfig.
 type RepoEntry struct {
-	Name        string `json:"name,omitempty"`
-	Path        string `json:"path"`
-	GitHubRepo  string `json:"github_repo,omitempty"`
-	DataDir     string `json:"data_dir,omitempty"`
-	Pinned      bool   `json:"pinned,omitempty"`
-	AutoManaged bool   `json:"auto_managed,omitempty"`
-	AddedAt     string `json:"added_at,omitempty"`
-	AddedBy     string `json:"added_by,omitempty"`
+	Name        string   `json:"name,omitempty"`
+	Path        string   `json:"path"`
+	GitHubRepo  string   `json:"github_repo,omitempty"`
+	Aliases     []string `json:"aliases,omitempty"`
+	DataDir     string   `json:"data_dir,omitempty"`
+	Pinned      bool     `json:"pinned,omitempty"`
+	AutoManaged bool     `json:"auto_managed,omitempty"`
+	AddedAt     string   `json:"added_at,omitempty"`
+	AddedBy     string   `json:"added_by,omitempty"`
 	RepoSettings
 }
 
 // NamedRepoConfig pairs a canonical registry repo name with its resolved Config.
 type NamedRepoConfig struct {
 	Name        string
+	Aliases     []string `json:"aliases,omitempty"`
 	Config      Config
 	Pinned      bool
 	AutoManaged bool
@@ -345,14 +347,51 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 			addedAt = t.UTC()
 		}
 	}
+	rawAliases := append([]string(nil), entry.Aliases...)
+	if detectedGH, err := DetectGitHubRepo(cfg.RepoDir); err == nil {
+		if valid, vErr := ValidateGitHubRepoSlug(detectedGH); vErr == nil {
+			rawAliases = append(rawAliases, valid)
+		}
+	}
+	aliases := normalizeRepoAliases(rawAliases, name, cfg.GitHubRepo)
 	return NamedRepoConfig{
 		Name:        name,
+		Aliases:     aliases,
 		Config:      cfg,
 		Pinned:      entry.Pinned,
 		AutoManaged: entry.AutoManaged,
 		AddedAt:     addedAt,
 		AddedBy:     strings.TrimSpace(entry.AddedBy),
 	}, nil
+}
+
+func normalizeRepoAliases(raw []string, name, githubRepo string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	nameLower := strings.ToLower(strings.TrimSpace(name))
+	ghLower := strings.ToLower(strings.TrimSpace(githubRepo))
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, a := range raw {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		lower := strings.ToLower(a)
+		if lower == nameLower || (ghLower != "" && lower == ghLower) {
+			continue
+		}
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ResolveRepoConfigs resolves each RepoEntry in reg into a validated NamedRepoConfig.
@@ -784,6 +823,12 @@ func setRepoTOMLKey(r *RepoEntry, key, valRaw string) error {
 			return fmt.Errorf("github_repo: %w", err)
 		}
 		r.GitHubRepo = v
+	case "aliases":
+		v, err := parseTOMLStringArray(valRaw)
+		if err != nil {
+			return fmt.Errorf("aliases: %w", err)
+		}
+		r.Aliases = v
 	case "data_dir":
 		v, err := parseTOMLString(valRaw)
 		if err != nil {
@@ -1216,6 +1261,9 @@ func FormatRegistryTOML(reg RegistryConfig) string {
 		fmt.Fprintf(&b, "path = %s\n", strconv.Quote(r.Path))
 		if strings.TrimSpace(r.GitHubRepo) != "" {
 			fmt.Fprintf(&b, "github_repo = %s\n", strconv.Quote(r.GitHubRepo))
+		}
+		if len(r.Aliases) > 0 {
+			fmt.Fprintf(&b, "aliases = %s\n", formatTOMLStringArray(r.Aliases))
 		}
 		if strings.TrimSpace(r.DataDir) != "" {
 			fmt.Fprintf(&b, "data_dir = %s\n", strconv.Quote(r.DataDir))
