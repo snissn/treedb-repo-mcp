@@ -1000,8 +1000,9 @@ def run_corpus(corpus_cfg: dict, bins: dict, work_root: Path, mem_limit: str, it
         fn1 = add_unindexed_branch_commit(repo_cg, corpus_cfg, suffix=1)
         cg_fresh = run_timed_capped([cg_bin, "callers", "-p", str(repo_cg), sym], mem_limit, cwd=str(repo_cg), poll_proc=False)
         any_oom = any(q.get("oom_killed") for q in cg_queries.values()) or cg_fresh["oom_killed"]
+        all_ok = all(q.get("ok") for q in cg_queries.values()) and cg_fresh["returncode"] == 0
         out["tools"]["codegraph"] = {
-            "survived_cap": not any_oom,
+            "survived_cap": (not any_oom) and all_ok,
             "oom_killed": any_oom,
             "cold_index_s": cg_idx["elapsed_s"],
             "index_peak_rss_mib": cg_idx["peak_rss_mib"],
