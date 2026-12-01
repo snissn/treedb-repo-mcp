@@ -436,11 +436,22 @@ def run_corpus(corpus_cfg, bins, work_root: Path, iters: int):
         if tdb_cli_bin:
             add_extra_unindexed_branch_commit(repo_tdb, fresh_rel, fresh_pkg, sym, 3)
             t_cli_f = run_timed([tdb_cli_bin, "graph", "--repo", str(repo_tdb), "--data-dir", str(tdb_data), "--socket", sock_path, "--mode", "callers", "--symbol", sym, "--ref", "HEAD"])
-            thin_cli_fresh = {
-                "found_new_caller": "BenchFreshnessBranchCallSite3" in t_cli_f["stdout"],
-                "elapsed_ms": round(t_cli_f["elapsed_s"] * 1000.0, 2),
-                "drift_false_proven": ('"drift":false' in t_cli_f["stdout"]) or ('"drift": false' in t_cli_f["stdout"]),
-            }
+            if t_cli_f["returncode"] != 0:
+                thin_cli_fresh = {
+                    "ok": False,
+                    "returncode": t_cli_f["returncode"],
+                    "stderr": t_cli_f["stderr"].strip()[:500],
+                    "found_new_caller": False,
+                    "elapsed_ms": round(t_cli_f["elapsed_s"] * 1000.0, 2),
+                    "drift_false_proven": False,
+                }
+            else:
+                thin_cli_fresh = {
+                    "ok": True,
+                    "found_new_caller": "BenchFreshnessBranchCallSite3" in t_cli_f["stdout"],
+                    "elapsed_ms": round(t_cli_f["elapsed_s"] * 1000.0, 2),
+                    "drift_false_proven": ('"drift":false' in t_cli_f["stdout"]) or ('"drift": false' in t_cli_f["stdout"]),
+                }
     finally:
         daemon_proc.terminate()
         try:
