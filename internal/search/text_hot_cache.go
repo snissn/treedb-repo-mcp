@@ -1001,11 +1001,17 @@ func (e *Engine) phraseSearchHotIndex(
 				}
 				if len(out) >= topK {
 					moreAfterTopK = true
+					if opts.DedupeContent {
+						continue
+					}
 					break
 				}
 				parentCounts[pkey]++
 			} else if len(out) >= topK {
 				moreAfterTopK = true
+				if opts.DedupeContent {
+					continue
+				}
 				break
 			}
 

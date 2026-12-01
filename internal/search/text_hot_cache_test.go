@@ -854,3 +854,59 @@ func FoldedCamel() {}
 		})
 	}
 }
+
+func TestTextHotCache_DedupeContentCollectsDuplicatePathsAfterTopK(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	// Candidate A (highest rank), Candidate B (distinct second hit triggering
+	// moreAfterTopK when TopK=1), Candidate C (verbatim duplicate of A sorted
+	// after B by path). C must still be recorded in A's DuplicatePaths.
+	dupBody := "package pkg\n\n// dedupe sentinel phrase repeated dedupe sentinel phrase\nfunc Dup() {}\n"
+	writeTextCacheFixtureFile(t, repoDir, "pkg/a_orig.go", dupBody)
+	writeTextCacheFixtureFile(t, repoDir, "pkg/b_other.go", "package pkg\n\n// dedupe sentinel phrase other dedupe sentinel phrase\nfunc Other() {}\n")
+	writeTextCacheFixtureFile(t, repoDir, "pkg/z_copy.go", dupBody)
+
+	runGitForTextCacheTest(t, repoDir, "init", "-b", "main")
+	runGitForTextCacheTest(t, repoDir, "add", ".")
+	runGitForTextCacheTest(t, repoDir, "commit", "-m", "dedupe after topK fixture")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := NewEngine(st)
+	eng.EnableTextCache()
+
+	res, err := eng.PhraseSearch(ctx, PhraseOptions{
+		Phrase:        "dedupe sentinel phrase",
+		TopK:          1,
+		DedupeContent: true,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Path != "pkg/a_orig.go" {
+		t.Fatalf("expected 1 hit for pkg/a_orig.go, got %+v", res.Hits)
+	}
+	if res.Stats == nil || !res.Stats.Truncated {
+		t.Fatalf("expected Stats.Truncated=true, got %+v", res.Stats)
+	}
+	if !reflect.DeepEqual(res.Hits[0].DuplicatePaths, []string{"pkg/z_copy.go"}) {
+		t.Fatalf("expected DuplicatePaths=[pkg/z_copy.go], got %+v", res.Hits[0].DuplicatePaths)
+	}
+}
