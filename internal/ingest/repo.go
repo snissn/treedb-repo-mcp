@@ -1211,16 +1211,16 @@ func syncFileList(
 		}
 		if res.skipped {
 			stats.FilesSkipped++
-			if !res.markStale {
-				if prev, ok := existingMeta[res.norm]; ok && prev.EdgesVersion != symbols.EdgesVersion {
-					incompleteNativeBackfill = true
-				}
-			}
 		}
 		if res.markStale {
 			markStaleIfHadPrev(res.norm)
 		}
 		if len(res.chunks) == 0 && !res.symbolsOnly {
+			if !res.markStale {
+				if prev, ok := existingMeta[res.norm]; ok && prev.EdgesVersion != symbols.EdgesVersion {
+					incompleteNativeBackfill = true
+				}
+			}
 			return nil
 		}
 		if len(res.parentToReplace) > 0 {
@@ -1324,6 +1324,14 @@ func syncFileList(
 			return err
 		}
 		stats.FilesDeleted += del
+	}
+	if hasEdges && !incompleteNativeBackfill && !st.HasNativeCodeGraph() {
+		for _, m := range existingMeta {
+			if m.EdgesVersion != symbols.EdgesVersion {
+				incompleteNativeBackfill = true
+				break
+			}
+		}
 	}
 	if hasEdges && !incompleteNativeBackfill && !st.HasNativeCodeGraph() {
 		if err := st.MarkNativeCodeGraphReady(); err != nil {
