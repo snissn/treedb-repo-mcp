@@ -1680,7 +1680,32 @@ func Helper() {}
 		t.Fatalf("close RO store: %v", err)
 	}
 
-	// 4. RW open must auto-upgrade repo_edges from v1 to v2 (3 indexes, old v1 docs purged).
+	// 3b. A rejected RW open (e.g. mismatched embedder/column-store config) must NOT mutate legacy v1 repo_edges.
+	badCfg := cfg
+	badCfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 64,
+	}
+	if badSt, badErr := store.Open(badCfg, false); badErr == nil {
+		_ = badSt.Close()
+		t.Fatalf("expected RW open with mismatched embedder config to fail")
+	}
+	roStCheck, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen legacy v1 store RO after rejected RW open: %v", err)
+	}
+	if len(roStCheck.RepoEdges.Meta().Indexes) != 6 {
+		_ = roStCheck.Close()
+		t.Fatalf("expected rejected RW open to preserve 6 legacy v1 indexes, got %d", len(roStCheck.RepoEdges.Meta().Indexes))
+	}
+	roCheckRes, err := search.NewEngine(roStCheck).CodeGraph(ctx, search.CodeGraphOptions{Symbol: "Helper", Mode: "callers"})
+	_ = roStCheck.Close()
+	if err != nil || len(roCheckRes.Callers) != 1 || roCheckRes.Callers[0].CallerName != "Entry" {
+		t.Fatalf("expected legacy v1 callers intact after rejected RW open, got %+v err=%v", roCheckRes.Callers, err)
+	}
+
+	// 4. RW open must auto-upgrade repo_edges from v1 to v2 (3 indexes, old v1 docs purged)
+	//    and mark EdgesBackfillPending=true in sync_state["repo"].
 	rwSt, err := store.Open(cfg, false)
 	if err != nil {
 		t.Fatalf("open RW store for v1->v2 upgrade: %v", err)
@@ -1694,8 +1719,26 @@ func Helper() {}
 	if rawLegacy, err := rwSt.RepoEdges.Get([]byte("pkg/engine.go#0")); err != nil || len(rawLegacy) != 0 {
 		t.Fatalf("expected legacy v1 doc purged on upgrade, got len=%d err=%v", len(rawLegacy), err)
 	}
+	recBeforeBackfill, ok, err := rwSt.GetSyncState("repo")
+	if err != nil || !ok || !recBeforeBackfill.EdgesBackfillPending {
+		t.Fatalf("expected EdgesBackfillPending=true after v1->v2 upgrade, got ok=%v rec=%+v err=%v", ok, recBeforeBackfill, err)
+	}
+	rwEng := search.NewEngine(rwSt)
+	preBackfillRes, err := rwEng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "Helper", Mode: "callers"})
+	if err != nil {
+		t.Fatalf("CodeGraph before backfill: %v", err)
+	}
+	foundBackfillNote := false
+	for _, note := range preBackfillRes.Notes {
+		if strings.Contains(note, "backfill") {
+			foundBackfillNote = true
+		}
+	}
+	if !foundBackfillNote {
+		t.Fatalf("expected backfill pending note in CodeGraph response, got notes=%v", preBackfillRes.Notes)
+	}
 
-	// 5. Incremental SyncRepo must backfill v2 packed edges without re-chunking.
+	// 5. Incremental SyncRepo must backfill v2 packed edges without re-chunking and clear EdgesBackfillPending.
 	backfillStats, err := ingest.SyncRepo(ctx, rwSt, ingest.RepoSyncOptions{})
 	if err != nil {
 		t.Fatalf("backfill SyncRepo: %v", err)
@@ -1706,8 +1749,11 @@ func Helper() {}
 	if backfillStats.EdgesWritten == 0 {
 		t.Fatalf("expected EdgesWritten > 0 during v2 backfill, got 0")
 	}
+	recAfterBackfill, ok, err := rwSt.GetSyncState("repo")
+	if err != nil || !ok || recAfterBackfill.EdgesBackfillPending {
+		t.Fatalf("expected EdgesBackfillPending=false after full SyncRepo, got ok=%v rec=%+v err=%v", ok, recAfterBackfill, err)
+	}
 
-	rwEng := search.NewEngine(rwSt)
 	v2Res, err := rwEng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "Helper", Mode: "callers"})
 	if err != nil {
 		t.Fatalf("v2 CodeGraph after backfill: %v", err)

@@ -522,3 +522,83 @@ func TestHotTarget2(t *testing.T) { HotTarget() }
 		}
 	}
 }
+
+func TestCodeGraph_BidirectionalCallPathRejectsDistinctQualifiedReceivers(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	full := filepath.Join(repoDir, "pkg/receivers.go")
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(`package pkg
+
+type A struct{}
+type B struct{}
+
+func (A) Start() {
+	A.Close(A{})
+}
+
+func (A) Close() {
+	SafeLeaf()
+}
+
+func (B) Close() {
+	Target()
+}
+
+func SafeLeaf() {}
+func Target()   {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	ctx := context.Background()
+
+	// A.Start -> A.Close -> SafeLeaf must NOT join B.Close -> Target.
+	badRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "A.Start",
+		Target: "Target",
+		Mode:   "call_path",
+		Depth:  5,
+	})
+	if err != nil {
+		t.Fatalf("call_path A.Start->Target: %v", err)
+	}
+	if badRes.PathFound == nil || *badRes.PathFound || len(badRes.CallPath) != 0 {
+		t.Fatalf("expected PathFound=false across distinct qualified receivers A.Close vs B.Close, got found=%v steps=%+v", badRes.PathFound, badRes.CallPath)
+	}
+
+	// Valid same-receiver path A.Start -> A.Close -> SafeLeaf must still be found.
+	okRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol: "A.Start",
+		Target: "SafeLeaf",
+		Mode:   "call_path",
+		Depth:  5,
+	})
+	if err != nil {
+		t.Fatalf("call_path A.Start->SafeLeaf: %v", err)
+	}
+	if okRes.PathFound == nil || !*okRes.PathFound || len(okRes.CallPath) != 2 {
+		t.Fatalf("expected 2-hop path A.Start->A.Close->SafeLeaf, got found=%v steps=%+v", okRes.PathFound, okRes.CallPath)
+	}
+}

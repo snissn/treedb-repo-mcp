@@ -377,6 +377,9 @@ func (e *Engine) codeGraphWithOverlay(
 		resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 		return resp, nil
 	}
+	if rec, ok, err := e.store.GetSyncState("repo"); err == nil && ok && rec.EdgesBackfillPending {
+		resp.Notes = append(resp.Notes, "repo_edges schema upgraded to v2; run full SyncRepo to backfill AST call graph")
+	}
 
 	var masked map[string]struct{}
 	var maskedIDs map[string]struct{}
@@ -617,7 +620,15 @@ func appendPackedCallerEdgeDocs(out []storedEdgeDoc, callerDocs []*storedCallerE
 		if !strings.EqualFold(callerDoc.CallerName, bare) && !strings.EqualFold(callerQual, key) {
 			continue
 		}
-		for calleeKey := range callerDoc.CallsRaw {
+		calleeKeys := callerDoc.Callees
+		if len(calleeKeys) == 0 && len(callerDoc.CallsRaw) > 0 {
+			calleeKeys = make([]string, 0, len(callerDoc.CallsRaw))
+			for k := range callerDoc.CallsRaw {
+				calleeKeys = append(calleeKeys, k)
+			}
+			sort.Strings(calleeKeys)
+		}
+		for _, calleeKey := range calleeKeys {
 			for _, call := range callerDoc.callsForCallee(calleeKey) {
 				calleeQual := call.CalleeQualifiedName
 				if calleeQual == "" {
@@ -954,7 +965,10 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 		if out[i].Path != out[j].Path {
 			return out[i].Path < out[j].Path
 		}
-		return out[i].Line < out[j].Line
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		return out[i].CalleeQualifiedName < out[j].CalleeQualifiedName
 	})
 	return out, nil
 }
@@ -1069,6 +1083,58 @@ func (e *Engine) computeBlastRadius(
 	}, nil
 }
 
+func splitSymQualifier(sym string) (qual, bare string, hasQual bool) {
+	sym = strings.TrimSpace(sym)
+	for _, sep := range []string{"::", "."} {
+		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) {
+			return sym[:idx], sym[idx+len(sep):], true
+		}
+	}
+	return "", sym, false
+}
+
+func isDistinctTypeQualifier(q string) bool {
+	q = strings.TrimSpace(q)
+	q = strings.TrimPrefix(q, "(")
+	q = strings.TrimSuffix(q, ")")
+	q = strings.TrimPrefix(q, "*")
+	if q == "" {
+		return false
+	}
+	if strings.Contains(q, "::") {
+		return true
+	}
+	last := q
+	if dot := strings.LastIndexByte(q, '.'); dot >= 0 && dot+1 < len(q) {
+		last = q[dot+1:]
+	}
+	return len(last) > 0 && last[0] >= 'A' && last[0] <= 'Z'
+}
+
+func qualReceiversCompatible(a, b string) bool {
+	qa, _, hasA := splitSymQualifier(a)
+	qb, _, hasB := splitSymQualifier(b)
+	if !hasA || !hasB {
+		return true
+	}
+	norm := func(s string) string {
+		s = strings.TrimSpace(s)
+		s = strings.TrimPrefix(s, "(")
+		s = strings.TrimSuffix(s, ")")
+		s = strings.TrimPrefix(s, "*")
+		return s
+	}
+	na, nb := norm(qa), norm(qb)
+	if strings.EqualFold(na, nb) {
+		return true
+	}
+	if (isDistinctTypeQualifier(na) || strings.Contains(a, "::")) &&
+		(isDistinctTypeQualifier(nb) || strings.Contains(b, "::")) {
+		return false
+	}
+	return true
+}
+
 func combineCallPathSteps(fwd, bwdRev []CallPathStep) []CallPathStep {
 	total := len(fwd) + len(bwdRev)
 	out := make([]CallPathStep, 0, total)
@@ -1102,14 +1168,20 @@ func (e *Engine) computeCallPath(
 		sym   string
 		steps []CallPathStep
 	}
+	type bareVisitedEntry struct {
+		sym   string
+		steps []CallPathStep
+	}
 
 	fwdVisitedQual := map[string][]CallPathStep{fromLower: nil}
-	fwdVisitedBare := map[string][]CallPathStep{}
+	fwdVisitedBare := map[string][]bareVisitedEntry{}
 	if !fromIsQualified {
-		fwdVisitedBare[fromBareLower] = nil
+		fwdVisitedBare[fromBareLower] = []bareVisitedEntry{{sym: fromSym}}
 	}
 	bwdVisitedQual := map[string][]CallPathStep{targetLower: nil}
-	bwdVisitedBare := map[string][]CallPathStep{targetBareLower: nil}
+	bwdVisitedBare := map[string][]bareVisitedEntry{
+		targetBareLower: {{sym: toSym}},
+	}
 
 	fwdFrontier := []bfsNode{{sym: fromSym}}
 	bwdFrontier := []bfsNode{{sym: toSym}}
@@ -1161,13 +1233,18 @@ func (e *Engine) computeCallPath(
 				if err != nil {
 					return nil, false, err
 				}
+				usedBareFallback := false
 				if len(callees) == 0 && fwdDepth > 0 && strings.ContainsAny(cur.sym, ".:") {
 					callees, err = e.lookupCallees(ctx, bareSymbolName(cur.sym), "", eqc)
 					if err != nil {
 						return nil, false, err
 					}
+					usedBareFallback = true
 				}
 				for _, c := range callees {
+					if usedBareFallback && !qualReceiversCompatible(cur.sym, c.CallerQualifiedName) {
+						continue
+					}
 					step := CallPathStep{
 						Hop:     len(cur.steps) + 1,
 						From:    c.CallerQualifiedName,
@@ -1184,8 +1261,12 @@ func (e *Engine) computeCallPath(
 					bareKey := strings.ToLower(c.CalleeName)
 					if bwdSteps, ok := bwdVisitedQual[qualKey]; ok {
 						considerCandidate(nextSteps, bwdSteps, true)
-					} else if bwdSteps, ok := bwdVisitedBare[bareKey]; ok {
-						considerCandidate(nextSteps, bwdSteps, false)
+					} else if entries, ok := bwdVisitedBare[bareKey]; ok {
+						for _, entry := range entries {
+							if qualReceiversCompatible(c.CalleeQualifiedName, entry.sym) {
+								considerCandidate(nextSteps, entry.steps, false)
+							}
+						}
 					}
 
 					if _, seen := fwdVisitedQual[qualKey]; seen {
@@ -1195,8 +1276,11 @@ func (e *Engine) computeCallPath(
 						continue
 					}
 					fwdVisitedQual[qualKey] = nextSteps
-					if _, hasBare := fwdVisitedBare[bareKey]; !hasBare {
-						fwdVisitedBare[bareKey] = nextSteps
+					if len(fwdVisitedBare[bareKey]) < 8 {
+						fwdVisitedBare[bareKey] = append(fwdVisitedBare[bareKey], bareVisitedEntry{
+							sym:   c.CalleeQualifiedName,
+							steps: nextSteps,
+						})
 					}
 					nextFrontier = append(nextFrontier, bfsNode{
 						sym:   c.CalleeQualifiedName,
@@ -1225,6 +1309,9 @@ func (e *Engine) computeCallPath(
 					return nil, false, err
 				}
 				for _, c := range callers {
+					if !qualReceiversCompatible(c.CalleeQualifiedName, cur.sym) {
+						continue
+					}
 					step := CallPathStep{
 						From:    c.CallerQualifiedName,
 						To:      c.CalleeQualifiedName,
@@ -1255,8 +1342,12 @@ func (e *Engine) computeCallPath(
 					bareKey := strings.ToLower(c.CallerName)
 					if fwdSteps, ok := fwdVisitedQual[qualKey]; ok {
 						checkFwdMeet(fwdSteps, true)
-					} else if fwdSteps, ok := fwdVisitedBare[bareKey]; ok {
-						checkFwdMeet(fwdSteps, false)
+					} else if entries, ok := fwdVisitedBare[bareKey]; ok {
+						for _, entry := range entries {
+							if qualReceiversCompatible(entry.sym, c.CallerQualifiedName) {
+								checkFwdMeet(entry.steps, false)
+							}
+						}
 					}
 
 					if _, seen := bwdVisitedQual[qualKey]; seen {
@@ -1266,8 +1357,11 @@ func (e *Engine) computeCallPath(
 						continue
 					}
 					bwdVisitedQual[qualKey] = nextBwdSteps
-					if _, hasBare := bwdVisitedBare[bareKey]; !hasBare {
-						bwdVisitedBare[bareKey] = nextBwdSteps
+					if len(bwdVisitedBare[bareKey]) < 8 {
+						bwdVisitedBare[bareKey] = append(bwdVisitedBare[bareKey], bareVisitedEntry{
+							sym:   c.CallerQualifiedName,
+							steps: nextBwdSteps,
+						})
 					}
 					nextFrontier = append(nextFrontier, bfsNode{
 						sym:   c.CallerQualifiedName,

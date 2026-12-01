@@ -162,7 +162,9 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			totalIndexed++
 			totalChunks += m.ChunkCount
 			totalSymbols += m.SymbolCount
-			totalEdges += m.EdgeCount
+			if m.EdgesVersion == symbols.EdgesVersion {
+				totalEdges += m.EdgeCount
+			}
 		}
 	}
 	var workingTreeClean *bool
@@ -347,7 +349,9 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 					totalIndexed++
 					totalChunks += m.ChunkCount
 					totalSymbols += m.SymbolCount
-					totalEdges += m.EdgeCount
+					if m.EdgesVersion == symbols.EdgesVersion {
+						totalEdges += m.EdgeCount
+					}
 				}
 			}
 			prev.FilesIndexed = totalIndexed
@@ -459,6 +463,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 			callerQual      string
 			callerKind      string
 			callerStartLine int
+			callerEndLine   int
 		}
 		type callerGroup struct {
 			doc         repoCallerEdgesDoc
@@ -480,6 +485,7 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 				callerQual:      callerQual,
 				callerKind:      e.CallerKind,
 				callerStartLine: e.CallerStartLine,
+				callerEndLine:   e.CallerEndLine,
 			}
 			idx, ok := groupIdx[gk]
 			if !ok {

@@ -109,6 +109,7 @@ type SyncStateRecord struct {
 	ChunksIndexed          int       `json:"chunks_indexed,omitempty"`
 	SymbolsIndexed         int       `json:"symbols_indexed,omitempty"`
 	EdgesIndexed           int       `json:"edges_indexed,omitempty"`
+	EdgesBackfillPending   bool      `json:"edges_backfill_pending,omitempty"`
 	FilesSkipped           int       `json:"files_skipped,omitempty"`
 	IssuesCount            int       `json:"issues_count,omitempty"`
 	PRsCount               int       `json:"prs_count,omitempty"`
@@ -917,11 +918,6 @@ func (s *Store) ensureCollections() error {
 		if err != nil {
 			return fmt.Errorf("open collection %q: %w", meta.Name, err)
 		}
-		if !s.readOnly && meta.Name == ColRepoEdges && needsRepoEdgesV2Upgrade(col.Meta()) {
-			if err := upgradeRepoEdgesToV2(col); err != nil {
-				return fmt.Errorf("upgrade collection %q to v2: %w", meta.Name, err)
-			}
-		}
 		opened[meta.Name] = col
 	}
 
@@ -992,6 +988,18 @@ func (s *Store) ensureCollections() error {
 			if !hasQuantized {
 				return fmt.Errorf("store: collection %q vector index %q is missing required quantized index %q (%s v1); rebuild data dir to upgrade schema", col.Meta().Name, VectorIndexName, VectorQuantizedIndexName, collections.QuantizedVectorCodecScalarU8)
 			}
+		}
+	}
+
+	if !s.readOnly && s.RepoEdges != nil && needsRepoEdgesV2Upgrade(s.RepoEdges.Meta()) {
+		if rec, ok, err := s.GetSyncState("repo"); err == nil && ok && rec.FilesIndexed > 0 {
+			rec.EdgesBackfillPending = true
+			if err := s.PutSyncState("repo", rec); err != nil {
+				return fmt.Errorf("mark edges_backfill_pending before %q v2 upgrade: %w", ColRepoEdges, err)
+			}
+		}
+		if err := upgradeRepoEdgesToV2(s.RepoEdges); err != nil {
+			return fmt.Errorf("upgrade collection %q to v2: %w", ColRepoEdges, err)
 		}
 	}
 	return nil
