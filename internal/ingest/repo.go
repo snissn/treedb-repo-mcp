@@ -82,7 +82,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		if useEmbeddings {
 			opts.BatchChunks = 512
 		} else {
-			opts.BatchChunks = 4096
+			opts.BatchChunks = 1024
 		}
 	}
 	var stats RepoSyncStats
@@ -813,13 +813,17 @@ func applyPreparedRepoBatch(
 			}
 		}
 		if len(prep.symbolIDs) > 0 {
-			if _, err := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); err != nil {
+			symbolDocs, err := st.EncodeDocumentsForCollection(st.RepoSymbols, prep.symbolDocs)
+			if err != nil {
+				return fmt.Errorf("encode repo symbols batch: %w", err)
+			}
+			if _, err := st.RepoSymbols.InsertBatch(prep.symbolIDs, symbolDocs); err != nil {
 				if errors.Is(err, collections.ErrDocumentExists) && len(prep.metas) > 0 {
 					allParents := uniqueBatchParents(prep.metas)
 					if _, delErr := st.RepoSymbols.DeleteChunkedDocuments(allParents); delErr != nil {
 						return fmt.Errorf("delete orphaned repo symbols after exists conflict: %w", delErr)
 					}
-					if _, retryErr := st.RepoSymbols.InsertBatch(prep.symbolIDs, prep.symbolDocs); retryErr != nil {
+					if _, retryErr := st.RepoSymbols.InsertBatch(prep.symbolIDs, symbolDocs); retryErr != nil {
 						return fmt.Errorf("insert repo symbols batch (retry after orphan cleanup): %w", retryErr)
 					}
 				} else {
@@ -879,8 +883,8 @@ func syncFileList(
 	wantChunkCfg := cfg.ChunkConfigFingerprint()
 
 	pipeCtx, pipeCancel := context.WithCancel(ctx)
-	rawCh := make(chan repoRawBatch, 2)
-	preparedCh := make(chan repoPreparedBatch, 2)
+	rawCh := make(chan repoRawBatch, 1)
+	preparedCh := make(chan repoPreparedBatch, 1)
 	var closeRawOnce sync.Once
 	closeRaw := func() {
 		closeRawOnce.Do(func() {
@@ -1297,7 +1301,7 @@ func syncFileList(
 		return nil
 	}
 
-	numWorkers := min(runtime.GOMAXPROCS(0), 8)
+	numWorkers := min(runtime.GOMAXPROCS(0), 32)
 	if numWorkers <= 1 || len(paths) < 16 {
 		for _, norm := range paths {
 			if err := ctx.Err(); err != nil {
@@ -1309,7 +1313,7 @@ func syncFileList(
 		}
 	} else {
 		pathCh := make(chan string, numWorkers*4)
-		resCh := make(chan processedRepoFile, numWorkers*4)
+		resCh := make(chan processedRepoFile, numWorkers*2)
 		var workersWG sync.WaitGroup
 		workersWG.Add(numWorkers)
 		readWG.Add(numWorkers + 2)

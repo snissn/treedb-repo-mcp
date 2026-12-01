@@ -1,10 +1,17 @@
 package main
 
 import (
+	"context"
 	"flag"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 func TestDurabilityProfileFlagAndDaemonAutoStartArgs(t *testing.T) {
@@ -338,5 +345,114 @@ func TestEmbedMaxTokensAndQueryPrefixFlags(t *testing.T) {
 	}
 	if _, err := cf3.toConfig(); err == nil {
 		t.Fatalf("expected toConfig error for negative --embed-max-tokens")
+	}
+}
+
+func TestSyncMaintainPlanFreshVsIncrementalAndModes(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "a.go"), []byte("package pkg\n\nfunc A() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "b.go"), []byte("package pkg\n\nfunc B() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-maintain-plan")
+	cfg.DisableGitHub = true
+
+	st, err := store.OpenForSync(cfg)
+	if err != nil {
+		t.Fatalf("OpenForSync: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Fresh empty store -> freshBefore == true.
+	freshBefore := isFreshColdSyncStore(st)
+	if !freshBefore {
+		t.Fatalf("expected isFreshColdSyncStore=true on empty store")
+	}
+
+	// 2. Cold sync with 0 deletions -> auto mode selects seal-only (compact=false).
+	rStats1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	runMaint, runCompact, mode := resolveSyncMaintainPlan("", freshBefore, rStats1.FilesDeleted, st)
+	if !runMaint || runCompact || mode != "auto:seal" {
+		t.Fatalf("cold sync plan = (%v, %v, %q), want (true, false, \"auto:seal\")", runMaint, runCompact, mode)
+	}
+
+	// 3. Explicit overrides work as expected.
+	if rm, rc, m := resolveSyncMaintainPlan("full", freshBefore, 0, st); !rm || !rc || m != "full" {
+		t.Fatalf("full override = (%v, %v, %q), want (true, true, \"full\")", rm, rc, m)
+	}
+	if rm, rc, m := resolveSyncMaintainPlan("seal", false, 5, st); !rm || rc || m != "seal" {
+		t.Fatalf("seal override = (%v, %v, %q), want (true, false, \"seal\")", rm, rc, m)
+	}
+	if rm, rc, m := resolveSyncMaintainPlan("skip", false, 5, st); rm || rc || m != "skip" {
+		t.Fatalf("skip override = (%v, %v, %q), want (false, false, \"skip\")", rm, rc, m)
+	}
+
+	// 4. Subsequent sync sees isFreshColdSyncStore == false -> auto mode compacts.
+	if isFreshColdSyncStore(st) {
+		t.Fatalf("expected isFreshColdSyncStore=false after initial sync")
+	}
+	if err := os.Remove(filepath.Join(repoDir, "pkg", "b.go")); err != nil {
+		t.Fatal(err)
+	}
+	rStats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("delete SyncRepo: %v", err)
+	}
+	if rStats2.FilesDeleted != 1 {
+		t.Fatalf("expected FilesDeleted=1, got %d", rStats2.FilesDeleted)
+	}
+	// Both freshBefore=false and freshBefore=true with tombstones must select compact=true.
+	if rm, rc, m := resolveSyncMaintainPlan("auto", false, rStats2.FilesDeleted, st); !rm || !rc || m != "auto:full" {
+		t.Fatalf("incremental delete plan = (%v, %v, %q), want (true, true, \"auto:full\")", rm, rc, m)
+	}
+	if rm, rc, m := resolveSyncMaintainPlan("auto", true, 0, st); !rm || !rc || m != "auto:full" {
+		t.Fatalf("tombstone fallback plan = (%v, %v, %q), want (true, true, \"auto:full\")", rm, rc, m)
+	}
+}
+
+func TestRunSyncProfilesAndSmartMaintain(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "hello.go"), []byte("package pkg\n\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "data-sync-prof")
+	cpuPath := filepath.Join(t.TempDir(), "sync.cpu.pprof")
+	memPath := filepath.Join(t.TempDir(), "sync.mem.pprof")
+
+	if err := runSync([]string{
+		"--repo", repoDir,
+		"--data-dir", dataDir,
+		"--no-github",
+		"--cpuprofile", cpuPath,
+		"--memprofile", memPath,
+	}); err != nil {
+		t.Fatalf("runSync with profiles: %v", err)
+	}
+	for _, p := range []string{cpuPath, memPath} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("expected profile %q to exist: %v", p, err)
+		}
+		if info.Size() == 0 {
+			t.Fatalf("expected profile %q to be non-empty", p)
+		}
 	}
 }

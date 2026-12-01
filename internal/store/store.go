@@ -88,8 +88,9 @@ type Store struct {
 
 	// Immutable snapshots populated once during Open/ensureCollections so
 	// concurrent searches never race with collection metadata updates during writes.
-	textAnalyzers map[*collections.Collection]TextAnalyzerSpec
-	colNames      map[*collections.Collection]string
+	textAnalyzers  map[*collections.Collection]TextAnalyzerSpec
+	colNames       map[*collections.Collection]string
+	templateV1Cols map[*collections.Collection]bool
 }
 
 // TextAnalyzerSpec holds a collection's immutable lexical analyzer configuration.
@@ -139,8 +140,49 @@ func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
 		r.EmbedDims == e.Dimensions
 }
 
+type openOptions struct {
+	ReadOnly bool
+	BulkSync bool
+}
+
+func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) treedb.Options {
+	opts := treedb.OptionsForSemantic(profile, dbDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 512
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	// Disable the 30s background index vacuum goroutine so index vacuuming
+	// runs deterministically inside explicit Maintain() -> CompactStorage
+	// rather than racing with long-running CommandWAL text rewrites
+	// (see snissn/gomap#5899).
+	opts.BackgroundIndexVacuumInterval = -1
+	// Disable background generational value-log maintenance so compaction
+	// runs deterministically inside explicit Maintain() -> CompactStorage.
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+	if bulkSync {
+		// Bound bulk-ingest memtable and read/frame cache memory so one-shot
+		// syncs keep peak RSS low without shrinking daemon/query serving caches.
+		opts.FlushThreshold = 16 << 20
+		opts.LeafPageReadCacheEntries = 2048
+		opts.ValueLog.GroupedFrameCacheEntries = 512
+		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
+	}
+	return opts
+}
+
 // Open opens (or initializes) the TreeDB store for cfg.
 func Open(cfg config.Config, readOnly bool) (*Store, error) {
+	return openWithOptions(cfg, openOptions{ReadOnly: readOnly})
+}
+
+// OpenForSync opens (or initializes) the TreeDB store in read-write mode with
+// bounded memtable and read-cache footprints tuned for bulk one-shot syncs.
+func OpenForSync(cfg config.Config) (*Store, error) {
+	return openWithOptions(cfg, openOptions{BulkSync: true})
+}
+
+func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
+	readOnly := openOpts.ReadOnly
 	if err := cfg.Embedding.Validate(); err != nil {
 		return nil, err
 	}
@@ -204,19 +246,7 @@ func Open(cfg config.Config, readOnly bool) (*Store, error) {
 				profile = treedb.ProfileCommandWALDurable
 			}
 		}
-		opts := treedb.OptionsForSemantic(profile, dbDir)
-		opts.IndexOuterLeavesInValueLog = true
-		opts.ValueLog.PointerThreshold = 512
-		opts.BackgroundCheckpointInterval = -1
-		opts.BackgroundCheckpointIdleDuration = -1
-		// Disable the 30s background index vacuum goroutine so index vacuuming
-		// runs deterministically inside explicit Maintain() -> CompactStorage
-		// rather than racing with long-running CommandWAL text rewrites
-		// (see snissn/gomap#5899).
-		opts.BackgroundIndexVacuumInterval = -1
-		// Disable background generational value-log maintenance so compaction
-		// runs deterministically inside explicit Maintain() -> CompactStorage.
-		opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync)
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
@@ -410,7 +440,11 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 		return fmt.Errorf("store: InsertBatchWithVectors id/doc count mismatch (%d vs %d)", len(ids), len(retainedDocs))
 	}
 	if !s.HasEmbedder() {
-		_, err := col.InsertBatch(ids, retainedDocs)
+		docs, err := s.EncodeDocumentsForCollection(col, retainedDocs)
+		if err != nil {
+			return err
+		}
+		_, err = col.InsertBatch(ids, docs)
 		return err
 	}
 	if len(vecs) == 0 {
@@ -556,6 +590,41 @@ func (s *Store) CollectionName(col *collections.Collection) string {
 	return ""
 }
 
+// IsTemplateV1 reports whether col uses TreeDB's template-v1 document format.
+func (s *Store) IsTemplateV1(col *collections.Collection) bool {
+	if s == nil || col == nil {
+		return false
+	}
+	return s.templateV1Cols[col]
+}
+
+// EncodeDocumentForCollection converts a JSON document payload into the input
+// format required by col (a zero-cost pass-through for JSON collections, or
+// template-v1 envelope encoding when col uses DocumentFormatTemplateV1).
+func (s *Store) EncodeDocumentForCollection(col *collections.Collection, jsonRaw []byte) ([]byte, error) {
+	if !s.IsTemplateV1(col) {
+		return jsonRaw, nil
+	}
+	return collections.EncodeTemplateV1DocumentJSON(jsonRaw)
+}
+
+// EncodeDocumentsForCollection converts a batch of JSON document payloads into
+// the input format required by col (returning jsonDocs unchanged for JSON collections).
+func (s *Store) EncodeDocumentsForCollection(col *collections.Collection, jsonDocs [][]byte) ([][]byte, error) {
+	if !s.IsTemplateV1(col) || len(jsonDocs) == 0 {
+		return jsonDocs, nil
+	}
+	out := make([][]byte, len(jsonDocs))
+	for i, raw := range jsonDocs {
+		enc, err := collections.EncodeTemplateV1DocumentJSON(raw)
+		if err != nil {
+			return nil, fmt.Errorf("encode template-v1 doc %d for %s: %w", i, s.CollectionName(col), err)
+		}
+		out[i] = enc
+	}
+	return out, nil
+}
+
 func snapshotCollectionTextAnalyzer(col *collections.Collection) TextAnalyzerSpec {
 	if col != nil {
 		for _, ti := range col.Meta().TextIndexes {
@@ -694,15 +763,28 @@ func upgradeRepoEdgesToV2(col *collections.Collection) error {
 	return nil
 }
 
+func templateV1Enabled() bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv("TREEDB_MCP_TEMPLATE_V1")))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func (s *Store) documentFormatForCollection(colStore *collections.ColumnStoreConfig, allowArrayValues bool) collections.DocumentFormat {
+	if templateV1Enabled() && colStore == nil && !allowArrayValues {
+		return collections.DocumentFormatTemplateV1
+	}
+	return collections.DocumentFormatJSON
+}
+
 func (s *Store) ensureCollections() error {
+	repoChunksColStore := s.optionalColumnStore()
 	metas := []*collections.CollectionMeta{
 		{
 			Name: ColRepoChunks,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          s.documentFormatForCollection(repoChunksColStore, false),
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
-				ColumnStore:             s.optionalColumnStore(),
+				ColumnStore:             repoChunksColStore,
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "top_dir", Field: "meta.top_dir", ValueType: collections.IndexValueString},
@@ -731,7 +813,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoSymbols,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          s.documentFormatForCollection(nil, false),
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -955,6 +1037,12 @@ func (s *Store) ensureCollections() error {
 	}
 	if s.MemoryEdges != nil {
 		s.colNames[s.MemoryEdges] = ColMemoryEdges
+	}
+	s.templateV1Cols = make(map[*collections.Collection]bool, len(opened))
+	for _, col := range opened {
+		if col != nil && col.Meta().Options.DocumentFormat == collections.DocumentFormatTemplateV1 {
+			s.templateV1Cols[col] = true
+		}
 	}
 
 	if s.HasEmbedder() {
@@ -1367,6 +1455,22 @@ func (s *Store) StorageSummaries() ([]IndexStorageSummary, error) {
 		})
 	}
 	return out, nil
+}
+
+// NeedsStorageCompaction reports whether any text-v2 indexed collection has
+// tombstones (DeletedDocuments > 0) or stale postings (StalePostings > 0) that
+// benefit from storage compaction.
+func (s *Store) NeedsStorageCompaction() (bool, error) {
+	summaries, err := s.StorageSummaries()
+	if err != nil {
+		return false, err
+	}
+	for _, sum := range summaries {
+		if sum.DeletedDocuments > 0 || sum.StalePostings > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // DiskUsageBytes returns total on-disk bytes in the TreeDB directory.

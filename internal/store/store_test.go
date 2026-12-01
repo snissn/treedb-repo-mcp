@@ -1824,3 +1824,214 @@ func Helper() {}
 		t.Fatalf("expected 1 caller Entry on upgraded store, got %+v", res2.Callers)
 	}
 }
+
+func TestOpenForSyncAndNeedsStorageCompaction(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "alpha.go"), []byte(`package pkg
+
+func AlphaEntry() string {
+	return "alpha_unique_token"
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "beta.go"), []byte(`package pkg
+
+func BetaEntry() string {
+	return "beta_unique_token"
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-open-for-sync")
+	cfg.DisableGitHub = true
+
+	st, err := store.OpenForSync(cfg)
+	if err != nil {
+		t.Fatalf("OpenForSync: %v", err)
+	}
+	if st.ReadOnly() {
+		t.Fatalf("expected OpenForSync store to be read-write")
+	}
+
+	needs, err := st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (empty): %v", err)
+	}
+	if needs {
+		t.Fatalf("expected NeedsStorageCompaction=false on empty store")
+	}
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	needs, err = st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (fresh sync): %v", err)
+	}
+	if needs {
+		t.Fatalf("expected NeedsStorageCompaction=false after fresh cold sync")
+	}
+
+	mStats, err := st.Maintain(ctx, true, false)
+	if err != nil {
+		t.Fatalf("Maintain(seal-only): %v", err)
+	}
+	if mStats.StorageCompacted {
+		t.Fatalf("expected StorageCompacted=false when compact=false")
+	}
+
+	// Deleting a file introduces tombstones/stale postings so NeedsStorageCompaction must become true.
+	if err := os.Remove(filepath.Join(repoDir, "pkg", "beta.go")); err != nil {
+		t.Fatal(err)
+	}
+	delStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("delete SyncRepo: %v", err)
+	}
+	if delStats.FilesDeleted != 1 {
+		t.Fatalf("expected FilesDeleted=1, got %d", delStats.FilesDeleted)
+	}
+	needs, err = st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (after delete): %v", err)
+	}
+	if !needs {
+		t.Fatalf("expected NeedsStorageCompaction=true after file deletion")
+	}
+
+	mStats2, err := st.Maintain(ctx, true, true)
+	if err != nil {
+		t.Fatalf("Maintain(full): %v", err)
+	}
+	if !mStats2.StorageCompacted {
+		t.Fatalf("expected StorageCompacted=true when compact=true")
+	}
+	needs, err = st.NeedsStorageCompaction()
+	if err != nil {
+		t.Fatalf("NeedsStorageCompaction (after full maintain): %v", err)
+	}
+	if needs {
+		t.Fatalf("expected NeedsStorageCompaction=false after full Maintain")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close sync store: %v", err)
+	}
+
+	// Reopen read-only and verify remaining document is searchable.
+	roSt, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("reopen RO: %v", err)
+	}
+	defer roSt.Close()
+	eng := search.NewEngine(roSt)
+	res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "alpha_unique_token", TopK: 5})
+	if err != nil {
+		t.Fatalf("SearchCode after OpenForSync: %v", err)
+	}
+	if len(res.Hits) == 0 {
+		t.Fatalf("expected hit for alpha_unique_token after OpenForSync")
+	}
+}
+
+func TestTemplateV1OptInCollectionFormat(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "sample.go"), []byte(`package pkg
+
+func OuterFunc() {
+	InnerFunc()
+}
+
+func InnerFunc() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TREEDB_MCP_TEMPLATE_V1", "1")
+
+	// 1. Lexical-only store: RepoChunks, RepoSymbols, RepoFilesMeta use template-v1; RepoEdges stays JSON.
+	cfgLex, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgLex.DataDir = filepath.Join(t.TempDir(), "data-template-v1-lex")
+	cfgLex.DisableGitHub = true
+
+	stLex, err := store.OpenForSync(cfgLex)
+	if err != nil {
+		t.Fatalf("OpenForSync lexical template-v1: %v", err)
+	}
+	defer stLex.Close()
+
+	if got := stLex.RepoChunks.Meta().Options.DocumentFormat; got != collections.DocumentFormatTemplateV1 {
+		t.Fatalf("RepoChunks DocumentFormat = %q, want %q", got, collections.DocumentFormatTemplateV1)
+	}
+	if got := stLex.RepoSymbols.Meta().Options.DocumentFormat; got != collections.DocumentFormatTemplateV1 {
+		t.Fatalf("RepoSymbols DocumentFormat = %q, want %q", got, collections.DocumentFormatTemplateV1)
+	}
+	if got := stLex.RepoFilesMeta.Meta().Options.DocumentFormat; got != collections.DocumentFormatJSON && got != collections.DocumentFormatDefault {
+		t.Fatalf("RepoFilesMeta DocumentFormat = %q, want JSON/default", got)
+	}
+	if got := stLex.RepoEdges.Meta().Options.DocumentFormat; got != collections.DocumentFormatJSON && got != collections.DocumentFormatDefault {
+		t.Fatalf("RepoEdges DocumentFormat = %q, want JSON/default", got)
+	}
+
+	if _, err := ingest.SyncRepo(ctx, stLex, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo template-v1: %v", err)
+	}
+	// Verify incremental SyncRepo reads back template-v1 RepoFilesMeta cleanly as JSON.
+	incStats, err := ingest.SyncRepo(ctx, stLex, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("incremental SyncRepo template-v1: %v", err)
+	}
+	if incStats.FilesUnchanged != 1 || incStats.FilesIndexed != 0 {
+		t.Fatalf("expected 1 unchanged file on incremental template-v1 sync, got %+v", incStats)
+	}
+	eng := search.NewEngine(stLex)
+	graphRes, err := eng.CodeGraph(ctx, search.CodeGraphOptions{Symbol: "InnerFunc", Mode: "callers"})
+	if err != nil || len(graphRes.Callers) != 1 {
+		t.Fatalf("CodeGraph on template-v1 store: callers=%+v err=%v", graphRes.Callers, err)
+	}
+
+	// 2. Embedding-enabled store: RepoChunks has ColumnStore != nil so it must stay JSON,
+	//    while RepoSymbols and RepoFilesMeta still use template-v1.
+	cfgVec, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgVec.DataDir = filepath.Join(t.TempDir(), "data-template-v1-vec")
+	cfgVec.DisableGitHub = true
+	cfgVec.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+
+	stVec, err := store.OpenForSync(cfgVec)
+	if err != nil {
+		t.Fatalf("OpenForSync vector template-v1: %v", err)
+	}
+	defer stVec.Close()
+
+	if got := stVec.RepoChunks.Meta().Options.DocumentFormat; got != collections.DocumentFormatJSON && got != collections.DocumentFormatDefault {
+		t.Fatalf("embedding RepoChunks DocumentFormat = %q, want JSON/default", got)
+	}
+	if got := stVec.RepoSymbols.Meta().Options.DocumentFormat; got != collections.DocumentFormatTemplateV1 {
+		t.Fatalf("embedding RepoSymbols DocumentFormat = %q, want %q", got, collections.DocumentFormatTemplateV1)
+	}
+	if got := stVec.RepoFilesMeta.Meta().Options.DocumentFormat; got != collections.DocumentFormatJSON && got != collections.DocumentFormatDefault {
+		t.Fatalf("embedding RepoFilesMeta DocumentFormat = %q, want JSON/default", got)
+	}
+}

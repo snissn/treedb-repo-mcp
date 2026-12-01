@@ -813,3 +813,66 @@ func HelperThree() {}
 		t.Fatalf("expected helperone index empty after deleting pkg/b.go, got %d ids err=%v", len(ids), err)
 	}
 }
+
+func TestSyncRepoMultiWorkerBoundedPipeline(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	pkgDir := filepath.Join(repoDir, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const numFiles = 40
+	for i := 0; i < numFiles; i++ {
+		name := fmt.Sprintf("file_%02d.go", i)
+		src := fmt.Sprintf("package pkg\n\nfunc Func%02d() {\n\tSharedCallee()\n}\n", i)
+		if err := os.WriteFile(filepath.Join(pkgDir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "shared.go"), []byte("package pkg\n\nfunc SharedCallee() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data-multiworker")
+	cfg.DisableGitHub = true
+
+	st, err := store.OpenForSync(cfg)
+	if err != nil {
+		t.Fatalf("OpenForSync: %v", err)
+	}
+	defer st.Close()
+
+	stats1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo multi-worker: %v", err)
+	}
+	if stats1.FilesIndexed != numFiles+1 {
+		t.Fatalf("FilesIndexed = %d, want %d", stats1.FilesIndexed, numFiles+1)
+	}
+	if stats1.EdgesWritten != numFiles {
+		t.Fatalf("EdgesWritten = %d, want %d", stats1.EdgesWritten, numFiles)
+	}
+	if needs, err := st.NeedsStorageCompaction(); err != nil || needs {
+		t.Fatalf("expected NeedsStorageCompaction=false after clean cold sync, got needs=%v err=%v", needs, err)
+	}
+
+	// Delete one file and verify tombstone detection.
+	if err := os.Remove(filepath.Join(pkgDir, "file_00.go")); err != nil {
+		t.Fatal(err)
+	}
+	stats2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("incremental delete SyncRepo: %v", err)
+	}
+	if stats2.FilesDeleted != 1 {
+		t.Fatalf("FilesDeleted = %d, want 1", stats2.FilesDeleted)
+	}
+	if needs, err := st.NeedsStorageCompaction(); err != nil || !needs {
+		t.Fatalf("expected NeedsStorageCompaction=true after delete, got needs=%v err=%v", needs, err)
+	}
+}

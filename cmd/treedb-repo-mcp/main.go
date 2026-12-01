@@ -9,6 +9,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"syscall"
@@ -399,6 +401,43 @@ func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 }
 
+func isFreshColdSyncStore(st *store.Store) bool {
+	if st == nil {
+		return false
+	}
+	if _, hasPrevRepo, err := st.GetSyncState("repo"); err != nil || hasPrevRepo {
+		return false
+	}
+	summaries, err := st.StorageSummaries()
+	if err != nil {
+		return false
+	}
+	for _, sum := range summaries {
+		if sum.LiveDocuments != 0 || sum.DeletedDocuments != 0 || sum.StalePostings != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveSyncMaintainPlan(mode string, freshBefore bool, filesDeleted int, st *store.Store) (runMaintain bool, runCompact bool, resolvedMode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "skip":
+		return false, false, "skip"
+	case "full":
+		return true, true, "full"
+	case "seal":
+		return true, false, "seal"
+	default:
+		needsCompact, err := st.NeedsStorageCompaction()
+		freshCleanSync := freshBefore && filesDeleted == 0 && err == nil && !needsCompact
+		if freshCleanSync {
+			return true, false, "auto:seal"
+		}
+		return true, true, "auto:full"
+	}
+}
+
 func runSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	var cf commonFlags
@@ -407,6 +446,8 @@ func runSync(args []string) error {
 	skipRepo := fs.Bool("no-repo", false, "Skip local repository file indexing")
 	noMaintain := fs.Bool("no-maintain", false, "Skip TreeDB text-v2 posting-block sealing and storage compaction")
 	asJSON := fs.Bool("json", false, "Print full multi-repo status JSON instead of a compact summary")
+	cpuProfile := fs.String("cpuprofile", envString("TREEDB_MCP_CPUPROFILE", ""), "Write CPU pprof profile of sync to file")
+	memProfile := fs.String("memprofile", envString("TREEDB_MCP_MEMPROFILE", ""), "Write heap pprof profile of sync to file")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(cf.configPath) != "" {
@@ -422,7 +463,36 @@ func runSync(args []string) error {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := store.Open(cfg, false)
+	if path := strings.TrimSpace(*cpuProfile); path != "" {
+		f, err := os.Create(path)
+		if err != nil {
+			return fmt.Errorf("create cpuprofile %q: %w", path, err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("start cpuprofile %q: %w", path, err)
+		}
+		defer func() {
+			pprof.StopCPUProfile()
+			_ = f.Close()
+		}()
+	}
+	if path := strings.TrimSpace(*memProfile); path != "" {
+		defer func() {
+			runtime.GC()
+			f, err := os.Create(path)
+			if err != nil {
+				log.Printf("[sync] write memprofile %q failed: %v", path, err)
+				return
+			}
+			if err := pprof.WriteHeapProfile(f); err != nil {
+				log.Printf("[sync] write memprofile %q failed: %v", path, err)
+			}
+			_ = f.Close()
+		}()
+	}
+
+	st, err := store.OpenForSync(cfg)
 	if err != nil {
 		return err
 	}
@@ -432,12 +502,16 @@ func runSync(args []string) error {
 		log.Printf(format, a...)
 	}
 
+	freshBefore := isFreshColdSyncStore(st)
+	filesDeleted := 0
+
 	if !*skipRepo {
 		start := time.Now()
 		rStats, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{Logf: logf})
 		if err != nil {
 			return fmt.Errorf("sync repo: %w", err)
 		}
+		filesDeleted = rStats.FilesDeleted
 		logf("[sync] repo complete in %s: seen=%d indexed=%d unchanged=%d deleted=%d skipped=%d chunks=%d head=%s",
 			time.Since(start).Round(time.Millisecond), rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
 			rStats.FilesDeleted, rStats.FilesSkipped, rStats.ChunksWritten, rStats.HeadSHA)
@@ -464,13 +538,23 @@ func runSync(args []string) error {
 	}
 
 	if !*noMaintain {
-		start := time.Now()
-		mStats, err := st.Maintain(ctx, true, true)
-		if err != nil {
-			return fmt.Errorf("treedb maintain: %w", err)
+		runMaintain, runCompact, resolvedMode := resolveSyncMaintainPlan(
+			os.Getenv("TREEDB_MCP_SYNC_MAINTAIN_MODE"),
+			freshBefore,
+			filesDeleted,
+			st,
+		)
+		if runMaintain {
+			start := time.Now()
+			mStats, err := st.Maintain(ctx, true, runCompact)
+			if err != nil {
+				return fmt.Errorf("treedb maintain: %w", err)
+			}
+			logf("[sync] treedb maintenance complete in %s: mode=%s collections=%d rewritten=%d compacted=%v",
+				time.Since(start).Round(time.Millisecond), resolvedMode, mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
+		} else {
+			logf("[sync] treedb maintenance skipped (mode=%s)", resolvedMode)
 		}
-		logf("[sync] treedb maintenance complete in %s: collections=%d rewritten=%d compacted=%v",
-			time.Since(start).Round(time.Millisecond), mStats.CollectionsScanned, mStats.IndexesRewritten, mStats.StorageCompacted)
 	}
 
 	rep := daemon.BuildStatusReport(st, nil)
