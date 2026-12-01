@@ -3550,7 +3550,7 @@ func normalizedPassageHash(passage string) string {
 			}
 			continue
 		}
-		b.WriteRune(unicode.ToLower(r))
+		b.WriteRune(r)
 		runeCount++
 		inSpace = false
 	}

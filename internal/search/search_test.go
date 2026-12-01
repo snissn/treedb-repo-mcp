@@ -3637,3 +3637,61 @@ func TestIsArchiveOrMirrorPath(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchCodePassageDedupPreservesCase(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Two >= 80-rune Go passages that differ only in case ("ALLOW" vs "allow").
+	writeFile("policy/upper.go", "package policy\n\n// EvaluateCaseSensitivePolicy checks case_sensitive_passage_token_p2 and returns the uppercase verdict string.\nfunc EvaluateUpper() string {\n\treturn \"ALLOW\"\n}\n")
+	writeFile("policy/lower.go", "package policy\n\n// EvaluateCaseSensitivePolicy checks case_sensitive_passage_token_p2 and returns the uppercase verdict string.\nfunc EvaluateLower() string {\n\treturn \"allow\"\n}\n")
+	// Also test identical function names in different packages differing only in "ALLOW" vs "allow".
+	writeFile("pkg_upper/verdict.go", "package pkgupper\n\n// case_sensitive_verdict_marker_z9 enforces exact policy verdict token formatting across gateways.\nfunc Verdict() string {\n\treturn \"ALLOW\"\n}\n")
+	writeFile("pkg_lower/verdict.go", "package pkglower\n\n// case_sensitive_verdict_marker_z9 enforces exact policy verdict token formatting across gateways.\nfunc Verdict() string {\n\treturn \"allow\"\n}\n")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	res, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:           "case_sensitive_verdict_marker_z9",
+		Mode:            "lexical",
+		ResponseMode:    "passage",
+		MaxPassageRunes: 240,
+		TopK:            5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode passage: %v", err)
+	}
+	if len(res.Hits) != 2 {
+		t.Fatalf("expected both case-distinct code passages to be preserved, got %d: %+v", len(res.Hits), res.Hits)
+	}
+	for _, h := range res.Hits {
+		if len(h.DuplicatePaths) != 0 {
+			t.Fatalf("case-distinct passage %s should not have DuplicatePaths, got %v", h.Path, h.DuplicatePaths)
+		}
+	}
+}
