@@ -816,6 +816,9 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 
 	if eqc != nil && eqc.nativeView != nil {
 		appendNativeEdge := func(ed store.NativeCodeGraphEdge) bool {
+			if ctx.Err() != nil {
+				return false
+			}
 			if !strings.EqualFold(ed.CalleeName, bare) && !strings.EqualFold(ed.CalleeQualifiedName, sym) {
 				return true
 			}
@@ -854,9 +857,15 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 		if err := eqc.nativeView.ScanCallers(lowerBare, false, eqc.maskedIDs, appendNativeEdge); err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		appendFiltered(ovNonTest)
 		if includeTests && (maxResults <= 0 || len(out) < maxResults) {
 			if err := eqc.nativeView.ScanTestCallers(lowerBare, eqc.maskedIDs, appendNativeEdge); err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			appendFiltered(ovTest)
@@ -960,6 +969,9 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 		seen := make(map[dedupKey]struct{}, 16)
 		out := make([]CodeGraphEdgeHit, 0, 16)
 		if err := eqc.nativeView.ScanCallees(lowerBare, eqc.maskedIDs, func(ed store.NativeCodeGraphEdge) bool {
+			if ctx.Err() != nil {
+				return false
+			}
 			if isQualified && !strings.EqualFold(ed.CallerQualifiedName, sym) {
 				return true
 			}
@@ -992,6 +1004,9 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 			})
 			return true
 		}); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if eqc.ov != nil && !eqc.ov.isFastPath() {

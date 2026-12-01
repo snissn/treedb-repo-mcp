@@ -224,8 +224,17 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 	// SyncRepo so unchanged files are backfilled into \x00cg/ instead of writing
 	// a partial \x00cg/m marker.
 	if st.RepoEdges != nil && !st.HasNativeCodeGraph() {
+		hasExisting := false
 		if prevState, hasState, err := st.GetSyncState("repo"); err == nil && hasState &&
 			(prevState.FilesIndexed > 0 || prevState.ChunksIndexed > 0) {
+			hasExisting = true
+		} else if st.RepoFilesMeta != nil {
+			_, _ = st.RepoFilesMeta.ScanDocumentsAfterFunc(nil, 1, func(collections.DocumentRecord) (bool, error) {
+				hasExisting = true
+				return false, nil
+			})
+		}
+		if hasExisting {
 			return SyncRepo(ctx, st, opts)
 		}
 	}
@@ -861,6 +870,7 @@ func syncFileList(
 	var batchChunks []pendingChunk
 	var batchSymbols []pendingSymbol
 	var batchEdges []pendingEdge
+	batchNativeEdgeCount := 0
 	var batchMetas []RepoFileMeta
 	lastLogFiles := stats.FilesIndexed
 	submittedBatches := 0
@@ -910,6 +920,7 @@ func syncFileList(
 		batchChunks = nil
 		batchSymbols = nil
 		batchEdges = nil
+		batchNativeEdgeCount = 0
 		batchMetas = nil
 
 		for {
@@ -1189,6 +1200,7 @@ func syncFileList(
 		}
 	}
 
+	incompleteNativeBackfill := false
 	consumeFile := func(res processedRepoFile) error {
 		if res.err != nil {
 			return res.err
@@ -1199,6 +1211,11 @@ func syncFileList(
 		}
 		if res.skipped {
 			stats.FilesSkipped++
+			if !res.markStale {
+				if prev, ok := existingMeta[res.norm]; ok && prev.EdgesVersion != symbols.EdgesVersion {
+					incompleteNativeBackfill = true
+				}
+			}
 		}
 		if res.markStale {
 			markStaleIfHadPrev(res.norm)
@@ -1218,8 +1235,11 @@ func syncFileList(
 		batchChunks = append(batchChunks, res.chunks...)
 		batchSymbols = append(batchSymbols, res.symbols...)
 		batchEdges = append(batchEdges, res.edges...)
+		for _, pe := range res.edges {
+			batchNativeEdgeCount += len(pe.edges)
+		}
 		batchMetas = append(batchMetas, res.meta)
-		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || len(batchEdges) >= opts.BatchChunks*8 || len(batchMetas) >= opts.BatchChunks {
+		if len(batchChunks) >= opts.BatchChunks || len(batchSymbols) >= opts.BatchChunks*8 || batchNativeEdgeCount >= opts.BatchChunks*8 || len(batchMetas) >= opts.BatchChunks {
 			return submitBatch()
 		}
 		return nil
@@ -1305,7 +1325,7 @@ func syncFileList(
 		}
 		stats.FilesDeleted += del
 	}
-	if hasEdges && !st.HasNativeCodeGraph() {
+	if hasEdges && !incompleteNativeBackfill && !st.HasNativeCodeGraph() {
 		if err := st.MarkNativeCodeGraphReady(); err != nil {
 			return fmt.Errorf("mark native code graph ready: %w", err)
 		}
