@@ -3509,3 +3509,131 @@ func TestSearchCodeCommitOverlayDedupMasksDeletedDuplicates(t *testing.T) {
 		t.Fatalf("expected 2 collapsed archive paths in DuplicatePaths, got %v", canonHit.DuplicatePaths)
 	}
 }
+
+func TestSearchCodeSingleIdentifierDefBoostArchiveMirrorDedup(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	defSrc := "package mirrorpkg\n\n// ComputeMirrorContract evaluates the canonical invariant.\nfunc ComputeMirrorContract(x int) int {\n\treturn x*2 + 1\n}\n"
+	callerSrc := "package callerpkg\n\nfunc InvokeCaller() int {\n\t// Calls ComputeMirrorContract from another package.\n\treturn ComputeMirrorContract(21)\n}\n"
+
+	// Canonical path sorts lexicographically AFTER archive/a.go and sources/a.go.
+	writeFile("z_pkg/a.go", defSrc)
+	writeFile("archive/a.go", defSrc)
+	writeFile("sources/a.go", defSrc)
+	writeFile("a_caller/caller.go", callerSrc)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	containsStr := func(xs []string, want string) bool {
+		for _, x := range xs {
+			if x == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	cases := []struct {
+		name         string
+		explain      bool
+		responseMode string
+	}{
+		{name: "lexical_compact", explain: false, responseMode: "compact"},
+		{name: "lexical_explain", explain: true, responseMode: "compact"},
+		{name: "lexical_passage", explain: false, responseMode: "passage"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := eng.SearchCode(ctx, search.CodeOptions{
+				Query:        "ComputeMirrorContract",
+				Mode:         "lexical",
+				ResponseMode: tc.responseMode,
+				Explain:      tc.explain,
+				TopK:         5,
+			})
+			if err != nil {
+				t.Fatalf("SearchCode(%s): %v", tc.name, err)
+			}
+			if len(res.Hits) != 2 {
+				t.Fatalf("expected 2 unique hits (z_pkg/a.go + a_caller/caller.go), got %d: %+v", len(res.Hits), res.Hits)
+			}
+			if res.Hits[0].Path != "z_pkg/a.go" || res.Hits[0].Rank != 1 {
+				t.Fatalf("expected canonical z_pkg/a.go at rank 1, got path=%q rank=%d (hits=%+v)", res.Hits[0].Path, res.Hits[0].Rank, res.Hits)
+			}
+			if !containsStr(res.Hits[0].DuplicatePaths, "archive/a.go") || !containsStr(res.Hits[0].DuplicatePaths, "sources/a.go") {
+				t.Fatalf("expected archive/a.go and sources/a.go in DuplicatePaths, got %v", res.Hits[0].DuplicatePaths)
+			}
+			for _, h := range res.Hits {
+				if h.Path == "archive/a.go" || h.Path == "sources/a.go" {
+					t.Fatalf("archive mirror %q was re-injected as a separate hit: %+v", h.Path, res.Hits)
+				}
+			}
+		})
+	}
+}
+
+func TestIsArchiveOrMirrorPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		// Positive cases: leading and nested archive/mirror segments
+		{"sources/MODEL.md", true},
+		{"g02-native-carrier/sources/MODEL.md", true},
+		{"historical/v1/notes.md", true},
+		{"docs/historical/old.md", true},
+		{"archive/a.go", true},
+		{"pkg/archives/old.go", true},
+		{"vendor/github.com/foo/bar.go", true},
+		{"third_party/protobuf/a.proto", true},
+		{"snapshots/2026-01/state.md", true},
+		// Windows separators, ./ and / prefixes, uppercase/mixed-case
+		{`g02\sources\MODEL.md`, true},
+		{`Vendor\pkg\a.go`, true},
+		{"./sources/M9.md", true},
+		{"/archive/legacy.go", true},
+		{"DOCS/ARCHIVE/README.md", true},
+		{"Sources/M9.md", true},
+		{"pkg/Third_Party/lib.go", true},
+		// Negative cases
+		{"", false},
+		{"sources", false},
+		{"archive.md", false},
+		{"my_sources_file.go", false},
+		{"pkg/archive_utils.go", false},
+		{"pkg/sources_helper/main.go", false},
+		{"c01-contract/MODEL.md", false},
+		{"THEORY.md", false},
+	}
+	for _, tc := range cases {
+		if got := search.IsArchiveOrMirrorPath(tc.path); got != tc.want {
+			t.Errorf("IsArchiveOrMirrorPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}

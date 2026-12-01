@@ -1360,8 +1360,8 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		resp.TextStats = &tResp.Stats
 		decoded := decodeRepoTextResultsWithFormat(repoSpec, tResp.Results, opts.Query, df)
 		collapsed, omittedCap, moreAfterCollapse := collapseCodeHitsDetailed(decoded, reqTopK, maxPerFile)
+		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, max(reqTopK, len(collapsed)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
 		collapsed, omittedDedup, moreAfterFinal := finalizeCodeHits(collapsed, topK, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty)
-		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, topK, maxPerFile, repoSpec, df)
 		resp.Hits = collapsed
 		projectResponseForMode(&resp, df)
 		cands := int(tResp.Stats.CandidatesScored)
@@ -1488,13 +1488,13 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		}
 		hits = filtered
 	}
+	if mode != "vector" {
+		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, max(reqTopK, len(hits)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
+	}
 	hits, omittedDedup, moreAfterFinal := finalizeCodeHits(hits, topK, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty)
 	omittedPost += omittedDedup
 	if moreAfterFinal {
 		moreAfterTopK = true
-	}
-	if mode != "vector" {
-		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, topK, maxPerFile, repoSpec, df)
 	}
 	resp.Hits = hits
 	summaryLimit := textCandLimit
@@ -3500,6 +3500,13 @@ func dedupeOverfetchTopK(topK int) int {
 		return topK
 	}
 	return min(max(topK*3, topK+16), 200)
+}
+
+// IsArchiveOrMirrorPath reports whether p resides inside a mirror/archive
+// directory segment (sources/, historical/, archive/, archives/, vendor/,
+// third_party/, snapshots/).
+func IsArchiveOrMirrorPath(p string) bool {
+	return isArchiveOrMirrorPath(p)
 }
 
 // isArchiveOrMirrorPath reports whether p resides inside a mirror/archive
