@@ -47,7 +47,8 @@ type termEntry struct {
 }
 
 // hotPosting is an 8-byte pointer-free posting entry storing docID, clamped
-// weighted integer term frequency, and matching field bitmask.
+// weighted integer term frequency in half-units (title=6, heading=5, path=4,
+// body=2), and matching field bitmask.
 type hotPosting struct {
 	docID     uint32
 	tf        uint16
@@ -357,12 +358,12 @@ func buildTextHotIndex(ctx context.Context, st *store.Store, gen uint64) (*textH
 
 		docID := uint32(len(docs))
 		var docLen uint32
-		// Match store.go ColRepoChunks TextIndexName fields:
-		// title (3), heading (2), path (2), body (1).
-		docLen += addFieldTokens(docID, d.Title, 3, fieldBitTitle)
-		docLen += addFieldTokens(docID, d.Heading, 2, fieldBitHeading)
-		docLen += addFieldTokens(docID, d.Path, 2, fieldBitPath)
-		docLen += addFieldTokens(docID, d.Body, 1, fieldBitBody)
+		// Match store.go ColRepoChunks TextIndexName fields in half-units:
+		// title (3.0 -> 6), heading (2.5 -> 5), path (2.0 -> 4), body (1.0 -> 2).
+		docLen += addFieldTokens(docID, d.Title, 6, fieldBitTitle)
+		docLen += addFieldTokens(docID, d.Heading, 5, fieldBitHeading)
+		docLen += addFieldTokens(docID, d.Path, 4, fieldBitPath)
+		docLen += addFieldTokens(docID, d.Body, 2, fieldBitBody)
 		totalDocLen += uint64(docLen)
 
 		path := intern(d.Path)
@@ -528,7 +529,7 @@ func bm25TermScore(tf uint16, docLen uint32, avgDL, idf float64) float64 {
 	if tf == 0 {
 		return 0
 	}
-	tfF := float64(tf)
+	tfF := float64(tf) * 0.5
 	norm := 1.0 - bm25B + bm25B*(float64(docLen)/avgDL)
 	return idf * ((tfF * (bm25K1 + 1.0)) / (tfF + bm25K1*norm))
 }
@@ -706,6 +707,11 @@ func matchHotPhrase(
 		var ok bool
 		if exactLiteral {
 			sb, eb, ok = findExactSingleLineLiteral(f.text, trimmedPhrase)
+			if ok {
+				if _, _, tokOK := findTokenizedPhraseSpan(f.text, qTokens, 0, spec.Analyzer, spec.Options); !tokOK {
+					ok = false
+				}
+			}
 		} else {
 			if tryFastASCII {
 				if pos := indexASCIIFoldBoundary(f.text, trimmedPhrase); pos >= 0 {

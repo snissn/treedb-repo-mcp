@@ -753,6 +753,16 @@ delta
 */
 func BlankLinesSlop() {}
 `)
+	// Substring false-positive guard for ExactLiteral ("bobcat dogma" contains "cat dog"
+	// as a raw substring, while "cat mouse dog" has gap > 0).
+	writeTextCacheFixtureFile(t, repoDir, "pkg/exact_boundary.go", `package pkg
+
+/*
+cat mouse dog
+bobcat dogma
+*/
+func ExactBoundary() {}
+`)
 
 	runGitForTextCacheTest(t, repoDir, "init", "-b", "main")
 	runGitForTextCacheTest(t, repoDir, "add", ".")
@@ -803,6 +813,11 @@ func BlankLinesSlop() {}
 		{
 			name: "blank_lines_slop0_rejects_gap",
 			opts: PhraseOptions{Phrase: "gamma delta", Slop: 0, TopK: 10},
+			min:  0,
+		},
+		{
+			name: "exact_literal_rejects_partial_word_substring",
+			opts: PhraseOptions{Phrase: "cat dog", ExactLiteral: true, TopK: 10},
 			min:  0,
 		},
 	} {
