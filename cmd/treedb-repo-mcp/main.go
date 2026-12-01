@@ -459,26 +459,6 @@ func runSync(args []string) error {
 	memProfile := fs.String("memprofile", envString("TREEDB_MCP_MEMPROFILE", ""), "Write heap pprof profile of sync to file")
 	_ = fs.Parse(args)
 
-	if strings.TrimSpace(cf.configPath) != "" {
-		ctx, cancel := signalContext()
-		defer cancel()
-		return runMultiSyncWithFormat(ctx, cf.configPath, *fromCacheOnly, *skipRepo, *noMaintain, *asJSON)
-	}
-
-	cfg, err := cf.toConfig()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := signalContext()
-	defer cancel()
-
-	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
-		prevGC := debug.SetGCPercent(50)
-		prevLimit := debug.SetMemoryLimit(1024 << 20)
-		defer debug.SetGCPercent(prevGC)
-		defer debug.SetMemoryLimit(prevLimit)
-	}
-
 	if path := strings.TrimSpace(*cpuProfile); path != "" {
 		f, err := os.Create(path)
 		if err != nil {
@@ -506,6 +486,26 @@ func runSync(args []string) error {
 			}
 			_ = f.Close()
 		}()
+	}
+
+	if strings.TrimSpace(cf.configPath) != "" {
+		ctx, cancel := signalContext()
+		defer cancel()
+		return runMultiSyncWithFormat(ctx, cf.configPath, *fromCacheOnly, *skipRepo, *noMaintain, *asJSON)
+	}
+
+	cfg, err := cf.toConfig()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	if os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" {
+		prevGC := debug.SetGCPercent(50)
+		prevLimit := debug.SetMemoryLimit(1024 << 20)
+		defer debug.SetGCPercent(prevGC)
+		defer debug.SetMemoryLimit(prevLimit)
 	}
 
 	st, err := store.OpenForSync(cfg)
