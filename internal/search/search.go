@@ -1389,6 +1389,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			merged := append(filtered, ovHits...)
 			merged, omittedDedup, hasMore := finalizeCodeHits(merged, topK, dedupeContent, df.mode == ResponseModePassage, false)
 			baseRes.Hits = merged
+			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
 			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 			var budgetHit, baseTruncated bool
@@ -2135,7 +2136,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				filtered = append(filtered, h)
 			}
 			spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-			ovHits := e.searchOverlayPhrase(ov, opts, spec, maxPerParent)
+			ovHits := e.searchOverlayPhrase(ov, opts, df, spec, maxPerParent)
 			merged := append(filtered, ovHits...)
 			sort.SliceStable(merged, func(i, j int) bool {
 				if merged[i].Score != merged[j].Score {
@@ -2171,6 +2172,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				merged[i].Rank = i + 1
 			}
 			baseRes.Hits = merged
+			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
 			baseRes.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
 			var budgetHit, baseTruncated bool

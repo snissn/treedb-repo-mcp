@@ -1295,12 +1295,15 @@ func (e *Engine) searchOverlayCode(
 func (e *Engine) searchOverlayPhrase(
 	ov *commitOverlay,
 	opts PhraseOptions,
+	df decodeFormat,
 	spec store.TextAnalyzerSpec,
 	maxPerParent int,
 ) []Hit {
 	if ov == nil || len(ov.Files) == 0 {
 		return nil
 	}
+	ovDF := df
+	ovDF.enclosing = ov.enclosingSpan
 	phrase := strings.TrimSpace(opts.Phrase)
 	qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, phrase)
 	if err != nil || len(qToks) == 0 {
@@ -1375,6 +1378,7 @@ func (e *Engine) searchOverlayPhrase(
 				h.MatchEndLine = me
 				h.MatchExcerpt = ex
 			}
+			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, phrase, spec, ovDF)
 			fileHits = append(fileHits, h)
 		}
 		if maxPerParent > 0 && len(fileHits) > maxPerParent {
@@ -1433,6 +1437,19 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
+	pathPrefixFilter := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "./")
+	var exactPathSet map[string]struct{}
+	if p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.Path)), "./"); p != "" {
+		exactPathSet = map[string]struct{}{p: {}}
+	}
+	for _, rawP := range opts.Paths {
+		if p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rawP)), "./"); p != "" {
+			if exactPathSet == nil {
+				exactPathSet = make(map[string]struct{}, len(opts.Paths))
+			}
+			exactPathSet[p] = struct{}{}
+		}
+	}
 
 	var symSpec store.TextAnalyzerSpec
 	if e != nil && e.store != nil {
@@ -1474,6 +1491,14 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 	var tier1, tier2, tier3 []SymbolHit
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Symbols) == 0 {
+			continue
+		}
+		if len(exactPathSet) > 0 {
+			if _, ok := exactPathSet[f.Path]; !ok {
+				continue
+			}
+		}
+		if pathPrefixFilter != "" && !strings.HasPrefix(f.Path, pathPrefixFilter) {
 			continue
 		}
 		for _, doc := range f.Symbols {

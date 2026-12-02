@@ -265,11 +265,17 @@ func (e *Engine) outlineSymbolsByPathsWithOverlay(
 				return nil, err
 			}
 		}
-		hasDef := false
+		defKeys := make(map[string]struct{}, len(docs))
+		symOutlineKey := func(d storedSymbolDoc) string {
+			qn := strings.ToLower(strings.TrimSpace(d.QualifiedName))
+			if qn == "" {
+				qn = strings.ToLower(strings.TrimSpace(d.Name))
+			}
+			return qn + "|" + strings.ToLower(strings.TrimSpace(d.Kind))
+		}
 		for _, d := range docs {
 			if d.IsDef {
-				hasDef = true
-				break
+				defKeys[symOutlineKey(d)] = struct{}{}
 			}
 		}
 		fileHits := make([]SymbolHit, 0, len(docs))
@@ -283,8 +289,10 @@ func (e *Engine) outlineSymbolsByPathsWithOverlay(
 			if opts.DefsOnly && !d.IsDef {
 				continue
 			}
-			if !opts.DefsOnly && hasDef && !d.IsDef {
-				continue
+			if !opts.DefsOnly && !d.IsDef {
+				if _, hasMatchingDef := defKeys[symOutlineKey(d)]; hasMatchingDef {
+					continue
+				}
 			}
 			fileHits = append(fileHits, SymbolHit{
 				MatchKind:     "outline",
