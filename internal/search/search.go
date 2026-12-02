@@ -1448,8 +1448,8 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return Response{}, err
 	}
 
-	// Pure lexical with Explain requested and no scalar filter/pathPrefix -> direct SearchText to surface full TextSearchExplain!
-	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" {
+	// Pure lexical with Explain requested and no scalar filter/pathPrefix/excludeTests -> direct SearchText to surface full TextSearchExplain!
+	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && !opts.ExcludeTests {
 		reqTopK := topK
 		if dedupeContent {
 			reqTopK = dedupeOverfetchTopK(topK)
@@ -1512,7 +1512,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if dedupeContent {
 		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
 	}
-	if pathPrefix != "" {
+	if pathPrefix != "" || opts.ExcludeTests {
 		reqTopK = max(reqTopK, min(topK*8, 200))
 	}
 	if filter != nil && (mode == "vector" || mode == "hybrid") {
@@ -2021,9 +2021,16 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 					snap = subRes.Snapshot
 				}
 				for _, h := range subRes.Hits {
-					key := h.Path
-					if !locUniqueFile {
-						key = fmt.Sprintf("%s#%d", h.Path, h.MatchLine)
+					var key string
+					if h.Path != "" {
+						key = h.Path
+						if !locUniqueFile {
+							key = fmt.Sprintf("%s#%d", h.Path, h.MatchLine)
+						}
+					} else if locUniqueFile && h.Number > 0 {
+						key = fmt.Sprintf("gh:%d", h.Number)
+					} else {
+						key = fmt.Sprintf("%s:%d:%s:%s", h.Source, h.Number, h.ID, h.URL)
 					}
 					if idx, exists := byKey[key]; exists {
 						entries[idx].matches++
@@ -2047,7 +2054,9 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				}
 				return entries[i].hit.Score > entries[j].hit.Score
 			})
-			if len(entries) > topK {
+			totalEntries := len(entries)
+			more := totalEntries > topK
+			if more {
 				entries = entries[:topK]
 			}
 			hits := make([]Hit, len(entries))
@@ -2060,7 +2069,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				Mode:      "phrase",
 				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
 				Snapshot:  snap,
-				Stats:     buildResultStats(hits, len(entries), 0, 0, len(entries) > topK, false),
+				Stats:     buildResultStats(hits, totalEntries, 0, 0, more, false),
 				Hits:      hits,
 			}, nil
 		}
@@ -4691,6 +4700,9 @@ func collapseHitsByThreadDetailed(hits []Hit, topK, maxPerThread int) ([]Hit, in
 }
 
 func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
+	if opts.ExcludeTests && isTestSourcePath(h.Path) {
+		return false
+	}
 	parts := strings.Split(strings.TrimPrefix(h.Path, "./"), "/")
 	topDir := "(root)"
 	subDir := "(root)"

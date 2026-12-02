@@ -1135,6 +1135,9 @@ func (e *Engine) searchOverlayCode(
 		if pathPrefix != "" && !strings.HasPrefix(f.Path, pathPrefix) {
 			continue
 		}
+		if opts.ExcludeTests && isTestSourcePath(f.Path) {
+			continue
+		}
 
 		var fileHits []Hit
 		for _, ch := range f.Chunks {
@@ -1312,6 +1315,9 @@ func (e *Engine) searchOverlayPhrase(
 			continue
 		}
 		if extFilter != "" && strings.ToLower(f.Ext) != extFilter {
+			continue
+		}
+		if opts.ExcludeTests && isTestSourcePath(f.Path) {
 			continue
 		}
 		var fileHits []Hit

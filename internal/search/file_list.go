@@ -127,8 +127,8 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 
 	exactPath := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.Path)), "/")
 	pathPrefix := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "/")
-	topDir := strings.Trim(filepath.ToSlash(strings.TrimSpace(opts.TopDir)), "/")
-	subDir := strings.Trim(filepath.ToSlash(strings.TrimSpace(opts.SubDir)), "/")
+	topDir := normalizeTopDirFilter(opts.TopDir)
+	subDir := normalizeTopDirFilter(opts.SubDir)
 	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	globFilter := strings.TrimSpace(opts.PathGlob)
@@ -139,9 +139,9 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 		seekPrefix = exactPath
 	case pathPrefix != "":
 		seekPrefix = pathPrefix
-	case subDir != "" && subDir != ".":
+	case subDir != "" && subDir != "." && subDir != "(root)":
 		seekPrefix = subDir + "/"
-	case topDir != "" && topDir != ".":
+	case topDir != "" && topDir != "." && topDir != "(root)":
 		seekPrefix = topDir + "/"
 	}
 

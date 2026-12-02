@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -183,5 +184,112 @@ func TestLocationsPassagePhraseAndQueryAliases(t *testing.T) {
 	}
 	if !foundHelper {
 		t.Fatalf("expected ServiceRunner.Execute -> HelperTarget in CallTree, got %+v", structTree.CallTree)
+	}
+
+	// 8. Zero-query file listing handles root-directory filters top_dir="." and top_dir="(root)".
+	for _, td := range []string{".", "(root)"} {
+		rootFiles, err := eng.SearchCode(ctx, CodeOptions{TopDir: td})
+		if err != nil {
+			t.Fatalf("SearchCode zero-query TopDir=%q: %v", td, err)
+		}
+		if rootFiles.Mode != "files" || len(rootFiles.Hits) == 0 || rootFiles.Hits[0].Path != "demo.go" {
+			t.Fatalf("expected root file demo.go for TopDir=%q, got %+v", td, rootFiles.Hits)
+		}
+	}
+
+	// 9. exclude_tests=true excludes test definitions even for single-identifier queries and explain=true.
+	testFilePath := filepath.Join(repoDir, "demo_test.go")
+	if err := os.WriteFile(testFilePath, []byte("package demo\n\nfunc TestOnlyHelperSymbol() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, explain := range []bool{false, true} {
+		exRes, err := eng.SearchCode(ctx, CodeOptions{Query: "TestOnlyHelperSymbol", ExcludeTests: true, Explain: explain})
+		if err != nil {
+			t.Fatalf("SearchCode ExcludeTests explain=%v: %v", explain, err)
+		}
+		if len(exRes.Hits) != 0 {
+			t.Fatalf("expected 0 hits for test-only symbol with exclude_tests=true (explain=%v), got %+v", explain, exRes.Hits)
+		}
+	}
+
+	// 10. Batch phrase_search on gh_comments preserves distinct GitHub document/parent identities in locations mode.
+	for _, cdoc := range []struct {
+		id  string
+		doc map[string]any
+	}{
+		{
+			id: "comment:issue:101:IC_1#0",
+			doc: map[string]any{
+				"source":        "comment",
+				"parent_number": 101,
+				"body":          "alpha regression needle first comment",
+				"meta": map[string]any{
+					"parent_number": 101,
+					"author":        "alice",
+					"url":           "https://github.com/o/r/issues/101#issuecomment-1",
+				},
+			},
+		},
+		{
+			id: "comment:issue:101:IC_2#0",
+			doc: map[string]any{
+				"source":        "comment",
+				"parent_number": 101,
+				"body":          "beta regression needle second comment",
+				"meta": map[string]any{
+					"parent_number": 101,
+					"author":        "bob",
+					"url":           "https://github.com/o/r/issues/101#issuecomment-2",
+				},
+			},
+		},
+		{
+			id: "comment:issue:102:IC_3#0",
+			doc: map[string]any{
+				"source":        "comment",
+				"parent_number": 102,
+				"body":          "alpha regression needle on another issue",
+				"meta": map[string]any{
+					"parent_number": 102,
+					"author":        "carol",
+					"url":           "https://github.com/o/r/issues/102#issuecomment-3",
+				},
+			},
+		},
+	} {
+		raw, err := json.Marshal(cdoc.doc)
+		if err != nil {
+			t.Fatalf("marshal gh_comment %s: %v", cdoc.id, err)
+		}
+		if _, err := st.GHComments.Insert([]byte(cdoc.id), raw); err != nil {
+			t.Fatalf("insert gh_comment %s: %v", cdoc.id, err)
+		}
+	}
+	ghBatchOnePerIssue, err := eng.PhraseSearch(ctx, PhraseOptions{
+		Phrases:      []string{"alpha regression needle", "beta regression needle"},
+		Collection:   "gh_comments",
+		ResponseMode: ResponseModeLocations,
+		MaxPerParent: 1,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch gh_comments batch (max_per_parent=1): %v", err)
+	}
+	if len(ghBatchOnePerIssue.Hits) != 2 {
+		t.Fatalf("expected 2 distinct issues (101, 102) in gh_comments batch with max_per_parent=1, got %d: %+v", len(ghBatchOnePerIssue.Hits), ghBatchOnePerIssue.Hits)
+	}
+	ghBatchAll, err := eng.PhraseSearch(ctx, PhraseOptions{
+		Phrases:      []string{"alpha regression needle", "beta regression needle"},
+		Collection:   "gh_comments",
+		ResponseMode: ResponseModeLocations,
+		MaxPerParent: 5,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch gh_comments batch (max_per_parent=5): %v", err)
+	}
+	if len(ghBatchAll.Hits) != 3 {
+		t.Fatalf("expected 3 distinct gh_comments in batch with max_per_parent=5, got %d: %+v", len(ghBatchAll.Hits), ghBatchAll.Hits)
 	}
 }

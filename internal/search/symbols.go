@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -394,7 +395,7 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 					snap = subRes.Snapshot
 				}
 				for _, h := range subRes.Hits {
-					hk := h.Path + "#" + h.QualifiedName + "#" + h.Name + "#" + string(rune(h.StartLine))
+					hk := h.Path + "#" + h.QualifiedName + "#" + h.Name + "#" + strconv.Itoa(h.StartLine)
 					if _, dup := seenHit[hk]; dup {
 						continue
 					}
@@ -893,6 +894,9 @@ func isSingleCodeIdentifier(raw string) bool {
 }
 
 func symbolMatchesCodeOpts(doc storedSymbolDoc, opts CodeOptions) bool {
+	if opts.ExcludeTests && isTestSourcePath(doc.Path) {
+		return false
+	}
 	if v := normalizeTopDirFilter(opts.TopDir); v != "" && doc.TopDir != v {
 		return false
 	}

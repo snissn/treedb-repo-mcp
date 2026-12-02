@@ -196,13 +196,14 @@ func projectResponseForMode(resp *Response, df decodeFormat) {
 					src = strings.TrimSpace(h.Passage)
 				}
 				if len(src) > locationsMaxExcerptRune {
-					src = src[:locationsMaxExcerptRune]
+					runes := []rune(src)
+					if len(runes) > locationsMaxExcerptRune {
+						src = string(runes[:locationsMaxExcerptRune])
+					}
 				}
 				h.MatchExcerpt = src
 			}
-			h.ID = ""
 			h.ScoreKind = ""
-			h.Title = ""
 			h.Ext = ""
 			h.Lang = ""
 			h.Snippet = ""
@@ -211,6 +212,8 @@ func projectResponseForMode(resp *Response, df decodeFormat) {
 			h.ChunkOrdinal = nil
 			h.ChunkCount = 0
 			if h.Source == "repo" {
+				h.ID = ""
+				h.Title = ""
 				h.UpdatedAt = ""
 			}
 			if !df.explain {
