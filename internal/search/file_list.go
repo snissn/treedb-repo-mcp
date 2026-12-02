@@ -257,6 +257,7 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 	if ov != nil && !ov.isFastPath() && len(ov.Files) > 0 {
 		seenOverlay = make(map[string]struct{}, len(ov.Files))
 	}
+	totalMatched := 0
 	addPath := func(p string, fromOverlay bool) {
 		if fromOverlay && seenOverlay != nil {
 			if _, dup := seenOverlay[p]; dup {
@@ -264,6 +265,7 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 			}
 			seenOverlay[p] = struct{}{}
 		}
+		totalMatched++
 		if topHeap.Len() < topK {
 			heap.Push(topHeap, p)
 			return
@@ -361,6 +363,7 @@ func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions,
 		Mode:      "files",
 		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
 		Snapshot:  e.currentSnapshot(),
+		Stats:     buildResultStats(hits, totalMatched, 0, 0, totalMatched > len(hits), false),
 		Hits:      hits,
 	}, nil
 }

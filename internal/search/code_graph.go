@@ -561,11 +561,10 @@ func (e *Engine) codeGraphWithOverlay(
 			if s == "" {
 				return
 			}
-			kl := strings.ToLower(s)
-			if _, ok := seenRoots[kl]; ok {
+			if _, ok := seenRoots[s]; ok {
 				return
 			}
-			seenRoots[kl] = struct{}{}
+			seenRoots[s] = struct{}{}
 			roots = append(roots, s)
 		}
 		addRoot(sym)
@@ -596,18 +595,21 @@ func (e *Engine) codeGraphWithOverlay(
 
 		for _, root := range roots {
 			expandedRoots := []string{root}
-			seenExpanded := map[string]struct{}{strings.ToLower(root): {}}
-			addExpanded := func(s string) {
+			seenExpanded := map[string]struct{}{root: {}}
+			expandedPaths := make(map[string]string, 16)
+			addExpanded := func(s, defPath string) {
 				s = strings.TrimSpace(s)
 				if s == "" {
 					return
 				}
-				kl := strings.ToLower(s)
-				if _, ok := seenExpanded[kl]; ok {
+				if _, ok := seenExpanded[s]; ok {
 					return
 				}
-				seenExpanded[kl] = struct{}{}
+				seenExpanded[s] = struct{}{}
 				expandedRoots = append(expandedRoots, s)
+				if defPath != "" {
+					expandedPaths[s] = defPath
+				}
 			}
 
 			// 1. Definitions for each root symbol (and expand struct/class/interface/trait roots to their methods).
@@ -619,9 +621,13 @@ func (e *Engine) codeGraphWithOverlay(
 				IncludeBody: opts.IncludeBody,
 				TopK:        3,
 			}); err == nil {
+				rootDefPaths := make(map[string]struct{}, 3)
 				for _, h := range symRes.Hits {
 					if pathFilter != "" && !matchesPathFilter(h.Path, pathFilter) {
 						continue
+					}
+					if h.Path != "" {
+						rootDefPaths[h.Path] = struct{}{}
 					}
 					dk := h.Path + "#" + h.QualifiedName + "#" + fmt.Sprintf("%d", h.StartLine)
 					if _, dup := defSeen[dk]; dup {
@@ -647,7 +653,7 @@ func (e *Engine) codeGraphWithOverlay(
 									continue
 								}
 								if strings.HasPrefix(qn, prefixDot) || strings.HasPrefix(qn, prefixColon) {
-									addExpanded(qn)
+									addExpanded(qn, h.Path)
 									added++
 									if added >= 12 {
 										break
@@ -658,6 +664,11 @@ func (e *Engine) codeGraphWithOverlay(
 					}
 					if len(resp.Definitions) >= 16 {
 						break
+					}
+				}
+				if len(rootDefPaths) == 1 {
+					for p := range rootDefPaths {
+						expandedPaths[root] = p
 					}
 				}
 			}
@@ -698,8 +709,12 @@ func (e *Engine) codeGraphWithOverlay(
 			frontier := make([]frontierNode, 0, len(expandedRoots))
 			visitedDown := make(map[string]struct{}, len(expandedRoots)*2)
 			for _, er := range expandedRoots {
-				frontier = append(frontier, frontierNode{sym: er, path: pathFilter})
-				visitedDown[strings.ToLower(er)+"|"+pathFilter] = struct{}{}
+				ep := pathFilter
+				if ep == "" {
+					ep = expandedPaths[er]
+				}
+				frontier = append(frontier, frontierNode{sym: er, path: ep})
+				visitedDown[strings.ToLower(er)+"|"+ep] = struct{}{}
 			}
 			for hop := 1; hop <= maxDepth && len(frontier) > 0 && len(resp.CallTree) < treeCap; hop++ {
 				var nextFrontier []frontierNode

@@ -379,11 +379,10 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 			if n == "" {
 				return
 			}
-			kl := strings.ToLower(n)
-			if _, ok := seenNames[kl]; ok {
+			if _, ok := seenNames[n]; ok {
 				return
 			}
-			seenNames[kl] = struct{}{}
+			seenNames[n] = struct{}{}
 			uniqueNames = append(uniqueNames, n)
 		}
 		if opts.Name != "" {
@@ -412,6 +411,7 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 			merged := make([]SymbolHit, 0, maxTotal)
 			seenHit := make(map[string]struct{}, maxTotal)
 			var snap *SnapshotInfo
+			var notes []string
 			pinnedRef := opts.Ref
 			if strings.TrimSpace(opts.Ref) != "" {
 				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
@@ -436,6 +436,7 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 				if snap == nil {
 					snap = subRes.Snapshot
 				}
+				notes = appendUniqueNotes(notes, subRes.Notes...)
 				for _, h := range subRes.Hits {
 					hk := h.Path + "#" + h.QualifiedName + "#" + h.Name + "#" + strconv.Itoa(h.StartLine)
 					if _, dup := seenHit[hk]; dup {
@@ -458,6 +459,7 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 				Query:     strings.Join(uniqueNames, ", "),
 				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
 				Snapshot:  snap,
+				Notes:     notes,
 				Hits:      merged,
 			}, nil
 		}
@@ -1294,11 +1296,10 @@ func (e *Engine) AttachSymbolCallerFiles(ctx context.Context, hits []SymbolHit, 
 			if s == "" {
 				return
 			}
-			kl := strings.ToLower(s)
-			if _, ok := seenT[kl]; ok {
+			if _, ok := seenT[s]; ok {
 				return
 			}
-			seenT[kl] = struct{}{}
+			seenT[s] = struct{}{}
 			targets = append(targets, s)
 		}
 		if h.QualifiedName != "" {

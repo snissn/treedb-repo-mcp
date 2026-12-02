@@ -1975,11 +1975,14 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			if p == "" {
 				return
 			}
-			kl := strings.ToLower(p)
-			if _, ok := seenP[kl]; ok {
+			keyP := p
+			if !opts.ExactLiteral {
+				keyP = strings.ToLower(p)
+			}
+			if _, ok := seenP[keyP]; ok {
 				return
 			}
-			seenP[kl] = struct{}{}
+			seenP[keyP] = struct{}{}
 			uniqueP = append(uniqueP, p)
 		}
 		if opts.Phrase != "" {
@@ -2001,6 +2004,9 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			byKey := make(map[string]int, topK)
 			entries := make([]mergedHit, 0, topK)
 			var snap *SnapshotInfo
+			var notes []string
+			sumCands, sumOmitCap, sumOmitPost := 0, 0, 0
+			anySubTrunc, anyBudgetHit := false, false
 			pinnedRef := opts.Ref
 			if strings.TrimSpace(opts.Ref) != "" {
 				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
@@ -2024,6 +2030,18 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				}
 				if snap == nil {
 					snap = subRes.Snapshot
+				}
+				notes = appendUniqueNotes(notes, subRes.Notes...)
+				if subRes.Stats != nil {
+					sumCands += subRes.Stats.CandidatesEvaluated
+					sumOmitCap += subRes.Stats.OmittedByParentCap
+					sumOmitPost += subRes.Stats.OmittedByPostFilter
+					if subRes.Stats.Truncated {
+						anySubTrunc = true
+					}
+					if subRes.Stats.CandidateBudgetExhausted {
+						anyBudgetHit = true
+					}
 				}
 				for _, h := range subRes.Hits {
 					var key string
@@ -2074,7 +2092,8 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 				Mode:      "phrase",
 				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
 				Snapshot:  snap,
-				Stats:     buildResultStats(hits, totalEntries, 0, 0, more, false),
+				Notes:     notes,
+				Stats:     buildResultStats(hits, max(sumCands, totalEntries), sumOmitCap, sumOmitPost, more || anySubTrunc, anyBudgetHit),
 				Hits:      hits,
 			}, nil
 		}
