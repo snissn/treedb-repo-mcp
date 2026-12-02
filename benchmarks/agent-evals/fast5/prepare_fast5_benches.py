@@ -151,13 +151,18 @@ def stage_checkout(task: dict) -> tuple:
 
 
 def main():
+    reselect = "--reselect" in os.sys.argv[1:]
     print("1. Preparing CodeScaleBench (N=5)...", flush=True)
     csb = prepare_csb()
 
-    print("2. Selecting ScaleAI/SWE-bench_Pro [hard] (N=5)...", flush=True)
-    pro_rows = fetch_hf_rows("ScaleAI/SWE-bench_Pro", "hard", 60)
-    pro_picked = pick_top_multifile(pro_rows, max_size_kb=350000, limit=5, distinct_repos=True, min_files=4)
-    swebench_pro = []
+    if MANIFEST_PATH.exists() and not reselect:
+        all_tasks = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("tasks", [])
+        print(f"Using committed manifest {MANIFEST_PATH} ({len(all_tasks)} tasks). Staging shallow checkouts...", flush=True)
+    else:
+        print("2. Selecting ScaleAI/SWE-bench_Pro [hard] (N=5)...", flush=True)
+        pro_rows = fetch_hf_rows("ScaleAI/SWE-bench_Pro", "hard", 60)
+        pro_picked = pick_top_multifile(pro_rows, max_size_kb=350000, limit=5, distinct_repos=True, min_files=4)
+        swebench_pro = []
     for nf, repo, iid, r, files, sz in pro_picked:
         sha = r["base_commit"]
         slug = f"{repo.replace('/', '__')}__{sha[:10]}"
@@ -217,6 +222,9 @@ def main():
         })
 
     all_tasks = csb + swebench_pro + swe_poly + locbench
+    for name, items in (("codescalebench", csb), ("swebench_pro_hard", swebench_pro), ("swe_polybench", swe_poly), ("locbench_v1", locbench)):
+        if len(items) != 5:
+            raise SystemExit(f"Refusing to overwrite {MANIFEST_PATH}: suite {name} selected {len(items)} tasks (expected 5; check GitHub API rate limit)")
     MANIFEST_PATH.write_text(json.dumps({"tasks": all_tasks}, indent=2) + "\n", encoding="utf-8")
     print(f"\nWrote {MANIFEST_PATH} with {len(all_tasks)} tasks. Staging shallow checkouts...", flush=True)
 
