@@ -78,8 +78,6 @@ func parseFlagsInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	return positional, nil
 }
 
-const defaultLocalHTTPAddr = "127.0.0.1:7337"
-
 func runRepoAdd(args []string) error {
 	fs := flag.NewFlagSet("repo add", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultRegistryPath(), "Path to multi-repo registry file (repos.toml or repos.json)")
@@ -89,8 +87,8 @@ func runRepoAdd(args []string) error {
 	noGitHub := fs.Bool("no-github", false, "Disable GitHub indexing for this repo")
 	noWatch := fs.Bool("no-watch", false, "Disable fsnotify watching for this repo")
 	gitPoll := fs.String("git-poll", "", "Optional git poll interval override (e.g. 60s, 0s)")
-	httpBind := fs.String("http", "", "Optional HTTP/dashboard bind address when creating a new registry (default: 127.0.0.1:7337)")
-	noHTTP := fs.Bool("no-http", false, "Disable default local web dashboard HTTP bind (127.0.0.1:7337) when creating a new registry")
+	httpBind := fs.String("http", "", "Opt-in HTTP/dashboard bind address to persist in repos.toml (e.g. 127.0.0.1:7337); omit for private 0600 Unix socket only")
+	noHTTP := fs.Bool("no-http", false, "Clear http_addr in repos.toml so the daemon listens only on its private 0600 Unix socket")
 	embedPreset := fs.String("embed-preset", "", "Optional default embedding preset for a new registry (e.g. auto, embeddinggemma-2, jina-code-v2, lexical)")
 	embedManaged := fs.Bool("embed-managed", false, "Enable managed local llama-server embeddings in [defaults.embedding]")
 	lexicalOnly := fs.Bool("lexical-only", false, "Disable automatic Apple Silicon Metal embeddings when creating a new registry")
@@ -127,15 +125,16 @@ func runRepoAdd(args []string) error {
 		return err
 	}
 	autoEnabledAppleMetal := false
-	autoEnabledDashboardAddr := ""
+	enabledDashboardAddr := ""
 	needSave := false
-	if isNewRegistry && strings.TrimSpace(reg.HTTPAddr) == "" && !*noHTTP && !envBool("TREEDB_MCP_DISABLE_AUTO_HTTP", false) {
-		addr := strings.TrimSpace(*httpBind)
-		if addr == "" {
-			addr = defaultLocalHTTPAddr
+	if *noHTTP {
+		if strings.TrimSpace(reg.HTTPAddr) != "" {
+			reg.HTTPAddr = ""
+			needSave = true
 		}
+	} else if addr := strings.TrimSpace(*httpBind); addr != "" {
 		reg.HTTPAddr = addr
-		autoEnabledDashboardAddr = addr
+		enabledDashboardAddr = addr
 		needSave = true
 	}
 	if isNewRegistry && reg.Defaults.Embedding == nil {
@@ -172,8 +171,8 @@ func runRepoAdd(args []string) error {
 		}
 	}
 	fmt.Printf("Registered %q (%s) in %s (%d repo(s) total)\n", added.Name, added.Path, *cfgPath, len(reg.Repos))
-	if autoEnabledDashboardAddr != "" {
-		fmt.Printf("Enabled local web dashboard & Memory Explorer at http://%s/dashboard (pass --no-http to disable)\n", autoEnabledDashboardAddr)
+	if enabledDashboardAddr != "" {
+		fmt.Printf("Enabled web dashboard & Memory Explorer at http://%s/dashboard (unauthenticated TCP listener; pass --no-http to disable)\n", enabledDashboardAddr)
 	}
 	if autoEnabledAppleMetal {
 		fmt.Printf("Enabled Apple Silicon Metal embeddings by default (preset=%s, idle_ttl=5m; pass --lexical-only to disable)\n", config.DefaultEmbedPreset)

@@ -95,16 +95,15 @@ func TestRepoAdd_AppleSiliconDefaultManagedEmbedding(t *testing.T) {
 	}
 }
 
-func TestRepoAdd_DefaultLocalDashboardHTTP(t *testing.T) {
+func TestRepoAdd_OptInDashboardHTTP(t *testing.T) {
 	t.Setenv("TREEDB_MCP_DISABLE_AUTO_EMBED", "1")
-	t.Setenv("TREEDB_MCP_DISABLE_AUTO_HTTP", "")
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "demo")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	// Default new registry enables local web dashboard on 127.0.0.1:7337.
+	// Default new registry stays private 0600 Unix-socket-only (http_addr empty).
 	cfgDef := filepath.Join(tmp, "repos-default.toml")
 	if err := runRepoAdd([]string{repoDir, "--config", cfgDef, "--no-github"}); err != nil {
 		t.Fatalf("runRepoAdd default: %v", err)
@@ -113,33 +112,31 @@ func TestRepoAdd_DefaultLocalDashboardHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadRegistry default: %v", err)
 	}
-	if regDef.HTTPAddr != defaultLocalHTTPAddr {
-		t.Fatalf("expected default http_addr=%q, got %q", defaultLocalHTTPAddr, regDef.HTTPAddr)
+	if regDef.HTTPAddr != "" {
+		t.Fatalf("expected empty default http_addr for Unix-socket-only isolation, got %q", regDef.HTTPAddr)
 	}
 
-	// --no-http disables automatic HTTP bind cleanly.
-	cfgNoHTTP := filepath.Join(tmp, "repos-nohttp.toml")
-	if err := runRepoAdd([]string{repoDir, "--config", cfgNoHTTP, "--no-github", "--no-http"}); err != nil {
-		t.Fatalf("runRepoAdd --no-http: %v", err)
-	}
-	regNoHTTP, err := config.LoadRegistry(cfgNoHTTP)
-	if err != nil {
-		t.Fatalf("LoadRegistry no-http: %v", err)
-	}
-	if regNoHTTP.HTTPAddr != "" {
-		t.Fatalf("expected empty http_addr with --no-http, got %q", regNoHTTP.HTTPAddr)
-	}
-
-	// --http sets custom bind address on new registry.
-	cfgCustom := filepath.Join(tmp, "repos-custom.toml")
-	if err := runRepoAdd([]string{repoDir, "--config", cfgCustom, "--no-github", "--http", "127.0.0.1:7447"}); err != nil {
+	// --http opts in and persists http_addr in repos.toml.
+	if err := runRepoAdd([]string{repoDir, "--config", cfgDef, "--no-github", "--http", "127.0.0.1:7337"}); err != nil {
 		t.Fatalf("runRepoAdd --http: %v", err)
 	}
-	regCustom, err := config.LoadRegistry(cfgCustom)
+	regHTTP, err := config.LoadRegistry(cfgDef)
 	if err != nil {
-		t.Fatalf("LoadRegistry custom: %v", err)
+		t.Fatalf("LoadRegistry --http: %v", err)
 	}
-	if regCustom.HTTPAddr != "127.0.0.1:7447" {
-		t.Fatalf("expected custom http_addr=127.0.0.1:7447, got %q", regCustom.HTTPAddr)
+	if regHTTP.HTTPAddr != "127.0.0.1:7337" {
+		t.Fatalf("expected http_addr=127.0.0.1:7337, got %q", regHTTP.HTTPAddr)
+	}
+
+	// --no-http clears http_addr cleanly.
+	if err := runRepoAdd([]string{repoDir, "--config", cfgDef, "--no-github", "--no-http"}); err != nil {
+		t.Fatalf("runRepoAdd --no-http: %v", err)
+	}
+	regCleared, err := config.LoadRegistry(cfgDef)
+	if err != nil {
+		t.Fatalf("LoadRegistry --no-http: %v", err)
+	}
+	if regCleared.HTTPAddr != "" {
+		t.Fatalf("expected cleared http_addr with --no-http, got %q", regCleared.HTTPAddr)
 	}
 }
