@@ -722,7 +722,10 @@ func (e *Engine) codeGraphWithOverlay(
 						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
 							continue
 						}
-						pk := strings.ToLower(c.CallerQualifiedName) + "->" + strings.ToLower(c.CalleeQualifiedName)
+						if hop == 1 && pathPrefix != "" && !strings.HasPrefix(c.Path, pathPrefix) {
+							continue
+						}
+						pk := c.Path + "|" + strings.ToLower(c.CallerQualifiedName) + "->" + strings.ToLower(c.CalleeQualifiedName)
 						if _, dup := seenCalleePair[pk]; dup {
 							continue
 						}
@@ -1470,8 +1473,10 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 					continue
 				}
 				sc := 0
-				if qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) && candHasQual {
+				if calleeHasQual && candHasQual && qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) {
 					sc += 100
+				} else if !calleeHasQual && !candHasQual {
+					sc += 30
 				}
 				if filepath.Dir(h.Path) == callerDir {
 					sc += 50
