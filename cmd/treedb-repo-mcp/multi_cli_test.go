@@ -94,3 +94,52 @@ func TestRepoAdd_AppleSiliconDefaultManagedEmbedding(t *testing.T) {
 		t.Fatalf("expected nil embedding with --lexical-only, got %+v", regLex.Defaults.Embedding)
 	}
 }
+
+func TestRepoAdd_DefaultLocalDashboardHTTP(t *testing.T) {
+	t.Setenv("TREEDB_MCP_DISABLE_AUTO_EMBED", "1")
+	t.Setenv("TREEDB_MCP_DISABLE_AUTO_HTTP", "")
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "demo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default new registry enables local web dashboard on 127.0.0.1:7337.
+	cfgDef := filepath.Join(tmp, "repos-default.toml")
+	if err := runRepoAdd([]string{repoDir, "--config", cfgDef, "--no-github"}); err != nil {
+		t.Fatalf("runRepoAdd default: %v", err)
+	}
+	regDef, err := config.LoadRegistry(cfgDef)
+	if err != nil {
+		t.Fatalf("LoadRegistry default: %v", err)
+	}
+	if regDef.HTTPAddr != defaultLocalHTTPAddr {
+		t.Fatalf("expected default http_addr=%q, got %q", defaultLocalHTTPAddr, regDef.HTTPAddr)
+	}
+
+	// --no-http disables automatic HTTP bind cleanly.
+	cfgNoHTTP := filepath.Join(tmp, "repos-nohttp.toml")
+	if err := runRepoAdd([]string{repoDir, "--config", cfgNoHTTP, "--no-github", "--no-http"}); err != nil {
+		t.Fatalf("runRepoAdd --no-http: %v", err)
+	}
+	regNoHTTP, err := config.LoadRegistry(cfgNoHTTP)
+	if err != nil {
+		t.Fatalf("LoadRegistry no-http: %v", err)
+	}
+	if regNoHTTP.HTTPAddr != "" {
+		t.Fatalf("expected empty http_addr with --no-http, got %q", regNoHTTP.HTTPAddr)
+	}
+
+	// --http sets custom bind address on new registry.
+	cfgCustom := filepath.Join(tmp, "repos-custom.toml")
+	if err := runRepoAdd([]string{repoDir, "--config", cfgCustom, "--no-github", "--http", "127.0.0.1:7447"}); err != nil {
+		t.Fatalf("runRepoAdd --http: %v", err)
+	}
+	regCustom, err := config.LoadRegistry(cfgCustom)
+	if err != nil {
+		t.Fatalf("LoadRegistry custom: %v", err)
+	}
+	if regCustom.HTTPAddr != "127.0.0.1:7447" {
+		t.Fatalf("expected custom http_addr=127.0.0.1:7447, got %q", regCustom.HTTPAddr)
+	}
+}
