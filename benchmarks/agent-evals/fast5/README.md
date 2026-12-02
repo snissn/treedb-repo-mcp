@@ -46,12 +46,14 @@ go build -o /tmp/treedb-repo-mcp ./cmd/treedb-repo-mcp
 python3 benchmarks/agent-evals/fast5/run_codex_benches.py \
   --treedb-bin /tmp/treedb-repo-mcp \
   --shared-idx-dir /tmp/fast5_idx \
-  --model gpt-6.2-sol --effort low --resume
+  --model gpt-6.2-sol --effort low --resume \
+  --out /tmp/fast5_codex_results.json
 
 # 4. Run Gemini API evaluation
 export GEMINI_API_KEY=...
 python3 benchmarks/agent-evals/fast5/run_fast5_benches.py \
   --treedb-bin /tmp/treedb-repo-mcp \
   --shared-idx-dir /tmp/fast5_idx \
-  --model gemini-4-hydrogen --thinking-level MEDIUM --resume
+  --model gemini-4-hydrogen --thinking-level MEDIUM --resume \
+  --out /tmp/fast5_gemini_results.json
 ```

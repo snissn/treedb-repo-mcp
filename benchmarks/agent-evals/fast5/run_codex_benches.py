@@ -361,8 +361,17 @@ def main():
         futs = {ex.submit(exec_job, j): j for j in jobs}
         done = 0
         for fut in concurrent.futures.as_completed(futs):
-            suite, arm, rec = fut.result()
+            job_suite, job_arm, job_task = futs[fut]
             done += 1
+            try:
+                suite, arm, rec = fut.result()
+            except Exception as exc:
+                print(
+                    f"  [{done:2d}/{len(jobs)}] [codex-{args.effort}][{job_suite:17s}][{job_arm:7s}] "
+                    f"{job_task['task_id'][:28]:28s} ERROR: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+                continue
             with write_lock:
                 data["suites"][suite][arm][rec["task_id"]] = rec
                 out_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
