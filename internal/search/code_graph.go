@@ -448,13 +448,17 @@ func (e *Engine) codeGraphWithOverlay(
 
 	// Fetch target symbol definitions for summary / blast_radius / callees disambiguation.
 	if mode == "summary" || mode == "blast_radius" || opts.IncludeBody {
+		defTopK := 5
+		if pathFilter != "" {
+			defTopK = 50
+		}
 		defOpts := SymbolOptions{
 			Name:        sym,
 			PathPrefix:  pathPrefix,
 			Ref:         opts.Ref,
 			DefsOnly:    true,
 			IncludeBody: opts.IncludeBody,
-			TopK:        5,
+			TopK:        defTopK,
 		}
 		if symRes, err := e.SearchSymbols(ctx, defOpts); err == nil && len(symRes.Hits) > 0 {
 			for _, h := range symRes.Hits {
@@ -462,6 +466,9 @@ func (e *Engine) codeGraphWithOverlay(
 					continue
 				}
 				resp.Definitions = append(resp.Definitions, h)
+				if len(resp.Definitions) >= 5 {
+					break
+				}
 			}
 			if len(resp.Definitions) == 0 && pathFilter == "" && pathPrefix == "" {
 				resp.Definitions = symRes.Hits[:min(3, len(symRes.Hits))]
@@ -613,15 +620,20 @@ func (e *Engine) codeGraphWithOverlay(
 			}
 
 			// 1. Definitions for each root symbol (and expand struct/class/interface/trait roots to their methods).
+			rootDefTopK := 3
+			if pathFilter != "" {
+				rootDefTopK = 50
+			}
 			if symRes, err := e.SearchSymbols(ctx, SymbolOptions{
 				Name:        root,
 				PathPrefix:  pathPrefix,
 				Ref:         opts.Ref,
 				DefsOnly:    true,
 				IncludeBody: opts.IncludeBody,
-				TopK:        3,
+				TopK:        rootDefTopK,
 			}); err == nil {
 				rootDefPaths := make(map[string]struct{}, 3)
+				rootDefsAdded := 0
 				for _, h := range symRes.Hits {
 					if pathFilter != "" && !matchesPathFilter(h.Path, pathFilter) {
 						continue
@@ -635,6 +647,7 @@ func (e *Engine) codeGraphWithOverlay(
 					}
 					defSeen[dk] = struct{}{}
 					resp.Definitions = append(resp.Definitions, h)
+					rootDefsAdded++
 					impactedFiles[h.Path] = struct{}{}
 					switch strings.ToLower(h.Kind) {
 					case "struct", "class", "interface", "trait", "enum", "type":
@@ -662,7 +675,7 @@ func (e *Engine) codeGraphWithOverlay(
 							}
 						}
 					}
-					if len(resp.Definitions) >= 16 {
+					if rootDefsAdded >= 3 || len(resp.Definitions) >= 16 {
 						break
 					}
 				}
@@ -776,7 +789,7 @@ func (e *Engine) codeGraphWithOverlay(
 						if toSym == "" {
 							toSym = c.CalleeName
 						}
-						sk := fromSym + "->" + toSym + "@" + c.TargetDefPath
+						sk := c.Path + "|" + fromSym + "->" + toSym + "@" + c.TargetDefPath
 						if _, dup := stepSeen[sk]; dup {
 							continue
 						}
