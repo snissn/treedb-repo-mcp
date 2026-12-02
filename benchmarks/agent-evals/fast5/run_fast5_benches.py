@@ -714,6 +714,15 @@ def main():
     for m, lvl, out_p, wdir in model_specs:
         tag = f"{m}-{lvl}" if lvl else m
         ex = json.loads(out_p.read_text(encoding="utf-8")) if (args.resume and out_p.exists()) else {}
+        prev_meta = ex.get("meta") if isinstance(ex, dict) else None
+        if prev_meta:
+            prev_model = prev_meta.get("model", "")
+            prev_level = prev_meta.get("thinking_level", "")
+            if (prev_model and prev_model != m) or (prev_level != lvl):
+                raise SystemExit(
+                    f"Cannot --resume {out_p}: saved experiment ({prev_model!r}, thinking_level={prev_level!r}) "
+                    f"does not match requested ({m!r}, thinking_level={lvl!r})"
+                )
         ex["meta"] = {"model": m, "thinking_level": lvl, "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         ex.setdefault("suites", {})
         for s in suites:
@@ -775,8 +784,17 @@ def main():
             futs = {ex.submit(exec_job, j): j for j in jobs}
             done = 0
             for fut in concurrent.futures.as_completed(futs):
-                tag, suite, arm, rec = fut.result()
+                job_tag, job_suite, job_arm, job_task = futs[fut]
                 done += 1
+                try:
+                    tag, suite, arm, rec = fut.result()
+                except Exception as exc:
+                    print(
+                        f"  [{done:2d}/{len(jobs)}] [{job_tag:24s}][{job_suite:17s}][{job_arm:7s}] "
+                        f"{job_task['task_id'][:28]:28s} ERROR: {type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
+                    continue
                 with write_lock:
                     st = states[tag]
                     st["data"]["suites"][suite][arm][rec["task_id"]] = rec

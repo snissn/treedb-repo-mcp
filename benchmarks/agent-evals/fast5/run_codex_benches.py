@@ -267,6 +267,15 @@ def main():
     out_path = Path(args.out)
     work_dir = Path(args.work_dir)
     data = json.loads(out_path.read_text(encoding="utf-8")) if (args.resume and out_path.exists()) else {}
+    prev_meta = data.get("meta") if isinstance(data, dict) else None
+    if prev_meta:
+        prev_model = prev_meta.get("model", "")
+        prev_effort = prev_meta.get("reasoning_effort", "")
+        if (prev_model and prev_model != args.model) or (prev_effort and prev_effort != args.effort):
+            raise SystemExit(
+                f"Cannot --resume {out_path}: saved experiment ({prev_model!r}, effort={prev_effort!r}) "
+                f"does not match requested ({args.model!r}, effort={args.effort!r})"
+            )
     data["meta"] = {
         "harness": "codex-cli",
         "model": args.model,
