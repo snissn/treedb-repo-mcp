@@ -292,4 +292,89 @@ func TestLocationsPassagePhraseAndQueryAliases(t *testing.T) {
 	if len(ghBatchAll.Hits) != 3 {
 		t.Fatalf("expected 3 distinct gh_comments in batch with max_per_parent=5, got %d: %+v", len(ghBatchAll.Hits), ghBatchAll.Hits)
 	}
+
+	// 11. Regression tests for path_prefix in code_graph, Go exported List() builtin preservation,
+	//     locations match-anchor line/excerpt, and path_glob applied before content dedup.
+	if err := os.MkdirAll(filepath.Join(repoDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subSrc := `package sub
+
+func List() int {
+	return 7
+}
+
+func SubEntry() int {
+	a := 1
+	b := 2
+	c := 3
+	return List() + a + b + c + uniqueDeepLineAnchorToken
+}
+
+const uniqueDeepLineAnchorToken = 99
+`
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "svc.go"), []byte(subSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dupSrc := "package dup\n\nfunc SharedIdenticalDupBody() string { return \"identical_glob_dedup_needle\" }\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "docs", "dup.go"), []byte(dupSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "dup.go"), []byte(dupSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 11a. code_graph with directory path_prefix="sub/" finds SubEntry -> List() (Go exported List not dropped as builtin).
+	subGraph, err := eng.CodeGraph(ctx, CodeGraphOptions{
+		Symbols:    []string{"SubEntry"},
+		Mode:       "call_tree",
+		PathPrefix: "sub/",
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph path_prefix=sub/: %v", err)
+	}
+	if len(subGraph.Definitions) == 0 || subGraph.Definitions[0].Path != "sub/svc.go" {
+		t.Fatalf("expected SubEntry definition in sub/svc.go with path_prefix=sub/, got %+v", subGraph.Definitions)
+	}
+	foundList := false
+	for _, ct := range subGraph.CallTree {
+		if ct.To == "List" && ct.TargetPath == "sub/svc.go" {
+			foundList = true
+			break
+		}
+	}
+	if !foundList {
+		t.Fatalf("expected SubEntry -> List in sub/svc.go (Go exported List must not be dropped as builtin), got %+v", subGraph.CallTree)
+	}
+
+	// 11b. locations mode reports the actual match line (line 11) and preserves uniqueDeepLineAnchorToken in match_excerpt.
+	locAnchor, err := eng.SearchCode(ctx, CodeOptions{
+		Query:        "uniqueDeepLineAnchorToken",
+		PathPrefix:   "sub/",
+		ResponseMode: ResponseModeLocations,
+	})
+	if err != nil || len(locAnchor.Hits) == 0 {
+		t.Fatalf("SearchCode locations anchor: hits=%+v err=%v", locAnchor.Hits, err)
+	}
+	if !strings.Contains(locAnchor.Hits[0].MatchExcerpt, "uniqueDeepLineAnchorToken") || locAnchor.Hits[0].MatchLine < 11 {
+		t.Fatalf("expected locations match_excerpt to contain uniqueDeepLineAnchorToken at line >=11, got line=%d excerpt=%q", locAnchor.Hits[0].MatchLine, locAnchor.Hits[0].MatchExcerpt)
+	}
+
+	// 11c. path_glob="sub/*" survives content deduplication even when docs/dup.go has identical content.
+	globDedup, err := eng.SearchCode(ctx, CodeOptions{
+		Query:    "identical_glob_dedup_needle",
+		PathGlob: "sub/*",
+	})
+	if err != nil {
+		t.Fatalf("SearchCode path_glob dedup: %v", err)
+	}
+	if len(globDedup.Hits) != 1 || globDedup.Hits[0].Path != "sub/dup.go" {
+		t.Fatalf("expected sub/dup.go to survive dedup under path_glob=sub/*, got %+v", globDedup.Hits)
+	}
 }

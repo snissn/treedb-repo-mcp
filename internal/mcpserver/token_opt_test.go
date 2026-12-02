@@ -1,9 +1,12 @@
 package mcpserver_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,6 +261,38 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	}
 	if !strings.Contains(txt, `"mode":"files"`) || !strings.Contains(txt, `"caller.go"`) || !strings.Contains(txt, `"sample.go"`) {
 		t.Fatalf("expected files mode with caller.go and sample.go, got: %s", txt)
+	}
+
+	// 12. Per-client X-TreeDB-Code-Only HTTP header scopes 6-tool exposure without mutating the shared 25-tool server.
+	fullSrv := mcpserver.New(st, nil)
+	doList := func(codeOnlyHeader bool) int {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader([]byte(listReq)))
+		req.Header.Set("Content-Type", "application/json")
+		if codeOnlyHeader {
+			req.Header.Set("X-TreeDB-Code-Only", "1")
+		}
+		rec := httptest.NewRecorder()
+		fullSrv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ServeHTTP codeOnly=%v status=%d body=%s", codeOnlyHeader, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Result struct {
+				Tools []struct {
+					Name string `json:"name"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return len(out.Result.Tools)
+	}
+	if got := doList(true); got != 6 {
+		t.Fatalf("expected 6 tools with X-TreeDB-Code-Only: 1, got %d", got)
+	}
+	if got := doList(false); got != 25 {
+		t.Fatalf("expected full server to remain at 25 tools for normal clients, got %d", got)
 	}
 }
 

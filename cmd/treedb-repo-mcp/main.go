@@ -687,7 +687,7 @@ func runDaemon(args []string) error {
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort)
+		return runMultiDaemon(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *skipInitialSync, *httpBestEffort, *codeOnly)
 	}
 
 	cfg, err := cf.toConfig()
@@ -740,7 +740,7 @@ func runMCP(args []string) error {
 	if strings.TrimSpace(cf.configPath) != "" {
 		ctx, cancel := signalContext()
 		defer cancel()
-		return runMultiMCP(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *readOnly, *noAutoStart)
+		return runMultiMCP(ctx, cf.configPath, cf.socketPath, cf.httpAddr, *readOnly, *noAutoStart, *codeOnly)
 	}
 
 	cfg, err := cf.toConfig()
@@ -766,11 +766,8 @@ func runMCP(args []string) error {
 	var autoArgs []string
 	if !*noAutoStart {
 		autoArgs = cf.daemonAutoStartArgs(cfg)
-		if *codeOnly {
-			autoArgs = append(autoArgs, "--code-only")
-		}
 	}
-	return mcpserver.RunStdioProxy(ctx, cfg.SocketPath, autoArgs, os.Stdin, os.Stdout)
+	return mcpserver.RunStdioProxyWithCodeOnly(ctx, cfg.SocketPath, autoArgs, os.Stdin, os.Stdout, *codeOnly)
 }
 
 func printPrettyJSON(raw []byte) error {

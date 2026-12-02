@@ -1,11 +1,12 @@
 package search
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
+	"errors"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -116,14 +117,72 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 		topK = 100
 	}
 
-	var ov *commitOverlay
 	if strings.TrimSpace(opts.Ref) != "" {
-		var ovErr error
-		ov, ovErr = e.resolveCommitOverlay(ctx, opts.Ref)
-		if ovErr != nil {
-			return Response{}, ovErr
+		for attempt := 0; attempt < 2; attempt++ {
+			ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+			if ovErr != nil {
+				return Response{}, ovErr
+			}
+			res, err := e.listCodeFilesWithOverlay(ctx, opts, topK, ov, start)
+			if err != nil {
+				return Response{}, err
+			}
+			if !e.verifyOverlayBaseStable(ov) {
+				if attempt == 0 {
+					continue
+				}
+				return Response{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+			}
+			res.Snapshot = ov.stampSnapshot(res.Snapshot)
+			res.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			return res, nil
 		}
 	}
+	return e.listCodeFilesWithOverlay(ctx, opts, topK, nil, start)
+}
+
+type fileListMaxHeap struct {
+	items      []string
+	globFilter string
+}
+
+func fileListBetter(a, b, globFilter string) bool {
+	ti, tj := isTestSourcePath(a), isTestSourcePath(b)
+	if ti != tj {
+		return !ti
+	}
+	gi, gj := isGeneratedCodePath(a), isGeneratedCodePath(b)
+	if gi != gj {
+		return !gi
+	}
+	if globFilter != "" {
+		bi, bj := len(path.Base(a)), len(path.Base(b))
+		if bi != bj {
+			return bi < bj
+		}
+	} else {
+		di, dj := strings.Count(a, "/"), strings.Count(b, "/")
+		if di != dj {
+			return di < dj
+		}
+	}
+	return a < b
+}
+
+func (h *fileListMaxHeap) Len() int { return len(h.items) }
+func (h *fileListMaxHeap) Less(i, j int) bool {
+	return fileListBetter(h.items[j], h.items[i], h.globFilter)
+}
+func (h *fileListMaxHeap) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *fileListMaxHeap) Push(x any)    { h.items = append(h.items, x.(string)) }
+func (h *fileListMaxHeap) Pop() any {
+	n := len(h.items)
+	v := h.items[n-1]
+	h.items = h.items[:n-1]
+	return v
+}
+
+func (e *Engine) listCodeFilesWithOverlay(ctx context.Context, opts CodeOptions, topK int, ov *commitOverlay, start time.Time) (Response, error) {
 
 	exactPath := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.Path)), "/")
 	pathPrefix := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "/")
@@ -190,14 +249,29 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 		return true
 	}
 
-	matchedSet := make(map[string]struct{}, topK*2)
-	matched := make([]string, 0, topK*2)
-	addPath := func(p string) {
-		if _, dup := matchedSet[p]; dup {
+	topHeap := &fileListMaxHeap{
+		items:      make([]string, 0, topK+1),
+		globFilter: globFilter,
+	}
+	var seenOverlay map[string]struct{}
+	if ov != nil && !ov.isFastPath() && len(ov.Files) > 0 {
+		seenOverlay = make(map[string]struct{}, len(ov.Files))
+	}
+	addPath := func(p string, fromOverlay bool) {
+		if fromOverlay && seenOverlay != nil {
+			if _, dup := seenOverlay[p]; dup {
+				return
+			}
+			seenOverlay[p] = struct{}{}
+		}
+		if topHeap.Len() < topK {
+			heap.Push(topHeap, p)
 			return
 		}
-		matchedSet[p] = struct{}{}
-		matched = append(matched, p)
+		if topK > 0 && fileListBetter(p, topHeap.items[0], globFilter) {
+			topHeap.items[0] = p
+			heap.Fix(topHeap, 0)
+		}
 	}
 
 	if e != nil && e.store != nil && e.store.RepoFilesMeta != nil {
@@ -241,7 +315,7 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 				if !matchesMetaFilters(meta.Ext, meta.Lang, meta.TopDir, meta.SubDir) {
 					return true, nil
 				}
-				addPath(p)
+				addPath(p, false)
 				return true, nil
 			})
 			if err != nil {
@@ -265,34 +339,13 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 			if !matchesMetaFilters(f.Ext, f.Lang, f.TopDir, f.SubDir) {
 				continue
 			}
-			addPath(p)
+			addPath(p, true)
 		}
 	}
 
-	sort.Slice(matched, func(i, j int) bool {
-		ti, tj := isTestSourcePath(matched[i]), isTestSourcePath(matched[j])
-		if ti != tj {
-			return !ti
-		}
-		gi, gj := isGeneratedCodePath(matched[i]), isGeneratedCodePath(matched[j])
-		if gi != gj {
-			return !gi
-		}
-		if globFilter != "" {
-			bi, bj := len(path.Base(matched[i])), len(path.Base(matched[j]))
-			if bi != bj {
-				return bi < bj
-			}
-		} else {
-			di, dj := strings.Count(matched[i], "/"), strings.Count(matched[j], "/")
-			if di != dj {
-				return di < dj
-			}
-		}
-		return matched[i] < matched[j]
-	})
-	if len(matched) > topK {
-		matched = matched[:topK]
+	matched := make([]string, topHeap.Len())
+	for i := len(matched) - 1; i >= 0; i-- {
+		matched[i] = heap.Pop(topHeap).(string)
 	}
 
 	hits := make([]Hit, len(matched))
@@ -303,15 +356,11 @@ func (e *Engine) listCodeFiles(ctx context.Context, opts CodeOptions, start time
 			Path:   p,
 		}
 	}
-	snap := e.currentSnapshot()
-	if ov != nil {
-		snap = ov.stampSnapshot(snap)
-	}
 	return Response{
 		Query:     globFilter,
 		Mode:      "files",
 		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
-		Snapshot:  snap,
+		Snapshot:  e.currentSnapshot(),
 		Hits:      hits,
 	}, nil
 }

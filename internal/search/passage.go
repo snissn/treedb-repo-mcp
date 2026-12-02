@@ -125,22 +125,15 @@ func makeDecodeFormatForTopK(modeRaw string, maxPassageRunes, topK int, explain 
 func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query string, spec store.TextAnalyzerSpec, df decodeFormat) {
 	switch df.mode {
 	case ResponseModeLocations:
-		passage, pStart, pEnd, sym, terms := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, locationsMaxExcerptRune, df.enclosing, df.explain)
-		if pStart > 0 && h.MatchLine == 0 {
-			h.MatchLine = pStart
-			h.MatchEndLine = pEnd
+		ex, mStart, mEnd, sym, terms := extractLocationMatch(body, chunkStartLine, path, query, spec, locationsMaxExcerptRune, df.enclosing, df.explain)
+		if mStart > 0 && h.MatchLine == 0 {
+			h.MatchLine = mStart
+			h.MatchEndLine = mEnd
 		}
 		if sym != "" && h.Symbol == "" {
 			h.Symbol = sym
 		}
-		if h.MatchExcerpt == "" && passage != "" {
-			ex := strings.TrimSpace(strings.ReplaceAll(passage, "\r\n", "\n"))
-			if nl := strings.IndexByte(ex, '\n'); nl >= 0 {
-				// Keep at most 2 compact lines for locations mode.
-				if nl2 := strings.IndexByte(ex[nl+1:], '\n'); nl2 >= 0 {
-					ex = ex[:nl+1+nl2]
-				}
-			}
+		if h.MatchExcerpt == "" && ex != "" {
 			h.MatchExcerpt = ex
 		}
 		h.Snippet = ""
@@ -295,6 +288,71 @@ func splitLineSpans(body string) []lineSpan {
 		}
 	}
 	return spans
+}
+
+func extractLocationMatch(
+	body string,
+	chunkStartLine int,
+	path, query string,
+	spec store.TextAnalyzerSpec,
+	maxRunes int,
+	enclosing EnclosingSpanFunc,
+	collectTerms bool,
+) (string, int, int, string, []string) {
+	if strings.TrimSpace(body) == "" {
+		return "", 0, 0, "", nil
+	}
+	if maxRunes <= 0 {
+		maxRunes = locationsMaxExcerptRune
+	}
+	if chunkStartLine <= 0 {
+		chunkStartLine = 1
+	}
+	spans := splitLineSpans(body)
+	if len(spans) == 0 {
+		return "", 0, 0, "", nil
+	}
+	anchorStartByte, anchorEndByte, hasMatch, terms := findBestMatchAnchor(body, spans, query, spec, maxRunes, collectTerms)
+	aStart, aEnd := 0, 0
+	if hasMatch {
+		aStart = lineIndexForOffset(spans, anchorStartByte)
+		endByte := anchorEndByte
+		if endByte > anchorStartByte {
+			endByte--
+		}
+		aEnd = lineIndexForOffset(spans, endByte)
+	} else {
+		for i, sp := range spans {
+			if strings.TrimSpace(body[sp.start:sp.end]) != "" {
+				aStart = i
+				break
+			}
+		}
+		aEnd = aStart
+	}
+	endIdx := aStart
+	if aEnd > aStart && aStart+1 < len(spans) {
+		endIdx = aStart + 1
+	} else if aStart+1 < len(spans) {
+		cand := strings.TrimSpace(strings.ReplaceAll(body[spans[aStart].start:spans[aStart+1].end], "\r\n", "\n"))
+		if utf8.RuneCountInString(cand) <= maxRunes {
+			endIdx = aStart + 1
+		}
+	}
+	matchLine := chunkStartLine + aStart
+	matchEndLine := chunkStartLine + endIdx
+	sym := ""
+	if enclosing != nil && path != "" {
+		if _, _, sName, ok := enclosing(path, matchLine); ok {
+			sym = sName
+		}
+	}
+	ex := strings.TrimSpace(strings.ReplaceAll(body[spans[aStart].start:spans[endIdx].end], "\r\n", "\n"))
+	if utf8.RuneCountInString(ex) > maxRunes {
+		runes := []rune(ex)
+		ex = string(runes[:maxRunes])
+	}
+	return ex, matchLine, matchEndLine, sym, terms
 }
 
 func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store.TextAnalyzerSpec, maxRunes int, collectTerms bool) (int, int, bool, []string) {

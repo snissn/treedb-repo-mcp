@@ -187,8 +187,6 @@ func (e *Engine) outlineSymbolsByPaths(ctx context.Context, opts SymbolOptions, 
 	if err := ctx.Err(); err != nil {
 		return resp, err
 	}
-	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
-	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	topK := opts.TopK
 	if topK <= 0 {
 		topK = 60
@@ -201,15 +199,43 @@ func (e *Engine) outlineSymbolsByPaths(ctx context.Context, opts SymbolOptions, 
 		maxPerFile = 25
 	}
 
-	var ov *commitOverlay
 	if strings.TrimSpace(opts.Ref) != "" {
-		var ovErr error
-		ov, ovErr = e.resolveCommitOverlay(ctx, opts.Ref)
-		if ovErr != nil {
-			return SymbolResponse{}, ovErr
+		for attempt := 0; attempt < 2; attempt++ {
+			ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+			if ovErr != nil {
+				return SymbolResponse{}, ovErr
+			}
+			outResp, err := e.outlineSymbolsByPathsWithOverlay(ctx, opts, paths, topK, maxPerFile, ov, start)
+			if err != nil {
+				return SymbolResponse{}, err
+			}
+			if !e.verifyOverlayBaseStable(ov) {
+				if attempt == 0 {
+					continue
+				}
+				return SymbolResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
+			}
+			outResp.Snapshot = ov.stampSnapshot(outResp.Snapshot)
+			outResp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
+			return outResp, nil
 		}
 	}
+	return e.outlineSymbolsByPathsWithOverlay(ctx, opts, paths, topK, maxPerFile, nil, start)
+}
 
+func (e *Engine) outlineSymbolsByPathsWithOverlay(
+	ctx context.Context,
+	opts SymbolOptions,
+	paths []string,
+	topK, maxPerFile int,
+	ov *commitOverlay,
+	start time.Time,
+) (SymbolResponse, error) {
+	resp := SymbolResponse{
+		Snapshot: e.currentSnapshot(),
+	}
+	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
+	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	collectForPath := func(p string) ([]SymbolHit, error) {
 		var docs []storedSymbolDoc
 		if ov != nil && !ov.isFastPath() {
@@ -317,9 +343,6 @@ func (e *Engine) outlineSymbolsByPaths(ctx context.Context, opts SymbolOptions, 
 		} else {
 			resp.Notes = append(resp.Notes, "include_body skipped in multi-symbol outline mode; use get_file_context for targeted line spans")
 		}
-	}
-	if ov != nil {
-		resp.Snapshot = ov.stampSnapshot(resp.Snapshot)
 	}
 	resp.Hits = all
 	resp.ElapsedMs = float64(time.Since(start).Microseconds()) / 1000.0
@@ -641,24 +664,27 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 			IncludeDocuments:   true,
 		})
 		if err != nil {
-			return resp, err
-		}
-		for _, r := range tResp.Results {
-			if len(r.Document) == 0 {
-				continue
+			if len(byID) == 0 {
+				return resp, err
 			}
-			var doc storedSymbolDoc
-			if json.Unmarshal(r.Document, &doc) != nil {
-				continue
+		} else {
+			for _, r := range tResp.Results {
+				if len(r.Document) == 0 {
+					continue
+				}
+				var doc storedSymbolDoc
+				if json.Unmarshal(r.Document, &doc) != nil {
+					continue
+				}
+				if doc.ID == "" {
+					doc.ID = string(r.DocumentID)
+				}
+				bm25 := r.Score
+				if bm25 > 50.0 {
+					bm25 = 50.0
+				}
+				addCand(doc, "lexical", bm25)
 			}
-			if doc.ID == "" {
-				doc.ID = string(r.DocumentID)
-			}
-			bm25 := r.Score
-			if bm25 > 50.0 {
-				bm25 = 50.0
-			}
-			addCand(doc, "lexical", bm25)
 		}
 	}
 
@@ -930,6 +956,9 @@ func symbolMatchesCodeOpts(doc storedSymbolDoc, opts CodeOptions) bool {
 		return false
 	}
 	if v := strings.TrimSpace(opts.PathPrefix); v != "" && !strings.HasPrefix(doc.Path, v) {
+		return false
+	}
+	if v := strings.TrimSpace(opts.PathGlob); v != "" && !matchPathGlob(doc.Path, v) {
 		return false
 	}
 	return true

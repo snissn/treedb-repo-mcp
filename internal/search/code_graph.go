@@ -187,13 +187,14 @@ type storedPackedCall struct {
 }
 
 type edgeQueryCtx struct {
-	view       *collections.CollectionReadView
-	nativeView *store.NativeGraphView
-	packedV2   bool
-	masked     map[string]struct{}
-	maskedIDs  map[string]struct{}
-	ov         *commitOverlay
-	docCache   map[string]*storedCallerEdgesDoc
+	view             *collections.CollectionReadView
+	nativeView       *store.NativeGraphView
+	packedV2         bool
+	masked           map[string]struct{}
+	maskedIDs        map[string]struct{}
+	ov               *commitOverlay
+	docCache         map[string]*storedCallerEdgesDoc
+	calleePathPrefix string
 }
 
 func isPackedEdgesV2(col *collections.Collection) bool {
@@ -303,11 +304,12 @@ func (e *Engine) CodeGraph(ctx context.Context, opts CodeGraphOptions) (CodeGrap
 	if sym == "" {
 		sym = strings.TrimSpace(opts.Query)
 	}
-	if sym == "" {
-		for _, s := range opts.Symbols {
-			if t := strings.TrimSpace(s); t != "" {
+	nonEmptySymbols := 0
+	for _, s := range opts.Symbols {
+		if t := strings.TrimSpace(s); t != "" {
+			nonEmptySymbols++
+			if sym == "" {
 				sym = t
-				break
 			}
 		}
 	}
@@ -317,7 +319,13 @@ func (e *Engine) CodeGraph(ctx context.Context, opts CodeGraphOptions) (CodeGrap
 	opts.Symbol = sym
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	if mode == "" {
-		mode = "summary"
+		if nonEmptySymbols > 1 {
+			mode = "call_tree"
+		} else {
+			mode = "summary"
+		}
+	} else if nonEmptySymbols > 1 && mode != "call_tree" {
+		return CodeGraphResponse{}, errors.New("batch symbols requires mode=call_tree (or omit mode)")
 	}
 	switch mode {
 	case "summary", "call_tree", "callers", "callees", "blast_radius", "impact", "call_path":
@@ -376,9 +384,6 @@ func (e *Engine) codeGraphWithOverlay(
 	topK := normalizeCodeGraphTopK(opts.TopK)
 	pathFilter := filepath.ToSlash(strings.TrimSpace(opts.Path))
 	pathPrefix := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "./")
-	if pathFilter == "" && pathPrefix != "" {
-		pathFilter = pathPrefix
-	}
 
 	resp := CodeGraphResponse{
 		Symbol:   sym,
@@ -407,6 +412,9 @@ func (e *Engine) codeGraphWithOverlay(
 	eqc := &edgeQueryCtx{
 		masked: masked,
 		ov:     ov,
+	}
+	if mode != "call_tree" {
+		eqc.calleePathPrefix = pathPrefix
 	}
 	if len(masked) > 0 {
 		maskedIDs := make(map[string]struct{}, len(masked))
@@ -442,6 +450,7 @@ func (e *Engine) codeGraphWithOverlay(
 	if mode == "summary" || mode == "blast_radius" || opts.IncludeBody {
 		defOpts := SymbolOptions{
 			Name:        sym,
+			PathPrefix:  pathPrefix,
 			Ref:         opts.Ref,
 			DefsOnly:    true,
 			IncludeBody: opts.IncludeBody,
@@ -449,12 +458,12 @@ func (e *Engine) codeGraphWithOverlay(
 		}
 		if symRes, err := e.SearchSymbols(ctx, defOpts); err == nil && len(symRes.Hits) > 0 {
 			for _, h := range symRes.Hits {
-				if !matchesPathFilter(h.Path, pathFilter) {
+				if !matchesPathFilter(h.Path, pathFilter) || (pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix)) {
 					continue
 				}
 				resp.Definitions = append(resp.Definitions, h)
 			}
-			if len(resp.Definitions) == 0 {
+			if len(resp.Definitions) == 0 && pathFilter == "" && pathPrefix == "" {
 				resp.Definitions = symRes.Hits[:min(3, len(symRes.Hits))]
 			}
 		}
@@ -701,7 +710,7 @@ func (e *Engine) codeGraphWithOverlay(
 					callees := make([]CodeGraphEdgeHit, 0, min(len(rawCallees), 48))
 					seenCalleePair := make(map[string]struct{}, 32)
 					for _, c := range rawCallees {
-						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialBuiltinCallee(c.CalleeName) {
+						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
 							continue
 						}
 						pk := strings.ToLower(c.CallerQualifiedName) + "->" + strings.ToLower(c.CalleeQualifiedName)
@@ -786,12 +795,14 @@ func (e *Engine) codeGraphWithOverlay(
 	return resp, nil
 }
 
+const maxPackedCallerDocCache = 256
+
 func (e *Engine) fetchPackedCallerDocs(ctx context.Context, eqc *edgeQueryCtx, ids [][]byte) ([]*storedCallerEdgesDoc, error) {
 	if len(ids) == 0 || eqc == nil || eqc.view == nil {
 		return nil, nil
 	}
 	if eqc.docCache == nil {
-		eqc.docCache = make(map[string]*storedCallerEdgesDoc, len(ids))
+		eqc.docCache = make(map[string]*storedCallerEdgesDoc, min(len(ids), maxPackedCallerDocCache))
 	}
 	orderedIDs := make([]string, len(ids))
 	var missingIDs [][]byte
@@ -802,6 +813,7 @@ func (e *Engine) fetchPackedCallerDocs(ctx context.Context, eqc *edgeQueryCtx, i
 			missingIDs = append(missingIDs, id)
 		}
 	}
+	fetched := make(map[string]*storedCallerEdgesDoc, len(missingIDs))
 	if len(missingIDs) > 0 {
 		if ctx == nil {
 			ctx = context.Background()
@@ -819,21 +831,34 @@ func (e *Engine) fetchPackedCallerDocs(ctx context.Context, eqc *edgeQueryCtx, i
 			for _, r := range resp.Results {
 				docID := string(r.ID)
 				if !r.Found || len(r.Document) == 0 {
-					eqc.docCache[docID] = nil
+					fetched[docID] = nil
+					if len(eqc.docCache) < maxPackedCallerDocCache {
+						eqc.docCache[docID] = nil
+					}
 					continue
 				}
 				var callerDoc storedCallerEdgesDoc
 				if json.Unmarshal(r.Document, &callerDoc) != nil {
-					eqc.docCache[docID] = nil
+					fetched[docID] = nil
+					if len(eqc.docCache) < maxPackedCallerDocCache {
+						eqc.docCache[docID] = nil
+					}
 					continue
 				}
-				eqc.docCache[docID] = &callerDoc
+				fetched[docID] = &callerDoc
+				if len(eqc.docCache) < maxPackedCallerDocCache {
+					eqc.docCache[docID] = &callerDoc
+				}
 			}
 		}
 	}
 	out := make([]*storedCallerEdgesDoc, 0, len(orderedIDs))
 	for _, docID := range orderedIDs {
-		if doc := eqc.docCache[docID]; doc != nil {
+		doc, ok := eqc.docCache[docID]
+		if !ok {
+			doc = fetched[docID]
+		}
+		if doc != nil {
 			out = append(out, doc)
 		}
 	}
@@ -1242,7 +1267,7 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 			if !isQualified && !strings.EqualFold(ed.CallerName, bare) {
 				return true
 			}
-			if !matchesPathFilter(ed.Path, pathFilter) {
+			if !matchesPathFilter(ed.Path, pathFilter) || (eqc != nil && eqc.calleePathPrefix != "" && !strings.HasPrefix(ed.Path, eqc.calleePathPrefix)) {
 				return true
 			}
 			dk := dedupKey{calleeQual: ed.CalleeQualifiedName, path: ed.Path, line: ed.Line}
@@ -1288,7 +1313,7 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 					if !isQualified && !strings.EqualFold(d.CallerName, bare) {
 						continue
 					}
-					if !matchesPathFilter(d.Path, pathFilter) {
+					if !matchesPathFilter(d.Path, pathFilter) || (eqc != nil && eqc.calleePathPrefix != "" && !strings.HasPrefix(d.Path, eqc.calleePathPrefix)) {
 						continue
 					}
 					dk := dedupKey{calleeQual: d.CalleeQualifiedName, path: d.Path, line: d.Line}
@@ -1356,7 +1381,7 @@ func (e *Engine) lookupCallees(ctx context.Context, sym, pathFilter string, eqc 
 		if !isQualified && !strings.EqualFold(d.CallerName, bare) {
 			continue
 		}
-		if !matchesPathFilter(d.Path, pathFilter) {
+		if !matchesPathFilter(d.Path, pathFilter) || (eqc != nil && eqc.calleePathPrefix != "" && !strings.HasPrefix(d.Path, eqc.calleePathPrefix)) {
 			continue
 		}
 		dk := dedupKey{calleeQual: d.CalleeQualifiedName, path: d.Path, line: d.Line}
@@ -1426,12 +1451,17 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 		if err == nil && len(res.Hits) > 0 {
 			bestIdx := -1
 			bestScore := -1
+			calleeHasQual := strings.ContainsAny(callees[i].CalleeQualifiedName, ".:")
 			for idx, h := range res.Hits {
 				if !strings.EqualFold(h.Name, callees[i].CalleeName) {
 					continue
 				}
+				candHasQual := strings.Contains(h.QualifiedName, ".") || strings.Contains(h.QualifiedName, "::")
+				if calleeHasQual && candHasQual && !qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) {
+					continue
+				}
 				sc := 0
-				if qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) && (strings.Contains(h.QualifiedName, ".") || strings.Contains(h.QualifiedName, "::")) {
+				if qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) && candHasQual {
 					sc += 100
 				}
 				if filepath.Dir(h.Path) == callerDir {
@@ -1844,15 +1874,42 @@ func (e *Engine) computeCallPath(
 	return nil, false, nil
 }
 
-func isTrivialBuiltinCallee(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "len", "cap", "make", "append", "copy", "delete", "close", "panic", "recover",
-		"print", "println", "isinstance", "issubclass", "getattr", "setattr", "hasattr",
-		"str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple", "super",
-		"type", "range", "enumerate", "min", "max", "sum", "abs", "sorted",
-		"some", "none", "ok", "err", "unwrap", "clone", "into", "from", "as_ref":
-		return true
+func isTrivialLanguageBuiltin(lang, name string) bool {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return false
+	}
+	l := strings.ToLower(strings.TrimSpace(lang))
+	switch l {
+	case "go":
+		switch n {
+		case "len", "cap", "make", "append", "copy", "delete", "close", "panic", "recover",
+			"new", "min", "max", "clear", "print", "println":
+			return true
+		}
+		return false
+	case "python":
+		switch n {
+		case "len", "print", "isinstance", "issubclass", "getattr", "setattr", "hasattr",
+			"str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple", "super",
+			"type", "range", "enumerate", "zip", "min", "max", "sum", "abs", "sorted":
+			return true
+		}
+		return false
+	case "rust":
+		switch n {
+		case "Some", "None", "Ok", "Err", "unwrap", "clone", "into", "from", "as_ref":
+			return true
+		}
+		return false
 	default:
+		switch n {
+		case "len", "cap", "make", "append", "copy", "delete", "close", "panic", "recover",
+			"print", "println", "isinstance", "issubclass", "getattr", "setattr", "hasattr",
+			"str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple", "super",
+			"type", "range", "enumerate", "zip", "min", "max", "sum", "abs", "sorted":
+			return true
+		}
 		return false
 	}
 }

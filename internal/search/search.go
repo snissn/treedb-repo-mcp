@@ -1281,19 +1281,6 @@ func (e *Engine) SearchCode(ctx context.Context, opts CodeOptions) (Response, er
 	if strings.TrimSpace(opts.Query) == "" && hasFileListFilter(opts) {
 		return e.listCodeFiles(ctx, opts, time.Now())
 	}
-	if strings.TrimSpace(opts.PathGlob) != "" {
-		requestedTopK := normalizeTopK(opts.TopK)
-		fetchOpts := opts
-		if fetchOpts.internalFetchTopK < max(requestedTopK*4, 60) {
-			fetchOpts.internalFetchTopK = max(requestedTopK*4, 60)
-		}
-		res, err := e.searchCodeWithVec(ctx, fetchOpts, nil, false, nil)
-		if err != nil {
-			return res, err
-		}
-		res.Hits = filterHitsByPathGlob(res.Hits, opts.PathGlob, requestedTopK)
-		return res, nil
-	}
 	return e.searchCodeWithVec(ctx, opts, nil, false, nil)
 }
 
@@ -1448,8 +1435,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		return Response{}, err
 	}
 
-	// Pure lexical with Explain requested and no scalar filter/pathPrefix/excludeTests -> direct SearchText to surface full TextSearchExplain!
-	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && !opts.ExcludeTests {
+	pathGlob := strings.TrimSpace(opts.PathGlob)
+
+	// Pure lexical with Explain requested and no scalar filter/pathPrefix/pathGlob/excludeTests -> direct SearchText to surface full TextSearchExplain!
+	if mode == "lexical" && opts.Explain && filter == nil && pathPrefix == "" && pathGlob == "" && !opts.ExcludeTests {
 		reqTopK := topK
 		if dedupeContent {
 			reqTopK = dedupeOverfetchTopK(topK)
@@ -1512,7 +1501,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if dedupeContent {
 		reqTopK = max(reqTopK, dedupeOverfetchTopK(topK))
 	}
-	if pathPrefix != "" || opts.ExcludeTests {
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests {
 		reqTopK = max(reqTopK, min(topK*8, 200))
 	}
 	if filter != nil && (mode == "vector" || mode == "hybrid") {
@@ -1601,10 +1590,14 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	hits := decodeRepoHybridResultsWithFormat(repoSpec, hResp.Results, opts.Query, df)
 	omittedPost := 0
 	moreAfterTopK := false
-	if pathPrefix != "" || opts.ExcludeTests || (filter != nil && usedVector) {
+	if pathPrefix != "" || pathGlob != "" || opts.ExcludeTests || (filter != nil && usedVector) {
 		filtered := make([]Hit, 0, len(hits))
 		for _, h := range hits {
 			if pathPrefix != "" && !strings.HasPrefix(h.Path, pathPrefix) {
+				omittedPost++
+				continue
+			}
+			if pathGlob != "" && !matchPathGlob(h.Path, pathGlob) {
 				omittedPost++
 				continue
 			}
@@ -4743,6 +4736,9 @@ func hitMatchesCodeOpts(h Hit, cfg config.Config, opts CodeOptions) bool {
 		}
 	}
 	if v := strings.TrimSpace(opts.Path); v != "" && h.Path != v {
+		return false
+	}
+	if v := strings.TrimSpace(opts.PathGlob); v != "" && !matchPathGlob(h.Path, v) {
 		return false
 	}
 	return true

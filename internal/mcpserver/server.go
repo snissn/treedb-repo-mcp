@@ -83,6 +83,26 @@ func isCodeOnlyTool(name string, multiMode bool) bool {
 }
 
 type reqMetaContextKey struct{}
+type codeOnlyContextKey struct{}
+
+func withCodeOnly(ctx context.Context, v bool) context.Context {
+	if !v {
+		return ctx
+	}
+	return context.WithValue(ctx, codeOnlyContextKey{}, true)
+}
+
+func (s *Server) isCodeOnly(ctx context.Context) bool {
+	if s != nil && s.codeOnly {
+		return true
+	}
+	if ctx != nil {
+		if v, ok := ctx.Value(codeOnlyContextKey{}).(bool); ok && v {
+			return true
+		}
+	}
+	return false
+}
 
 type fileContextPathArg struct {
 	Path         string `json:"path"`
@@ -371,7 +391,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 				"name":    ServerName,
 				"version": ServerVersion,
 			},
-			"instructions": s.serverInstructions(),
+			"instructions": s.serverInstructionsFor(ctx),
 		}
 	case "notifications/initialized", "notifications/cancelled":
 		if isNotification {
@@ -381,7 +401,7 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder(), s.memoryOnly, s.codeOnly, s.multiMode)}
+		result = map[string]any{"tools": toolDefinitions(s.hasAnyEmbedder(), s.memoryOnly, s.isCodeOnly(ctx), s.multiMode)}
 	case "tools/call":
 		var params toolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -409,6 +429,10 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, error) 
 }
 
 func (s *Server) serverInstructions() string {
+	return s.serverInstructionsFor(context.Background())
+}
+
+func (s *Server) serverInstructionsFor(ctx context.Context) string {
 	if s.memoryOnly {
 		return "TreeDB standalone Agentic Memory & Coordination server (zero external services). " +
 			"Call memory_pack at the start of a task to load the active branch handoff, top hybrid Knowledge Base memories, and 1-hop graph context inside a strict token budget. " +
@@ -417,7 +441,7 @@ func (s *Server) serverInstructions() string {
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
 			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
 	}
-	if s.codeOnly {
+	if s.isCodeOnly(ctx) {
 		return "TreeDB code-only MCP. Execute in <=3 parallel MCP waves (issue multiple batched MCP calls per turn; avoid shell grep/find/cat): " +
 			"Wave 1 (parallel): search_code(path_prefix=..., path_glob=...) to list directory/glob files + phrase_search(phrases=[...], exclude_tests=true) + find_symbol(names=[...], defs_only=true, include_body=true). " +
 			"Wave 2 (parallel): code_graph(symbols=[...], mode=\"call_tree\", include_tests=false) + find_symbol(paths=[...]) for AST outlines. " +
@@ -638,7 +662,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.R
 	if s.memoryOnly && !isMemoryOnlyTool(name) {
 		return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
 	}
-	if s.codeOnly && !isCodeOnlyTool(name, s.multiMode) {
+	if s.isCodeOnly(ctx) && !isCodeOnlyTool(name, s.multiMode) {
 		return errToolResult(fmt.Sprintf("tool %q is unavailable in code-only mode", name))
 	}
 	switch name {
@@ -1939,7 +1963,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept, Last-Event-ID, Mcp-Session-Id, X-Agent-Id, X-Session-Id, X-Conversation-Id, X-Agent-Host, X-Client-Name, X-Client-Version, X-Harness, X-Model, X-TreeDB-Code-Only")
 		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1971,6 +1995,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reqCtx := r.Context()
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "true") ||
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("code_only")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("code_only")), "true") {
+		reqCtx = withCodeOnly(reqCtx, true)
+	}
 	mcpSess := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
 	var methodPeek struct {
 		Method string `json:"method"`
@@ -2061,6 +2091,10 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 // RunStdioProxy forwards newline-delimited MCP JSON-RPC requests on in to a
 // running daemon over sockPath (auto-starting it via autoStartArgs if needed).
 func RunStdioProxy(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer) error {
+	return RunStdioProxyWithCodeOnly(ctx, sockPath, autoStartArgs, in, out, false)
+}
+
+func RunStdioProxyWithCodeOnly(ctx context.Context, sockPath string, autoStartArgs []string, in io.Reader, out io.Writer, codeOnly bool) error {
 	if err := ensureDaemonSocket(ctx, sockPath, autoStartArgs); err != nil {
 		return err
 	}
@@ -2089,6 +2123,9 @@ func RunStdioProxy(ctx context.Context, sockPath string, autoStartArgs []string,
 			return err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if codeOnly {
+			req.Header.Set("X-TreeDB-Code-Only", "1")
+		}
 		writeProxyErr := func(msg string) error {
 			var peek struct {
 				ID json.RawMessage `json:"id"`

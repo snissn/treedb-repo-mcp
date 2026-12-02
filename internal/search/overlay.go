@@ -1135,6 +1135,9 @@ func (e *Engine) searchOverlayCode(
 		if pathPrefix != "" && !strings.HasPrefix(f.Path, pathPrefix) {
 			continue
 		}
+		if v := strings.TrimSpace(opts.PathGlob); v != "" && !matchPathGlob(f.Path, v) {
+			continue
+		}
 		if opts.ExcludeTests && isTestSourcePath(f.Path) {
 			continue
 		}
