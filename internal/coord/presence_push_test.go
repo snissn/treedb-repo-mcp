@@ -192,3 +192,148 @@ func TestActiveAgentsUnifiedPresenceIndexed(t *testing.T) {
 		t.Fatalf("expected agent_presence secondary/range index hits, got %+v", stats.PerIndexHits)
 	}
 }
+
+func TestPresenceAndPiggyCachesAreStrictlyBounded(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	for i := 0; i < maxPresenceCacheEntries+40; i++ {
+		now = now.Add(time.Second)
+		svc.TouchPresencePassive(TouchPresenceInput{
+			AgentID: "ephemeral-agent-" + string(rune('a'+i%26)) + "-" + time.Duration(i).String(),
+			Repo:    "snissn/gomap",
+			Status:  "working",
+		})
+	}
+	svc.presence.cacheMu.Lock()
+	cacheLen := len(svc.presence.cache)
+	svc.presence.cacheMu.Unlock()
+	if cacheLen > maxPresenceCacheEntries {
+		t.Fatalf("presence cache exceeded cap: got %d > %d", cacheLen, maxPresenceCacheEntries)
+	}
+
+	for i := 0; i < maxPiggySeqEntries+40; i++ {
+		svc.PopPiggybackMessages(ctx, "caller-"+time.Duration(i).String(), 5)
+	}
+	svc.presence.piggyMu.Lock()
+	piggyLen := len(svc.presence.piggyLastSeq)
+	svc.presence.piggyMu.Unlock()
+	if piggyLen > maxPiggySeqEntries {
+		t.Fatalf("piggyLastSeq cache exceeded cap: got %d > %d", piggyLen, maxPiggySeqEntries)
+	}
+}
+
+func TestFullSubscriberChannelAndRepoMismatchDoNotFalselyMarkDelivered(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	sub, unsub, err := svc.SubscribeMessages("agent-slow", "sse", "sess-1", "host1", "snissn/gomap")
+	if err != nil {
+		t.Fatalf("SubscribeMessages: %v", err)
+	}
+	defer unsub()
+
+	// 1. Message for a DIFFERENT repo must NOT be pushed to snissn/gomap subscriber or marked delivered.
+	otherRepoMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-slow",
+		Repo:        "snissn/physics",
+		Body:        "Other repo notice",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage other repo: %v", err)
+	}
+	if otherRepoMsg.DeliveryMode != "queued" || otherRepoMsg.PushedLiveCount != 0 {
+		t.Fatalf("expected queued/0 for repo mismatch, got mode=%q count=%d", otherRepoMsg.DeliveryMode, otherRepoMsg.PushedLiveCount)
+	}
+
+	// 2. Fill the 32-slot subscriber channel without reading it.
+	for i := 0; i < cap(sub.Ch); i++ {
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   "agent-slow",
+			Repo:        "snissn/gomap",
+			Body:        "fill message",
+		})
+		if err != nil {
+			t.Fatalf("fill send %d: %v", i, err)
+		}
+		if m.DeliveryMode != "live_push" {
+			t.Fatalf("expected live_push while buffer has room (i=%d), got %q", i, m.DeliveryMode)
+		}
+	}
+
+	// 3. The 33rd message cannot fit in sub.Ch -> must stay queued and be recovered by piggyback.
+	overflowMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-slow",
+		Repo:        "snissn/gomap",
+		Body:        "overflow message must not be lost",
+	})
+	if err != nil {
+		t.Fatalf("overflow send: %v", err)
+	}
+	if overflowMsg.DeliveryMode != "queued" || overflowMsg.PushedLiveCount != 0 {
+		t.Fatalf("expected queued/0 when subscriber channel full, got mode=%q count=%d", overflowMsg.DeliveryMode, overflowMsg.PushedLiveCount)
+	}
+
+	got := svc.PopPiggybackMessages(ctx, "agent-slow", 10)
+	foundOverflow, foundOtherRepo := false, false
+	for _, m := range got {
+		if m.ID == overflowMsg.ID {
+			foundOverflow = true
+		}
+		if m.ID == otherRepoMsg.ID {
+			foundOtherRepo = true
+		}
+	}
+	if !foundOverflow || !foundOtherRepo {
+		t.Fatalf("expected piggyback to recover overflow (%v) and other-repo (%v) messages, got %d msgs", foundOverflow, foundOtherRepo, len(got))
+	}
+}
+
+func TestPiggybackDoesNotStrandOlderUndeliveredBeyond25(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	const total = 35
+	sentIDs := make(map[string]bool, total)
+	for i := 0; i < total; i++ {
+		m, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   "agent-burst",
+			Body:        "burst message",
+		})
+		if err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+		sentIDs[m.ID] = true
+	}
+
+	seen := make(map[string]bool, total)
+	for round := 0; round < 12; round++ {
+		batch := svc.PopPiggybackMessages(ctx, "agent-burst", 5)
+		if len(batch) == 0 {
+			break
+		}
+		for _, m := range batch {
+			if seen[m.ID] {
+				t.Fatalf("duplicate piggyback delivery for %s", m.ID)
+			}
+			seen[m.ID] = true
+		}
+	}
+	if len(seen) != total {
+		t.Fatalf("expected all %d undelivered unread messages to be delivered across piggyback batches without stranding, got %d", total, len(seen))
+	}
+}
+

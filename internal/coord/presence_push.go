@@ -23,6 +23,11 @@ const (
 	// presence touches when key agent metadata hasn't changed.
 	passivePersistInterval = 30 * time.Second
 
+	// Bounded ephemeral cache caps (TreeDB remains the durable source of truth).
+	maxPresenceCacheEntries = 256
+	presenceCacheTTLSec     = 30 * 60
+	maxPiggySeqEntries      = 512
+
 	// onlineThresholdSec marks an agent as "online" if seen within 5 minutes.
 	onlineThresholdSec = 5 * 60
 	// activeThresholdSec marks an agent as "active" if seen within 15 minutes.
@@ -297,25 +302,37 @@ func (b *pushBroker) LiveTargetsFor(toLower, fromLower, repoLower string, broadc
 	return out
 }
 
-// Publish fans out rec to all matching live push subscribers without blocking.
-// Returns the number of subscriber streams that accepted rec.
-func (b *pushBroker) Publish(rec MessageRecord) int {
+// Publish fans out rec to all matching live push subscribers without blocking,
+// respecting each subscriber's repo filter and channel capacity.
+// Returns the deduplicated agent IDs that actually accepted rec into their stream buffer.
+func (b *pushBroker) Publish(rec MessageRecord) []string {
 	if b == nil {
-		return 0
+		return nil
 	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed || len(b.byAgent) == 0 {
-		return 0
+		return nil
 	}
-	delivered := 0
-	sendToMap := func(subs map[uint64]*PushSubscription) {
+	subMatchesRepo := func(sub *PushSubscription) bool {
+		if rec.RepoLower == "" || sub.Repo == "" {
+			return true
+		}
+		return strings.ToLower(sub.Repo) == rec.RepoLower
+	}
+	acceptedAgents := make(map[string]string)
+	sendToMap := func(low string, subs map[uint64]*PushSubscription) {
 		for _, sub := range subs {
+			if !subMatchesRepo(sub) {
+				continue
+			}
 			select {
 			case sub.Ch <- rec:
-				delivered++
+				if _, exists := acceptedAgents[low]; !exists {
+					acceptedAgents[low] = sub.AgentID
+				}
 			default:
-				// Subscriber buffer full; message remains durable in TreeDB for catch-up.
+				// Subscriber buffer full; do not mark delivered so piggyback/catch-up recovers it.
 			}
 		}
 	}
@@ -324,14 +341,20 @@ func (b *pushBroker) Publish(rec MessageRecord) int {
 			if low == rec.FromLower {
 				continue
 			}
-			sendToMap(subs)
+			sendToMap(low, subs)
 		}
-		return delivered
+	} else if subs := b.byAgent[rec.ToLower]; len(subs) > 0 {
+		sendToMap(rec.ToLower, subs)
 	}
-	if subs := b.byAgent[rec.ToLower]; len(subs) > 0 {
-		sendToMap(subs)
+	if len(acceptedAgents) == 0 {
+		return nil
 	}
-	return delivered
+	out := make([]string, 0, len(acceptedAgents))
+	for _, aid := range acceptedAgents {
+		out = append(out, aid)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (b *pushBroker) Snapshot() map[string]brokerAgentSnapshot {
@@ -614,9 +637,84 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	}
 
 	s.presence.cacheMu.Lock()
-	s.presence.cache[low] = presenceCacheEntry{rec: rec, lastPersisted: persistedAt}
+	s.presence.putCacheLocked(low, presenceCacheEntry{rec: rec, lastPersisted: persistedAt}, nowUnix)
 	s.presence.cacheMu.Unlock()
 	return rec, nil
+}
+
+func (p *presenceState) putCacheLocked(low string, entry presenceCacheEntry, nowUnix int64) {
+	if p.cache == nil {
+		p.cache = make(map[string]presenceCacheEntry)
+	}
+	p.cache[low] = entry
+	if len(p.cache) <= maxPresenceCacheEntries {
+		return
+	}
+	// Evict expired entries first.
+	cutoff := nowUnix - presenceCacheTTLSec
+	for k, v := range p.cache {
+		if k != low && v.rec.LastSeenAt < cutoff {
+			delete(p.cache, k)
+		}
+	}
+	// If still over cap, evict oldest entries down to cap.
+	for len(p.cache) > maxPresenceCacheEntries {
+		oldestKey := ""
+		var oldestAt int64 = 1<<62 - 1
+		for k, v := range p.cache {
+			if k == low {
+				continue
+			}
+			if v.rec.LastSeenAt < oldestAt {
+				oldestAt = v.rec.LastSeenAt
+				oldestKey = k
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(p.cache, oldestKey)
+	}
+}
+
+func (p *presenceState) pruneExpiredCacheLocked(nowUnix int64) {
+	if len(p.cache) == 0 {
+		return
+	}
+	cutoff := nowUnix - presenceCacheTTLSec
+	for k, v := range p.cache {
+		if v.rec.LastSeenAt < cutoff {
+			delete(p.cache, k)
+		}
+	}
+}
+
+func (p *presenceState) setPiggySeqLocked(low string, seq uint64) {
+	if p.piggyLastSeq == nil {
+		p.piggyLastSeq = make(map[string]uint64)
+	}
+	if len(p.piggyLastSeq) >= maxPiggySeqEntries {
+		// Evict entries with lowest sequence numbers (oldest idle callers);
+		// evicted callers simply run one indexed TreeDB check on their next call.
+		target := maxPiggySeqEntries / 2
+		type kv struct {
+			k string
+			v uint64
+		}
+		items := make([]kv, 0, len(p.piggyLastSeq))
+		for k, v := range p.piggyLastSeq {
+			items = append(items, kv{k: k, v: v})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].v < items[j].v })
+		for i := 0; i < len(items) && len(p.piggyLastSeq) > target; i++ {
+			if items[i].k != low {
+				delete(p.piggyLastSeq, items[i].k)
+			}
+		}
+	}
+	if p.piggyLastSeq[low] < seq {
+		p.piggyLastSeq[low] = seq
+	}
 }
 
 // WaitMessagesOptions configures low-resource blocking long-poll message wait.
@@ -793,8 +891,8 @@ func filterMessagesAfterID(msgs []MessageRecord, afterID string) []MessageRecord
 
 // PopPiggybackMessages checks for unread messages that have not yet been
 // delivered to agentID, using an O(1) atomic sequence fast path so idle calls
-// do zero TreeDB reads. Returned messages are marked delivered via "piggyback"
-// (remaining unread until explicitly acked).
+// do zero TreeDB reads. Applies the undelivered predicate BEFORE limiting so
+// older undelivered messages are never stranded behind newer delivered ones.
 func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limit int) []MessageRecord {
 	if s == nil || s.msgCol == nil {
 		return nil
@@ -816,26 +914,52 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 	if limit <= 0 {
 		limit = 5
 	}
-	unreadOnly := true
-	inbox, err := s.Inbox(ctx, InboxOptions{
-		AgentID:    aid,
-		UnreadOnly: &unreadOnly,
-		Limit:      25,
-	})
-	if err != nil {
-		return nil
+
+	// Query all candidate messages for agentID via TreeDB's to_lower + broadcast
+	// secondary indexes, filter undelivered unread BEFORE applying limit.
+	s.mu.Lock()
+	nowUnix := s.now().Unix()
+	var candidates []MessageRecord
+	if ids, ok := s.findMessageIDsForAgentLocked(aid); ok {
+		candidates = s.loadMessagesByIDsLocked(ids)
+	} else {
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+			var rec MessageRecord
+			if json.Unmarshal(doc, &rec) == nil {
+				candidates = append(candidates, rec)
+			}
+			return nil
+		})
 	}
+	s.mu.Unlock()
+
 	var undelivered []MessageRecord
-	for _, m := range inbox.Messages {
+	for _, m := range candidates {
+		if m.ExpiresAt > 0 && nowUnix > m.ExpiresAt {
+			continue
+		}
+		if !messageMatchesAgent(m, low) || !isUnreadForAgent(m, low) {
+			continue
+		}
 		if m.DeliveredBy != nil {
 			if _, ok := m.DeliveredBy[low]; ok {
 				continue
 			}
 		}
+		m.Unread = true
 		undelivered = append(undelivered, m)
-		if len(undelivered) >= limit {
-			break
+	}
+	sort.Slice(undelivered, func(i, j int) bool {
+		if undelivered[i].CreatedAt != undelivered[j].CreatedAt {
+			return undelivered[i].CreatedAt > undelivered[j].CreatedAt
 		}
+		return undelivered[i].ID > undelivered[j].ID
+	})
+
+	hasMore := len(undelivered) > limit
+	if hasMore {
+		undelivered = undelivered[:limit]
 	}
 	if len(undelivered) > 0 && !s.readOnly {
 		ids := make([]string, 0, len(undelivered))
@@ -844,12 +968,10 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 		}
 		s.MarkDelivered(ctx, aid, ids, "piggyback")
 	}
-	// Advance piggyLastSeq to curSeq only if we didn't truncate undelivered messages.
-	if len(undelivered) < limit {
+	// Advance bounded piggyLastSeq to curSeq only when no undelivered messages remain.
+	if !hasMore {
 		s.presence.piggyMu.Lock()
-		if s.presence.piggyLastSeq[low] < curSeq {
-			s.presence.piggyLastSeq[low] = curSeq
-		}
+		s.presence.setPiggySeqLocked(low, curSeq)
 		s.presence.piggyMu.Unlock()
 	}
 	return undelivered
@@ -1031,8 +1153,9 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 		a.LastSeenISO = rec.LastSeenISO
 	}
 
-	// 1b. Overlay freshest in-memory passive presence cache.
+	// 1b. Overlay freshest entries from bounded ephemeral passive-throttle buffer.
 	s.presence.cacheMu.Lock()
+	s.presence.pruneExpiredCacheLocked(nowUnix)
 	for _, entry := range s.presence.cache {
 		rec := entry.rec
 		if opts.SinceUnix > 0 && rec.LastSeenAt < opts.SinceUnix {

@@ -724,19 +724,6 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 	}
 	populateMessageLowerFields(&rec)
 
-	// Snapshot currently connected live push targets before persisting so
-	// TreeDB records delivery metadata atomically on insert.
-	if liveTargets := s.broker.LiveTargetsFor(rec.ToLower, rec.FromLower, rec.RepoLower, rec.Broadcast); len(liveTargets) > 0 {
-		rec.PushedLiveTo = liveTargets
-		rec.PushedLiveCount = len(liveTargets)
-		rec.DeliveryMode = "live_push"
-		rec.DeliveredBy = make(map[string]int64, len(liveTargets))
-		for _, target := range liveTargets {
-			rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
-		}
-		rec.DeliveredCount = len(rec.DeliveredBy)
-	}
-
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return MessageRecord{}, err
@@ -744,18 +731,32 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 	if _, err := s.msgCol.Insert([]byte(rec.ID), raw); err != nil {
 		return MessageRecord{}, fmt.Errorf("coord: insert message: %w", err)
 	}
+	// Attempt non-blocking live push first and record delivery ONLY for
+	// subscribers whose stream actually accepted the message (respecting repo
+	// filter and channel buffer capacity).
+	if s.broker != nil {
+		if accepted := s.broker.Publish(rec); len(accepted) > 0 {
+			rec.PushedLiveTo = accepted
+			rec.PushedLiveCount = len(accepted)
+			rec.DeliveryMode = "live_push"
+			rec.DeliveredBy = make(map[string]int64, len(accepted))
+			for _, target := range accepted {
+				rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
+			}
+			rec.DeliveredCount = len(rec.DeliveredBy)
+			if updated, mErr := json.Marshal(rec); mErr == nil {
+				_ = putDoc(s.msgCol, []byte(rec.ID), updated)
+			}
+		}
+	}
 	if flush {
 		if err := s.flushLocked(); err != nil {
 			return rec, err
 		}
 	}
-	// Bump sequence for O(1) piggyback push fast-path and fan out immediately to
-	// live push subscribers (non-blocking channel send, zero I/O under lock).
+	// Bump sequence for O(1) piggyback push fast-path.
 	if s.presence != nil {
 		s.presence.msgSeq.Add(1)
-	}
-	if s.broker != nil {
-		s.broker.Publish(rec)
 	}
 	return rec, nil
 }
