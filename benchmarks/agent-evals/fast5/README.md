@@ -29,6 +29,29 @@ Paired head-to-head agent evaluations comparing **Vanilla** (standard shell/grep
 - **†`gpt-6.2-sol (low)`:** Suites `CodeScaleBench`, `SWE-bench Pro (Hard)`, and `SWE-PolyBench` ran on the pre-merge v12 build; `LocBench v1` (`N=5`) was re-run against merged `main` (`811876e`, standalone artifact [`results_gpt_6_2_sol_low_locbench_811876e.json`](results_gpt_6_2_sol_low_locbench_811876e.json)), flipping `scikit-learn__scikit-learn-24076` from `0.182` (FAIL) to `0.667` (PASS) and `webcompat__webcompat.com-2731` to `0.947` (PASS), lifting overall pass rate to `16/20` (`80%`) and `Mean Score` to `0.635` (above Vanilla's `0.624`).
 
 ## Files
-- Manifest: [`fast5_manifest.json`](fast5_manifest.json)
-- Runners: [`run_fast5_benches.py`](run_fast5_benches.py) (Gemini API), [`run_codex_benches.py`](run_codex_benches.py) (Codex CLI)
+- Manifest & prep: [`fast5_manifest.json`](fast5_manifest.json), [`prepare_fast5_benches.py`](prepare_fast5_benches.py) (clones pinned base commits into `/tmp/fast5_bench_repos` and fetches CodeScaleBench `oracle_checks.py` + `task_spec.json` into `/tmp/fast5_bench_meta/csb`)
+- Runners: [`run_fast5_benches.py`](run_fast5_benches.py) (Gemini API), [`run_codex_benches.py`](run_codex_benches.py) (Codex CLI; auto-syncs missing TreeDB indexes before `--readonly` trials and runs preflight checks before spending tokens)
 - Scorecards: [`results_gemini_4_hydrogen_medium.json`](results_gemini_4_hydrogen_medium.json), [`results_gemini_4_neon_low.json`](results_gemini_4_neon_low.json), [`results_gpt_6_2_sol_low.json`](results_gpt_6_2_sol_low.json), [`results_gpt_6_2_sol_low_locbench_811876e.json`](results_gpt_6_2_sol_low_locbench_811876e.json), [`results_agy_subagent_locbench_2tasks.json`](results_agy_subagent_locbench_2tasks.json)
+
+## Reproduction
+
+```sh
+# 1. Provision pinned repo checkouts and CodeScaleBench oracle metadata
+python3 benchmarks/agent-evals/fast5/prepare_fast5_benches.py
+
+# 2. Build treedb-repo-mcp
+go build -o /tmp/treedb-repo-mcp ./cmd/treedb-repo-mcp
+
+# 3. Run Codex CLI evaluation (auto-syncs TreeDB indexes before trials)
+python3 benchmarks/agent-evals/fast5/run_codex_benches.py \
+  --treedb-bin /tmp/treedb-repo-mcp \
+  --shared-idx-dir /tmp/fast5_idx \
+  --model gpt-6.2-sol --effort low --resume
+
+# 4. Run Gemini API evaluation
+export GEMINI_API_KEY=...
+python3 benchmarks/agent-evals/fast5/run_fast5_benches.py \
+  --treedb-bin /tmp/treedb-repo-mcp \
+  --shared-idx-dir /tmp/fast5_idx \
+  --model gemini-4-hydrogen --thinking-level MEDIUM --resume
+```

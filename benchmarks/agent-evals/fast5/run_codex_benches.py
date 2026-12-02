@@ -21,6 +21,7 @@ from run_fast5_benches import (  # noqa: E402
     REPOS_DIR,
     grade_csb,
     grade_multifile,
+    validate_preflight,
 )
 
 DEFAULT_CODEX_BIN = shutil.which("codex") or "codex"
@@ -290,11 +291,33 @@ def main():
                     continue
                 jobs.append((suite, arm, t))
 
+    validate_preflight([t for _, _, t in jobs])
+    shared_idx_root = Path(args.shared_idx_dir)
+    if any(arm == "treedb" for _, arm, _ in jobs):
+        if not args.treedb_bin or not (Path(args.treedb_bin).exists() or shutil.which(args.treedb_bin)):
+            raise SystemExit(f"Preflight failed: treedb binary not found: {args.treedb_bin!r}")
+        shared_idx_root.mkdir(parents=True, exist_ok=True)
+        seen_slugs = set()
+        for _, arm, t in jobs:
+            if arm != "treedb":
+                continue
+            slug = t["repo_slug"]
+            if slug in seen_slugs:
+                continue
+            seen_slugs.add(slug)
+            idx_dir = shared_idx_root / slug
+            if not (idx_dir.exists() and any(idx_dir.iterdir())):
+                repo_dir = REPOS_DIR / slug
+                print(f"Syncing TreeDB index for {slug} -> {idx_dir}...", flush=True)
+                subprocess.run(
+                    [args.treedb_bin, "sync", "--repo", str(repo_dir), "--data-dir", str(idx_dir), "--no-github"],
+                    check=True,
+                )
+
     print(
         f"Running {len(jobs)} Codex trials ({args.model} effort={args.effort}, concurrency={args.concurrency})...",
         flush=True,
     )
-    shared_idx_root = Path(args.shared_idx_dir)
     write_lock = threading.Lock()
     pace_lock = threading.Lock()
     last_start = [0.0]

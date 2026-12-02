@@ -646,6 +646,30 @@ class DaemonPool:
             self._daemons.clear()
 
 
+def validate_preflight(tasks: list) -> None:
+    """Fail fast before spending tokens if required repos or CodeScaleBench oracle assets are missing."""
+    missing = []
+    seen = set()
+    for t in tasks:
+        slug = t["repo_slug"]
+        repo_dir = REPOS_DIR / slug
+        if slug not in seen:
+            seen.add(slug)
+            if not repo_dir.exists():
+                missing.append(f"missing repo checkout: {repo_dir}")
+        if t.get("suite") == "codescalebench":
+            meta_dir = Path(t.get("meta_dir", ""))
+            for req in ("oracle_checks.py", "task_spec.json"):
+                fp = meta_dir / req
+                if not fp.exists():
+                    missing.append(f"missing CodeScaleBench oracle asset for {t['task_id']}: {fp}")
+    if missing:
+        detail = "\n  - ".join(missing[:12])
+        raise SystemExit(
+            f"Preflight failed ({len(missing)} missing assets). Run prepare_fast5_benches.py first:\n  - {detail}"
+        )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="")
@@ -712,6 +736,7 @@ def main():
                         continue
                     jobs.append((tag, suite, arm, t))
 
+    validate_preflight([t for _, _, _, t in jobs])
     print(f"Running {len(jobs)} pending trials across {len(model_specs)} model(s) (concurrency={args.concurrency})...", flush=True)
     pool = DaemonPool(args.treedb_bin, Path(args.shared_idx_dir))
 
