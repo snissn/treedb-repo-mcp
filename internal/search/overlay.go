@@ -1422,7 +1422,20 @@ func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte int) (in
 	if lineEndRel >= 0 {
 		lineEnd = endByte + lineEndRel
 	}
-	excerpt := truncateUTF8Runes(strings.TrimSpace(body[lineStart:lineEnd]), 240)
+	rawLine := body[lineStart:lineEnd]
+	trimmedLeft := strings.TrimLeft(rawLine, " \t\r\n")
+	leadBytes := len(rawLine) - len(trimmedLeft)
+	exRaw := strings.TrimRight(trimmedLeft, " \t\r\n")
+	relByte := startByte - lineStart - leadBytes
+	if relByte < 0 {
+		relByte = 0
+	}
+	if relByte > len(exRaw) {
+		relByte = len(exRaw)
+	}
+	anchorRune := utf8.RuneCountInString(exRaw[:relByte])
+	matchLen := max(1, utf8.RuneCountInString(body[startByte:endByte]))
+	excerpt := cropRunesAroundAnchor(exRaw, anchorRune, matchLen, 240)
 	return startLine, endLine, excerpt
 }
 

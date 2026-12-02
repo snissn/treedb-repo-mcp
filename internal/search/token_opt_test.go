@@ -377,4 +377,41 @@ const uniqueDeepLineAnchorToken = 99
 	if len(globDedup.Hits) != 1 || globDedup.Hits[0].Path != "sub/dup.go" {
 		t.Fatalf("expected sub/dup.go to survive dedup under path_glob=sub/*, got %+v", globDedup.Hits)
 	}
+
+	// 12. Cross-file type-root method expansion & long-line match-anchor excerpt preservation.
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "types.go"), []byte("package sub\n\ntype CrossFileService struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	longLine := "package sub\n\nfunc (CrossFileService) CrossFileMethod() int { return List() }\n// " + strings.Repeat("padding ", 30) + "veryLateLineAnchorToken tail\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "sub", "methods.go"), []byte(longLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cfGraph, err := eng.CodeGraph(ctx, CodeGraphOptions{
+		Symbols: []string{"CrossFileService"},
+		Mode:    "call_tree",
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph CrossFileService: %v", err)
+	}
+	foundCrossFile := false
+	for _, ct := range cfGraph.CallTree {
+		if ct.From == "CrossFileService.CrossFileMethod" && ct.Path == "sub/methods.go" && ct.To == "List" {
+			foundCrossFile = true
+			break
+		}
+	}
+	if !foundCrossFile {
+		t.Fatalf("expected CrossFileService.CrossFileMethod (sub/methods.go) -> List, got %+v", cfGraph.CallTree)
+	}
+	lateCode, err := eng.SearchCode(ctx, CodeOptions{Query: "veryLateLineAnchorToken", ResponseMode: ResponseModeLocations})
+	if err != nil || len(lateCode.Hits) == 0 || !strings.Contains(lateCode.Hits[0].MatchExcerpt, "veryLateLineAnchorToken") {
+		t.Fatalf("expected long-line SearchCode locations excerpt to retain veryLateLineAnchorToken, got %+v err=%v", lateCode.Hits, err)
+	}
+	latePhrase, err := eng.PhraseSearch(ctx, PhraseOptions{Phrase: "veryLateLineAnchorToken", ResponseMode: ResponseModeLocations})
+	if err != nil || len(latePhrase.Hits) == 0 || !strings.Contains(latePhrase.Hits[0].MatchExcerpt, "veryLateLineAnchorToken") {
+		t.Fatalf("expected long-line PhraseSearch locations excerpt to retain veryLateLineAnchorToken, got %+v err=%v", latePhrase.Hits, err)
+	}
 }

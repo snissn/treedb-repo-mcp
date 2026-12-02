@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1249,6 +1250,132 @@ func (e *Engine) defaultEnclosingSpan(path string, line int) (int, int, string, 
 	return best.StartLine, best.EndLine, name, true
 }
 
+// expandReceiverMethodsInPackage resolves receiver methods (Type.Method or
+// Type::Method) for a struct/class/interface/trait/enum/type definition across
+// all sibling files in the same package directory, retaining each method's
+// actual definition path.
+func (e *Engine) expandReceiverMethodsInPackage(
+	ctx context.Context,
+	typeHit SymbolHit,
+	ref string,
+	includeTests bool,
+	maxMethods int,
+	start time.Time,
+) []SymbolHit {
+	if e == nil || typeHit.Name == "" || typeHit.Path == "" || maxMethods <= 0 {
+		return nil
+	}
+	normTypePath := filepath.ToSlash(typeHit.Path)
+	pkgDir := path.Dir(normTypePath)
+	pkgPaths := []string{normTypePath}
+	seenPaths := map[string]struct{}{normTypePath: {}}
+
+	listOpts := CodeOptions{
+		ExcludeTests: !includeTests,
+		Ref:          ref,
+		TopK:         32,
+	}
+	if pkgDir == "." {
+		listOpts.TopDir = "(root)"
+	} else {
+		listOpts.PathPrefix = pkgDir + "/"
+	}
+	if flRes, err := e.listCodeFiles(ctx, listOpts, start); err == nil {
+		for _, fh := range flRes.Hits {
+			p := filepath.ToSlash(fh.Path)
+			if p == "" || path.Dir(p) != pkgDir {
+				continue
+			}
+			if _, dup := seenPaths[p]; dup {
+				continue
+			}
+			seenPaths[p] = struct{}{}
+			pkgPaths = append(pkgPaths, p)
+			if len(pkgPaths) >= 24 {
+				break
+			}
+		}
+	}
+
+	prefixDot := typeHit.Name + "."
+	prefixColon := typeHit.Name + "::"
+	found := make([]SymbolHit, 0, min(maxMethods, 12))
+	seenMethod := make(map[string]struct{}, maxMethods)
+	addMethod := func(m SymbolHit) bool {
+		qn := strings.TrimSpace(m.QualifiedName)
+		if qn == "" || (!strings.HasPrefix(qn, prefixDot) && !strings.HasPrefix(qn, prefixColon)) {
+			return false
+		}
+		mk := qn + "|" + m.Path
+		if _, dup := seenMethod[mk]; dup {
+			return false
+		}
+		seenMethod[mk] = struct{}{}
+		found = append(found, m)
+		return len(found) >= maxMethods
+	}
+
+	if outRes, err := e.outlineSymbolsByPaths(ctx, SymbolOptions{
+		Paths:    pkgPaths,
+		DefsOnly: true,
+		Ref:      ref,
+		TopK:     200,
+	}, pkgPaths, start); err == nil {
+		for _, m := range outRes.Hits {
+			if addMethod(m) {
+				return found
+			}
+		}
+	}
+
+	// Fallback for large packages (>24 files): lexical lookup on RepoSymbols for the receiver type name.
+	if len(found) < maxMethods && strings.TrimSpace(ref) == "" && e.store != nil && e.store.RepoSymbols != nil {
+		candLimit, maxPostings := defaultDirectTextCandidateBudget(40)
+		if tResp, _, err := searchTextWithBudgetRetry(e.store.RepoSymbols, collections.TextSearchOptions{
+			IndexName:          store.TextIndexName,
+			Query:              typeHit.Name,
+			QueryMode:          collections.TextSearchQueryModeLiteral,
+			Operator:           collections.TextSearchOperatorOR,
+			TopK:               40,
+			CandidateLimit:     candLimit,
+			MaxPostingsScanned: maxPostings,
+			IncludeDocuments:   true,
+		}); err == nil {
+			for _, r := range tResp.Results {
+				if len(r.Document) == 0 {
+					continue
+				}
+				var doc storedSymbolDoc
+				if json.Unmarshal(r.Document, &doc) != nil || !doc.IsDef {
+					continue
+				}
+				if path.Dir(filepath.ToSlash(doc.Path)) != pkgDir {
+					continue
+				}
+				if !includeTests && isTestSourcePath(doc.Path) {
+					continue
+				}
+				if addMethod(SymbolHit{
+					Name:          doc.Name,
+					QualifiedName: doc.QualifiedName,
+					Kind:          doc.Kind,
+					Lang:          doc.Lang,
+					Path:          doc.Path,
+					TopDir:        doc.TopDir,
+					StartLine:     doc.StartLine,
+					EndLine:       doc.EndLine,
+					Sig:           doc.Sig,
+					IsDef:         doc.IsDef,
+					IsExported:    doc.IsExported,
+				}) {
+					break
+				}
+			}
+		}
+	}
+	return found
+}
+
 // AttachSymbolCallerFiles enriches the top maxHits symbol hits with up to
 // maxFiles distinct non-test production caller file paths via the in-memory
 // CSR call graph (or RepoEdges view). Callers must invoke this only at the
@@ -1310,23 +1437,8 @@ func (e *Engine) AttachSymbolCallerFiles(ctx context.Context, hits []SymbolHit, 
 		switch strings.ToLower(h.Kind) {
 		case "struct", "class", "interface", "trait", "enum", "type":
 			if h.Path != "" {
-				if outRes, err := e.outlineSymbolsByPaths(ctx, SymbolOptions{
-					Path:     h.Path,
-					DefsOnly: true,
-					TopK:     50,
-				}, []string{h.Path}, now); err == nil {
-					pDot := h.Name + "."
-					pCol := h.Name + "::"
-					added := 0
-					for _, m := range outRes.Hits {
-						if strings.HasPrefix(m.QualifiedName, pDot) || strings.HasPrefix(m.QualifiedName, pCol) {
-							addTarget(m.QualifiedName)
-							added++
-							if added >= 8 {
-								break
-							}
-						}
-					}
+				for _, m := range e.expandReceiverMethodsInPackage(ctx, *h, "", false, 8, now) {
+					addTarget(m.QualifiedName)
 				}
 			}
 		}

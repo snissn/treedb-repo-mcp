@@ -651,28 +651,8 @@ func (e *Engine) codeGraphWithOverlay(
 					impactedFiles[h.Path] = struct{}{}
 					switch strings.ToLower(h.Kind) {
 					case "struct", "class", "interface", "trait", "enum", "type":
-						if outRes, oErr := e.outlineSymbolsByPaths(ctx, SymbolOptions{
-							Path:     h.Path,
-							DefsOnly: true,
-							Ref:      opts.Ref,
-							TopK:     60,
-						}, []string{h.Path}, start); oErr == nil {
-							prefixDot := h.Name + "."
-							prefixColon := h.Name + "::"
-							added := 0
-							for _, m := range outRes.Hits {
-								qn := m.QualifiedName
-								if qn == "" {
-									continue
-								}
-								if strings.HasPrefix(qn, prefixDot) || strings.HasPrefix(qn, prefixColon) {
-									addExpanded(qn, h.Path)
-									added++
-									if added >= 12 {
-										break
-									}
-								}
-							}
+						for _, m := range e.expandReceiverMethodsInPackage(ctx, h, opts.Ref, includeTests, 12, start) {
+							addExpanded(m.QualifiedName, m.Path)
 						}
 					}
 					if rootDefsAdded >= 3 || len(resp.Definitions) >= 16 {
@@ -722,9 +702,9 @@ func (e *Engine) codeGraphWithOverlay(
 			frontier := make([]frontierNode, 0, len(expandedRoots))
 			visitedDown := make(map[string]struct{}, len(expandedRoots)*2)
 			for _, er := range expandedRoots {
-				ep := pathFilter
+				ep := expandedPaths[er]
 				if ep == "" {
-					ep = expandedPaths[er]
+					ep = pathFilter
 				}
 				frontier = append(frontier, frontierNode{sym: er, path: ep})
 				visitedDown[er+"|"+ep] = struct{}{}

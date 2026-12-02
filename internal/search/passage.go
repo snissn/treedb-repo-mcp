@@ -347,12 +347,75 @@ func extractLocationMatch(
 			sym = sName
 		}
 	}
-	ex := strings.TrimSpace(strings.ReplaceAll(body[spans[aStart].start:spans[endIdx].end], "\r\n", "\n"))
-	if utf8.RuneCountInString(ex) > maxRunes {
-		runes := []rune(ex)
-		ex = string(runes[:maxRunes])
+	rawSeg := body[spans[aStart].start:spans[endIdx].end]
+	trimmedLeft := strings.TrimLeft(rawSeg, " \t\r\n")
+	leadBytes := len(rawSeg) - len(trimmedLeft)
+	exRaw := strings.TrimRight(trimmedLeft, " \t\r\n")
+	anchorRune := 0
+	matchLenRunes := 1
+	if hasMatch {
+		relByte := anchorStartByte - spans[aStart].start - leadBytes
+		if relByte < 0 {
+			relByte = 0
+		}
+		if relByte > len(exRaw) {
+			relByte = len(exRaw)
+		}
+		anchorRune = utf8.RuneCountInString(strings.ReplaceAll(exRaw[:relByte], "\r\n", "\n"))
+		sB := max(0, min(anchorStartByte, len(body)))
+		eB := max(sB, min(anchorEndByte, len(body)))
+		if ml := utf8.RuneCountInString(body[sB:eB]); ml > 0 {
+			matchLenRunes = ml
+		}
 	}
+	ex := cropRunesAroundAnchor(exRaw, anchorRune, matchLenRunes, maxRunes)
 	return ex, matchLine, matchEndLine, sym, terms
+}
+
+// cropRunesAroundAnchor crops s to at most maxRunes runes while ensuring the
+// match at anchorRune remains inside the returned excerpt.
+func cropRunesAroundAnchor(s string, anchorRune, anchorLenRunes, maxRunes int) string {
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	if maxRunes <= 0 {
+		return norm
+	}
+	runes := []rune(norm)
+	if len(runes) <= maxRunes {
+		return norm
+	}
+	if anchorRune < 0 {
+		anchorRune = 0
+	}
+	if anchorRune >= len(runes) {
+		anchorRune = len(runes) - 1
+	}
+	if anchorLenRunes <= 0 {
+		anchorLenRunes = 1
+	}
+	if anchorRune+min(anchorLenRunes, maxRunes) <= maxRunes {
+		if maxRunes == 1 {
+			return string(runes[:1])
+		}
+		return strings.TrimRight(string(runes[:maxRunes-1]), " \t") + "…"
+	}
+	if maxRunes <= 2 {
+		return string(runes[anchorRune : anchorRune+1])
+	}
+	inner := maxRunes - 2
+	lead := inner / 4
+	startR := anchorRune - lead
+	if startR < 0 {
+		startR = 0
+	}
+	if startR+inner >= len(runes) {
+		tailBudget := maxRunes - 1
+		startR = len(runes) - tailBudget
+		if startR < 0 {
+			startR = 0
+		}
+		return "…" + strings.TrimLeft(string(runes[startR:]), " \t")
+	}
+	return "…" + strings.TrimSpace(string(runes[startR:startR+inner])) + "…"
 }
 
 func findBestMatchAnchor(body string, spans []lineSpan, query string, spec store.TextAnalyzerSpec, maxRunes int, collectTerms bool) (int, int, bool, []string) {

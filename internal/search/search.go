@@ -4052,7 +4052,7 @@ func newPhraseCollector(spec store.TextAnalyzerSpec, df decodeFormat, opts Phras
 	}
 }
 
-func extractPhraseLocationLines(body string, chunkStartLine, matchLine, matchEndLine, maxRunes int) string {
+func extractPhraseLocationLines(body string, chunkStartLine, matchLine, matchEndLine int, phrase string, maxRunes int) string {
 	if body == "" || matchLine <= 0 {
 		return ""
 	}
@@ -4075,11 +4075,26 @@ func extractPhraseLocationLines(body string, chunkStartLine, matchLine, matchEnd
 		}
 	}
 	ex := strings.TrimSpace(strings.Join(lines[idx:endIdx+1], "\n"))
-	if maxRunes > 0 {
-		runes := []rune(ex)
-		if len(runes) > maxRunes {
-			ex = strings.TrimSpace(string(runes[:maxRunes])) + "…"
+	if maxRunes > 0 && utf8.RuneCountInString(ex) > maxRunes {
+		anchorRune := 0
+		anchorLen := 1
+		needle := strings.TrimSpace(phrase)
+		if needle != "" {
+			lowEx := strings.ToLower(ex)
+			lowNeedle := strings.ToLower(needle)
+			pos := strings.Index(lowEx, lowNeedle)
+			if pos < 0 {
+				if fields := strings.Fields(lowNeedle); len(fields) > 0 {
+					lowNeedle = fields[0]
+					pos = strings.Index(lowEx, lowNeedle)
+				}
+			}
+			if pos >= 0 {
+				anchorRune = utf8.RuneCountInString(lowEx[:pos])
+				anchorLen = max(1, utf8.RuneCountInString(lowNeedle))
+			}
 		}
+		ex = cropRunesAroundAnchor(ex, anchorRune, anchorLen, maxRunes)
 	}
 	return ex
 }
@@ -4147,7 +4162,7 @@ func (c *phraseCollector) add(h Hit, body string, fields []struct{ name, text st
 				h.Symbol = sym
 			}
 		}
-		if ex := extractPhraseLocationLines(body, startLine, h.MatchLine, h.MatchEndLine, locationsMaxExcerptRune); ex != "" {
+		if ex := extractPhraseLocationLines(body, startLine, h.MatchLine, h.MatchEndLine, c.opts.Phrase, locationsMaxExcerptRune); ex != "" {
 			h.MatchExcerpt = ex
 		} else {
 			applyHitBodyFormat(&h, body, startLine, h.Path, c.opts.Phrase, c.spec, c.df)
