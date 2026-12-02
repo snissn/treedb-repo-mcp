@@ -80,8 +80,8 @@ def stop_scope_unit(unit_name: str):
 
 
 def detect_oom(returncode: int, stderr: str, oom_kills=None) -> bool:
-    if oom_kills is not None:
-        return oom_kills > 0
+    if oom_kills is not None and oom_kills > 0:
+        return True
     if returncode in (137, -9):
         return True
     low = (stderr or "").lower()
@@ -671,10 +671,26 @@ try:
         open(idx_meta, "w").write(json.dumps(meta))
         sys.exit(meta["rc"])
     t0 = time.perf_counter()
-    p = subprocess.run(
-        ["/usr/bin/time", "-v", "-o", time_log, xerj, "autoindex", repo, "--url", url, "--prefix", "ax", "--yes", "--disable-feedback"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout={index_timeout}
-    )
+    try:
+        p = subprocess.run(
+            ["/usr/bin/time", "-v", "-o", time_log, xerj, "autoindex", repo, "--url", url, "--prefix", "ax", "--yes", "--disable-feedback"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout={index_timeout}
+        )
+    except subprocess.TimeoutExpired:
+        dt = time.perf_counter() - t0
+        srv_err_fh.flush()
+        srv_tail = open(srv_err_log, "r", encoding="utf-8", errors="replace").read()[-400:]
+        meta = {{
+            "rc": 124,
+            "timed_out": True,
+            "srv_alive": (srv.poll() is None),
+            "srv_pid": srv.pid,
+            "elapsed_s": round(dt, 3),
+            "cli_ru_maxrss_mib": None,
+            "stderr": ("timeout after {index_timeout}s" + ("\\n[server] " + srv_tail if srv_tail else "")).strip(),
+        }}
+        open(idx_meta, "w").write(json.dumps(meta))
+        sys.exit(124)
     dt = time.perf_counter() - t0
     time_txt = open(time_log, "r", encoding="utf-8", errors="replace").read() if os.path.exists(time_log) else ""
     m = re.search(r"Maximum resident set size \\(kbytes\\):\\s*(\\d+)", time_txt)
@@ -769,13 +785,14 @@ finally:
         if meta["rc"] != 0 or not meta.get("srv_alive"):
             done_flag.write_text("stop")
             out, err = sp.communicate()
-            oom = detect_oom(meta["rc"], meta.get("stderr", "") + err)
+            is_timeout = bool(meta.get("timed_out"))
+            oom = False if is_timeout else detect_oom(meta["rc"], meta.get("stderr", "") + err, oom_kills=oom_kills_seen)
             return {
                 "survived_cap": False,
                 "fail_stage": "cold_index",
                 "returncode": meta["rc"],
                 "oom_killed": oom,
-                "timed_out": False,
+                "timed_out": is_timeout,
                 "cold_index_s": meta.get("elapsed_s", round(time.perf_counter() - t0, 3)),
                 "cgroup_peak_mib": round(cg_peak, 2) if cg_peak > 0 else None,
                 "proc_peaks_mib": {k: round(v, 2) for k, v in peaks.items() if v > 0},
