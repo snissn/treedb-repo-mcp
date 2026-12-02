@@ -1,0 +1,187 @@
+package search
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func TestSliceStitchedChunksToRangeDeduplicatesOverlap(t *testing.T) {
+	var c0Lines, c1Lines []string
+	for i := 1; i <= 30; i++ {
+		c0Lines = append(c0Lines, fmt.Sprintf("line_%03d", i))
+	}
+	for i := 21; i <= 50; i++ {
+		c1Lines = append(c1Lines, fmt.Sprintf("line_%03d", i))
+	}
+	chunks := []FileChunkView{
+		{Path: "a.go", ChunkOrdinal: 0, ChunkCount: 2, StartLine: 1, EndLine: 30, Body: strings.Join(c0Lines, "\n")},
+		{Path: "a.go", ChunkOrdinal: 1, ChunkCount: 2, StartLine: 21, EndLine: 50, Body: strings.Join(c1Lines, "\n")},
+	}
+	body, sl, el := sliceStitchedChunksToRange(chunks, 18, 33)
+	if sl != 18 || el != 33 {
+		t.Fatalf("expected lines 18..33, got %d..%d", sl, el)
+	}
+	lines := strings.Split(body, "\n")
+	if len(lines) != 16 {
+		t.Fatalf("expected 16 lines, got %d: %q", len(lines), body)
+	}
+	if lines[0] != "line_018" || lines[len(lines)-1] != "line_033" {
+		t.Fatalf("unexpected boundary lines: first=%q last=%q", lines[0], lines[len(lines)-1])
+	}
+	if strings.Count(body, "line_025") != 1 {
+		t.Fatalf("expected overlap line_025 once, got %d", strings.Count(body, "line_025"))
+	}
+}
+
+func TestLocationsPassagePhraseAndQueryAliases(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	src := strings.Join([]string{
+		"package demo",
+		"",
+		"func HelperTarget(x int) int {",
+		"\t// exact phrase alpha_beta_marker inside HelperTarget",
+		"\tif x > 0 && x < 10 {",
+		"\t\treturn x + 1",
+		"\t}",
+		"\treturn 0",
+		"}",
+		"",
+		"func CallerOne(v int) int {",
+		"\treturn HelperTarget(v)",
+		"}",
+		"",
+		"type ServiceRunner struct{}",
+		"",
+		"func (s *ServiceRunner) Execute(items []int) int {",
+		"\tn := len(items) + len(items) + len(items) + len(items) + len(items)",
+		"\tn += len(items) + len(items) + len(items) + len(items) + len(items)",
+		"\tn += len(items) + len(items) + len(items) + len(items) + len(items)",
+		"\tn += len(items) + len(items) + len(items) + len(items) + len(items)",
+		"\tn += len(items) + len(items) + len(items) + len(items) + len(items)",
+		"\treturn HelperTarget(n)",
+		"}",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(repoDir, "demo.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := NewEngine(st)
+
+	// 1. SearchCode response_mode="locations"
+	locRes, err := eng.SearchCode(ctx, CodeOptions{
+		Query:        "alpha_beta_marker",
+		ResponseMode: ResponseModeLocations,
+		TopK:         5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode locations: %v", err)
+	}
+	if len(locRes.Hits) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(locRes.Hits))
+	}
+	h := locRes.Hits[0]
+	if h.MatchLine == 0 || !strings.Contains(h.MatchExcerpt, "alpha_beta_marker") {
+		t.Fatalf("expected match_line and match_excerpt in locations mode, got %+v", h)
+	}
+	if h.Snippet != "" || h.Passage != "" || h.Body != "" || h.ID != "" {
+		t.Fatalf("expected verbose fields stripped in locations mode, got %+v", h)
+	}
+
+	// 2. PhraseSearch response_mode="locations" returns full source line + enclosing symbol
+	pLoc, err := eng.PhraseSearch(ctx, PhraseOptions{
+		Phrase:       "alpha_beta_marker",
+		ResponseMode: ResponseModeLocations,
+		TopK:         5,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch locations: %v", err)
+	}
+	if len(pLoc.Hits) != 1 {
+		t.Fatalf("expected 1 phrase hit, got %d", len(pLoc.Hits))
+	}
+	ph := pLoc.Hits[0]
+	if ph.MatchLine != 4 || !strings.Contains(ph.MatchExcerpt, "exact phrase alpha_beta_marker") {
+		t.Fatalf("expected full source line at line 4, got line=%d excerpt=%q", ph.MatchLine, ph.MatchExcerpt)
+	}
+	if ph.Symbol != "HelperTarget" {
+		t.Fatalf("expected enclosing symbol HelperTarget, got %q", ph.Symbol)
+	}
+
+	// 3. PhraseSearch response_mode="passage" populates passage
+	pPas, err := eng.PhraseSearch(ctx, PhraseOptions{
+		Phrase:       "alpha_beta_marker",
+		ResponseMode: ResponseModePassage,
+		TopK:         5,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch passage: %v", err)
+	}
+	if len(pPas.Hits) != 1 || pPas.Hits[0].Passage == "" || pPas.Hits[0].PassageStartLine == 0 {
+		t.Fatalf("expected populated passage in phrase passage mode, got %+v", pPas.Hits)
+	}
+
+	// 4. SearchSymbols Query alias & CodeGraph Name/Query aliases
+	symRes, err := eng.SearchSymbols(ctx, SymbolOptions{Query: "HelperTarget", DefsOnly: true})
+	if err != nil || len(symRes.Hits) != 1 || symRes.Hits[0].Name != "HelperTarget" {
+		t.Fatalf("expected SearchSymbols Query alias to find HelperTarget, got hits=%+v err=%v", symRes.Hits, err)
+	}
+	cgRes, err := eng.CodeGraph(ctx, CodeGraphOptions{Query: "HelperTarget", Mode: "callers"})
+	if err != nil || len(cgRes.Callers) < 1 || cgRes.Callers[0].CallerName != "CallerOne" {
+		t.Fatalf("expected CodeGraph Query alias to find CallerOne, got callers=%+v err=%v", cgRes.Callers, err)
+	}
+
+	// 5. File-Symbol Outline mode: find_symbol(paths=["demo.go"]) without name/query
+	outRes, err := eng.SearchSymbols(ctx, SymbolOptions{Paths: []string{"demo.go"}})
+	if err != nil || len(outRes.Hits) < 2 {
+		t.Fatalf("expected outline symbols for demo.go, got hits=%+v err=%v", outRes.Hits, err)
+	}
+
+	// 6. CodeGraph call_tree mode with batch symbols resolves downstream TargetPath and TargetDefSymbol
+	treeRes, err := eng.CodeGraph(ctx, CodeGraphOptions{Symbols: []string{"CallerOne"}, Mode: "call_tree"})
+	if err != nil || len(treeRes.CallTree) == 0 {
+		t.Fatalf("expected non-empty CallTree for CallerOne, got %+v err=%v", treeRes, err)
+	}
+	if treeRes.CallTree[0].To != "HelperTarget" || treeRes.CallTree[0].TargetPath != "demo.go" {
+		t.Fatalf("expected CallTree hop to HelperTarget in demo.go, got %+v", treeRes.CallTree[0])
+	}
+
+	// 7. CodeGraph call_tree expands struct root (ServiceRunner -> ServiceRunner.Execute -> HelperTarget) despite 25 len() calls.
+	structTree, err := eng.CodeGraph(ctx, CodeGraphOptions{Symbols: []string{"ServiceRunner"}, Mode: "call_tree"})
+	if err != nil || len(structTree.CallTree) == 0 {
+		t.Fatalf("expected non-empty CallTree for struct root ServiceRunner, got %+v err=%v", structTree, err)
+	}
+	foundHelper := false
+	for _, st := range structTree.CallTree {
+		if st.From == "ServiceRunner.Execute" && st.To == "HelperTarget" && st.TargetPath == "demo.go" {
+			foundHelper = true
+			break
+		}
+	}
+	if !foundHelper {
+		t.Fatalf("expected ServiceRunner.Execute -> HelperTarget in CallTree, got %+v", structTree.CallTree)
+	}
+}

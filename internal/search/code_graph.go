@@ -17,33 +17,38 @@ import (
 
 // CodeGraphOptions configures Engine.CodeGraph / the code_graph MCP tool.
 type CodeGraphOptions struct {
-	Symbol       string `json:"symbol"`                  // target symbol name or qualified name (e.g. "SearchSymbols" or "Engine.SearchSymbols")
-	Target       string `json:"target,omitempty"`        // destination symbol for mode="call_path"
-	Path         string `json:"path,omitempty"`          // optional file path filter/disambiguator
-	Ref          string `json:"ref,omitempty"`           // optional git commit SHA/ref for commit-exact fail-closed traversal
-	Mode         string `json:"mode,omitempty"`          // summary (default) | callers | callees | blast_radius | impact | call_path
-	Depth        int    `json:"depth,omitempty"`         // blast_radius: 1..3 (default 2); call_path: 1..6 (default 5)
-	IncludeBody  bool   `json:"include_body,omitempty"`  // attach target symbol source body
-	IncludeTests *bool  `json:"include_tests,omitempty"` // default true; set false to hide test-file callers
-	TopK         int    `json:"top_k,omitempty"`         // max callers/callees/impact nodes (default 25, max 100)
+	Symbol       string   `json:"symbol,omitempty"`        // target symbol name or qualified name (e.g. "SearchSymbols" or "Engine.SearchSymbols")
+	Symbols      []string `json:"symbols,omitempty"`       // batch root symbols (up to 8, used with mode="call_tree"|"summary")
+	Name         string   `json:"name,omitempty"`          // alias for symbol
+	Query        string   `json:"query,omitempty"`         // alias for symbol
+	Target       string   `json:"target,omitempty"`        // destination symbol for mode="call_path"
+	Path         string   `json:"path,omitempty"`          // optional file path filter/disambiguator
+	PathPrefix   string   `json:"path_prefix,omitempty"`   // optional directory/path prefix filter
+	Ref          string   `json:"ref,omitempty"`           // optional git commit SHA/ref for commit-exact fail-closed traversal
+	Mode         string   `json:"mode,omitempty"`          // summary (default) | call_tree | callers | callees | blast_radius | impact | call_path
+	Depth        int      `json:"depth,omitempty"`         // blast_radius/call_tree: 1..3 (default 2); call_path: 1..6 (default 5)
+	IncludeBody  bool     `json:"include_body,omitempty"`  // attach target symbol source body
+	IncludeTests *bool    `json:"include_tests,omitempty"` // default true; set false to hide test-file callers
+	TopK         int      `json:"top_k,omitempty"`         // max callers/callees/impact nodes (default 25, max 100)
 }
 
 // CodeGraphEdgeHit represents one AST call site in the call graph.
 type CodeGraphEdgeHit struct {
-	CallerName          string `json:"caller_name"`
-	CallerQualifiedName string `json:"caller_qualified_name"`
-	CallerKind          string `json:"caller_kind"`
+	CallerName          string `json:"caller_name,omitempty"`
+	CallerQualifiedName string `json:"caller_qualified_name,omitempty"`
+	CallerKind          string `json:"caller_kind,omitempty"`
 	CallerStartLine     int    `json:"caller_start_line,omitempty"`
 	CallerEndLine       int    `json:"caller_end_line,omitempty"`
-	CalleeName          string `json:"callee_name"`
-	CalleeQualifiedName string `json:"callee_qualified_name"`
-	Kind                string `json:"kind"`
+	CalleeName          string `json:"callee_name,omitempty"`
+	CalleeQualifiedName string `json:"callee_qualified_name,omitempty"`
+	Kind                string `json:"kind,omitempty"`
 	Lang                string `json:"lang,omitempty"`
 	Path                string `json:"path"`
 	Line                int    `json:"line"`
 	Snippet             string `json:"snippet,omitempty"`
 	IsTest              bool   `json:"is_test,omitempty"`
 	Hop                 int    `json:"hop,omitempty"`
+	TargetDefSymbol     string `json:"target_def_symbol,omitempty"`
 	TargetDefPath       string `json:"target_def_path,omitempty"`
 	TargetDefLine       int    `json:"target_def_line,omitempty"`
 }
@@ -59,14 +64,16 @@ type ImpactSummary struct {
 	Truncated              bool     `json:"truncated,omitempty"`
 }
 
-// CallPathStep is one directed hop along a shortest call path from Symbol -> Target.
+// CallPathStep is one directed hop along a call path or call tree.
 type CallPathStep struct {
-	Hop     int    `json:"hop"`
-	From    string `json:"from"`
-	To      string `json:"to"`
-	Path    string `json:"path"`
-	Line    int    `json:"line"`
-	Snippet string `json:"snippet,omitempty"`
+	Hop        int    `json:"hop"`
+	From       string `json:"from"`
+	To         string `json:"to"`
+	Path       string `json:"path"`
+	Line       int    `json:"line"`
+	TargetPath string `json:"target_path,omitempty"`
+	TargetLine int    `json:"target_line,omitempty"`
+	Snippet    string `json:"snippet,omitempty"`
 }
 
 // CodeGraphResponse is returned by Engine.CodeGraph.
@@ -80,6 +87,7 @@ type CodeGraphResponse struct {
 	Definitions []SymbolHit        `json:"definitions,omitempty"`
 	Callers     []CodeGraphEdgeHit `json:"callers,omitempty"`
 	Callees     []CodeGraphEdgeHit `json:"callees,omitempty"`
+	CallTree    []CallPathStep     `json:"call_tree,omitempty"`
 	BlastRadius []CodeGraphEdgeHit `json:"blast_radius,omitempty"`
 	Impact      *ImpactSummary     `json:"impact,omitempty"`
 	CallPath    []CallPathStep     `json:"call_path,omitempty"`
@@ -290,16 +298,31 @@ func (e *Engine) CodeGraph(ctx context.Context, opts CodeGraphOptions) (CodeGrap
 	start := time.Now()
 	sym := strings.TrimSpace(opts.Symbol)
 	if sym == "" {
+		sym = strings.TrimSpace(opts.Name)
+	}
+	if sym == "" {
+		sym = strings.TrimSpace(opts.Query)
+	}
+	if sym == "" {
+		for _, s := range opts.Symbols {
+			if t := strings.TrimSpace(s); t != "" {
+				sym = t
+				break
+			}
+		}
+	}
+	if sym == "" {
 		return CodeGraphResponse{}, errors.New("symbol is required")
 	}
+	opts.Symbol = sym
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	if mode == "" {
 		mode = "summary"
 	}
 	switch mode {
-	case "summary", "callers", "callees", "blast_radius", "impact", "call_path":
+	case "summary", "call_tree", "callers", "callees", "blast_radius", "impact", "call_path":
 	default:
-		return CodeGraphResponse{}, fmt.Errorf("unsupported mode %q (want summary, callers, callees, blast_radius, impact, or call_path)", opts.Mode)
+		return CodeGraphResponse{}, fmt.Errorf("unsupported mode %q (want summary, call_tree, callers, callees, blast_radius, impact, or call_path)", opts.Mode)
 	}
 	if mode == "impact" {
 		mode = "blast_radius"
@@ -352,6 +375,10 @@ func (e *Engine) codeGraphWithOverlay(
 	}
 	topK := normalizeCodeGraphTopK(opts.TopK)
 	pathFilter := filepath.ToSlash(strings.TrimSpace(opts.Path))
+	pathPrefix := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "./")
+	if pathFilter == "" && pathPrefix != "" {
+		pathFilter = pathPrefix
+	}
 
 	resp := CodeGraphResponse{
 		Symbol:   sym,
@@ -515,6 +542,243 @@ func (e *Engine) codeGraphWithOverlay(
 		_, impact, err := e.computeBlastRadius(ctx, sym, depth, topK, includeTests, eqc)
 		if err == nil {
 			resp.Impact = impact
+		}
+
+	case "call_tree":
+		roots := make([]string, 0, len(opts.Symbols)+1)
+		seenRoots := make(map[string]struct{}, len(opts.Symbols)+1)
+		addRoot := func(s string) {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return
+			}
+			kl := strings.ToLower(s)
+			if _, ok := seenRoots[kl]; ok {
+				return
+			}
+			seenRoots[kl] = struct{}{}
+			roots = append(roots, s)
+		}
+		addRoot(sym)
+		for _, s := range opts.Symbols {
+			addRoot(s)
+			if len(roots) >= 8 {
+				break
+			}
+		}
+
+		maxDepth := opts.Depth
+		if maxDepth <= 0 {
+			maxDepth = 2
+		}
+		if maxDepth > 3 {
+			maxDepth = 3
+		}
+		callerLimit := max(topK, 20)
+		if callerLimit > 32 {
+			callerLimit = 32
+		}
+		treeCap := 45
+		defSeen := make(map[string]struct{}, 16)
+		callerSeen := make(map[string]struct{}, 32)
+		callerFileCounts := make(map[string]int, 24)
+		stepSeen := make(map[string]struct{}, 48)
+		impactedFiles := make(map[string]struct{}, 24)
+
+		for _, root := range roots {
+			expandedRoots := []string{root}
+			seenExpanded := map[string]struct{}{strings.ToLower(root): {}}
+			addExpanded := func(s string) {
+				s = strings.TrimSpace(s)
+				if s == "" {
+					return
+				}
+				kl := strings.ToLower(s)
+				if _, ok := seenExpanded[kl]; ok {
+					return
+				}
+				seenExpanded[kl] = struct{}{}
+				expandedRoots = append(expandedRoots, s)
+			}
+
+			// 1. Definitions for each root symbol (and expand struct/class/interface/trait roots to their methods).
+			if symRes, err := e.SearchSymbols(ctx, SymbolOptions{
+				Name:        root,
+				PathPrefix:  pathPrefix,
+				Ref:         opts.Ref,
+				DefsOnly:    true,
+				IncludeBody: opts.IncludeBody,
+				TopK:        3,
+			}); err == nil {
+				for _, h := range symRes.Hits {
+					if pathFilter != "" && !matchesPathFilter(h.Path, pathFilter) {
+						continue
+					}
+					dk := h.Path + "#" + h.QualifiedName + "#" + fmt.Sprintf("%d", h.StartLine)
+					if _, dup := defSeen[dk]; dup {
+						continue
+					}
+					defSeen[dk] = struct{}{}
+					resp.Definitions = append(resp.Definitions, h)
+					impactedFiles[h.Path] = struct{}{}
+					switch strings.ToLower(h.Kind) {
+					case "struct", "class", "interface", "trait", "enum", "type":
+						if outRes, oErr := e.outlineSymbolsByPaths(ctx, SymbolOptions{
+							Path:     h.Path,
+							DefsOnly: true,
+							Ref:      opts.Ref,
+							TopK:     60,
+						}, []string{h.Path}, start); oErr == nil {
+							prefixDot := h.Name + "."
+							prefixColon := h.Name + "::"
+							added := 0
+							for _, m := range outRes.Hits {
+								qn := m.QualifiedName
+								if qn == "" {
+									continue
+								}
+								if strings.HasPrefix(qn, prefixDot) || strings.HasPrefix(qn, prefixColon) {
+									addExpanded(qn)
+									added++
+									if added >= 12 {
+										break
+									}
+								}
+							}
+						}
+					}
+					if len(resp.Definitions) >= 16 {
+						break
+					}
+				}
+			}
+
+			// 2. Upstream callers (2-hop blast radius, filtered by pathPrefix, max 2 callers per file).
+			for _, er := range expandedRoots {
+				if len(resp.Callers) >= callerLimit {
+					break
+				}
+				if upNodes, _, err := e.computeBlastRadius(ctx, er, 2, min(topK, 12), includeTests, eqc); err == nil {
+					for _, u := range upNodes {
+						if pathPrefix != "" && !strings.HasPrefix(u.Path, pathPrefix) {
+							continue
+						}
+						if callerFileCounts[u.Path] >= 2 {
+							continue
+						}
+						ck := u.Path + "#" + u.CallerQualifiedName + "#" + u.CalleeName
+						if _, dup := callerSeen[ck]; dup {
+							continue
+						}
+						callerSeen[ck] = struct{}{}
+						callerFileCounts[u.Path]++
+						resp.Callers = append(resp.Callers, u)
+						impactedFiles[u.Path] = struct{}{}
+						if len(resp.Callers) >= callerLimit {
+							break
+						}
+					}
+				}
+			}
+
+			// 3. Downstream 2-hop callee tree with resolved TargetDefSymbol & TargetDefPath.
+			frontier := append([]string(nil), expandedRoots...)
+			visitedDown := make(map[string]struct{}, len(expandedRoots)*2)
+			for _, er := range expandedRoots {
+				visitedDown[strings.ToLower(er)] = struct{}{}
+			}
+			for hop := 1; hop <= maxDepth && len(frontier) > 0 && len(resp.CallTree) < treeCap; hop++ {
+				var nextFrontier []string
+				for _, cur := range frontier {
+					if len(resp.CallTree) >= treeCap {
+						break
+					}
+					rawCallees, err := e.lookupCallees(ctx, cur, pathFilter, eqc)
+					if err != nil || len(rawCallees) == 0 {
+						continue
+					}
+					// Deduplicate by (caller, callee) and skip trivial language builtins BEFORE capping and attachCalleeDefs.
+					callees := make([]CodeGraphEdgeHit, 0, min(len(rawCallees), 48))
+					seenCalleePair := make(map[string]struct{}, 32)
+					for _, c := range rawCallees {
+						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialBuiltinCallee(c.CalleeName) {
+							continue
+						}
+						pk := strings.ToLower(c.CallerQualifiedName) + "->" + strings.ToLower(c.CalleeQualifiedName)
+						if _, dup := seenCalleePair[pk]; dup {
+							continue
+						}
+						seenCalleePair[pk] = struct{}{}
+						callees = append(callees, c)
+						if len(callees) >= 48 {
+							break
+						}
+					}
+					if len(callees) == 0 {
+						continue
+					}
+					e.attachCalleeDefs(ctx, callees, opts.Ref)
+					expandedForNode := 0
+					for _, c := range callees {
+						if c.TargetDefPath == "" {
+							continue
+						}
+						if pathPrefix != "" && !strings.HasPrefix(c.TargetDefPath, pathPrefix) && !strings.HasPrefix(c.Path, pathPrefix) {
+							continue
+						}
+						if !includeTests && (c.IsTest || isTestSourcePath(c.TargetDefPath)) {
+							continue
+						}
+						fromSym := c.CallerQualifiedName
+						if fromSym == "" {
+							fromSym = c.CallerName
+						}
+						toSym := c.TargetDefSymbol
+						if toSym == "" {
+							toSym = c.CalleeQualifiedName
+						}
+						if toSym == "" {
+							toSym = c.CalleeName
+						}
+						sk := strings.ToLower(fromSym) + "->" + strings.ToLower(toSym) + "@" + c.TargetDefPath
+						if _, dup := stepSeen[sk]; dup {
+							continue
+						}
+						stepSeen[sk] = struct{}{}
+						resp.CallTree = append(resp.CallTree, CallPathStep{
+							Hop:        hop,
+							From:       fromSym,
+							To:         toSym,
+							Path:       c.Path,
+							Line:       c.Line,
+							TargetPath: c.TargetDefPath,
+							TargetLine: c.TargetDefLine,
+						})
+						impactedFiles[c.Path] = struct{}{}
+						impactedFiles[c.TargetDefPath] = struct{}{}
+						if len(resp.CallTree) >= treeCap {
+							break
+						}
+						if hop < maxDepth && expandedForNode < 6 {
+							nk := strings.ToLower(toSym)
+							if _, seen := visitedDown[nk]; !seen {
+								visitedDown[nk] = struct{}{}
+								nextFrontier = append(nextFrontier, toSym)
+								expandedForNode++
+							}
+						}
+					}
+				}
+				frontier = nextFrontier
+			}
+		}
+		if len(impactedFiles) > 0 {
+			resp.Impact = &ImpactSummary{
+				Depth:                  maxDepth,
+				TotalImpactedSymbols:   len(resp.Definitions) + len(resp.Callers) + len(resp.CallTree),
+				TotalImpactedCallSites: len(resp.Callers) + len(resp.CallTree),
+				ImpactedFiles:          sortedKeys(impactedFiles),
+			}
 		}
 	}
 
@@ -1135,14 +1399,21 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 	}
 	cache := make(map[string]SymbolHit, len(callees))
 	for i := range callees {
+		callerDir := filepath.Dir(callees[i].Path)
 		key := callees[i].CalleeQualifiedName
 		if key == "" {
 			key = callees[i].CalleeName
 		}
-		if hit, ok := cache[key]; ok {
+		cacheKey := key + "|" + callerDir
+		if hit, ok := cache[cacheKey]; ok {
 			if hit.Path != "" {
 				callees[i].TargetDefPath = hit.Path
 				callees[i].TargetDefLine = hit.StartLine
+				if hit.QualifiedName != "" {
+					callees[i].TargetDefSymbol = hit.QualifiedName
+				} else {
+					callees[i].TargetDefSymbol = hit.Name
+				}
 			}
 			continue
 		}
@@ -1150,14 +1421,47 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 			Name:     callees[i].CalleeName,
 			Ref:      ref,
 			DefsOnly: true,
-			TopK:     1,
+			TopK:     8,
 		})
-		if err == nil && len(res.Hits) > 0 && strings.EqualFold(res.Hits[0].Name, callees[i].CalleeName) {
-			cache[key] = res.Hits[0]
-			callees[i].TargetDefPath = res.Hits[0].Path
-			callees[i].TargetDefLine = res.Hits[0].StartLine
+		if err == nil && len(res.Hits) > 0 {
+			bestIdx := -1
+			bestScore := -1
+			for idx, h := range res.Hits {
+				if !strings.EqualFold(h.Name, callees[i].CalleeName) {
+					continue
+				}
+				sc := 0
+				if qualReceiversCompatible(callees[i].CalleeQualifiedName, h.QualifiedName) && (strings.Contains(h.QualifiedName, ".") || strings.Contains(h.QualifiedName, "::")) {
+					sc += 100
+				}
+				if filepath.Dir(h.Path) == callerDir {
+					sc += 50
+				} else if h.TopDir != "" && strings.HasPrefix(callees[i].Path, h.TopDir+"/") {
+					sc += 20
+				}
+				if !isTestSourcePath(h.Path) {
+					sc += 10
+				}
+				if bestIdx < 0 || sc > bestScore {
+					bestIdx = idx
+					bestScore = sc
+				}
+			}
+			if bestIdx >= 0 {
+				best := res.Hits[bestIdx]
+				cache[cacheKey] = best
+				callees[i].TargetDefPath = best.Path
+				callees[i].TargetDefLine = best.StartLine
+				if best.QualifiedName != "" {
+					callees[i].TargetDefSymbol = best.QualifiedName
+				} else {
+					callees[i].TargetDefSymbol = best.Name
+				}
+			} else {
+				cache[cacheKey] = SymbolHit{}
+			}
 		} else {
-			cache[key] = SymbolHit{}
+			cache[cacheKey] = SymbolHit{}
 		}
 	}
 }
@@ -1538,6 +1842,19 @@ func (e *Engine) computeCallPath(
 		}
 	}
 	return nil, false, nil
+}
+
+func isTrivialBuiltinCallee(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "len", "cap", "make", "append", "copy", "delete", "close", "panic", "recover",
+		"print", "println", "isinstance", "issubclass", "getattr", "setattr", "hasattr",
+		"str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple", "super",
+		"type", "range", "enumerate", "min", "max", "sum", "abs", "sorted",
+		"some", "none", "ok", "err", "unwrap", "clone", "into", "from", "as_ref":
+		return true
+	default:
+		return false
+	}
 }
 
 func sortedKeys(m map[string]struct{}) []string {

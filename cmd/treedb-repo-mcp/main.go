@@ -679,6 +679,7 @@ func runDaemon(args []string) error {
 	bindCommonFlags(fs, &cf)
 	skipInitialSync := fs.Bool("skip-initial-sync", false, "Do not run initial incremental sync before opening MCP listeners")
 	httpBestEffort := fs.Bool("http-best-effort", false, "Keep running on Unix socket if --http bind fails (used by stdio auto-start)")
+	codeOnly := fs.Bool("code-only", false, "Expose only the 6 core code navigation MCP tools for minimal schema token overhead")
 	_ = fs.Parse(args)
 
 	defer applyAutoMemoryLimit(false)()
@@ -711,6 +712,9 @@ func runDaemon(args []string) error {
 	waitBG := d.StartBackgroundSync(ctx)
 	var waitInit func()
 	srv := mcpserver.New(st, d)
+	if *codeOnly {
+		srv.SetCodeOnly(true)
+	}
 	serveErr := d.ServeWithReady(ctx, srv, func() {
 		if !*skipInitialSync {
 			waitInit = d.StartInitialSync(ctx)
@@ -730,6 +734,7 @@ func runMCP(args []string) error {
 	bindCommonFlags(fs, &cf)
 	readOnly := fs.Bool("readonly", false, "Open TreeDB directly in read-only mode without connecting to or starting a daemon")
 	noAutoStart := fs.Bool("no-autostart", false, "Do not auto-start the daemon if the Unix socket is not listening")
+	codeOnly := fs.Bool("code-only", false, "Expose only the 6 core code navigation MCP tools for minimal schema token overhead")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(cf.configPath) != "" {
@@ -752,12 +757,18 @@ func runMCP(args []string) error {
 		}
 		defer st.Close()
 		srv := mcpserver.New(st, nil)
+		if *codeOnly {
+			srv.SetCodeOnly(true)
+		}
 		return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
 	}
 
 	var autoArgs []string
 	if !*noAutoStart {
 		autoArgs = cf.daemonAutoStartArgs(cfg)
+		if *codeOnly {
+			autoArgs = append(autoArgs, "--code-only")
+		}
 	}
 	return mcpserver.RunStdioProxy(ctx, cfg.SocketPath, autoArgs, os.Stdin, os.Stdout)
 }

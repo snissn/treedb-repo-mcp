@@ -13,11 +13,13 @@ import (
 )
 
 const (
-	ResponseModeCompact = "compact"
-	ResponseModePassage = "passage"
-	ResponseModeChunk   = "chunk"
+	ResponseModeLocations = "locations"
+	ResponseModeCompact   = "compact"
+	ResponseModePassage   = "passage"
+	ResponseModeChunk     = "chunk"
 
 	defaultMaxPassageRunes  = 900
+	locationsMaxExcerptRune = 160
 	minMaxPassageRunes      = 120
 	maxMaxPassageRunes      = 4000
 	adaptivePassageBudget   = 5200
@@ -58,12 +60,14 @@ func normalizeResponseMode(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", ResponseModeCompact:
 		return ResponseModeCompact, nil
+	case ResponseModeLocations:
+		return ResponseModeLocations, nil
 	case ResponseModePassage:
 		return ResponseModePassage, nil
 	case ResponseModeChunk:
 		return ResponseModeChunk, nil
 	default:
-		return "", fmt.Errorf("unsupported response_mode %q (want compact, passage, or chunk)", raw)
+		return "", fmt.Errorf("unsupported response_mode %q (want locations, compact, passage, or chunk)", raw)
 	}
 }
 
@@ -120,6 +124,31 @@ func makeDecodeFormatForTopK(modeRaw string, maxPassageRunes, topK int, explain 
 // metadata before final serialization.
 func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query string, spec store.TextAnalyzerSpec, df decodeFormat) {
 	switch df.mode {
+	case ResponseModeLocations:
+		passage, pStart, pEnd, sym, terms := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, locationsMaxExcerptRune, df.enclosing, df.explain)
+		if pStart > 0 && h.MatchLine == 0 {
+			h.MatchLine = pStart
+			h.MatchEndLine = pEnd
+		}
+		if sym != "" && h.Symbol == "" {
+			h.Symbol = sym
+		}
+		if h.MatchExcerpt == "" && passage != "" {
+			ex := strings.TrimSpace(strings.ReplaceAll(passage, "\r\n", "\n"))
+			if nl := strings.IndexByte(ex, '\n'); nl >= 0 {
+				// Keep at most 2 compact lines for locations mode.
+				if nl2 := strings.IndexByte(ex[nl+1:], '\n'); nl2 >= 0 {
+					ex = ex[:nl+1+nl2]
+				}
+			}
+			h.MatchExcerpt = ex
+		}
+		h.Snippet = ""
+		h.Passage = ""
+		h.Body = ""
+		if df.explain && len(h.MatchedTerms) == 0 && len(terms) > 0 {
+			h.MatchedTerms = terms
+		}
 	case ResponseModePassage:
 		passage, pStart, pEnd, sym, terms := extractFocusedPassageDetailed(body, chunkStartLine, path, query, spec, df.maxPassageRunes, df.enclosing, df.explain)
 		h.Passage = passage
@@ -147,27 +176,66 @@ func applyHitBodyFormat(h *Hit, body string, chunkStartLine int, path, query str
 	}
 }
 
-// projectResponseForMode enforces the final serialization contract for
-// response_mode="passage" after all post-filters and parent collapses complete.
+// projectResponseForMode enforces the final serialization contract after all
+// post-filters and parent collapses complete.
 func projectResponseForMode(resp *Response, df decodeFormat) {
-	if resp == nil || df.mode != ResponseModePassage {
+	if resp == nil {
 		return
 	}
-	if !df.explain {
-		resp.HybridStats = nil
-		resp.TextStats = nil
-	}
-	for i := range resp.Hits {
-		h := &resp.Hits[i]
-		h.Snippet = ""
-		h.Body = ""
+	switch df.mode {
+	case ResponseModeLocations:
 		if !df.explain {
-			h.MatchedTerms = nil
-			h.TextMatches = nil
-			h.MatchFields = nil
-			h.MatchExcerpt = ""
+			resp.HybridStats = nil
+			resp.TextStats = nil
+		}
+		for i := range resp.Hits {
+			h := &resp.Hits[i]
+			if h.MatchExcerpt == "" {
+				src := strings.TrimSpace(h.Snippet)
+				if src == "" {
+					src = strings.TrimSpace(h.Passage)
+				}
+				if len(src) > locationsMaxExcerptRune {
+					src = src[:locationsMaxExcerptRune]
+				}
+				h.MatchExcerpt = src
+			}
+			h.ID = ""
+			h.ScoreKind = ""
+			h.Title = ""
+			h.Ext = ""
+			h.Lang = ""
+			h.Snippet = ""
+			h.Passage = ""
+			h.Body = ""
+			h.ChunkOrdinal = nil
 			h.ChunkCount = 0
-			h.UpdatedAt = ""
+			if h.Source == "repo" {
+				h.UpdatedAt = ""
+			}
+			if !df.explain {
+				h.MatchedTerms = nil
+				h.TextMatches = nil
+				h.MatchFields = nil
+			}
+		}
+	case ResponseModePassage:
+		if !df.explain {
+			resp.HybridStats = nil
+			resp.TextStats = nil
+		}
+		for i := range resp.Hits {
+			h := &resp.Hits[i]
+			h.Snippet = ""
+			h.Body = ""
+			if !df.explain {
+				h.MatchedTerms = nil
+				h.TextMatches = nil
+				h.MatchFields = nil
+				h.MatchExcerpt = ""
+				h.ChunkCount = 0
+				h.UpdatedAt = ""
+			}
 		}
 	}
 }
