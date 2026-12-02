@@ -411,13 +411,12 @@ func (e *Engine) codeGraphWithOverlay(
 	}
 
 	eqc := &edgeQueryCtx{
-		masked: masked,
-		ov:     ov,
+		masked:           masked,
+		ov:               ov,
+		callerPathPrefix: pathPrefix,
 	}
 	if mode != "call_tree" {
 		eqc.calleePathPrefix = pathPrefix
-	} else {
-		eqc.callerPathPrefix = pathPrefix
 	}
 	if len(masked) > 0 {
 		maskedIDs := make(map[string]struct{}, len(masked))
@@ -1096,6 +1095,9 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 					continue
 				}
 			}
+			if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(d.Path, eqc.callerPathPrefix) {
+				continue
+			}
 			isTest := isTestSourcePath(d.Path)
 			if !includeTests && isTest {
 				continue
@@ -1155,6 +1157,9 @@ func (e *Engine) lookupCallers(ctx context.Context, sym string, includeTests boo
 				if qLow != lowerSym && strings.ToLower(ed.CalleeName) != lowerBare {
 					return true
 				}
+			}
+			if eqc.callerPathPrefix != "" && !strings.HasPrefix(ed.Path, eqc.callerPathPrefix) {
+				return true
 			}
 			if !includeTests && ed.IsTest {
 				return true
