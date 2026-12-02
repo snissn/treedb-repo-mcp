@@ -151,7 +151,7 @@ def stage_checkout(task: dict) -> tuple:
 
 
 def main():
-    reselect = "--reselect" in os.sys.argv[1:]
+    reselect = "--reselect" in sys.argv[1:]
     print("1. Preparing CodeScaleBench (N=5)...", flush=True)
     csb = prepare_csb()
 
@@ -163,72 +163,72 @@ def main():
         pro_rows = fetch_hf_rows("ScaleAI/SWE-bench_Pro", "hard", 60)
         pro_picked = pick_top_multifile(pro_rows, max_size_kb=350000, limit=5, distinct_repos=True, min_files=4)
         swebench_pro = []
-    for nf, repo, iid, r, files, sz in pro_picked:
-        sha = r["base_commit"]
-        slug = f"{repo.replace('/', '__')}__{sha[:10]}"
-        print(f"  [SWE-Pro] {iid[:45]} | {repo} ({sz/1024:.1f} MiB, {r.get('repo_language')}) | {nf} gold files", flush=True)
-        swebench_pro.append({
-            "suite": "swebench_pro_hard",
-            "task_id": iid,
-            "repo": repo,
-            "language": r.get("repo_language", ""),
-            "repo_slug": slug,
-            "base_commit": sha,
-            "clone_mode": "commit",
-            "problem_statement": r.get("problem_statement", "")[:6000],
-            "gold_files": files,
-            "gold_symbols": extract_patch_symbols(r.get("patch", "")),
-        })
+        for nf, repo, iid, r, files, sz in pro_picked:
+            sha = r["base_commit"]
+            slug = f"{repo.replace('/', '__')}__{sha[:10]}"
+            print(f"  [SWE-Pro] {iid[:45]} | {repo} ({sz/1024:.1f} MiB, {r.get('repo_language')}) | {nf} gold files", flush=True)
+            swebench_pro.append({
+                "suite": "swebench_pro_hard",
+                "task_id": iid,
+                "repo": repo,
+                "language": r.get("repo_language", ""),
+                "repo_slug": slug,
+                "base_commit": sha,
+                "clone_mode": "commit",
+                "problem_statement": r.get("problem_statement", "")[:6000],
+                "gold_files": files,
+                "gold_symbols": extract_patch_symbols(r.get("patch", "")),
+            })
 
-    print("3. Selecting AmazonScience/SWE-PolyBench_Verified (N=5)...", flush=True)
-    poly_rows = fetch_hf_rows("AmazonScience/SWE-PolyBench_Verified", "default", 100)
-    poly_picked = pick_top_multifile(poly_rows, max_size_kb=300000, limit=5, distinct_repos=True, min_files=4)
-    swe_poly = []
-    for nf, repo, iid, r, files, sz in poly_picked:
-        sha = r["base_commit"]
-        slug = f"{repo.replace('/', '__')}__{sha[:10]}"
-        print(f"  [PolyBench] {iid} | {repo} ({sz/1024:.1f} MiB) | {nf} gold files", flush=True)
-        swe_poly.append({
-            "suite": "swe_polybench",
-            "task_id": iid,
-            "repo": repo,
-            "repo_slug": slug,
-            "base_commit": sha,
-            "clone_mode": "commit",
-            "problem_statement": r.get("problem_statement", "")[:6000],
-            "gold_files": files,
-            "gold_symbols": extract_patch_symbols(r.get("patch", "")),
-        })
+        print("3. Selecting AmazonScience/SWE-PolyBench_Verified (N=5)...", flush=True)
+        poly_rows = fetch_hf_rows("AmazonScience/SWE-PolyBench_Verified", "default", 100)
+        poly_picked = pick_top_multifile(poly_rows, max_size_kb=300000, limit=5, distinct_repos=True, min_files=4)
+        swe_poly = []
+        for nf, repo, iid, r, files, sz in poly_picked:
+            sha = r["base_commit"]
+            slug = f"{repo.replace('/', '__')}__{sha[:10]}"
+            print(f"  [PolyBench] {iid} | {repo} ({sz/1024:.1f} MiB) | {nf} gold files", flush=True)
+            swe_poly.append({
+                "suite": "swe_polybench",
+                "task_id": iid,
+                "repo": repo,
+                "repo_slug": slug,
+                "base_commit": sha,
+                "clone_mode": "commit",
+                "problem_statement": r.get("problem_statement", "")[:6000],
+                "gold_files": files,
+                "gold_symbols": extract_patch_symbols(r.get("patch", "")),
+            })
 
-    print("4. Selecting czlll/Loc-Bench_V1 (N=5)...", flush=True)
-    loc_rows = fetch_hf_rows("czlll/Loc-Bench_V1", "default", 100)
-    loc_picked = pick_top_multifile(loc_rows, max_size_kb=250000, limit=5, distinct_repos=True, min_files=5)
-    locbench = []
-    for nf, repo, iid, r, files, sz in loc_picked:
-        sha = r["base_commit"]
-        slug = f"{repo.replace('/', '__')}__{sha[:10]}"
-        print(f"  [LocBench] {iid} | {repo} ({sz/1024:.1f} MiB, {r.get('category')}) | {nf} gold files", flush=True)
-        locbench.append({
-            "suite": "locbench_v1",
-            "task_id": iid,
-            "repo": repo,
-            "category": r.get("category", ""),
-            "repo_slug": slug,
-            "base_commit": sha,
-            "clone_mode": "commit",
-            "problem_statement": r.get("problem_statement", "")[:6000],
-            "gold_files": files,
-            "gold_symbols": extract_patch_symbols(r.get("patch", "")),
-        })
+        print("4. Selecting czlll/Loc-Bench_V1 (N=5)...", flush=True)
+        loc_rows = fetch_hf_rows("czlll/Loc-Bench_V1", "default", 100)
+        loc_picked = pick_top_multifile(loc_rows, max_size_kb=250000, limit=5, distinct_repos=True, min_files=5)
+        locbench = []
+        for nf, repo, iid, r, files, sz in loc_picked:
+            sha = r["base_commit"]
+            slug = f"{repo.replace('/', '__')}__{sha[:10]}"
+            print(f"  [LocBench] {iid} | {repo} ({sz/1024:.1f} MiB, {r.get('category')}) | {nf} gold files", flush=True)
+            locbench.append({
+                "suite": "locbench_v1",
+                "task_id": iid,
+                "repo": repo,
+                "category": r.get("category", ""),
+                "repo_slug": slug,
+                "base_commit": sha,
+                "clone_mode": "commit",
+                "problem_statement": r.get("problem_statement", "")[:6000],
+                "gold_files": files,
+                "gold_symbols": extract_patch_symbols(r.get("patch", "")),
+            })
 
-    all_tasks = csb + swebench_pro + swe_poly + locbench
-    for name, items in (("codescalebench", csb), ("swebench_pro_hard", swebench_pro), ("swe_polybench", swe_poly), ("locbench_v1", locbench)):
-        if len(items) != 5:
-            raise SystemExit(f"Refusing to overwrite {MANIFEST_PATH}: suite {name} selected {len(items)} tasks (expected 5; check GitHub API rate limit)")
-    MANIFEST_PATH.write_text(json.dumps({"tasks": all_tasks}, indent=2) + "\n", encoding="utf-8")
-    print(f"\nWrote {MANIFEST_PATH} with {len(all_tasks)} tasks. Staging shallow checkouts...", flush=True)
+        all_tasks = csb + swebench_pro + swe_poly + locbench
+        for name, items in (("codescalebench", csb), ("swebench_pro_hard", swebench_pro), ("swe_polybench", swe_poly), ("locbench_v1", locbench)):
+            if len(items) != 5:
+                raise SystemExit(f"Refusing to overwrite {MANIFEST_PATH}: suite {name} selected {len(items)} tasks (expected 5; check GitHub API rate limit)")
+        MANIFEST_PATH.write_text(json.dumps({"tasks": all_tasks}, indent=2) + "\n", encoding="utf-8")
+        print(f"\nWrote {MANIFEST_PATH} with {len(all_tasks)} tasks. Staging shallow checkouts...", flush=True)
 
-    unique = {}
+        unique = {}
     for t in all_tasks:
         unique[t["repo_slug"]] = t
 
