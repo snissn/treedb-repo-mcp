@@ -645,51 +645,50 @@ func (c *ControlStore) ListTurns(filter TurnFilter) ([]TurnRecord, error) {
 
 	var candidates []TurnRecord
 	usedIndexed := false
-	if wantQ != "" {
+	// Prefer exact scalar index intersection first (repo, status, created_at) so
+	// repo/status/window filters are never truncated by global text-search top-K.
+	var idSets [][][]byte
+	var usedIdx []string
+	if wantRepoRaw != "" {
+		if ids, idxs, ok := c.lookupRepoIndexIDsLocked(c.turnsCol, wantRepoRaw, false); ok {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, idxs...)
+		}
+	}
+	if wantStatus != "" {
+		if ids, err := c.turnsCol.FindByIndexValue("status", wantStatus); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "status")
+		}
+	}
+	if filter.SinceUnix > 0 {
+		if ids, _, err := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: filter.SinceUnix, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "created_at")
+		}
+	}
+	if len(idSets) > 0 {
+		c.idxStats.recordIndexed(ColAgentTurns, usedIdx...)
+		candidates = c.loadTurnsByIDsLocked(intersectBytes(idSets))
+		usedIndexed = true
+	} else if wantQ != "" && wantAgent == "" {
 		if hits, ok := c.searchTurnsTextLocked(filter.Query, limit); ok {
 			candidates = hits
 			usedIndexed = true
 		}
-	}
-	if !usedIndexed {
-		var idSets [][][]byte
-		var usedIdx []string
-		if wantRepoRaw != "" {
-			if ids, idxs, ok := c.lookupRepoIndexIDsLocked(c.turnsCol, wantRepoRaw, false); ok {
-				idSets = append(idSets, ids)
-				usedIdx = append(usedIdx, idxs...)
-			}
-		}
-		if wantStatus != "" {
-			if ids, err := c.turnsCol.FindByIndexValue("status", wantStatus); err == nil {
-				idSets = append(idSets, ids)
-				usedIdx = append(usedIdx, "status")
-			}
-		}
-		if filter.SinceUnix > 0 {
-			if ids, _, err := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
-				Lower: collections.IndexRangeBound{Value: filter.SinceUnix, Inclusive: true},
-				Upper: collections.IndexRangeBound{Unbounded: true},
-			}); err == nil {
-				idSets = append(idSets, ids)
-				usedIdx = append(usedIdx, "created_at")
-			}
-		}
-		if len(idSets) > 0 {
-			c.idxStats.recordIndexed(ColAgentTurns, usedIdx...)
-			candidates = c.loadTurnsByIDsLocked(intersectBytes(idSets))
+	} else if wantAgent == "" && wantQ == "" {
+		// Unfiltered recent list: check recent 7d window via created_at index first.
+		cut7d := time.Now().UTC().Add(-7 * 24 * time.Hour).Unix()
+		if ids, _, err := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cut7d, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil && len(ids) >= limit {
+			c.idxStats.recordIndexed(ColAgentTurns, "created_at")
+			candidates = c.loadTurnsByIDsLocked(ids)
 			usedIndexed = true
-		} else if wantAgent == "" && wantQ == "" {
-			// Unfiltered recent list: check recent 7d window via created_at index first.
-			cut7d := time.Now().UTC().Add(-7 * 24 * time.Hour).Unix()
-			if ids, _, err := c.turnsCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
-				Lower: collections.IndexRangeBound{Value: cut7d, Inclusive: true},
-				Upper: collections.IndexRangeBound{Unbounded: true},
-			}); err == nil && len(ids) >= limit {
-				c.idxStats.recordIndexed(ColAgentTurns, "created_at")
-				candidates = c.loadTurnsByIDsLocked(ids)
-				usedIndexed = true
-			}
 		}
 	}
 

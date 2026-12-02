@@ -238,19 +238,19 @@ func (c *ControlStore) searchTurnsTextLocked(query string, limit int) ([]TurnRec
 	if c.turnsCol == nil || strings.TrimSpace(query) == "" {
 		return nil, false
 	}
-	topK := limit * 4
-	if topK < 100 {
-		topK = 100
-	}
-	if topK > 500 {
-		topK = 500
-	}
+	const maxCompleteTopK = 500
 	resp, err := c.turnsCol.SearchText(collections.TextSearchOptions{
 		IndexName: store.TextIndexName,
 		Query:     strings.TrimSpace(query),
-		TopK:      topK,
+		TopK:      maxCompleteTopK,
 	})
 	if err != nil || len(resp.Results) == 0 {
+		return nil, false
+	}
+	// If SearchText hit the TopK ceiling, the result set may be truncated relative
+	// to newest-first ordering or additional filters; decline shortcut so caller
+	// uses complete scalar index intersection or full scan.
+	if len(resp.Results) >= maxCompleteTopK {
 		return nil, false
 	}
 	ids := make([][]byte, 0, len(resp.Results))

@@ -240,28 +240,133 @@ func (s *Service) InspectCollections() []CollectionIndexInfo {
 	return out
 }
 
-// findMessageIDsForAgentLocked uses TreeDB's to_agent_id + broadcast secondary
-// indexes to fetch only messages addressed to agentID or broadcast (*).
+func populateMessageLowerFields(rec *MessageRecord) bool {
+	changed := false
+	fl := strings.ToLower(strings.TrimSpace(rec.FromAgentID))
+	tl := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
+	rl := strings.ToLower(strings.TrimSpace(rec.Repo))
+	thl := strings.ToLower(strings.TrimSpace(rec.ThreadID))
+	if rec.FromLower != fl {
+		rec.FromLower = fl
+		changed = true
+	}
+	if rec.ToLower != tl {
+		rec.ToLower = tl
+		changed = true
+	}
+	if rec.RepoLower != rl {
+		rec.RepoLower = rl
+		changed = true
+	}
+	if rec.ThreadLower != thl {
+		rec.ThreadLower = thl
+		changed = true
+	}
+	return changed
+}
+
+func populateLeaseLowerFields(rec *LeaseRecord) bool {
+	changed := false
+	rl := strings.ToLower(strings.TrimSpace(rec.Repo))
+	hl := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
+	if rec.RepoLower != rl {
+		rec.RepoLower = rl
+		changed = true
+	}
+	if rec.HolderLower != hl {
+		rec.HolderLower = hl
+		changed = true
+	}
+	return changed
+}
+
+// backfillNormalizedFieldsLocked upgrades legacy records on startup so exact
+// TreeDB string indexes on *_lower fields preserve full case-insensitivity.
+func (s *Service) backfillNormalizedFieldsLocked() error {
+	changed := false
+	if s.msgCol != nil {
+		type upd struct {
+			id  []byte
+			raw []byte
+		}
+		var updates []upd
+		_ = forEachDoc(s.msgCol, func(id, doc []byte) error {
+			var rec MessageRecord
+			if json.Unmarshal(doc, &rec) == nil && populateMessageLowerFields(&rec) {
+				if raw, err := json.Marshal(rec); err == nil {
+					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+				}
+			}
+			return nil
+		})
+		for _, u := range updates {
+			if err := putDoc(s.msgCol, u.id, u.raw); err != nil {
+				return err
+			}
+			changed = true
+		}
+	}
+	if s.leaseCol != nil {
+		type upd struct {
+			id  []byte
+			raw []byte
+		}
+		var updates []upd
+		_ = forEachDoc(s.leaseCol, func(id, doc []byte) error {
+			var rec LeaseRecord
+			if json.Unmarshal(doc, &rec) == nil && populateLeaseLowerFields(&rec) {
+				if raw, err := json.Marshal(rec); err == nil {
+					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+				}
+			}
+			return nil
+		})
+		for _, u := range updates {
+			if err := putDoc(s.leaseCol, u.id, u.raw); err != nil {
+				return err
+			}
+			changed = true
+		}
+	}
+	if changed {
+		return s.flushLocked()
+	}
+	return nil
+}
+
+func collectionHasIndex(col *collections.Collection, name string) bool {
+	if col == nil {
+		return false
+	}
+	for _, idx := range col.Meta().Indexes {
+		if idx.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// findMessageIDsForAgentLocked uses TreeDB's normalized to_lower + broadcast
+// secondary indexes to fetch only messages addressed to agentID (any case) or
+// broadcast (*). Falls back to scan on unmigrated read-only databases.
 func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) {
 	if s.msgCol == nil || strings.TrimSpace(agentID) == "" {
 		return nil, false
 	}
-	direct, err1 := s.msgCol.FindByIndexValue("to_agent_id", strings.TrimSpace(agentID))
-	if err1 != nil {
+	if s.readOnly && (!collectionHasIndex(s.msgCol, "to_lower") || !collectionHasIndex(s.msgCol, "broadcast")) {
 		return nil, false
 	}
-	// Also probe lowercase form if caller passed mixed case.
 	low := strings.ToLower(strings.TrimSpace(agentID))
-	var directLow [][]byte
-	if low != strings.TrimSpace(agentID) {
-		directLow, _ = s.msgCol.FindByIndexValue("to_agent_id", low)
+	direct, err1 := s.msgCol.FindByIndexValue("to_lower", low)
+	if err1 != nil {
+		return nil, false
 	}
 	bcast, err2 := s.msgCol.FindByIndexValue("broadcast", true)
 	if err2 != nil {
 		return nil, false
 	}
-	s.stats.recordIndexed(ColAgentMessages, "to_agent_id", "broadcast")
-	return unionIDSets(direct, directLow, bcast), true
+	s.stats.recordIndexed(ColAgentMessages, "to_lower", "broadcast")
+	return unionIDSets(direct, bcast), true
 }
 
 func (s *Service) loadMessagesByIDsLocked(ids [][]byte) []MessageRecord {
