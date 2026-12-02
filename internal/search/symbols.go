@@ -412,8 +412,19 @@ func (e *Engine) searchSymbolsWithMask(ctx context.Context, opts SymbolOptions, 
 			merged := make([]SymbolHit, 0, maxTotal)
 			seenHit := make(map[string]struct{}, maxTotal)
 			var snap *SnapshotInfo
+			pinnedRef := opts.Ref
+			if strings.TrimSpace(opts.Ref) != "" {
+				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+				if ovErr != nil {
+					return SymbolResponse{}, ovErr
+				}
+				if ov != nil && ov.TargetSHA != "" {
+					pinnedRef = ov.TargetSHA
+				}
+			}
 			for _, n := range uniqueNames {
 				sub := opts
+				sub.Ref = pinnedRef
 				sub.Name = n
 				sub.Names = nil
 				sub.Query = ""

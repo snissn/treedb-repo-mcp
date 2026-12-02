@@ -2001,9 +2001,20 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			byKey := make(map[string]int, topK)
 			entries := make([]mergedHit, 0, topK)
 			var snap *SnapshotInfo
+			pinnedRef := opts.Ref
+			if strings.TrimSpace(opts.Ref) != "" {
+				ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
+				if ovErr != nil {
+					return Response{}, ovErr
+				}
+				if ov != nil && ov.TargetSHA != "" {
+					pinnedRef = ov.TargetSHA
+				}
+			}
 			locUniqueFile := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), ResponseModeLocations) && opts.MaxPerParent == 1
 			for _, p := range uniqueP {
 				sub := opts
+				sub.Ref = pinnedRef
 				sub.Phrase = p
 				sub.Phrases = nil
 				sub.TopK = perPTopK

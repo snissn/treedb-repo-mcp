@@ -691,18 +691,27 @@ func (e *Engine) codeGraphWithOverlay(
 			}
 
 			// 3. Downstream 2-hop callee tree with resolved TargetDefSymbol & TargetDefPath.
-			frontier := append([]string(nil), expandedRoots...)
+			type frontierNode struct {
+				sym  string
+				path string
+			}
+			frontier := make([]frontierNode, 0, len(expandedRoots))
 			visitedDown := make(map[string]struct{}, len(expandedRoots)*2)
 			for _, er := range expandedRoots {
-				visitedDown[strings.ToLower(er)] = struct{}{}
+				frontier = append(frontier, frontierNode{sym: er, path: pathFilter})
+				visitedDown[strings.ToLower(er)+"|"+pathFilter] = struct{}{}
 			}
 			for hop := 1; hop <= maxDepth && len(frontier) > 0 && len(resp.CallTree) < treeCap; hop++ {
-				var nextFrontier []string
+				var nextFrontier []frontierNode
 				for _, cur := range frontier {
 					if len(resp.CallTree) >= treeCap {
 						break
 					}
-					rawCallees, err := e.lookupCallees(ctx, cur, pathFilter, eqc)
+					curPath := cur.path
+					if curPath == "" {
+						curPath = pathFilter
+					}
+					rawCallees, err := e.lookupCallees(ctx, cur.sym, curPath, eqc)
 					if err != nil || len(rawCallees) == 0 {
 						continue
 					}
@@ -769,10 +778,10 @@ func (e *Engine) codeGraphWithOverlay(
 							break
 						}
 						if hop < maxDepth && expandedForNode < 6 {
-							nk := strings.ToLower(toSym)
+							nk := strings.ToLower(toSym) + "|" + c.TargetDefPath
 							if _, seen := visitedDown[nk]; !seen {
 								visitedDown[nk] = struct{}{}
-								nextFrontier = append(nextFrontier, toSym)
+								nextFrontier = append(nextFrontier, frontierNode{sym: toSym, path: c.TargetDefPath})
 								expandedForNode++
 							}
 						}
