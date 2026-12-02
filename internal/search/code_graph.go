@@ -714,7 +714,7 @@ func (e *Engine) codeGraphWithOverlay(
 					ep = expandedPaths[er]
 				}
 				frontier = append(frontier, frontierNode{sym: er, path: ep})
-				visitedDown[strings.ToLower(er)+"|"+ep] = struct{}{}
+				visitedDown[er+"|"+ep] = struct{}{}
 			}
 			for hop := 1; hop <= maxDepth && len(frontier) > 0 && len(resp.CallTree) < treeCap; hop++ {
 				var nextFrontier []frontierNode
@@ -740,7 +740,7 @@ func (e *Engine) codeGraphWithOverlay(
 						if hop == 1 && pathPrefix != "" && !strings.HasPrefix(c.Path, pathPrefix) {
 							continue
 						}
-						pk := c.Path + "|" + strings.ToLower(c.CallerQualifiedName) + "->" + strings.ToLower(c.CalleeQualifiedName)
+						pk := c.Path + "|" + c.CallerQualifiedName + "->" + c.CalleeQualifiedName
 						if _, dup := seenCalleePair[pk]; dup {
 							continue
 						}
@@ -776,7 +776,7 @@ func (e *Engine) codeGraphWithOverlay(
 						if toSym == "" {
 							toSym = c.CalleeName
 						}
-						sk := strings.ToLower(fromSym) + "->" + strings.ToLower(toSym) + "@" + c.TargetDefPath
+						sk := fromSym + "->" + toSym + "@" + c.TargetDefPath
 						if _, dup := stepSeen[sk]; dup {
 							continue
 						}
@@ -796,7 +796,7 @@ func (e *Engine) codeGraphWithOverlay(
 							break
 						}
 						if hop < maxDepth && expandedForNode < 6 {
-							nk := strings.ToLower(toSym) + "|" + c.TargetDefPath
+							nk := toSym + "|" + c.TargetDefPath
 							if _, seen := visitedDown[nk]; !seen {
 								visitedDown[nk] = struct{}{}
 								nextFrontier = append(nextFrontier, frontierNode{sym: toSym, path: c.TargetDefPath})
