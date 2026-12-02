@@ -726,13 +726,14 @@ func (e *Engine) codeGraphWithOverlay(
 					if err != nil || len(rawCallees) == 0 {
 						continue
 					}
-					// Deduplicate by (caller, callee) and skip trivial language builtins BEFORE capping and attachCalleeDefs.
+					// Deduplicate by (caller, callee), prioritizing non-builtin callees before capping at 48
+					// so trivial builtins (e.g. 25 len() calls) never crowd out repo calls, while still
+					// allowing repo-defined functions sharing a builtin spelling (e.g. C/C++ copy/min/max)
+					// to resolve via attachCalleeDefs in any remaining capacity.
 					callees := make([]CodeGraphEdgeHit, 0, min(len(rawCallees), 48))
+					var builtinCallees []CodeGraphEdgeHit
 					seenCalleePair := make(map[string]struct{}, 32)
 					for _, c := range rawCallees {
-						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
-							continue
-						}
 						if hop == 1 && pathPrefix != "" && !strings.HasPrefix(c.Path, pathPrefix) {
 							continue
 						}
@@ -741,10 +742,22 @@ func (e *Engine) codeGraphWithOverlay(
 							continue
 						}
 						seenCalleePair[pk] = struct{}{}
+						if !strings.ContainsAny(c.CalleeQualifiedName, ".:") && isTrivialLanguageBuiltin(c.Lang, c.CalleeName) {
+							if len(builtinCallees) < 48 {
+								builtinCallees = append(builtinCallees, c)
+							}
+							continue
+						}
 						callees = append(callees, c)
 						if len(callees) >= 48 {
 							break
 						}
+					}
+					for _, bc := range builtinCallees {
+						if len(callees) >= 48 {
+							break
+						}
+						callees = append(callees, bc)
 					}
 					if len(callees) == 0 {
 						continue
