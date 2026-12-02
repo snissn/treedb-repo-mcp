@@ -323,7 +323,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			if repoLow != "" && strings.ToLower(msg.Repo) != repoLow {
+			if repoLow != "" && msg.Repo != "" && strings.ToLower(msg.Repo) != repoLow {
 				continue
 			}
 			if !writeNotif(msg) {

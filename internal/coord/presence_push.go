@@ -256,8 +256,8 @@ func (b *pushBroker) Subscribe(agentID, transport, sessionID, host, repo string,
 }
 
 // LiveTargetsFor returns the deduplicated agent IDs that currently have at
-// least one live push subscriber matching a message to toLower/broadcast.
-func (b *pushBroker) LiveTargetsFor(toLower, fromLower string, broadcast bool) []string {
+// least one live push subscriber matching a message to toLower/broadcast/repoLower.
+func (b *pushBroker) LiveTargetsFor(toLower, fromLower, repoLower string, broadcast bool) []string {
 	if b == nil {
 		return nil
 	}
@@ -266,13 +266,18 @@ func (b *pushBroker) LiveTargetsFor(toLower, fromLower string, broadcast bool) [
 	if b.closed || len(b.byAgent) == 0 {
 		return nil
 	}
+	subMatchesRepo := func(sub *PushSubscription) bool {
+		if repoLower == "" || sub.Repo == "" {
+			return true
+		}
+		return strings.ToLower(sub.Repo) == repoLower
+	}
 	if !broadcast {
 		subs := b.byAgent[toLower]
-		if len(subs) == 0 {
-			return nil
-		}
 		for _, sub := range subs {
-			return []string{sub.AgentID}
+			if subMatchesRepo(sub) {
+				return []string{sub.AgentID}
+			}
 		}
 		return nil
 	}
@@ -282,8 +287,10 @@ func (b *pushBroker) LiveTargetsFor(toLower, fromLower string, broadcast bool) [
 			continue
 		}
 		for _, sub := range subs {
-			out = append(out, sub.AgentID)
-			break
+			if subMatchesRepo(sub) {
+				out = append(out, sub.AgentID)
+				break
+			}
 		}
 	}
 	sort.Strings(out)
@@ -713,7 +720,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			if !ok {
 				return WaitMessagesResult{AgentID: aid, Messages: []MessageRecord{}, TimedOut: true}, nil
 			}
-			if repoLow != "" && strings.ToLower(msg.Repo) != repoLow {
+			if repoLow != "" && msg.Repo != "" && strings.ToLower(msg.Repo) != repoLow {
 				continue
 			}
 			if threadLow != "" && strings.ToLower(msg.ThreadID) != threadLow {
@@ -733,7 +740,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 					if !ok {
 						goto doneDrain
 					}
-					if repoLow != "" && strings.ToLower(next.Repo) != repoLow {
+					if repoLow != "" && next.Repo != "" && strings.ToLower(next.Repo) != repoLow {
 						continue
 					}
 					if threadLow != "" && strings.ToLower(next.ThreadID) != threadLow {

@@ -238,7 +238,7 @@ func (h *Handler) handleMessageStream(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			if repoLow != "" && strings.ToLower(msg.Repo) != repoLow {
+			if repoLow != "" && msg.Repo != "" && strings.ToLower(msg.Repo) != repoLow {
 				continue
 			}
 			if !writeMsg(msg) {

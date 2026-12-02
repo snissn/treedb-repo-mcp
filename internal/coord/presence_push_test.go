@@ -72,7 +72,7 @@ func TestPushBrokerLiveDeliveryAndWait(t *testing.T) {
 	// Wait briefly until waiter registers its subscription.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(svc.broker.LiveTargetsFor("agent-waiter", "owner", false)) == 1 {
+		if len(svc.broker.LiveTargetsFor("agent-waiter", "owner", "snissn/gomap", false)) == 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

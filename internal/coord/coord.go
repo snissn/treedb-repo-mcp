@@ -726,7 +726,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 
 	// Snapshot currently connected live push targets before persisting so
 	// TreeDB records delivery metadata atomically on insert.
-	if liveTargets := s.broker.LiveTargetsFor(rec.ToLower, rec.FromLower, rec.Broadcast); len(liveTargets) > 0 {
+	if liveTargets := s.broker.LiveTargetsFor(rec.ToLower, rec.FromLower, rec.RepoLower, rec.Broadcast); len(liveTargets) > 0 {
 		rec.PushedLiveTo = liveTargets
 		rec.PushedLiveCount = len(liveTargets)
 		rec.DeliveryMode = "live_push"
