@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -151,5 +154,42 @@ func TestMemoryOnlyServerZeroRepo(t *testing.T) {
 	}
 	if int(act["unread_count"].(float64)) != 1 {
 		t.Fatalf("expected unread_count=1 in agent_activity, got %s", txt)
+	}
+}
+
+func TestMemoryOnlyWithCoordSharesInjectedService(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	memSvc := memory.NewService(st)
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	// Pin the injected coord service clock to a sentinel timestamp; if activeCoord()
+	// recreated a second service, it would use wall-clock time instead.
+	sentinel := time.Date(2031, 4, 5, 6, 7, 8, 0, time.UTC)
+	coordSvc.SetNowFunc(func() time.Time { return sentinel })
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(st, memSvc, coordSvc)
+	txt, isErr := callMCPTool(t, srv, "agent_lease", map[string]any{
+		"action":   "acquire",
+		"resource": "pr:999",
+		"agent_id": "agent-injected",
+		"ttl_sec":  120,
+	})
+	if isErr {
+		t.Fatalf("agent_lease acquire: %s", txt)
+	}
+	if !strings.Contains(txt, "2031-04-05T06:07:08Z") {
+		t.Fatalf("expected MCP server to reuse injected coord.Service (with sentinel clock), got: %s", txt)
 	}
 }

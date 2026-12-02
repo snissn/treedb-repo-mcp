@@ -225,3 +225,65 @@ func TestMessagingBroadcastAckAndSecretGate(t *testing.T) {
 		t.Fatalf("expected broadcast still unread for C, got %+v", inboxC2)
 	}
 }
+
+func TestLeaseRenewalPathConflictRejected(t *testing.T) {
+	svc, cleanup := openTestCoord(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Two agents acquire disjoint resources and disjoint paths in the same repo.
+	resA, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:101",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-a",
+		OwnedPaths: []string{"TreeDB/db/"},
+		TTLSec:     120,
+	})
+	if err != nil || !resA.OK || !resA.Acquired {
+		t.Fatalf("acquire A: %+v err=%v", resA, err)
+	}
+	resB, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:102",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-b",
+		OwnedPaths: []string{"TreeDB/node/"},
+		TTLSec:     120,
+	})
+	if err != nil || !resB.OK || !resB.Acquired {
+		t.Fatalf("acquire B: %+v err=%v", resB, err)
+	}
+
+	// Agent B tries to expand owned_paths over Agent A's path via HeartbeatLease -> rejected!
+	hbConflict, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource:   "pr:102",
+		AgentID:    "agent-b",
+		LeaseID:    resB.Lease.LeaseID,
+		OwnedPaths: []string{"TreeDB/node/", "TreeDB/db/flush.go"},
+	})
+	if err != nil || hbConflict.OK || hbConflict.Conflict != "OVERLAPPING_PATH_LEASE" || len(hbConflict.ConflictingLeases) != 1 {
+		t.Fatalf("expected HeartbeatLease path conflict, got %+v err=%v", hbConflict, err)
+	}
+
+	// Agent B tries to expand owned_paths over Agent A's path via same-holder AcquireLease -> rejected!
+	acqConflict, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "pr:102",
+		Repo:       "snissn/gomap",
+		AgentID:    "agent-b",
+		OwnedPaths: []string{"TreeDB/"},
+		TTLSec:     120,
+	})
+	if err != nil || acqConflict.OK || acqConflict.Conflict != "OVERLAPPING_PATH_LEASE" || len(acqConflict.ConflictingLeases) != 1 {
+		t.Fatalf("expected same-holder AcquireLease path conflict, got %+v err=%v", acqConflict, err)
+	}
+
+	// Disjoint heartbeat renewal still succeeds and preserves original non-conflicting paths.
+	hbOK, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		Resource:   "pr:102",
+		AgentID:    "agent-b",
+		LeaseID:    resB.Lease.LeaseID,
+		OwnedPaths: []string{"TreeDB/node/", "TreeDB/caching/"},
+	})
+	if err != nil || !hbOK.OK || !hbOK.Renewed {
+		t.Fatalf("expected disjoint HeartbeatLease renewal to succeed, got %+v err=%v", hbOK, err)
+	}
+}

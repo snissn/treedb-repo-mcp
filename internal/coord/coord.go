@@ -937,6 +937,38 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	return res, nil
 }
 
+func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID string, ownedPaths []string, now time.Time) []LeaseRecord {
+	if len(ownedPaths) == 0 || strings.TrimSpace(repo) == "" {
+		return nil
+	}
+	repoLower := strings.ToLower(strings.TrimSpace(repo))
+	var conflicts []LeaseRecord
+	_ = forEachDoc(s.leaseCol, func(docID, doc []byte) error {
+		if string(docID) == excludeKey {
+			return nil
+		}
+		var other LeaseRecord
+		if err := json.Unmarshal(doc, &other); err != nil {
+			return nil
+		}
+		other = hydrateLease(other, now)
+		if other.State != "active" {
+			return nil
+		}
+		if strings.ToLower(strings.TrimSpace(other.Repo)) != repoLower {
+			return nil
+		}
+		if strings.EqualFold(other.HolderAgentID, agentID) {
+			return nil
+		}
+		if pathSlicesOverlap(ownedPaths, other.OwnedPaths) {
+			conflicts = append(conflicts, other)
+		}
+		return nil
+	})
+	return conflicts
+}
+
 // AcquireLease atomically acquires (or renews for the same holder, or takes over a stale) lease.
 func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseResult, error) {
 	if s == nil {
@@ -984,12 +1016,36 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		sameAgent := strings.EqualFold(existing.HolderAgentID, agentID)
 		sameSession := in.SessionID == "" || existing.HolderSessionID == "" || strings.EqualFold(existing.HolderSessionID, strings.TrimSpace(in.SessionID))
 		if sameAgent && sameSession {
+			effRepo := existing.Repo
+			if effRepo == "" {
+				effRepo = repo
+			}
+			nextPaths := existing.OwnedPaths
+			if len(ownedPaths) > 0 {
+				nextPaths = ownedPaths
+			}
+			if conflicts := s.findPathConflictsLocked(key, effRepo, agentID, nextPaths, now); len(conflicts) > 0 {
+				return LeaseResult{
+					OK:                false,
+					Acquired:          false,
+					Conflict:          "OVERLAPPING_PATH_LEASE",
+					ConflictingLeases: conflicts,
+					Guidance: fmt.Sprintf(
+						"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
+						len(conflicts), effRepo,
+					),
+					UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+				}, nil
+			}
 			existing.LastHeartbeatAt = nowUnix
 			existing.LastHeartbeatISO = now.Format(time.RFC3339)
 			existing.TTLSec = ttl
 			existing.ExpiresAt = nowUnix + ttl
 			existing.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
 			existing.HeartbeatCount++
+			if existing.Repo == "" && repo != "" {
+				existing.Repo = repo
+			}
 			if summary != "" {
 				existing.Summary = summary
 			}
@@ -1035,45 +1091,18 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 	}
 
 	// 2. Check overlapping active path leases in the same repo.
-	if len(ownedPaths) > 0 && repo != "" {
-		repoLower := strings.ToLower(repo)
-		var conflicts []LeaseRecord
-		_ = forEachDoc(s.leaseCol, func(docID, doc []byte) error {
-			if string(docID) == key {
-				return nil
-			}
-			var other LeaseRecord
-			if err := json.Unmarshal(doc, &other); err != nil {
-				return nil
-			}
-			other = hydrateLease(other, now)
-			if other.State != "active" {
-				return nil
-			}
-			if strings.ToLower(other.Repo) != repoLower {
-				return nil
-			}
-			if strings.EqualFold(other.HolderAgentID, agentID) {
-				return nil
-			}
-			if pathSlicesOverlap(ownedPaths, other.OwnedPaths) {
-				conflicts = append(conflicts, other)
-			}
-			return nil
-		})
-		if len(conflicts) > 0 {
-			return LeaseResult{
-				OK:                false,
-				Acquired:          false,
-				Conflict:          "OVERLAPPING_PATH_LEASE",
-				ConflictingLeases: conflicts,
-				Guidance: fmt.Sprintf(
-					"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before writing.",
-					len(conflicts), repo,
-				),
-				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
-			}, nil
-		}
+	if conflicts := s.findPathConflictsLocked(key, repo, agentID, ownedPaths, now); len(conflicts) > 0 {
+		return LeaseResult{
+			OK:                false,
+			Acquired:          false,
+			Conflict:          "OVERLAPPING_PATH_LEASE",
+			ConflictingLeases: conflicts,
+			Guidance: fmt.Sprintf(
+				"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before writing.",
+				len(conflicts), repo,
+			),
+			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+		}, nil
 	}
 
 	// 3. Acquire fresh lease (or take over a stale/expired one).
@@ -1217,6 +1246,24 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 			Conflict:       "LEASE_SUPERSEDED",
 			CurrentHolder:  &rec,
 			Guidance:       fmt.Sprintf("Your lease on %q was superseded by %s (lease_id=%s, fence_token=%d). Stop writing and check agent_message(action=\"inbox\").", rec.Resource, rec.HolderAgentID, rec.LeaseID, rec.FenceToken),
+			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+		}, nil
+	}
+
+	nextPaths := rec.OwnedPaths
+	if len(ownedPaths) > 0 {
+		nextPaths = ownedPaths
+	}
+	if conflicts := s.findPathConflictsLocked(key, rec.Repo, agentID, nextPaths, now); len(conflicts) > 0 {
+		return LeaseResult{
+			OK:                false,
+			Renewed:           false,
+			Conflict:          "OVERLAPPING_PATH_LEASE",
+			ConflictingLeases: conflicts,
+			Guidance: fmt.Sprintf(
+				"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
+				len(conflicts), rec.Repo,
+			),
 			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
 		}, nil
 	}

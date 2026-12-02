@@ -19,10 +19,15 @@ func NewMemoryOnlyWithCoord(st *store.Store, svc *memory.Service, coordSvc *coor
 	if svc == nil && st != nil {
 		svc = memory.NewService(st)
 	}
+	var coordStore *store.Store
+	if coordSvc != nil {
+		coordStore = st
+	}
 	return &Server{
 		store:      st,
 		mem:        svc,
 		coord:      coordSvc,
+		coordStore: coordStore,
 		memoryOnly: true,
 	}
 }
