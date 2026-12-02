@@ -603,22 +603,23 @@ func (e *Engine) codeGraphWithOverlay(
 		impactedFiles := make(map[string]struct{}, 24)
 
 		for _, root := range roots {
-			expandedRoots := []string{root}
-			seenExpanded := map[string]struct{}{root: {}}
-			expandedPaths := make(map[string]string, 16)
+			type expandedRoot struct {
+				sym  string
+				path string
+			}
+			expandedRoots := []expandedRoot{{sym: root}}
+			seenExpanded := map[string]struct{}{root + "\x00": {}}
 			addExpanded := func(s, defPath string) {
 				s = strings.TrimSpace(s)
 				if s == "" {
 					return
 				}
-				if _, ok := seenExpanded[s]; ok {
+				key := s + "\x00" + defPath
+				if _, ok := seenExpanded[key]; ok {
 					return
 				}
-				seenExpanded[s] = struct{}{}
-				expandedRoots = append(expandedRoots, s)
-				if defPath != "" {
-					expandedPaths[s] = defPath
-				}
+				seenExpanded[key] = struct{}{}
+				expandedRoots = append(expandedRoots, expandedRoot{sym: s, path: defPath})
 			}
 
 			// 1. Definitions for each root symbol (and expand struct/class/interface/trait roots to their methods).
@@ -663,17 +664,22 @@ func (e *Engine) codeGraphWithOverlay(
 				}
 				if len(rootDefPaths) == 1 {
 					for p := range rootDefPaths {
-						expandedPaths[root] = p
+						expandedRoots[0].path = p
 					}
 				}
 			}
 
 			// 2. Upstream callers (2-hop blast radius, filtered by pathPrefix, max 2 callers per file).
+			seenUpstreamSym := make(map[string]struct{}, len(expandedRoots))
 			for _, er := range expandedRoots {
 				if len(resp.Callers) >= callerLimit {
 					break
 				}
-				if upNodes, _, err := e.computeBlastRadius(ctx, er, 2, min(topK, 12), includeTests, eqc); err == nil {
+				if _, done := seenUpstreamSym[er.sym]; done {
+					continue
+				}
+				seenUpstreamSym[er.sym] = struct{}{}
+				if upNodes, _, err := e.computeBlastRadius(ctx, er.sym, 2, min(topK, 12), includeTests, eqc); err == nil {
 					for _, u := range upNodes {
 						if pathPrefix != "" && !strings.HasPrefix(u.Path, pathPrefix) {
 							continue
@@ -704,12 +710,16 @@ func (e *Engine) codeGraphWithOverlay(
 			frontier := make([]frontierNode, 0, len(expandedRoots))
 			visitedDown := make(map[string]struct{}, len(expandedRoots)*2)
 			for _, er := range expandedRoots {
-				ep := expandedPaths[er]
+				ep := er.path
 				if ep == "" {
 					ep = pathFilter
 				}
-				frontier = append(frontier, frontierNode{sym: er, path: ep})
-				visitedDown[er+"|"+ep] = struct{}{}
+				key := er.sym + "|" + ep
+				if _, seen := visitedDown[key]; seen {
+					continue
+				}
+				visitedDown[key] = struct{}{}
+				frontier = append(frontier, frontierNode{sym: er.sym, path: ep})
 			}
 			for hop := 1; hop <= maxDepth && len(frontier) > 0 && len(resp.CallTree) < treeCap; hop++ {
 				var nextFrontier []frontierNode
