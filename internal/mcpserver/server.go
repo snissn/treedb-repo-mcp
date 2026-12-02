@@ -659,10 +659,11 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 }
 
 func (s *Server) dispatchToolInner(ctx context.Context, name string, args json.RawMessage) toolCallResult {
-	if s.memoryOnly && !isMemoryOnlyTool(name) {
-		return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
-	}
-	if s.isCodeOnly(ctx) && !isCodeOnlyTool(name, s.multiMode) {
+	if s.memoryOnly {
+		if !isMemoryOnlyTool(name) {
+			return errToolResult(fmt.Sprintf("tool %q is unavailable in memory-serve mode", name))
+		}
+	} else if s.isCodeOnly(ctx) && !isCodeOnlyTool(name, s.multiMode) {
 		return errToolResult(fmt.Sprintf("tool %q is unavailable in code-only mode", name))
 	}
 	switch name {

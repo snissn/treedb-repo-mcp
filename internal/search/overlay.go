@@ -1373,7 +1373,11 @@ func (e *Engine) searchOverlayPhrase(
 				contentHash:  contentBodyHash(ch.Body),
 			}
 			if matchField == "body" {
-				ml, me, ex := lineSpanAndExcerpt(ch.Body, ch.StartLine, startB, endB)
+				exBudget := 240
+				if ovDF.mode == ResponseModeLocations {
+					exBudget = locationsMaxExcerptRune
+				}
+				ml, me, ex := lineSpanAndExcerpt(ch.Body, ch.StartLine, startB, endB, exBudget)
 				h.MatchLine = ml
 				h.MatchEndLine = me
 				h.MatchExcerpt = ex
@@ -1403,7 +1407,10 @@ func truncateUTF8Runes(s string, maxRunes int) string {
 	return s
 }
 
-func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte int) (int, int, string) {
+func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte, maxRunes int) (int, int, string) {
+	if maxRunes <= 0 {
+		maxRunes = 240
+	}
 	if startByte < 0 || startByte > len(body) {
 		return chunkStartLine, chunkStartLine, ""
 	}
@@ -1435,7 +1442,7 @@ func lineSpanAndExcerpt(body string, chunkStartLine, startByte, endByte int) (in
 	}
 	anchorRune := utf8.RuneCountInString(exRaw[:relByte])
 	matchLen := max(1, utf8.RuneCountInString(body[startByte:endByte]))
-	excerpt := cropRunesAroundAnchor(exRaw, anchorRune, matchLen, 240)
+	excerpt := cropRunesAroundAnchor(exRaw, anchorRune, matchLen, maxRunes)
 	return startLine, endLine, excerpt
 }
 
@@ -1450,16 +1457,11 @@ func (e *Engine) searchOverlaySymbols(ov *commitOverlay, opts SymbolOptions) []S
 	kindFilter := strings.ToLower(strings.TrimSpace(opts.Kind))
 	langFilter := strings.ToLower(strings.TrimSpace(opts.Lang))
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
-	pathPrefixFilter := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "./")
+	pathPrefixFilter := strings.TrimPrefix(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.PathPrefix)), "./"), "/")
 	var exactPathSet map[string]struct{}
-	if p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(opts.Path)), "./"); p != "" {
-		exactPathSet = map[string]struct{}{p: {}}
-	}
-	for _, rawP := range opts.Paths {
-		if p := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rawP)), "./"); p != "" {
-			if exactPathSet == nil {
-				exactPathSet = make(map[string]struct{}, len(opts.Paths))
-			}
+	if normPaths := normalizeSymbolOutlinePaths(opts); len(normPaths) > 0 {
+		exactPathSet = make(map[string]struct{}, len(normPaths))
+		for _, p := range normPaths {
 			exactPathSet[p] = struct{}{}
 		}
 	}

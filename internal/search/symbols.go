@@ -1297,8 +1297,13 @@ func (e *Engine) expandReceiverMethodsInPackage(
 		}
 	}
 
-	prefixDot := typeHit.Name + "."
-	prefixColon := typeHit.Name + "::"
+	recvName := strings.TrimSpace(typeHit.QualifiedName)
+	if recvName == "" {
+		recvName = typeHit.Name
+	}
+	prefixDot := recvName + "."
+	prefixColon := recvName + "::"
+	wantDefsOnly := !strings.EqualFold(typeHit.Kind, "interface")
 	found := make([]SymbolHit, 0, min(maxMethods, 12))
 	seenMethod := make(map[string]struct{}, maxMethods)
 	addMethod := func(m SymbolHit) bool {
@@ -1317,7 +1322,7 @@ func (e *Engine) expandReceiverMethodsInPackage(
 
 	if outRes, err := e.outlineSymbolsByPaths(ctx, SymbolOptions{
 		Paths:    pkgPaths,
-		DefsOnly: true,
+		DefsOnly: wantDefsOnly,
 		Ref:      ref,
 		TopK:     200,
 	}, pkgPaths, start); err == nil {
@@ -1333,7 +1338,7 @@ func (e *Engine) expandReceiverMethodsInPackage(
 		candLimit, maxPostings := defaultDirectTextCandidateBudget(40)
 		if tResp, _, err := searchTextWithBudgetRetry(e.store.RepoSymbols, collections.TextSearchOptions{
 			IndexName:          store.TextIndexName,
-			Query:              typeHit.Name,
+			Query:              recvName,
 			QueryMode:          collections.TextSearchQueryModeLiteral,
 			Operator:           collections.TextSearchOperatorOR,
 			TopK:               40,
@@ -1346,7 +1351,7 @@ func (e *Engine) expandReceiverMethodsInPackage(
 					continue
 				}
 				var doc storedSymbolDoc
-				if json.Unmarshal(r.Document, &doc) != nil || !doc.IsDef {
+				if json.Unmarshal(r.Document, &doc) != nil || (wantDefsOnly && !doc.IsDef) {
 					continue
 				}
 				if path.Dir(filepath.ToSlash(doc.Path)) != pkgDir {

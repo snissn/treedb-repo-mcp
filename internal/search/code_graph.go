@@ -597,7 +597,7 @@ func (e *Engine) codeGraphWithOverlay(
 		defSeen := make(map[string]struct{}, 16)
 		callerSeen := make(map[string]struct{}, 32)
 		callerFileCounts := make(map[string]int, 24)
-		stepSeen := make(map[string]struct{}, 48)
+		stepSeen := make(map[string]int, 48)
 		impactedFiles := make(map[string]struct{}, 24)
 
 		for _, root := range roots {
@@ -770,23 +770,23 @@ func (e *Engine) codeGraphWithOverlay(
 							toSym = c.CalleeName
 						}
 						sk := c.Path + "|" + fromSym + "->" + toSym + "@" + c.TargetDefPath
-						if _, dup := stepSeen[sk]; dup {
-							continue
-						}
-						stepSeen[sk] = struct{}{}
-						resp.CallTree = append(resp.CallTree, CallPathStep{
-							Hop:        hop,
-							From:       fromSym,
-							To:         toSym,
-							Path:       c.Path,
-							Line:       c.Line,
-							TargetPath: c.TargetDefPath,
-							TargetLine: c.TargetDefLine,
-						})
-						impactedFiles[c.Path] = struct{}{}
-						impactedFiles[c.TargetDefPath] = struct{}{}
-						if len(resp.CallTree) >= treeCap {
-							break
+						if prevIdx, dup := stepSeen[sk]; dup {
+							if hop < resp.CallTree[prevIdx].Hop {
+								resp.CallTree[prevIdx].Hop = hop
+							}
+						} else if len(resp.CallTree) < treeCap {
+							stepSeen[sk] = len(resp.CallTree)
+							resp.CallTree = append(resp.CallTree, CallPathStep{
+								Hop:        hop,
+								From:       fromSym,
+								To:         toSym,
+								Path:       c.Path,
+								Line:       c.Line,
+								TargetPath: c.TargetDefPath,
+								TargetLine: c.TargetDefLine,
+							})
+							impactedFiles[c.Path] = struct{}{}
+							impactedFiles[c.TargetDefPath] = struct{}{}
 						}
 						if hop < maxDepth && expandedForNode < 6 {
 							nk := toSym + "|" + c.TargetDefPath
@@ -795,6 +795,9 @@ func (e *Engine) codeGraphWithOverlay(
 								nextFrontier = append(nextFrontier, frontierNode{sym: toSym, path: c.TargetDefPath})
 								expandedForNode++
 							}
+						}
+						if len(resp.CallTree) >= treeCap {
+							break
 						}
 					}
 				}
@@ -1462,16 +1465,28 @@ func (e *Engine) attachCalleeDefs(ctx context.Context, callees []CodeGraphEdgeHi
 			}
 			continue
 		}
-		res, err := e.SearchSymbols(ctx, SymbolOptions{
-			Name:     callees[i].CalleeName,
-			Ref:      ref,
-			DefsOnly: true,
-			TopK:     8,
-		})
+		calleeHasQual := strings.ContainsAny(callees[i].CalleeQualifiedName, ".:")
+		var res SymbolResponse
+		var err error
+		if calleeHasQual {
+			res, err = e.SearchSymbols(ctx, SymbolOptions{
+				Name:     callees[i].CalleeQualifiedName,
+				Ref:      ref,
+				DefsOnly: true,
+				TopK:     8,
+			})
+		}
+		if err != nil || len(res.Hits) == 0 {
+			res, err = e.SearchSymbols(ctx, SymbolOptions{
+				Name:     callees[i].CalleeName,
+				Ref:      ref,
+				DefsOnly: true,
+				TopK:     8,
+			})
+		}
 		if err == nil && len(res.Hits) > 0 {
 			bestIdx := -1
 			bestScore := -1
-			calleeHasQual := strings.ContainsAny(callees[i].CalleeQualifiedName, ".:")
 			for idx, h := range res.Hits {
 				if !strings.EqualFold(h.Name, callees[i].CalleeName) {
 					continue
