@@ -195,6 +195,7 @@ type edgeQueryCtx struct {
 	ov               *commitOverlay
 	docCache         map[string]*storedCallerEdgesDoc
 	calleePathPrefix string
+	callerPathPrefix string
 }
 
 func isPackedEdgesV2(col *collections.Collection) bool {
@@ -415,6 +416,8 @@ func (e *Engine) codeGraphWithOverlay(
 	}
 	if mode != "call_tree" {
 		eqc.calleePathPrefix = pathPrefix
+	} else {
+		eqc.callerPathPrefix = pathPrefix
 	}
 	if len(masked) > 0 {
 		maskedIDs := make(map[string]struct{}, len(masked))
@@ -1563,6 +1566,9 @@ func (e *Engine) computeBlastRadius(
 				return nil, nil, err
 			}
 			for _, c := range callers {
+				if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(c.Path, eqc.callerPathPrefix) {
+					continue
+				}
 				c.Hop = hop
 				if len(allHits) < topK {
 					allHits = append(allHits, c)

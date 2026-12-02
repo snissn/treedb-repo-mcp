@@ -1303,7 +1303,7 @@ func (e *Engine) expandReceiverMethodsInPackage(
 	}
 	prefixDot := recvName + "."
 	prefixColon := recvName + "::"
-	wantDefsOnly := !strings.EqualFold(typeHit.Kind, "interface")
+	wantDefsOnly := !strings.EqualFold(typeHit.Kind, "interface") && !strings.EqualFold(typeHit.Kind, "trait")
 	found := make([]SymbolHit, 0, min(maxMethods, 12))
 	seenMethod := make(map[string]struct{}, maxMethods)
 	addMethod := func(m SymbolHit) bool {
