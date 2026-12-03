@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 
@@ -263,11 +264,16 @@ func (s *Service) InspectCollections() []CollectionIndexInfo {
 func populateMessageLowerFields(rec *MessageRecord) bool {
 	changed := false
 	fl := strings.ToLower(strings.TrimSpace(rec.FromAgentID))
+	fsl := strings.ToLower(strings.TrimSpace(rec.FromSessionID))
 	tl := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
 	rl := strings.ToLower(strings.TrimSpace(rec.Repo))
 	thl := strings.ToLower(strings.TrimSpace(rec.ThreadID))
 	if rec.FromLower != fl {
 		rec.FromLower = fl
+		changed = true
+	}
+	if rec.FromSessionLower != fsl {
+		rec.FromSessionLower = fsl
 		changed = true
 	}
 	if rec.ToLower != tl {
@@ -348,6 +354,28 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 			changed = true
 		}
 	}
+	if s.presenceCol != nil {
+		type upd struct {
+			id  []byte
+			raw []byte
+		}
+		var updates []upd
+		_ = forEachDoc(s.presenceCol, func(id, doc []byte) error {
+			var rec AgentPresenceRecord
+			if DecodeAgentPresenceRecord(doc, &rec) == nil && populatePresenceLowerFields(&rec) {
+				if raw, err := jsoncodec.Marshal(rec); err == nil {
+					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+				}
+			}
+			return nil
+		})
+		for _, u := range updates {
+			if err := s.putDoc(s.presenceCol, u.id, u.raw); err != nil {
+				return err
+			}
+			changed = true
+		}
+	}
 	if changed {
 		return s.flushUnlocked()
 	}
@@ -366,27 +394,131 @@ func collectionHasIndex(col *collections.Collection, name string) bool {
 	return false
 }
 
-// findMessageIDsForAgentLocked uses TreeDB's normalized to_lower + broadcast
-// secondary indexes to fetch only messages addressed to agentID (any case) or
-// broadcast (*). Falls back to scan on unmigrated read-only databases.
-func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) {
-	if s.msgCol == nil || strings.TrimSpace(agentID) == "" {
+func findByRepoLowerKeys(col *collections.Collection, keys []string) ([][]byte, error) {
+	if col == nil || len(keys) == 0 {
+		return nil, nil
+	}
+	if len(keys) == 1 {
+		return col.FindByIndexValue("repo_lower", keys[0])
+	}
+	sets := make([][][]byte, 0, len(keys))
+	for _, k := range keys {
+		ids, err := col.FindByIndexValue("repo_lower", k)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) > 0 {
+			sets = append(sets, ids)
+		}
+	}
+	return unionIDSets(sets...), nil
+}
+
+// findLeaseByIDLocked resolves a lease record by its unique lease_id via TreeDB's
+// agent_leases.lease_id secondary index, falling back to scan only on unmigrated
+// read-only databases lacking the index. Caller must hold s.mu.
+func (s *Service) findLeaseByIDLocked(leaseID string) (key string, rec LeaseRecord, found bool, err error) {
+	lid := strings.TrimSpace(leaseID)
+	if lid == "" || s.leaseCol == nil {
+		return "", LeaseRecord{}, false, nil
+	}
+	canUseIdx := !s.readOnly || collectionHasIndex(s.leaseCol, "lease_id")
+	if canUseIdx {
+		ids, idxErr := s.leaseCol.FindByIndexValue("lease_id", lid)
+		if idxErr == nil {
+			s.stats.recordIndexed(ColAgentLeases, "lease_id")
+			for _, id := range ids {
+				raw, gErr := doccodec.GetJSON(s.leaseCol, id)
+				if gErr != nil {
+					return "", LeaseRecord{}, false, fmt.Errorf("coord: read lease by id %q: %w", lid, gErr)
+				}
+				if len(raw) == 0 {
+					continue
+				}
+				var candidate LeaseRecord
+				if dErr := DecodeLeaseRecord(raw, &candidate); dErr != nil {
+					return "", LeaseRecord{}, false, fmt.Errorf("coord: decode lease by id %q: %w", lid, dErr)
+				}
+				if candidate.LeaseID == lid {
+					return string(id), candidate, true, nil
+				}
+			}
+			return "", LeaseRecord{}, false, nil
+		}
+		if !s.readOnly {
+			return "", LeaseRecord{}, false, fmt.Errorf("coord: lookup lease_id %q: %w", lid, idxErr)
+		}
+	}
+	s.stats.recordFullScan()
+	_ = forEachDoc(s.leaseCol, func(id, doc []byte) error {
+		if found {
+			return nil
+		}
+		var candidate LeaseRecord
+		if DecodeLeaseRecord(doc, &candidate) == nil && candidate.LeaseID == lid {
+			key = string(id)
+			rec = candidate
+			found = true
+		}
+		return nil
+	})
+	return key, rec, found, nil
+}
+
+// findMessageIDsForIdentityLocked uses TreeDB's normalized to_lower + broadcast
+// secondary indexes to fetch messages addressed to any alias in aliasLowers,
+// directly to canonSessionLower, or broadcast (*).
+func (s *Service) findMessageIDsForIdentityLocked(aliasLowers map[string]struct{}, canonSessionLower string) ([][]byte, bool) {
+	if s.msgCol == nil || (len(aliasLowers) == 0 && canonSessionLower == "") {
 		return nil, false
 	}
 	if s.readOnly && (!collectionHasIndex(s.msgCol, "to_lower") || !collectionHasIndex(s.msgCol, "broadcast")) {
 		return nil, false
 	}
-	low := strings.ToLower(strings.TrimSpace(agentID))
-	direct, err1 := s.msgCol.FindByIndexValue("to_lower", low)
-	if err1 != nil {
+	sets := make([][][]byte, 0, len(aliasLowers)+2)
+	for low := range aliasLowers {
+		if low == "" {
+			continue
+		}
+		ids, err := s.msgCol.FindByIndexValue("to_lower", low)
+		if err != nil {
+			return nil, false
+		}
+		if len(ids) > 0 {
+			sets = append(sets, ids)
+		}
+	}
+	if canonSessionLower != "" {
+		if _, dup := aliasLowers[canonSessionLower]; !dup {
+			ids, err := s.msgCol.FindByIndexValue("to_lower", canonSessionLower)
+			if err != nil {
+				return nil, false
+			}
+			if len(ids) > 0 {
+				sets = append(sets, ids)
+			}
+		}
+	}
+	bcast, err := s.msgCol.FindByIndexValue("broadcast", true)
+	if err != nil {
 		return nil, false
 	}
-	bcast, err2 := s.msgCol.FindByIndexValue("broadcast", true)
-	if err2 != nil {
-		return nil, false
+	if len(bcast) > 0 {
+		sets = append(sets, bcast)
 	}
 	s.stats.recordIndexed(ColAgentMessages, "to_lower", "broadcast")
-	return unionIDSets(direct, bcast), true
+	return unionIDSets(sets...), true
+}
+
+// findMessageIDsForAgentLocked uses TreeDB's normalized to_lower + broadcast
+// secondary indexes to fetch only messages addressed to agentID (any case) or
+// broadcast (*). Falls back to scan on unmigrated read-only databases.
+func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) {
+	low := strings.ToLower(strings.TrimSpace(agentID))
+	if low == "" {
+		return nil, false
+	}
+	return s.findMessageIDsForIdentityLocked(map[string]struct{}{low: {}}, "")
 }
 
 func (s *Service) loadMessagesByIDsLocked(ids [][]byte) []MessageRecord {

@@ -21,6 +21,10 @@ func DecodeMessageRecord(data []byte, rec *MessageRecord) error {
 			rec.FromAgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "from_lower":
 			rec.FromLower, err = jsoncodec.String(val, dt, &scratch)
+		case "from_session_id":
+			rec.FromSessionID, err = jsoncodec.String(val, dt, &scratch)
+		case "from_session_lower":
+			rec.FromSessionLower, err = jsoncodec.String(val, dt, &scratch)
 		case "to_agent_id":
 			rec.ToAgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "to_lower":
@@ -273,6 +277,8 @@ func DecodeAgentPresenceRecord(data []byte, rec *AgentPresenceRecord) error {
 			rec.AgentLower, err = jsoncodec.String(val, dt, &scratch)
 		case "session_id":
 			rec.SessionID, err = jsoncodec.String(val, dt, &scratch)
+		case "session_lower":
+			rec.SessionLower, err = jsoncodec.String(val, dt, &scratch)
 		case "host":
 			rec.Host, err = jsoncodec.String(val, dt, &scratch)
 		case "client":
@@ -405,6 +411,8 @@ func DecodeSendMessageInput(data []byte, out *SendMessageInput) error {
 		switch string(key) {
 		case "from_agent_id":
 			out.FromAgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "from_session_id":
+			out.FromSessionID, err = jsoncodec.String(val, dt, &scratch)
 		case "to_agent_id":
 			out.ToAgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "subject":
@@ -435,6 +443,8 @@ func DecodeAckInput(data []byte, out *AckInput) error {
 		switch string(key) {
 		case "agent_id":
 			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
+		case "session_id":
+			out.SessionID, err = jsoncodec.String(val, dt, &scratch)
 		case "message_id":
 			out.MessageID, err = jsoncodec.String(val, dt, &scratch)
 		case "message_ids":
@@ -519,6 +529,8 @@ func DecodeReleaseLeaseInput(data []byte, out *ReleaseLeaseInput) error {
 			out.AgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "lease_id":
 			out.LeaseID, err = jsoncodec.String(val, dt, &scratch)
+		case "session_id":
+			out.SessionID, err = jsoncodec.String(val, dt, &scratch)
 		case "reason":
 			out.Reason, err = jsoncodec.String(val, dt, &scratch)
 		case "head_sha":

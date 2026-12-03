@@ -50,7 +50,7 @@ func (s *Server) bindSessionAgent(mcpSessionID string, meta requestAgentMeta) {
 	if meta.AgentID != "" {
 		prev.AgentID = meta.AgentID
 	}
-	if meta.SessionID != "" {
+	if meta.SessionID != "" && (prev.SessionID == "" || prev.SessionID == mcpSessionID || meta.SessionID != mcpSessionID) {
 		prev.SessionID = meta.SessionID
 	}
 	if meta.TransportSessionID != "" {
@@ -134,6 +134,31 @@ func (s *Server) lookupSessionAgent(mcpSessionID string) requestAgentMeta {
 	return s.sessionAgents[mcpSessionID]
 }
 
+// resolveEffectiveSessionID picks the most specific session identifier for the
+// request: explicit tool arg -> explicit X-Session-Id/X-Conversation-Id header
+// -> canonical session previously bound to this MCP transport session -> MCP
+// transport session fallback.
+func (s *Server) resolveEffectiveSessionID(ctx context.Context, explicit string) string {
+	if sid := strings.TrimSpace(explicit); sid != "" {
+		return sid
+	}
+	meta := agentMetaFromContext(ctx)
+	mcpSess := mcpSessionIDFromContext(ctx)
+	metaSID := strings.TrimSpace(meta.SessionID)
+	if metaSID != "" && metaSID != mcpSess {
+		return metaSID
+	}
+	if mcpSess != "" {
+		if bound := strings.TrimSpace(s.lookupSessionAgent(mcpSess).SessionID); bound != "" {
+			return bound
+		}
+	}
+	if metaSID != "" {
+		return metaSID
+	}
+	return mcpSess
+}
+
 type toolAgentPeek struct {
 	AgentID       string `json:"agent_id"`
 	FromAgentID   string `json:"from_agent_id"`
@@ -178,13 +203,7 @@ func (s *Server) resolveCallerAgent(ctx context.Context, args jsoncodec.RawMessa
 	if agentID == "" {
 		agentID = strings.TrimSpace(peek.AddedBy)
 	}
-	sessionID = strings.TrimSpace(meta.SessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(peek.SessionID)
-	}
-	if sessionID == "" {
-		sessionID = mcpSess
-	}
+	sessionID = s.resolveEffectiveSessionID(ctx, peek.SessionID)
 	host = strings.TrimSpace(meta.Host)
 	if host == "" {
 		host = strings.TrimSpace(peek.Host)
@@ -193,6 +212,7 @@ func (s *Server) resolveCallerAgent(ctx context.Context, args jsoncodec.RawMessa
 	if repo == "" {
 		repo = strings.TrimSpace(peek.TargetRepo)
 	}
+	repo = s.canonicalRepoNameLocked(repo)
 	action = strings.ToLower(strings.TrimSpace(peek.Action))
 	if mcpSess != "" && agentID != "" {
 		s.bindSessionAgent(mcpSess, requestAgentMeta{
@@ -244,7 +264,7 @@ func (s *Server) attachPiggybackMessages(ctx context.Context, toolName string, a
 	if toolName == "agent_activity" {
 		return
 	}
-	msgs := coordSvc.PopPiggybackMessages(ctx, agentID, 5)
+	msgs := coordSvc.PopPiggybackMessagesForSession(ctx, agentID, sessionID, 5)
 	if len(msgs) == 0 {
 		return
 	}
@@ -307,7 +327,13 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent_id query param or X-Agent-Id header is required for GET /mcp SSE push stream", http.StatusBadRequest)
 		return
 	}
-	sessionID := strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	sessionID := strings.TrimSpace(q.Get("session_id"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	}
+	if sessionID == "" && mcpSess != "" {
+		sessionID = strings.TrimSpace(s.lookupSessionAgent(mcpSess).SessionID)
+	}
 	if sessionID == "" {
 		sessionID = mcpSess
 	}
@@ -315,7 +341,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	if host == "" {
 		host = strings.TrimSpace(r.Header.Get("X-Agent-Host"))
 	}
-	repo := strings.TrimSpace(q.Get("repo"))
+	repo := s.canonicalRepoName(q.Get("repo"))
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -373,6 +399,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		unreadOnly := true
 		if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 			AgentID:    agentID,
+			SessionID:  sessionID,
 			Repo:       repo,
 			UnreadOnly: &unreadOnly,
 			Limit:      50,
@@ -390,7 +417,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				deliveredIDs = append(deliveredIDs, m.ID)
 			}
 			if len(deliveredIDs) > 0 {
-				coordSvc.MarkDelivered(r.Context(), agentID, deliveredIDs, "mcp-sse")
+				coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, deliveredIDs, "mcp-sse")
 			}
 		}
 	}
@@ -405,7 +432,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			if repoLow != "" && msg.Repo != "" && strings.ToLower(msg.Repo) != repoLow {
+			if repoLow != "" && msg.Repo != "" && strings.ToLower(s.canonicalRepoName(msg.Repo)) != repoLow {
 				continue
 			}
 			if !writeNotif(msg) {

@@ -1,0 +1,834 @@
+package coord
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func openTestCoordAt(t *testing.T, dir string) (*Service, *store.Store) {
+	t.Helper()
+	st, err := store.Open(config.Config{
+		DataDir:       dir,
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	svc, err := OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	return svc, st
+}
+
+func wireAstraCanonicalizer(svc *Service) {
+	svc.SetRepoCanonicalizer(func(raw string) string {
+		trimmed := strings.TrimSpace(raw)
+		switch strings.ToLower(trimmed) {
+		case "":
+			return ""
+		case "global":
+			return "global"
+		case "snissn/astra-work", "astra-work", "snissn/kpx-work", "kpx-work":
+			return "snissn/astra-work"
+		case "snissn/physics", "physics":
+			return "snissn/physics"
+		default:
+			return trimmed
+		}
+	})
+	svc.SetRepoAliasesResolver(func(raw string) []string {
+		trimmed := strings.TrimSpace(raw)
+		switch strings.ToLower(trimmed) {
+		case "":
+			return nil
+		case "global":
+			return []string{"global"}
+		case "snissn/astra-work", "astra-work", "snissn/kpx-work", "kpx-work":
+			return []string{"snissn/astra-work", "kpx-work", "snissn/kpx-work", "astra-work"}
+		case "snissn/physics", "physics":
+			return []string{"snissn/physics", "physics"}
+		default:
+			return []string{trimmed}
+		}
+	})
+}
+
+func TestRepoAliasNormalizationAndLegacyUnion(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	svc, st := openTestCoordAt(t, dir)
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const sessA = "414b3b4d-e378-4651-8f1d-b31ba2f5380d"
+	const sessB = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+
+	// 1. Seed legacy records under old alias "snissn/kpx-work" BEFORE wiring canonicalizer.
+	legacyMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "legacy-peer",
+		ToAgentID:   "agy-a",
+		Repo:        "snissn/kpx-work",
+		Body:        "legacy alias message",
+	})
+	if err != nil {
+		t.Fatalf("legacy SendMessage: %v", err)
+	}
+	if legacyMsg.Repo != "snissn/kpx-work" {
+		t.Fatalf("expected uncanonicalized legacy repo, got %q", legacyMsg.Repo)
+	}
+	legacyLease, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/kpx-work#PR-10",
+		Repo:       "snissn/kpx-work",
+		AgentID:    "agy-a",
+		SessionID:  sessA,
+		OwnedPaths: []string{"internal/coord"},
+		TTLSec:     600,
+	})
+	if err != nil || !legacyLease.OK {
+		t.Fatalf("legacy AcquireLease: err=%v res=%+v", err, legacyLease)
+	}
+	if _, err := svc.RecordTurn(ctx, TurnInput{
+		AgentID:   "agy-a",
+		SessionID: sessA,
+		Repo:      "snissn/kpx-work",
+		Status:    "working",
+		Summary:   "legacy turn",
+	}); err != nil {
+		t.Fatalf("legacy RecordTurn: %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agy-a",
+		SessionID: sessA,
+		Repo:      "snissn/kpx-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("legacy TouchPresence: %v", err)
+	}
+
+	// 2. Wire canonicalizer & alias resolver (kpx-work / snissn/kpx-work -> snissn/astra-work).
+	wireAstraCanonicalizer(svc)
+	baseStats := svc.IndexStats()
+
+	// Writes with alias strings must persist canonical "snissn/astra-work".
+	newMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "peer-new",
+		ToAgentID:   "agy-a",
+		Repo:        "kpx-work",
+		Body:        "new alias message",
+	})
+	if err != nil {
+		t.Fatalf("new SendMessage: %v", err)
+	}
+	if newMsg.Repo != "snissn/astra-work" {
+		t.Fatalf("expected canonical repo snissn/astra-work on SendMessage, got %q", newMsg.Repo)
+	}
+
+	turnRec, err := svc.RecordTurn(ctx, TurnInput{
+		AgentID:   "agy-b",
+		SessionID: sessB,
+		Repo:      "snissn/kpx-work",
+		Status:    "working",
+		Summary:   "canonicalized turn",
+	})
+	if err != nil {
+		t.Fatalf("RecordTurn: %v", err)
+	}
+	if turnRec.Repo != "snissn/astra-work" {
+		t.Fatalf("expected canonical repo on RecordTurn, got %q", turnRec.Repo)
+	}
+
+	// 3. TouchPresence with empty repo must preserve existing non-empty repo (and canonicalize it).
+	presAfterEmpty, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agy-a",
+		SessionID: sessA,
+		Repo:      "",
+		Status:    "working",
+	})
+	if err != nil {
+		t.Fatalf("TouchPresence empty repo: %v", err)
+	}
+	if presAfterEmpty.Repo != "snissn/astra-work" {
+		t.Fatalf("expected empty TouchPresence to preserve & canonicalize repo to snissn/astra-work, got %q", presAfterEmpty.Repo)
+	}
+
+	// 4. Path conflict check catches overlapping path between legacy snissn/kpx-work lease
+	//    and new snissn/astra-work acquire by a different agent/session.
+	conflictRes, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/astra-work#PR-11",
+		Repo:       "snissn/astra-work",
+		AgentID:    "agy-b",
+		SessionID:  sessB,
+		OwnedPaths: []string{"internal/coord/coord.go"},
+		TTLSec:     600,
+	})
+	if err != nil {
+		t.Fatalf("conflict AcquireLease err: %v", err)
+	}
+	if conflictRes.OK || conflictRes.Conflict != "OVERLAPPING_PATH_LEASE" || len(conflictRes.ConflictingLeases) != 1 {
+		t.Fatalf("expected OVERLAPPING_PATH_LEASE against legacy alias lease, got %+v", conflictRes)
+	}
+
+	// Same canonical session under another alias skips its own lease during path conflict check!
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agy-a-coord",
+		SessionID: sessA,
+		Repo:      "kpx-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence agy-a-coord: %v", err)
+	}
+	sameSessLease, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/astra-work#PR-12",
+		Repo:       "kpx-work",
+		AgentID:    "agy-a-coord",
+		SessionID:  sessA,
+		OwnedPaths: []string{"internal/coord/coord.go"},
+		TTLSec:     600,
+	})
+	if err != nil || !sameSessLease.OK || sameSessLease.Lease == nil {
+		t.Fatalf("expected same canonical session alias to skip own path conflict, got err=%v res=%+v", err, sameSessLease)
+	}
+	if sameSessLease.Lease.Repo != "snissn/astra-work" {
+		t.Fatalf("expected canonical repo on AcquireLease, got %q", sameSessLease.Lease.Repo)
+	}
+
+	// OverrideLease also canonicalizes repo.
+	ovRes, err := svc.OverrideLease(ctx, OverrideLeaseInput{
+		Resource:  "snissn/astra-work#PR-12",
+		Repo:      "snissn/kpx-work",
+		AgentID:   "agy-b",
+		SessionID: sessB,
+		Reason:    "handover",
+		Force:     true,
+		TTLSec:    600,
+	})
+	if err != nil || !ovRes.OK || ovRes.Lease == nil || ovRes.Lease.Repo != "snissn/astra-work" {
+		t.Fatalf("expected OverrideLease canonical repo, got err=%v res=%+v", err, ovRes)
+	}
+
+	// 5. All read queries union legacy + canonical records regardless of filter spelling.
+	//    Note: OverrideLease on PR-12 also sends an audited override notification to agy-a-coord
+	//    (sharing sessA with agy-a) in canonical snissn/astra-work -> 3 total unified messages!
+	for _, qRepo := range []string{"snissn/astra-work", "snissn/kpx-work", "kpx-work"} {
+		inbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agy-a", SessionID: sessA, Repo: qRepo, Limit: 20})
+		if err != nil {
+			t.Fatalf("Inbox(%q): %v", qRepo, err)
+		}
+		if len(inbox.Messages) != 3 {
+			t.Fatalf("Inbox(%q): expected 3 unified messages (legacy + new + override notice), got %d", qRepo, len(inbox.Messages))
+		}
+
+		listed := svc.ListMessages(ctx, MessageListOptions{Repo: qRepo, Limit: 20})
+		if len(listed) != 3 {
+			t.Fatalf("ListMessages(%q): expected 3 unified messages, got %d", qRepo, len(listed))
+		}
+
+		leases := svc.ListLeases(ctx, LeaseFilter{Repo: qRepo, Status: "active", Limit: 20})
+		if len(leases) != 2 {
+			t.Fatalf("ListLeases(%q): expected 2 unified active leases, got %d", qRepo, len(leases))
+		}
+
+		_, turns := svc.ListTurnsAndSessions(qRepo, "", "", 0, 20)
+		if len(turns) != 2 {
+			t.Fatalf("ListTurnsAndSessions(%q): expected 2 unified turns, got %d", qRepo, len(turns))
+		}
+
+		agents, _ := svc.ListActiveAgents(ctx, ActiveAgentsOptions{
+			Repo:  qRepo,
+			Limit: 20,
+			ExternalSessions: []ExternalSessionHint{
+				{
+					AgentID:    "ext-agent",
+					Repo:       "snissn/kpx-work",
+					Status:     "working",
+					LastSeenAt: time.Now().UTC().Unix(),
+				},
+			},
+		})
+		foundAgyA := false
+		foundExt := false
+		for _, a := range agents {
+			if a.AgentID == "agy-a" || a.AgentID == "agy-a-coord" {
+				foundAgyA = true
+			}
+			if a.AgentID == "ext-agent" {
+				foundExt = true
+				if a.Repo != "snissn/astra-work" {
+					t.Fatalf("expected hydrated ExternalSessionHint.Repo to be canonicalized, got %q", a.Repo)
+				}
+			}
+		}
+		if !foundAgyA || !foundExt {
+			t.Fatalf("ListActiveAgents(%q): expected agy-a and ext-agent, got %+v", qRepo, agents)
+		}
+	}
+
+	if stats := svc.IndexStats(); stats.FullScanQueries != baseStats.FullScanQueries {
+		t.Fatalf("expected 0 new FullScanQueries across canonical/alias queries, before=%+v after=%+v", baseStats, stats)
+	}
+}
+
+func TestSessionBoundMailboxUnreadAccuracyAndSelfBroadcastSuppression(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const canonSess = "414b3b4d-e378-4651-8f1d-b31ba2f5380d"
+	const peerSess = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+
+	// Register two aliases sharing one canonical session_id, plus one unrelated peer.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "antigravity-laptop",
+		SessionID: canonSess,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence alias1: %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "antigravity-coordinator-laptop",
+		SessionID: canonSess,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence alias2: %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "codex-laptop",
+		SessionID: peerSess,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence peer: %v", err)
+	}
+
+	// Subscribe live push under alias 2 AND peer.
+	subCoord, unsubCoord, err := svc.SubscribeMessages("antigravity-coordinator-laptop", "sse", canonSess, "mac", "snissn/astra-work")
+	if err != nil {
+		t.Fatalf("SubscribeMessages coord: %v", err)
+	}
+	defer unsubCoord()
+	subPeer, unsubPeer, err := svc.SubscribeMessages("codex-laptop", "sse", peerSess, "mac", "snissn/astra-work")
+	if err != nil {
+		t.Fatalf("SubscribeMessages peer: %v", err)
+	}
+	defer unsubPeer()
+
+	baseStats := svc.IndexStats()
+
+	// 1. Direct message to alias 1 ("antigravity-laptop") must:
+	//    (a) fan out live to alias 2's SSE subscription ("antigravity-coordinator-laptop")
+	//    (b) appear in Inbox & PopPiggybackMessagesForSession for alias 2
+	//    (c) report UnreadCount == 1 (NOT 2!) in ListActiveAgents after coalescing.
+	directMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID:   "codex-laptop",
+		FromSessionID: peerSess,
+		ToAgentID:     "antigravity-laptop",
+		Repo:          "snissn/astra-work",
+		Subject:       "Ready for review",
+		Body:          "PR #178 ready",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage direct: %v", err)
+	}
+
+	select {
+	case pushed := <-subCoord.Ch:
+		if pushed.ID != directMsg.ID {
+			t.Fatalf("expected live push %s on alias 2, got %s", directMsg.ID, pushed.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cross-alias live push on antigravity-coordinator-laptop")
+	}
+
+	inboxAlias2, err := svc.Inbox(ctx, InboxOptions{
+		AgentID:   "antigravity-coordinator-laptop",
+		SessionID: canonSess,
+	})
+	if err != nil {
+		t.Fatalf("Inbox alias2: %v", err)
+	}
+	if inboxAlias2.UnreadCount != 1 || len(inboxAlias2.Messages) != 1 || inboxAlias2.Messages[0].ID != directMsg.ID {
+		t.Fatalf("expected alias2 inbox to contain directMsg with unread=1, got %+v", inboxAlias2)
+	}
+
+	// Verify ListActiveAgents reports UnreadCount == 1 (NOT 2x double-counted!).
+	agents, _ := svc.ListActiveAgents(ctx, ActiveAgentsOptions{Repo: "snissn/astra-work"})
+	foundCoalesced := false
+	for _, a := range agents {
+		if a.SessionID == canonSess {
+			foundCoalesced = true
+			if a.UnreadCount != 1 {
+				t.Fatalf("expected coalesced agent UnreadCount == 1 (no double-counting), got %d (%+v)", a.UnreadCount, a)
+			}
+		}
+	}
+	if !foundCoalesced {
+		t.Fatalf("expected coalesced agent with session %s in ListActiveAgents, got %+v", canonSess, agents)
+	}
+
+	// Because directMsg was already delivered live via SSE on canonSess, piggyback
+	// MUST NOT double-deliver it on either alias.
+	if dup := svc.PopPiggybackMessagesForSession(ctx, "antigravity-coordinator-laptop", canonSess, 5); len(dup) != 0 {
+		t.Fatalf("expected 0 duplicate piggyback messages for already-SSE-delivered directMsg, got %+v", dup)
+	}
+
+	// 2. Acking via alias 2 clears unread count for alias 1 AND ListActiveAgents.
+	ackRes, err := svc.AckMessages(ctx, AckInput{
+		AgentID:   "antigravity-coordinator-laptop",
+		SessionID: canonSess,
+		MessageID: directMsg.ID,
+	})
+	if err != nil || len(ackRes.Acked) != 1 {
+		t.Fatalf("AckMessages alias2: err=%v res=%+v", err, ackRes)
+	}
+	inboxAlias1, err := svc.Inbox(ctx, InboxOptions{
+		AgentID:   "antigravity-laptop",
+		SessionID: canonSess,
+	})
+	if err != nil {
+		t.Fatalf("Inbox alias1 after ack: %v", err)
+	}
+	if inboxAlias1.UnreadCount != 0 {
+		t.Fatalf("expected alias1 unread_count=0 after alias2 ack, got %d", inboxAlias1.UnreadCount)
+	}
+
+	// 2b. When SSE is disconnected, a direct message sent to alias 1 ("antigravity-laptop")
+	//     must be popped by PopPiggybackMessagesForSession under alias 2, and switching
+	//     back to alias 1 must NOT duplicate delivery AND must hit the O(1) fast path.
+	unsubCoord()
+	piggyMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID:   "codex-laptop",
+		FromSessionID: peerSess,
+		ToAgentID:     "antigravity-laptop",
+		Repo:          "snissn/astra-work",
+		Subject:       "Offline piggyback ping",
+		Body:          "Please check piggyback delivery",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage piggyMsg: %v", err)
+	}
+	piggy2 := svc.PopPiggybackMessagesForSession(ctx, "antigravity-coordinator-laptop", canonSess, 5)
+	if len(piggy2) != 1 || piggy2[0].ID != piggyMsg.ID {
+		t.Fatalf("expected piggyback on alias2 to return piggyMsg, got %+v", piggy2)
+	}
+	beforeSwitchStats := svc.IndexStats()
+	piggy1 := svc.PopPiggybackMessagesForSession(ctx, "antigravity-laptop", canonSess, 5)
+	if len(piggy1) != 0 {
+		t.Fatalf("expected 0 duplicate piggyback messages after switching to alias1, got %+v", piggy1)
+	}
+	afterSwitchStats := svc.IndexStats()
+	if afterSwitchStats.IndexedQueries != beforeSwitchStats.IndexedQueries {
+		t.Fatalf("expected zero TreeDB queries on session-keyed piggyback fast path across alias switch, before=%d after=%d",
+			beforeSwitchStats.IndexedQueries, afterSwitchStats.IndexedQueries)
+	}
+	// Ack piggyMsg so unread count returns to 0 before self-broadcast test.
+	if _, err := svc.AckMessages(ctx, AckInput{
+		AgentID:   "antigravity-laptop",
+		SessionID: canonSess,
+		MessageID: piggyMsg.ID,
+	}); err != nil {
+		t.Fatalf("AckMessages piggyMsg: %v", err)
+	}
+
+	// Reconnect alias 2 SSE subscriber to verify self-broadcast suppression on live push.
+	subCoord, unsubCoord, err = svc.SubscribeMessages("antigravity-coordinator-laptop", "sse", canonSess, "mac", "snissn/astra-work")
+	if err != nil {
+		t.Fatalf("re-SubscribeMessages coord: %v", err)
+	}
+	defer unsubCoord()
+
+	// 3. Broadcast "*" from alias 2 with FromSessionID=canonSess is suppressed for BOTH
+	//    aliases across Inbox, PopPiggybackMessagesForSession, WaitForMessages, and live push,
+	//    while still delivered to unrelated peer codex-laptop.
+	waitDone := make(chan WaitMessagesResult, 1)
+	go func() {
+		res, _ := svc.WaitForMessages(ctx, WaitMessagesOptions{
+			AgentID:   "antigravity-laptop",
+			SessionID: canonSess,
+			Timeout:   150 * time.Millisecond,
+		})
+		waitDone <- res
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	bcast, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID:   "antigravity-coordinator-laptop",
+		FromSessionID: canonSess,
+		ToAgentID:     "*",
+		Repo:          "snissn/astra-work",
+		Subject:       "Wave update",
+		Body:          "Wave 1 starting",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage broadcast: %v", err)
+	}
+
+	// Peer MUST receive live broadcast.
+	select {
+	case pm := <-subPeer.Ch:
+		if pm.ID != bcast.ID {
+			t.Fatalf("expected peer to receive broadcast %s, got %s", bcast.ID, pm.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for broadcast delivery to unrelated peer codex-laptop")
+	}
+
+	// Alias 2 SSE MUST NOT receive self-broadcast.
+	select {
+	case echo := <-subCoord.Ch:
+		t.Fatalf("self-broadcast leaked to alias2 SSE subscriber: %+v", echo)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// WaitForMessages on alias 1 MUST time out with 0 messages (self-broadcast suppressed).
+	wRes := <-waitDone
+	if len(wRes.Messages) != 0 || !wRes.TimedOut {
+		t.Fatalf("expected self-broadcast suppressed in WaitForMessages on alias1, got %+v", wRes)
+	}
+
+	// Inbox and PopPiggybackMessagesForSession on BOTH aliases MUST suppress self-broadcast.
+	for _, alias := range []string{"antigravity-laptop", "antigravity-coordinator-laptop"} {
+		inb, err := svc.Inbox(ctx, InboxOptions{AgentID: alias, SessionID: canonSess})
+		if err != nil {
+			t.Fatalf("Inbox(%s): %v", alias, err)
+		}
+		if inb.UnreadCount != 0 {
+			t.Fatalf("expected 0 unread (self-broadcast suppressed) for %s, got %d (%+v)", alias, inb.UnreadCount, inb.Messages)
+		}
+		for _, m := range inb.Messages {
+			if m.ID == bcast.ID {
+				t.Fatalf("self-broadcast %s appeared in %s inbox", bcast.ID, alias)
+			}
+		}
+		if pm := svc.PopPiggybackMessagesForSession(ctx, alias, canonSess, 5); len(pm) != 0 {
+			t.Fatalf("self-broadcast leaked into PopPiggybackMessagesForSession for %s: %+v", alias, pm)
+		}
+	}
+
+	// Peer Inbox MUST include the broadcast as unread.
+	peerInb, err := svc.Inbox(ctx, InboxOptions{AgentID: "codex-laptop", SessionID: peerSess})
+	if err != nil {
+		t.Fatalf("Inbox peer: %v", err)
+	}
+	if peerInb.UnreadCount != 1 || len(peerInb.Messages) != 1 || peerInb.Messages[0].ID != bcast.ID {
+		t.Fatalf("expected peer to see broadcast unread=1, got %+v", peerInb)
+	}
+
+	// 4. Negative isolation test: two unrelated agents sharing non-canonical placeholder
+	//    session_id ("sess-1", "default", "local") MUST NOT share mailboxes or suppress broadcasts.
+	for _, placeholder := range []string{"sess-1", "default", "local"} {
+		a1 := "iso-a-" + placeholder
+		a2 := "iso-b-" + placeholder
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{AgentID: a1, SessionID: placeholder, Status: "working"}); err != nil {
+			t.Fatalf("TouchPresence %s: %v", a1, err)
+		}
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{AgentID: a2, SessionID: placeholder, Status: "working"}); err != nil {
+			t.Fatalf("TouchPresence %s: %v", a2, err)
+		}
+		dm, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   a1,
+			Body:        "private to " + a1,
+		})
+		if err != nil {
+			t.Fatalf("SendMessage to %s: %v", a1, err)
+		}
+		inb2, err := svc.Inbox(ctx, InboxOptions{AgentID: a2, SessionID: placeholder})
+		if err != nil {
+			t.Fatalf("Inbox %s: %v", a2, err)
+		}
+		for _, m := range inb2.Messages {
+			if m.ID == dm.ID {
+				t.Fatalf("placeholder session %q leaked %s's private message into %s's inbox!", placeholder, a1, a2)
+			}
+		}
+		// Broadcast from a1 with placeholder session MUST still reach a2!
+		bc, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID:   a1,
+			FromSessionID: placeholder,
+			ToAgentID:     "*",
+			Body:          "broadcast from " + a1,
+		})
+		if err != nil {
+			t.Fatalf("SendMessage broadcast %s: %v", a1, err)
+		}
+		inb2After, err := svc.Inbox(ctx, InboxOptions{AgentID: a2, SessionID: placeholder})
+		if err != nil {
+			t.Fatalf("Inbox %s after broadcast: %v", a2, err)
+		}
+		seenBC := false
+		for _, m := range inb2After.Messages {
+			if m.ID == bc.ID && m.Unread {
+				seenBC = true
+			}
+		}
+		if !seenBC {
+			t.Fatalf("placeholder session %q erroneously suppressed broadcast from %s to %s", placeholder, a1, a2)
+		}
+	}
+
+	if stats := svc.IndexStats(); stats.FullScanQueries != baseStats.FullScanQueries {
+		t.Fatalf("expected 0 new FullScanQueries in session mailbox test, before=%+v after=%+v", baseStats, stats)
+	}
+}
+
+func TestLeaseIDOnlyInspectHeartbeatAndRelease(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const canonSess = "414b3b4d-e378-4651-8f1d-b31ba2f5380d"
+	const otherSess = "11111111-2222-3333-4444-555555555555"
+
+	acq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/astra-work#PR-1",
+		Repo:       "snissn/astra-work",
+		AgentID:    "antigravity-laptop",
+		SessionID:  canonSess,
+		OwnedPaths: []string{"internal/coord"},
+		TTLSec:     300,
+	})
+	if err != nil || !acq.OK || acq.Lease == nil || acq.Lease.LeaseID == "" {
+		t.Fatalf("AcquireLease: err=%v res=%+v", err, acq)
+	}
+	leaseID := acq.Lease.LeaseID
+
+	baseStats := svc.IndexStats()
+
+	// 1. InspectLeaseByID with valid and unknown lease_id.
+	insp, err := svc.InspectLeaseByID(ctx, leaseID)
+	if err != nil || insp == nil || insp.Resource != "snissn/astra-work#PR-1" || insp.LeaseID != leaseID {
+		t.Fatalf("InspectLeaseByID(%s): err=%v rec=%+v", leaseID, err, insp)
+	}
+	missing, err := svc.InspectLeaseByID(ctx, "lease-does-not-exist")
+	if err != nil || missing != nil {
+		t.Fatalf("expected (nil, nil) for unknown lease_id, got err=%v rec=%+v", err, missing)
+	}
+
+	// 2. HeartbeatLease with empty Resource + valid LeaseID (holder AND same-session alias).
+	baseHB := acq.Lease.HeartbeatCount
+	hb1, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		AgentID:   "antigravity-laptop",
+		SessionID: canonSess,
+		LeaseID:   leaseID,
+		TTLSec:    600,
+	})
+	if err != nil || !hb1.OK || !hb1.Renewed || hb1.Lease == nil || hb1.Lease.HeartbeatCount != baseHB+1 {
+		t.Fatalf("HeartbeatLease by lease_id (owner): err=%v res=%+v", err, hb1)
+	}
+	hb2, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		AgentID:   "antigravity-coordinator-laptop",
+		SessionID: canonSess,
+		LeaseID:   leaseID,
+		TTLSec:    600,
+	})
+	if err != nil || !hb2.OK || !hb2.Renewed || hb2.Lease == nil || hb2.Lease.HeartbeatCount != baseHB+2 {
+		t.Fatalf("HeartbeatLease by lease_id (same-session alias): err=%v res=%+v", err, hb2)
+	}
+
+	// Wrong agent + different session -> NOT_LEASE_HOLDER.
+	hbWrong, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		AgentID:   "stranger-agent",
+		SessionID: otherSess,
+		LeaseID:   leaseID,
+	})
+	if err != nil || hbWrong.OK || hbWrong.Conflict != "NOT_LEASE_HOLDER" {
+		t.Fatalf("expected NOT_LEASE_HOLDER on stranger HeartbeatLease, got err=%v res=%+v", err, hbWrong)
+	}
+
+	// Unknown lease_id -> LEASE_NOT_FOUND.
+	hbMissing, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		AgentID: "antigravity-laptop",
+		LeaseID: "lease-missing-999",
+	})
+	if err != nil || hbMissing.OK || hbMissing.Conflict != "LEASE_NOT_FOUND" {
+		t.Fatalf("expected LEASE_NOT_FOUND on unknown HeartbeatLease, got err=%v res=%+v", err, hbMissing)
+	}
+
+	// 3. ReleaseLease with empty Resource: wrong agent -> NOT_LEASE_HOLDER; unknown -> LEASE_NOT_FOUND; same session -> OK.
+	relWrong, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		AgentID:   "stranger-agent",
+		SessionID: otherSess,
+		LeaseID:   leaseID,
+	})
+	if err != nil || relWrong.OK || relWrong.Conflict != "NOT_LEASE_HOLDER" {
+		t.Fatalf("expected NOT_LEASE_HOLDER on stranger ReleaseLease, got err=%v res=%+v", err, relWrong)
+	}
+	relMissing, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		AgentID: "antigravity-laptop",
+		LeaseID: "lease-missing-999",
+	})
+	if err != nil || relMissing.OK || relMissing.Conflict != "LEASE_NOT_FOUND" {
+		t.Fatalf("expected LEASE_NOT_FOUND on unknown ReleaseLease, got err=%v res=%+v", err, relMissing)
+	}
+	relOK, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		AgentID:   "antigravity-coordinator-laptop",
+		SessionID: canonSess,
+		LeaseID:   leaseID,
+		Reason:    "PR merged",
+	})
+	if err != nil || !relOK.OK || relOK.Lease == nil || relOK.Lease.State != "released" {
+		t.Fatalf("ReleaseLease by lease_id (same-session alias): err=%v res=%+v", err, relOK)
+	}
+
+	stats := svc.IndexStats()
+	if stats.FullScanQueries != baseStats.FullScanQueries {
+		t.Fatalf("expected 0 new FullScanQueries for lease_id-only ops, before=%+v after=%+v", baseStats, stats)
+	}
+	if hits := stats.PerIndexHits[ColAgentLeases+".lease_id"] - baseStats.PerIndexHits[ColAgentLeases+".lease_id"]; hits == 0 {
+		t.Fatalf("expected %s.lease_id secondary index hits > 0, got %+v", ColAgentLeases, stats.PerIndexHits)
+	}
+}
+
+func BenchmarkPopPiggybackMessagesForSession(b *testing.B) {
+	ctx := context.Background()
+	st, err := store.Open(config.Config{
+		DataDir:       b.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		b.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	svc, err := OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		b.Fatalf("OpenOnManager: %v", err)
+	}
+	defer svc.Close()
+
+	const canonSess = "414b3b4d-e378-4651-8f1d-b31ba2f5380d"
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "antigravity-laptop",
+		SessionID: canonSess,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		b.Fatalf("TouchPresence: %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "antigravity-coordinator-laptop",
+		SessionID: canonSess,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		b.Fatalf("TouchPresence alias: %v", err)
+	}
+	// Prime piggyback cursor so idle path is warmed.
+	_ = svc.PopPiggybackMessagesForSession(ctx, "antigravity-laptop", canonSess, 5)
+
+	b.Run("IdleFastPath", func(b *testing.B) {
+		before := svc.IndexStats()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if msgs := svc.PopPiggybackMessagesForSession(ctx, "antigravity-laptop", canonSess, 5); len(msgs) != 0 {
+				b.Fatalf("unexpected msgs: %d", len(msgs))
+			}
+		}
+		b.StopTimer()
+		if after := svc.IndexStats(); after.IndexedQueries != before.IndexedQueries || after.FullScanQueries != before.FullScanQueries {
+			b.Fatalf("expected 0 DB queries on IdleFastPath, before=%+v after=%+v", before, after)
+		}
+	})
+
+	b.Run("SessionAliasSwitchFastPath", func(b *testing.B) {
+		before := svc.IndexStats()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			alias := "antigravity-laptop"
+			if i&1 == 1 {
+				alias = "antigravity-coordinator-laptop"
+			}
+			if msgs := svc.PopPiggybackMessagesForSession(ctx, alias, canonSess, 5); len(msgs) != 0 {
+				b.Fatalf("unexpected msgs: %d", len(msgs))
+			}
+		}
+		b.StopTimer()
+		if after := svc.IndexStats(); after.IndexedQueries != before.IndexedQueries || after.FullScanQueries != before.FullScanQueries {
+			b.Fatalf("expected 0 DB queries on SessionAliasSwitchFastPath, before=%+v after=%+v", before, after)
+		}
+	})
+}
+
+func BenchmarkReleaseLeaseByLeaseID(b *testing.B) {
+	ctx := context.Background()
+	st, err := store.Open(config.Config{
+		DataDir:       b.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		b.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	svc, err := OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		b.Fatalf("OpenOnManager: %v", err)
+	}
+	defer svc.Close()
+
+	const canonSess = "414b3b4d-e378-4651-8f1d-b31ba2f5380d"
+	// Seed 32 background leases so secondary index lookup is exercised over non-trivial collection.
+	for i := 0; i < 32; i++ {
+		if _, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+			Resource:  "snissn/astra-work#BG-" + string(rune('A'+i%26)) + string(rune('0'+i/26)),
+			Repo:      "snissn/astra-work",
+			AgentID:   "bg-agent",
+			SessionID: "99999999-aaaa-bbbb-cccc-dddddddddddd",
+			TTLSec:    600,
+		}); err != nil {
+			b.Fatalf("seed AcquireLease: %v", err)
+		}
+	}
+
+	baseStats := svc.IndexStats()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		acq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+			Resource:  "snissn/astra-work#BENCH-LEASE",
+			Repo:      "snissn/astra-work",
+			AgentID:   "antigravity-laptop",
+			SessionID: canonSess,
+			TTLSec:    300,
+		})
+		if err != nil || !acq.OK || acq.Lease == nil {
+			b.Fatalf("AcquireLease: err=%v res=%+v", err, acq)
+		}
+		lid := acq.Lease.LeaseID
+		b.StartTimer()
+
+		rel, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+			AgentID:   "antigravity-laptop",
+			SessionID: canonSess,
+			LeaseID:   lid,
+		})
+		if err != nil || !rel.OK {
+			b.Fatalf("ReleaseLease: err=%v res=%+v", err, rel)
+		}
+	}
+	b.StopTimer()
+	if stats := svc.IndexStats(); stats.FullScanQueries != baseStats.FullScanQueries {
+		b.Fatalf("expected 0 new FullScanQueries in BenchmarkReleaseLeaseByLeaseID, before=%+v after=%+v", baseStats, stats)
+	}
+}

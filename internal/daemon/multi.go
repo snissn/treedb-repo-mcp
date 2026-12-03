@@ -469,6 +469,8 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 		if err != nil {
 			return nil, fmt.Errorf("multi-daemon: open control store: %w", err)
 		}
+		cs.SetRepoCanonicalizer(md.CanonicalRepoName)
+		cs.SetRepoAliasesResolver(md.RepoAliasesFor)
 		md.control = cs
 
 		globalDir := filepath.Join(controlDir, "global-memory")
@@ -729,6 +731,151 @@ func (m *MultiDaemon) Repos() []*MountedRepo {
 // GetRepo returns one mounted repository by case-insensitive name or unique suffix.
 func (m *MultiDaemon) GetRepo(name string) (*MountedRepo, error) {
 	return m.resolveRepoHTTP(name)
+}
+
+// resolveRepoForCanonicalLocked resolves lower to a unique mounted repository.
+// Caller must hold m.mu.RLock() (or m.mu.Lock()). Returns nil when unmounted or ambiguous.
+func (m *MultiDaemon) resolveRepoForCanonicalLocked(lower string) *MountedRepo {
+	if lower == "" {
+		return nil
+	}
+	// 1. Exact case-insensitive primary name.
+	if mr, ok := m.byLower[lower]; ok && mr != nil {
+		return mr
+	}
+	// 2. Exact case-insensitive alias.
+	if matches := m.aliasToRepos[lower]; len(matches) == 1 {
+		return matches[0]
+	} else if len(matches) > 1 {
+		return nil
+	}
+	// 3. Exact case-insensitive configured github_repo.
+	var ghMatch *MountedRepo
+	for _, mr := range m.repos {
+		if mr == nil {
+			continue
+		}
+		gh := strings.ToLower(strings.TrimSpace(mr.ActiveConfig().GitHubRepo))
+		if gh != "" && gh == lower {
+			if ghMatch != nil && ghMatch != mr {
+				return nil
+			}
+			ghMatch = mr
+		}
+	}
+	if ghMatch != nil {
+		return ghMatch
+	}
+	// 4. Unambiguous "/<suffix>" match across primary names, aliases, and github_repo.
+	var suffixMatch *MountedRepo
+	suffix := "/" + lower
+	for _, mr := range m.repos {
+		if mr == nil {
+			continue
+		}
+		matched := strings.HasSuffix(strings.ToLower(mr.Name), suffix)
+		if !matched {
+			for _, alias := range mr.Aliases {
+				if strings.HasSuffix(strings.ToLower(alias), suffix) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			gh := strings.ToLower(strings.TrimSpace(mr.ActiveConfig().GitHubRepo))
+			if gh != "" && strings.HasSuffix(gh, suffix) {
+				matched = true
+			}
+		}
+		if matched {
+			if suffixMatch != nil && suffixMatch != mr {
+				return nil
+			}
+			suffixMatch = mr
+		}
+	}
+	return suffixMatch
+}
+
+// CanonicalRepoName maps a repository name or unambiguous alias to the mounted
+// repository's canonical primary name. Empty returns ""; "global" returns "global";
+// ambiguous or unmounted inputs are returned trimmed and unchanged.
+func (m *MultiDaemon) CanonicalRepoName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global"
+	}
+	if m == nil {
+		return trimmed
+	}
+	lower := strings.ToLower(trimmed)
+	m.mu.RLock()
+	mr := m.resolveRepoForCanonicalLocked(lower)
+	var name string
+	if mr != nil {
+		name = strings.TrimSpace(mr.Name)
+	}
+	m.mu.RUnlock()
+	if name != "" {
+		return name
+	}
+	return trimmed
+}
+
+// RepoAliasesFor returns the deduplicated canonical primary name plus all
+// configured aliases (and github_repo / unambiguous short suffix) for raw so
+// TreeDB secondary-index queries unify canonical and legacy alias records.
+func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return []string{"global"}
+	}
+	if m == nil {
+		return []string{trimmed}
+	}
+	lower := strings.ToLower(trimmed)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mr := m.resolveRepoForCanonicalLocked(lower)
+	if mr == nil {
+		return []string{trimmed}
+	}
+	seen := make(map[string]struct{}, 4+len(mr.Aliases))
+	out := make([]string, 0, 4+len(mr.Aliases))
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		k := strings.ToLower(v)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, v)
+	}
+	add(mr.Name)
+	for _, a := range mr.Aliases {
+		add(a)
+	}
+	if gh := strings.TrimSpace(mr.ActiveConfig().GitHubRepo); gh != "" {
+		add(gh)
+	}
+	if idx := strings.LastIndex(mr.Name, "/"); idx >= 0 && idx+1 < len(mr.Name) {
+		short := strings.TrimSpace(mr.Name[idx+1:])
+		if short != "" && m.resolveRepoForCanonicalLocked(strings.ToLower(short)) == mr {
+			add(short)
+		}
+	}
+	add(trimmed)
+	return out
 }
 
 // StartBackgroundSync starts fsnotify watchers, git pollers, GitHub pollers,

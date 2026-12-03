@@ -33,6 +33,7 @@ type DynamicMultiController interface {
 	Repos() []*daemon.MountedRepo
 	DefaultRepo() string
 	AllowRepoAdmin() bool
+	CanonicalRepoName(raw string) string
 	RegisterRepo(ctx context.Context, req daemon.RegisterRepoRequest) (daemon.RegisterRepoResult, error)
 	RemoveRepo(ctx context.Context, name string, force, deleteData bool) error
 	ControlStore() *telemetry.ControlStore
@@ -209,6 +210,218 @@ func (s *Server) availableRepoNames() []string {
 		names = append(names, t.Name)
 	}
 	return names
+}
+
+type repoCanonicalEntry struct {
+	Name       string
+	Aliases    []string
+	GitHubRepo string
+}
+
+func snapshotRepoCanonicalEntries(targets []RepoTarget) []repoCanonicalEntry {
+	if len(targets) == 0 {
+		return nil
+	}
+	entries := make([]repoCanonicalEntry, 0, len(targets))
+	for _, t := range targets {
+		name := strings.TrimSpace(t.Name)
+		gh := ""
+		if t.Store != nil {
+			gh = strings.TrimSpace(t.Store.Config().GitHubRepo)
+		}
+		if name == "" && gh == "" {
+			continue
+		}
+		var aliases []string
+		if len(t.Aliases) > 0 {
+			aliases = append([]string(nil), t.Aliases...)
+		}
+		entries = append(entries, repoCanonicalEntry{
+			Name:       name,
+			Aliases:    aliases,
+			GitHubRepo: gh,
+		})
+	}
+	return entries
+}
+
+func canonicalRepoFromEntries(entries []repoCanonicalEntry, raw string) (string, *repoCanonicalEntry) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global", nil
+	}
+	if len(entries) == 0 {
+		return trimmed, nil
+	}
+	lower := strings.ToLower(trimmed)
+	suffix := "/" + lower
+	var aliasMatch *repoCanonicalEntry
+	aliasAmbig := false
+	var ghMatch *repoCanonicalEntry
+	ghAmbig := false
+	var suffixMatch *repoCanonicalEntry
+	suffixAmbig := false
+	for i := range entries {
+		e := &entries[i]
+		nameLow := strings.ToLower(e.Name)
+		if nameLow != "" && nameLow == lower {
+			return e.Name, e
+		}
+		aliasExact := false
+		suffixHit := nameLow != "" && strings.HasSuffix(nameLow, suffix)
+		for _, a := range e.Aliases {
+			al := strings.ToLower(strings.TrimSpace(a))
+			if al == "" {
+				continue
+			}
+			if al == lower {
+				aliasExact = true
+			}
+			if !suffixHit && strings.HasSuffix(al, suffix) {
+				suffixHit = true
+			}
+		}
+		if aliasExact {
+			if aliasMatch != nil && aliasMatch != e {
+				aliasAmbig = true
+			} else {
+				aliasMatch = e
+			}
+		}
+		ghLow := strings.ToLower(e.GitHubRepo)
+		if ghLow != "" {
+			if ghLow == lower {
+				if ghMatch != nil && ghMatch != e {
+					ghAmbig = true
+				} else {
+					ghMatch = e
+				}
+			}
+			if !suffixHit && strings.HasSuffix(ghLow, suffix) {
+				suffixHit = true
+			}
+		}
+		if suffixHit {
+			if suffixMatch != nil && suffixMatch != e {
+				suffixAmbig = true
+			} else {
+				suffixMatch = e
+			}
+		}
+	}
+	if aliasMatch != nil {
+		if aliasAmbig {
+			return trimmed, nil
+		}
+		return aliasMatch.Name, aliasMatch
+	}
+	if ghMatch != nil {
+		if ghAmbig {
+			return trimmed, nil
+		}
+		if ghMatch.Name != "" {
+			return ghMatch.Name, ghMatch
+		}
+		return ghMatch.GitHubRepo, ghMatch
+	}
+	if suffixMatch != nil && !suffixAmbig {
+		if suffixMatch.Name != "" {
+			return suffixMatch.Name, suffixMatch
+		}
+		return suffixMatch.GitHubRepo, suffixMatch
+	}
+	return trimmed, nil
+}
+
+func repoAliasesFromEntries(entries []repoCanonicalEntry, raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return []string{"global"}
+	}
+	_, matched := canonicalRepoFromEntries(entries, trimmed)
+	if matched == nil {
+		return []string{trimmed}
+	}
+	seen := make(map[string]struct{}, 4+len(matched.Aliases))
+	out := make([]string, 0, 4+len(matched.Aliases))
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		k := strings.ToLower(v)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, v)
+	}
+	add(matched.Name)
+	for _, a := range matched.Aliases {
+		add(a)
+	}
+	add(matched.GitHubRepo)
+	if idx := strings.LastIndex(matched.Name, "/"); idx >= 0 && idx+1 < len(matched.Name) {
+		short := strings.TrimSpace(matched.Name[idx+1:])
+		if short != "" {
+			if _, sm := canonicalRepoFromEntries(entries, short); sm == matched {
+				add(short)
+			}
+		}
+	}
+	add(trimmed)
+	return out
+}
+
+// canonicalRepoNameLocked resolves raw to its canonical mounted repo name without
+// substituting default_repo on empty input. Caller must hold s.runtimeMu.RLock().
+func (s *Server) canonicalRepoNameLocked(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global"
+	}
+	if s == nil {
+		return trimmed
+	}
+	if s.dynCtrl != nil {
+		return s.dynCtrl.CanonicalRepoName(trimmed)
+	}
+	entries := snapshotRepoCanonicalEntries(s.allTargets())
+	canon, _ := canonicalRepoFromEntries(entries, trimmed)
+	return canon
+}
+
+// canonicalRepoName resolves raw to its canonical mounted repo name safely from
+// callers NOT holding s.runtimeMu (e.g. recordToolTelemetry and serveMCPSSE).
+// Empty input always returns "" (never substitutes default_repo).
+func (s *Server) canonicalRepoName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return "global"
+	}
+	if s == nil {
+		return trimmed
+	}
+	if s.dynCtrl != nil {
+		return s.dynCtrl.CanonicalRepoName(trimmed)
+	}
+	s.runtimeMu.RLock()
+	entries := snapshotRepoCanonicalEntries(s.allTargets())
+	s.runtimeMu.RUnlock()
+	canon, _ := canonicalRepoFromEntries(entries, trimmed)
+	return canon
 }
 
 func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {

@@ -34,50 +34,54 @@ const (
 
 // SendMessageInput is the request payload for agent_message(action="send").
 type SendMessageInput struct {
-	FromAgentID string `json:"from_agent_id"`
-	ToAgentID   string `json:"to_agent_id"` // target agent ID, "*" or "all" for broadcast, or topic
-	Subject     string `json:"subject,omitempty"`
-	Body        string `json:"body"`
-	Repo        string `json:"repo,omitempty"`
-	TaskRef     string `json:"task_ref,omitempty"`
-	ThreadID    string `json:"thread_id,omitempty"`
-	Priority    string `json:"priority,omitempty"` // normal | high | urgent
-	TTLSec      int64  `json:"ttl_sec,omitempty"`
+	FromAgentID   string `json:"from_agent_id"`
+	FromSessionID string `json:"from_session_id,omitempty"`
+	ToAgentID     string `json:"to_agent_id"` // target agent ID, "*" or "all" for broadcast, or topic
+	Subject       string `json:"subject,omitempty"`
+	Body          string `json:"body"`
+	Repo          string `json:"repo,omitempty"`
+	TaskRef       string `json:"task_ref,omitempty"`
+	ThreadID      string `json:"thread_id,omitempty"`
+	Priority      string `json:"priority,omitempty"` // normal | high | urgent
+	TTLSec        int64  `json:"ttl_sec,omitempty"`
 }
 
 // MessageRecord is a persisted agent-to-agent message stored in TreeDB.
 type MessageRecord struct {
-	ID              string           `json:"id"`
-	FromAgentID     string           `json:"from_agent_id"`
-	FromLower       string           `json:"from_lower,omitempty"`
-	ToAgentID       string           `json:"to_agent_id"`
-	ToLower         string           `json:"to_lower,omitempty"`
-	Broadcast       bool             `json:"broadcast,omitempty"`
-	Subject         string           `json:"subject,omitempty"`
-	Body            string           `json:"body"`
-	Repo            string           `json:"repo,omitempty"`
-	RepoLower       string           `json:"repo_lower,omitempty"`
-	TaskRef         string           `json:"task_ref,omitempty"`
-	ThreadID        string           `json:"thread_id,omitempty"`
-	ThreadLower     string           `json:"thread_lower,omitempty"`
-	Priority        string           `json:"priority"`
-	CreatedAt       int64            `json:"created_at"`
-	CreatedAtISO    string           `json:"created_at_iso"`
-	ExpiresAt       int64            `json:"expires_at"`
-	ExpiresAtISO    string           `json:"expires_at_iso"`
-	AckBy           map[string]int64 `json:"ack_by,omitempty"`
-	AckCount        int              `json:"ack_count"`
-	Unread          bool             `json:"unread,omitempty"`
-	DeliveredBy     map[string]int64 `json:"delivered_by,omitempty"`
-	DeliveredCount  int              `json:"delivered_count,omitempty"`
-	PushedLiveTo    []string         `json:"pushed_live_to,omitempty"`
-	PushedLiveCount int              `json:"pushed_live_count,omitempty"`
-	DeliveryMode    string           `json:"delivery_mode,omitempty"` // live_push | piggyback | queued
+	ID               string           `json:"id"`
+	FromAgentID      string           `json:"from_agent_id"`
+	FromLower        string           `json:"from_lower,omitempty"`
+	FromSessionID    string           `json:"from_session_id,omitempty"`
+	FromSessionLower string           `json:"from_session_lower,omitempty"`
+	ToAgentID        string           `json:"to_agent_id"`
+	ToLower          string           `json:"to_lower,omitempty"`
+	Broadcast        bool             `json:"broadcast,omitempty"`
+	Subject          string           `json:"subject,omitempty"`
+	Body             string           `json:"body"`
+	Repo             string           `json:"repo,omitempty"`
+	RepoLower        string           `json:"repo_lower,omitempty"`
+	TaskRef          string           `json:"task_ref,omitempty"`
+	ThreadID         string           `json:"thread_id,omitempty"`
+	ThreadLower      string           `json:"thread_lower,omitempty"`
+	Priority         string           `json:"priority"`
+	CreatedAt        int64            `json:"created_at"`
+	CreatedAtISO     string           `json:"created_at_iso"`
+	ExpiresAt        int64            `json:"expires_at"`
+	ExpiresAtISO     string           `json:"expires_at_iso"`
+	AckBy            map[string]int64 `json:"ack_by,omitempty"`
+	AckCount         int              `json:"ack_count"`
+	Unread           bool             `json:"unread,omitempty"`
+	DeliveredBy      map[string]int64 `json:"delivered_by,omitempty"`
+	DeliveredCount   int              `json:"delivered_count,omitempty"`
+	PushedLiveTo     []string         `json:"pushed_live_to,omitempty"`
+	PushedLiveCount  int              `json:"pushed_live_count,omitempty"`
+	DeliveryMode     string           `json:"delivery_mode,omitempty"` // live_push | piggyback | queued
 }
 
 // InboxOptions filters agent_message(action="inbox").
 type InboxOptions struct {
 	AgentID        string `json:"agent_id"`
+	SessionID      string `json:"session_id,omitempty"`
 	Repo           string `json:"repo,omitempty"`
 	TaskRef        string `json:"task_ref,omitempty"`
 	ThreadID       string `json:"thread_id,omitempty"`
@@ -110,6 +114,7 @@ type MessageListOptions struct {
 // AckInput marks one or more messages read by AgentID.
 type AckInput struct {
 	AgentID    string   `json:"agent_id"`
+	SessionID  string   `json:"session_id,omitempty"`
 	MessageID  string   `json:"message_id,omitempty"`
 	MessageIDs []string `json:"message_ids,omitempty"`
 }
@@ -196,11 +201,12 @@ type HeartbeatLeaseInput struct {
 
 // ReleaseLeaseInput releases a held lease cleanly.
 type ReleaseLeaseInput struct {
-	Resource string `json:"resource"`
-	AgentID  string `json:"agent_id"`
-	LeaseID  string `json:"lease_id,omitempty"`
-	Reason   string `json:"reason,omitempty"`
-	HeadSHA  string `json:"head_sha,omitempty"`
+	Resource  string `json:"resource"`
+	AgentID   string `json:"agent_id"`
+	LeaseID   string `json:"lease_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	HeadSHA   string `json:"head_sha,omitempty"`
 }
 
 // OverrideLeaseInput explicitly takes over or retires an existing lease.
@@ -313,17 +319,19 @@ type Service struct {
 	broker   *pushBroker
 	presence *presenceState
 
-	closeMu       sync.RWMutex  // RLock for flushes; Lock ONLY for Close()
-	flushMu       sync.Mutex    // serializes flushFn() / manager.FlushAll() outside s.mu
-	mu            sync.RWMutex  // guards in-memory state & atomic RMW mutations; NEVER held across disk flush
-	writeFence    *sync.RWMutex // optional external writer-only fence (RLock around collection mutations / manager-only flush)
-	closed        bool          // mutated only under closeMu.Lock() + mu.Lock()
-	nowFn         func() time.Time
-	stats         indexStatsTracker
-	msgCount      atomic.Int64
-	leaseCount    atomic.Int64
-	turnCount     atomic.Int64
-	presenceCount atomic.Int64
+	closeMu             sync.RWMutex  // RLock for flushes; Lock ONLY for Close()
+	flushMu             sync.Mutex    // serializes flushFn() / manager.FlushAll() outside s.mu
+	mu                  sync.RWMutex  // guards in-memory state & atomic RMW mutations; NEVER held across disk flush
+	writeFence          *sync.RWMutex // optional external writer-only fence (RLock around collection mutations / manager-only flush)
+	closed              bool          // mutated only under closeMu.Lock() + mu.Lock()
+	nowFn               func() time.Time
+	stats               indexStatsTracker
+	msgCount            atomic.Int64
+	leaseCount          atomic.Int64
+	turnCount           atomic.Int64
+	presenceCount       atomic.Int64
+	repoCanonicalizer   atomic.Pointer[func(string) string]
+	repoAliasesResolver atomic.Pointer[func(string) []string]
 }
 
 // OpenOnManager attaches the coordination collections to an existing TreeDB CollectionManager.
@@ -386,6 +394,107 @@ func (s *Service) lockWriteFence() func() {
 	return s.writeFence.RUnlock
 }
 
+// SetRepoCanonicalizer registers a thread-safe function that maps any repository
+// alias/spelling to its canonical repository name (returning "" for empty input).
+func (s *Service) SetRepoCanonicalizer(fn func(string) string) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.repoCanonicalizer.Store(nil)
+		return
+	}
+	s.repoCanonicalizer.Store(&fn)
+}
+
+// SetRepoAliasesResolver registers a thread-safe function that returns all known
+// spellings (canonical name + aliases) for a repository so indexed TreeDB queries
+// union canonical and legacy alias records without full scans.
+func (s *Service) SetRepoAliasesResolver(fn func(string) []string) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.repoAliasesResolver.Store(nil)
+		return
+	}
+	s.repoAliasesResolver.Store(&fn)
+}
+
+func (s *Service) canonicalizeRepo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if s != nil {
+		if fnPtr := s.repoCanonicalizer.Load(); fnPtr != nil && *fnPtr != nil {
+			if canon := strings.TrimSpace((*fnPtr)(trimmed)); canon != "" {
+				return canon
+			}
+		}
+	}
+	return trimmed
+}
+
+func (s *Service) repoMatchKeys(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	canon := s.canonicalizeRepo(trimmed)
+	seen := make(map[string]struct{}, 4)
+	out := make([]string, 0, 4)
+	add := func(v string) {
+		low := strings.ToLower(strings.TrimSpace(v))
+		if low == "" {
+			return
+		}
+		if _, dup := seen[low]; dup {
+			return
+		}
+		seen[low] = struct{}{}
+		out = append(out, low)
+	}
+	add(canon)
+	add(trimmed)
+	if s != nil {
+		if fnPtr := s.repoAliasesResolver.Load(); fnPtr != nil && *fnPtr != nil {
+			for _, a := range (*fnPtr)(canon) {
+				add(a)
+			}
+			if !strings.EqualFold(trimmed, canon) {
+				for _, a := range (*fnPtr)(trimmed) {
+					add(a)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Service) repoMatchesKeys(recordRepo string, matchKeys []string) bool {
+	if len(matchKeys) == 0 {
+		return true
+	}
+	recLow := strings.ToLower(strings.TrimSpace(recordRepo))
+	if recLow == "" {
+		return false
+	}
+	for _, k := range matchKeys {
+		if recLow == k {
+			return true
+		}
+	}
+	if canonLow := strings.ToLower(s.canonicalizeRepo(recordRepo)); canonLow != "" && canonLow != recLow {
+		for _, k := range matchKeys {
+			if canonLow == k {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // SetNowFunc overrides the clock (intended for deterministic tests).
 func (s *Service) SetNowFunc(fn func() time.Time) {
 	if s == nil {
@@ -440,6 +549,7 @@ func (s *Service) ensureCollections() error {
 			Indexes: []collections.IndexDefinition{
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
 				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+				{Name: "lease_id", Field: "lease_id", ValueType: collections.IndexValueString},
 				{Name: "holder_agent_id", Field: "holder_agent_id", ValueType: collections.IndexValueString},
 				{Name: "holder_lower", Field: "holder_lower", ValueType: collections.IndexValueString},
 				{Name: "state", Field: "state", ValueType: collections.IndexValueString},
@@ -469,6 +579,7 @@ func (s *Service) ensureCollections() error {
 			},
 			Indexes: []collections.IndexDefinition{
 				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
+				{Name: "session_lower", Field: "session_lower", ValueType: collections.IndexValueString},
 				{Name: "status", Field: "status", ValueType: collections.IndexValueString},
 				{Name: "last_seen_at", Field: "last_seen_at", ValueType: collections.IndexValueInt64},
 			},
@@ -819,15 +930,16 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 			return
 		}
 		rec, err = s.sendMessageLocked(SendMessageInput{
-			FromAgentID: from,
-			ToAgentID:   to,
-			Subject:     subject,
-			Body:        body,
-			Repo:        trimRunes(in.Repo, 160),
-			TaskRef:     trimRunes(in.TaskRef, 160),
-			ThreadID:    trimRunes(in.ThreadID, 120),
-			Priority:    normalizePriority(in.Priority),
-			TTLSec:      clampMessageTTL(in.TTLSec),
+			FromAgentID:   from,
+			FromSessionID: trimRunes(in.FromSessionID, 120),
+			ToAgentID:     to,
+			Subject:       subject,
+			Body:          body,
+			Repo:          trimRunes(s.canonicalizeRepo(in.Repo), 160),
+			TaskRef:       trimRunes(in.TaskRef, 160),
+			ThreadID:      trimRunes(in.ThreadID, 120),
+			Priority:      normalizePriority(in.Priority),
+			TTLSec:        clampMessageTTL(in.TTLSec),
 		})
 	}()
 	if err != nil {
@@ -843,22 +955,30 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 	now := s.now()
 	ttl := clampMessageTTL(in.TTLSec)
 	exp := now.Add(time.Duration(ttl) * time.Second)
+	canonRepo := trimRunes(s.canonicalizeRepo(in.Repo), 160)
+	fromSessInput := trimRunes(in.FromSessionID, 120)
+	senderSessionLower, senderAliases := s.resolveSessionIdentityLocked(in.FromAgentID, fromSessInput)
+	fromSess := fromSessInput
+	if fromSess == "" && senderSessionLower != "" {
+		fromSess = senderSessionLower
+	}
 	rec := MessageRecord{
-		ID:           newID("msg", now),
-		FromAgentID:  in.FromAgentID,
-		ToAgentID:    in.ToAgentID,
-		Broadcast:    isBroadcastTarget(in.ToAgentID),
-		Subject:      in.Subject,
-		Body:         in.Body,
-		Repo:         in.Repo,
-		TaskRef:      in.TaskRef,
-		ThreadID:     in.ThreadID,
-		Priority:     normalizePriority(in.Priority),
-		CreatedAt:    now.Unix(),
-		CreatedAtISO: now.Format(time.RFC3339),
-		ExpiresAt:    exp.Unix(),
-		ExpiresAtISO: exp.Format(time.RFC3339),
-		DeliveryMode: "queued",
+		ID:            newID("msg", now),
+		FromAgentID:   in.FromAgentID,
+		FromSessionID: fromSess,
+		ToAgentID:     in.ToAgentID,
+		Broadcast:     isBroadcastTarget(in.ToAgentID),
+		Subject:       in.Subject,
+		Body:          in.Body,
+		Repo:          canonRepo,
+		TaskRef:       in.TaskRef,
+		ThreadID:      in.ThreadID,
+		Priority:      normalizePriority(in.Priority),
+		CreatedAt:     now.Unix(),
+		CreatedAtISO:  now.Format(time.RFC3339),
+		ExpiresAt:     exp.Unix(),
+		ExpiresAtISO:  exp.Format(time.RFC3339),
+		DeliveryMode:  "queued",
 	}
 	populateMessageLowerFields(&rec)
 
@@ -872,17 +992,30 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 	s.msgCount.Add(1)
 	// Attempt non-blocking live push first and record delivery ONLY for
 	// subscribers whose stream actually accepted the message (respecting repo
-	// filter and channel buffer capacity).
+	// filter, canonical session aliases, self-broadcast suppression, and buffer capacity).
 	if s.broker != nil {
-		if accepted := s.broker.Publish(rec); len(accepted) > 0 {
+		var targetSessionLower string
+		var targetAliases map[string]struct{}
+		if !rec.Broadcast {
+			targetSessionLower, targetAliases = s.resolveSessionIdentityLocked(rec.ToAgentID, "")
+			if targetSessionLower == "" && isCanonicalSessionID(rec.ToAgentID) {
+				targetSessionLower, targetAliases = s.resolveSessionIdentityLocked("", rec.ToAgentID)
+			}
+		}
+		if accepted, acceptedSessions := s.broker.PublishWithIdentity(rec, senderSessionLower, senderAliases, targetSessionLower, targetAliases); len(accepted) > 0 {
 			rec.PushedLiveTo = accepted
 			rec.PushedLiveCount = len(accepted)
 			rec.DeliveryMode = "live_push"
-			rec.DeliveredBy = make(map[string]int64, len(accepted))
+			rec.DeliveredBy = make(map[string]int64, len(accepted)+len(acceptedSessions))
 			for _, target := range accepted {
 				rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
 			}
-			rec.DeliveredCount = len(rec.DeliveredBy)
+			for _, sessLow := range acceptedSessions {
+				if marker := sessionMarkerKey(sessLow); marker != "" {
+					rec.DeliveredBy[marker] = now.Unix()
+				}
+			}
+			rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy)
 			if updated, mErr := jsoncodec.Marshal(rec); mErr == nil {
 				_ = s.putDoc(s.msgCol, []byte(rec.ID), updated)
 			}
@@ -895,29 +1028,118 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 	return rec, nil
 }
 
+func sessionMarkerKey(canonSessionLower string) string {
+	if canonSessionLower == "" {
+		return ""
+	}
+	return "session:" + canonSessionLower
+}
+
+func countIdentityMarkers(markers map[string]int64) int {
+	if len(markers) == 0 {
+		return 0
+	}
+	agents := 0
+	for k := range markers {
+		if !strings.HasPrefix(k, "session:") {
+			agents++
+		}
+	}
+	if agents > 0 {
+		return agents
+	}
+	return len(markers)
+}
+
+func isFromSameIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	fromLow := strings.ToLower(strings.TrimSpace(rec.FromAgentID))
+	if fromLow != "" {
+		if _, ok := aliasLowers[fromLow]; ok {
+			return true
+		}
+	}
+	if canonSessionLower != "" {
+		fromSess := strings.ToLower(strings.TrimSpace(rec.FromSessionID))
+		if fromSess == "" {
+			fromSess = strings.ToLower(strings.TrimSpace(rec.FromSessionLower))
+		}
+		if fromSess != "" && isCanonicalSessionID(fromSess) && fromSess == canonSessionLower {
+			return true
+		}
+	}
+	return false
+}
+
+func messageMatchesIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	if len(aliasLowers) == 0 && canonSessionLower == "" {
+		return true
+	}
+	if rec.Broadcast || isBroadcastTarget(rec.ToAgentID) {
+		// Suppress self-broadcasts from the same agent or any alias sharing the same canonical session.
+		return !isFromSameIdentity(rec, canonSessionLower, aliasLowers)
+	}
+	toLow := strings.ToLower(strings.TrimSpace(rec.ToAgentID))
+	if _, ok := aliasLowers[toLow]; ok {
+		return true
+	}
+	if canonSessionLower != "" && toLow == canonSessionLower {
+		return true
+	}
+	return false
+}
+
+func isUnreadForIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	if len(aliasLowers) == 0 && canonSessionLower == "" {
+		return rec.AckCount == 0
+	}
+	if len(rec.AckBy) == 0 {
+		return true
+	}
+	if canonSessionLower != "" {
+		if _, acked := rec.AckBy[sessionMarkerKey(canonSessionLower)]; acked {
+			return false
+		}
+	}
+	for low := range aliasLowers {
+		if _, acked := rec.AckBy[low]; acked {
+			return false
+		}
+	}
+	return true
+}
+
+func isDeliveredForIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	if len(rec.DeliveredBy) == 0 {
+		return false
+	}
+	if canonSessionLower != "" {
+		if _, ok := rec.DeliveredBy[sessionMarkerKey(canonSessionLower)]; ok {
+			return true
+		}
+	}
+	for low := range aliasLowers {
+		if _, ok := rec.DeliveredBy[low]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func messageMatchesAgent(rec MessageRecord, agentLower string) bool {
 	if agentLower == "" {
 		return true
 	}
-	if rec.Broadcast || isBroadcastTarget(rec.ToAgentID) {
-		// Don't deliver an agent's own broadcast back to itself as unread inbox mail.
-		return strings.ToLower(rec.FromAgentID) != agentLower
-	}
-	return strings.ToLower(rec.ToAgentID) == agentLower
+	return messageMatchesIdentity(rec, "", map[string]struct{}{agentLower: {}})
 }
 
 func isUnreadForAgent(rec MessageRecord, agentLower string) bool {
 	if agentLower == "" {
 		return rec.AckCount == 0
 	}
-	if len(rec.AckBy) == 0 {
-		return true
-	}
-	_, acked := rec.AckBy[agentLower]
-	return !acked
+	return isUnreadForIdentity(rec, "", map[string]struct{}{agentLower: {}})
 }
 
-// Inbox returns messages addressed to opts.AgentID (including broadcasts).
+// Inbox returns messages addressed to opts.AgentID (and any canonical session aliases, including broadcasts).
 func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, error) {
 	if s == nil {
 		return InboxResponse{}, nil
@@ -937,8 +1159,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	if limit > 100 {
 		limit = 100
 	}
-	agentLower := strings.ToLower(agentID)
-	repoLower := strings.ToLower(strings.TrimSpace(opts.Repo))
+	repoKeys := s.repoMatchKeys(opts.Repo)
 	taskLower := strings.ToLower(strings.TrimSpace(opts.TaskRef))
 	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
@@ -949,11 +1170,12 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		return InboxResponse{AgentID: agentID}, nil
 	}
 	nowUnix := s.now().Unix()
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, opts.SessionID)
 
 	var all []MessageRecord
 	unreadTotal := 0
 	var candidates []MessageRecord
-	if ids, ok := s.findMessageIDsForAgentLocked(agentID); ok {
+	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
 		candidates = s.loadMessagesByIDsLocked(ids)
 	} else {
 		s.stats.recordFullScan()
@@ -970,10 +1192,10 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		if !opts.IncludeExpired && rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}
-		if !messageMatchesAgent(rec, agentLower) {
+		if !messageMatchesIdentity(rec, canonSessionLower, aliasLowers) {
 			continue
 		}
-		if repoLower != "" && strings.ToLower(rec.Repo) != repoLower {
+		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
 			continue
 		}
 		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
@@ -985,7 +1207,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 		if prioLower != "" && strings.ToLower(rec.Priority) != prioLower {
 			continue
 		}
-		unread := isUnreadForAgent(rec, agentLower)
+		unread := isUnreadForIdentity(rec, canonSessionLower, aliasLowers)
 		rec.Unread = unread
 		if unread {
 			unreadTotal++
@@ -1013,13 +1235,18 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 }
 
 func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {
+	return s.countUnreadForSessionLocked(agentID, "", nowUnix)
+}
+
+func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix int64) int {
 	agentLower := strings.ToLower(strings.TrimSpace(agentID))
 	if agentLower == "" || s.msgCol == nil {
 		return 0
 	}
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
 	count := 0
 	var candidates []MessageRecord
-	if ids, ok := s.findMessageIDsForAgentLocked(agentID); ok {
+	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
 		candidates = s.loadMessagesByIDsLocked(ids)
 	} else {
 		s.stats.recordFullScan()
@@ -1035,7 +1262,7 @@ func (s *Service) countUnreadLocked(agentID string, nowUnix int64) int {
 		if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}
-		if messageMatchesAgent(rec, agentLower) && isUnreadForAgent(rec, agentLower) {
+		if messageMatchesIdentity(rec, canonSessionLower, aliasLowers) && isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
 			count++
 		}
 	}
@@ -1055,7 +1282,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 		limit = 200
 	}
 	agentLower := strings.ToLower(strings.TrimSpace(opts.AgentID))
-	repoLower := strings.ToLower(strings.TrimSpace(opts.Repo))
+	repoKeys := s.repoMatchKeys(opts.Repo)
 	taskLower := strings.ToLower(strings.TrimSpace(opts.TaskRef))
 	threadLower := strings.ToLower(strings.TrimSpace(opts.ThreadID))
 	prioLower := strings.ToLower(strings.TrimSpace(opts.Priority))
@@ -1079,8 +1306,8 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 				usedIdx = append(usedIdx, "thread_lower")
 			}
 		}
-		if repoLower != "" {
-			if ids, err := s.msgCol.FindByIndexValue("repo_lower", repoLower); err == nil {
+		if len(repoKeys) > 0 {
+			if ids, err := findByRepoLowerKeys(s.msgCol, repoKeys); err == nil {
 				idSets = append(idSets, ids)
 				usedIdx = append(usedIdx, "repo_lower")
 			}
@@ -1150,7 +1377,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 			!rec.Broadcast {
 			continue
 		}
-		if repoLower != "" && strings.ToLower(rec.Repo) != repoLower {
+		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
 			continue
 		}
 		if taskLower != "" && strings.ToLower(rec.TaskRef) != taskLower {
@@ -1182,7 +1409,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	return out
 }
 
-// AckMessages marks messages as acknowledged/read by in.AgentID.
+// AckMessages marks messages as acknowledged/read by in.AgentID (and its canonical session if bound).
 func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error) {
 	if s == nil {
 		return AckResult{}, errors.New("coord: service not initialized")
@@ -1221,6 +1448,8 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 			return
 		}
 		nowUnix := s.now().Unix()
+		canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, in.SessionID)
+		sessMarker := sessionMarkerKey(canonSessionLower)
 
 		res = AckResult{AgentID: agentID}
 		for _, id := range ids {
@@ -1240,11 +1469,21 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 				continue
 			}
 			if rec.AckBy == nil {
-				rec.AckBy = make(map[string]int64, 1)
+				rec.AckBy = make(map[string]int64, 2)
 			}
+			recChanged := false
 			if _, already := rec.AckBy[agentLower]; !already {
 				rec.AckBy[agentLower] = nowUnix
-				rec.AckCount = len(rec.AckBy)
+				recChanged = true
+			}
+			if sessMarker != "" {
+				if _, already := rec.AckBy[sessMarker]; !already {
+					rec.AckBy[sessMarker] = nowUnix
+					recChanged = true
+				}
+			}
+			if recChanged {
+				rec.AckCount = countIdentityMarkers(rec.AckBy)
 				updated, mErr := jsoncodec.Marshal(rec)
 				if mErr != nil {
 					err = mErr
@@ -1273,19 +1512,38 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	return res, nil
 }
 
-func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID string, ownedPaths []string, now time.Time) []LeaseRecord {
-	if len(ownedPaths) == 0 || strings.TrimSpace(repo) == "" {
+func (s *Service) isLeaseHolderLocked(rec LeaseRecord, agentID, sessionID string) bool {
+	if strings.EqualFold(rec.HolderAgentID, agentID) {
+		return true
+	}
+	callerSess, callerAliases := s.resolveSessionIdentityLocked(agentID, sessionID)
+	holderLow := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
+	if holderLow != "" {
+		if _, ok := callerAliases[holderLow]; ok {
+			return true
+		}
+	}
+	if callerSess != "" && isCanonicalSessionID(rec.HolderSessionID) &&
+		strings.ToLower(strings.TrimSpace(rec.HolderSessionID)) == callerSess {
+		return true
+	}
+	return false
+}
+
+func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID string, ownedPaths []string, now time.Time) []LeaseRecord {
+	repoKeys := s.repoMatchKeys(repo)
+	if len(ownedPaths) == 0 || len(repoKeys) == 0 {
 		return nil
 	}
-	repoLower := strings.ToLower(strings.TrimSpace(repo))
+	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
 	var conflicts []LeaseRecord
 
-	// Use normalized TreeDB repo_lower ∩ state="active" indexes for exact,
-	// case-insensitive conflict detection across mixed-case repo spellings.
+	// Use normalized TreeDB repo_lower (canonical + aliases union) ∩ state="active"
+	// indexes for exact, case-insensitive, alias-aware conflict detection.
 	var candidates []LeaseRecord
 	canUseNormalized := !s.readOnly || collectionHasIndex(s.leaseCol, "repo_lower")
 	if canUseNormalized {
-		repoIDs, err1 := s.leaseCol.FindByIndexValue("repo_lower", repoLower)
+		repoIDs, err1 := findByRepoLowerKeys(s.leaseCol, repoKeys)
 		activeIDs, err2 := s.leaseCol.FindByIndexValue("state", "active")
 		if err1 == nil && err2 == nil {
 			s.stats.recordIndexed(ColAgentLeases, "repo_lower", "state")
@@ -1312,10 +1570,15 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID string, owne
 		if other.State != "active" {
 			continue
 		}
-		if strings.ToLower(strings.TrimSpace(other.Repo)) != repoLower {
+		if !s.repoMatchesKeys(other.Repo, repoKeys) {
 			continue
 		}
-		if strings.EqualFold(other.HolderAgentID, agentID) {
+		otherHolderLow := strings.ToLower(strings.TrimSpace(other.HolderAgentID))
+		if _, sameAlias := aliasLowers[otherHolderLow]; sameAlias {
+			continue
+		}
+		if canonSessionLower != "" && isCanonicalSessionID(other.HolderSessionID) &&
+			strings.ToLower(strings.TrimSpace(other.HolderSessionID)) == canonSessionLower {
 			continue
 		}
 		if pathSlicesOverlap(ownedPaths, other.OwnedPaths) {
@@ -1342,7 +1605,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		return LeaseResult{}, errors.New("agent_id is required")
 	}
 	summary := trimRunes(in.Summary, 400)
-	repo := trimRunes(in.Repo, 160)
+	repo := trimRunes(s.canonicalizeRepo(in.Repo), 160)
 	branch := trimRunes(in.Branch, 160)
 	taskRef := trimRunes(in.TaskRef, 160)
 	ownedPaths := normalizeOwnedPaths(in.OwnedPaths)
@@ -1388,16 +1651,21 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		if hasExisting && existing.State == "active" {
 			sameAgent := strings.EqualFold(existing.HolderAgentID, agentID)
 			sameSession := in.SessionID == "" || existing.HolderSessionID == "" || strings.EqualFold(existing.HolderSessionID, strings.TrimSpace(in.SessionID))
-			if sameAgent && sameSession {
-				effRepo := existing.Repo
+			sameCanonSession := !sameAgent && s.isLeaseHolderLocked(existing, agentID, in.SessionID)
+			if (sameAgent && sameSession) || sameCanonSession {
+				effRepo := trimRunes(s.canonicalizeRepo(existing.Repo), 160)
 				if effRepo == "" {
 					effRepo = repo
+				}
+				effSess := trimRunes(in.SessionID, 120)
+				if effSess == "" {
+					effSess = existing.HolderSessionID
 				}
 				nextPaths := existing.OwnedPaths
 				if len(ownedPaths) > 0 {
 					nextPaths = ownedPaths
 				}
-				if conflicts := s.findPathConflictsLocked(key, effRepo, agentID, nextPaths, now); len(conflicts) > 0 {
+				if conflicts := s.findPathConflictsLocked(key, effRepo, agentID, effSess, nextPaths, now); len(conflicts) > 0 {
 					res = LeaseResult{
 						OK:                false,
 						Acquired:          false,
@@ -1407,7 +1675,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 							"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
 							len(conflicts), effRepo,
 						),
-						UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+						UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
 					}
 					return
 				}
@@ -1417,8 +1685,8 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 				existing.ExpiresAt = nowUnix + ttl
 				existing.ExpiresAtISO = now.Add(time.Duration(ttl) * time.Second).Format(time.RFC3339)
 				existing.HeartbeatCount++
-				if existing.Repo == "" && repo != "" {
-					existing.Repo = repo
+				if effRepo != "" {
+					existing.Repo = effRepo
 				}
 				if summary != "" {
 					existing.Summary = summary
@@ -1448,7 +1716,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 					Acquired:       true,
 					Renewed:        true,
 					Lease:          &hydrated,
-					UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+					UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
 				}
 				needFlush = true
 				return
@@ -1462,13 +1730,13 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 					"Resource %q is actively leased by %s (expires in %ds). Coordinate via agent_message(action=\"send\", to_agent_id=%q), wait for release/expiry, or call agent_lease(action=\"override\", resource=%q, force=true, reason=\"...\") if authorized.",
 					existing.Resource, existing.HolderAgentID, existing.ExpiresInSec, existing.HolderAgentID, existing.Resource,
 				),
-				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+				UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
 			}
 			return
 		}
 
 		// 2. Check overlapping active path leases in the same repo.
-		if conflicts := s.findPathConflictsLocked(key, repo, agentID, ownedPaths, now); len(conflicts) > 0 {
+		if conflicts := s.findPathConflictsLocked(key, repo, agentID, in.SessionID, ownedPaths, now); len(conflicts) > 0 {
 			res = LeaseResult{
 				OK:                false,
 				Acquired:          false,
@@ -1478,7 +1746,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 					"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before writing.",
 					len(conflicts), repo,
 				),
-				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+				UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
 			}
 			return
 		}
@@ -1547,13 +1815,14 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		}
 		if tookOverStale && prevHolder != "" {
 			_, _ = s.sendMessageLocked(SendMessageInput{
-				FromAgentID: agentID,
-				ToAgentID:   prevHolder,
-				Subject:     fmt.Sprintf("Stale lease taken over: %s", resource),
-				Body:        fmt.Sprintf("Your lease (%s) on %s expired without heartbeat and was acquired by %s (new fence_token=%d).", existing.LeaseID, resource, agentID, nextFence),
-				Repo:        repo,
-				TaskRef:     taskRef,
-				Priority:    "high",
+				FromAgentID:   agentID,
+				FromSessionID: in.SessionID,
+				ToAgentID:     prevHolder,
+				Subject:       fmt.Sprintf("Stale lease taken over: %s", resource),
+				Body:          fmt.Sprintf("Your lease (%s) on %s expired without heartbeat and was acquired by %s (new fence_token=%d).", existing.LeaseID, resource, agentID, nextFence),
+				Repo:          repo,
+				TaskRef:       taskRef,
+				Priority:      "high",
 			})
 		}
 		hydrated := hydrateLease(rec, now)
@@ -1563,7 +1832,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 			TookOverStale:  tookOverStale,
 			PreviousHolder: prevHolder,
 			Lease:          &hydrated,
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
 		}
 		needFlush = true
 	}()
@@ -1579,6 +1848,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 }
 
 // HeartbeatLease extends an active lease and verifies the caller still owns it.
+// Accepts resource or lease_id (or both).
 func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (LeaseResult, error) {
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
@@ -1587,9 +1857,10 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 		return LeaseResult{}, errors.New("coord: store is read-only")
 	}
 	resource := trimRunes(in.Resource, 200)
+	leaseID := strings.TrimSpace(in.LeaseID)
 	agentID := trimRunes(in.AgentID, 120)
-	if resource == "" {
-		return LeaseResult{}, errors.New("resource is required")
+	if resource == "" && leaseID == "" {
+		return LeaseResult{}, errors.New("resource or lease_id is required")
 	}
 	if agentID == "" {
 		return LeaseResult{}, errors.New("agent_id is required")
@@ -1602,7 +1873,6 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 		return LeaseResult{}, err
 	}
 
-	key := normalizeResourceKey(resource)
 	var (
 		res       LeaseResult
 		needFlush bool
@@ -1618,23 +1888,45 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 		now := s.now()
 		nowUnix := now.Unix()
 
-		raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
-		if gErr != nil {
-			err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
-			return
-		}
-		if len(raw) == 0 {
-			res = LeaseResult{
-				OK:       false,
-				Conflict: "LEASE_NOT_FOUND",
-				Guidance: fmt.Sprintf("No lease exists for %q. Call agent_lease(action=\"acquire\") first.", resource),
+		var (
+			key string
+			rec LeaseRecord
+		)
+		if resource != "" {
+			key = normalizeResourceKey(resource)
+			raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
+			if gErr != nil {
+				err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
+				return
 			}
-			return
-		}
-		var rec LeaseRecord
-		if dErr := DecodeLeaseRecord(raw, &rec); dErr != nil {
-			err = dErr
-			return
+			if len(raw) == 0 {
+				res = LeaseResult{
+					OK:       false,
+					Conflict: "LEASE_NOT_FOUND",
+					Guidance: fmt.Sprintf("No lease exists for %q. Call agent_lease(action=\"acquire\") first.", resource),
+				}
+				return
+			}
+			if dErr := DecodeLeaseRecord(raw, &rec); dErr != nil {
+				err = dErr
+				return
+			}
+		} else {
+			resolvedKey, resolvedRec, found, fErr := s.findLeaseByIDLocked(leaseID)
+			if fErr != nil {
+				err = fErr
+				return
+			}
+			if !found {
+				res = LeaseResult{
+					OK:       false,
+					Conflict: "LEASE_NOT_FOUND",
+					Guidance: fmt.Sprintf("No lease exists with lease_id %q. Call agent_lease(action=\"acquire\") first.", leaseID),
+				}
+				return
+			}
+			key = resolvedKey
+			rec = resolvedRec
 		}
 		rec = hydrateLease(rec, now)
 
@@ -1644,26 +1936,53 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 				Conflict:       "LEASE_" + strings.ToUpper(rec.State),
 				CurrentHolder:  &rec,
 				Guidance:       fmt.Sprintf("Lease on %q is %s; stop writing or re-acquire before proceeding.", rec.Resource, rec.State),
-				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+				UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
 			}
 			return
 		}
-		if !strings.EqualFold(rec.HolderAgentID, agentID) || (strings.TrimSpace(in.LeaseID) != "" && rec.LeaseID != strings.TrimSpace(in.LeaseID)) {
+		if leaseID != "" && rec.LeaseID != leaseID {
 			res = LeaseResult{
 				OK:             false,
 				Conflict:       "LEASE_SUPERSEDED",
 				CurrentHolder:  &rec,
 				Guidance:       fmt.Sprintf("Your lease on %q was superseded by %s (lease_id=%s, fence_token=%d). Stop writing and check agent_message(action=\"inbox\").", rec.Resource, rec.HolderAgentID, rec.LeaseID, rec.FenceToken),
-				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+				UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
+			}
+			return
+		}
+		if !s.isLeaseHolderLocked(rec, agentID, in.SessionID) {
+			conflictCode := "NOT_LEASE_HOLDER"
+			guidance := fmt.Sprintf("Lease on %q is held by %s (lease_id=%s); cannot heartbeat another agent's lease.", rec.Resource, rec.HolderAgentID, rec.LeaseID)
+			for _, ev := range rec.OverrideHistory {
+				if strings.EqualFold(ev.PreviousHolder, agentID) {
+					conflictCode = "LEASE_SUPERSEDED"
+					guidance = fmt.Sprintf("Your lease on %q was superseded by %s (lease_id=%s, fence_token=%d). Stop writing and check agent_message(action=\"inbox\").", rec.Resource, rec.HolderAgentID, rec.LeaseID, rec.FenceToken)
+					break
+				}
+			}
+			res = LeaseResult{
+				OK:             false,
+				Conflict:       conflictCode,
+				CurrentHolder:  &rec,
+				Guidance:       guidance,
+				UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
 			}
 			return
 		}
 
+		effRepo := trimRunes(s.canonicalizeRepo(rec.Repo), 160)
+		if effRepo != "" {
+			rec.Repo = effRepo
+		}
+		effSess := trimRunes(in.SessionID, 120)
+		if effSess == "" {
+			effSess = rec.HolderSessionID
+		}
 		nextPaths := rec.OwnedPaths
 		if len(ownedPaths) > 0 {
 			nextPaths = ownedPaths
 		}
-		if conflicts := s.findPathConflictsLocked(key, rec.Repo, agentID, nextPaths, now); len(conflicts) > 0 {
+		if conflicts := s.findPathConflictsLocked(key, rec.Repo, agentID, effSess, nextPaths, now); len(conflicts) > 0 {
 			res = LeaseResult{
 				OK:                false,
 				Renewed:           false,
@@ -1673,7 +1992,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 					"Requested owned_paths overlap with %d active lease(s) in %s. Message the holder(s) or choose disjoint paths before renewing.",
 					len(conflicts), rec.Repo,
 				),
-				UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+				UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
 			}
 			return
 		}
@@ -1718,7 +2037,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 			OK:             true,
 			Renewed:        true,
 			Lease:          &hydrated,
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			UnreadMessages: s.countUnreadForSessionLocked(agentID, effSess, nowUnix),
 		}
 		needFlush = true
 	}()
@@ -1733,7 +2052,8 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 	return res, nil
 }
 
-// ReleaseLease cleanly releases a lease held by in.AgentID.
+// ReleaseLease cleanly releases a lease held by in.AgentID (or its canonical session).
+// Accepts resource or lease_id (or both).
 func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseResult, error) {
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
@@ -1742,9 +2062,10 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 		return LeaseResult{}, errors.New("coord: store is read-only")
 	}
 	resource := trimRunes(in.Resource, 200)
+	leaseID := strings.TrimSpace(in.LeaseID)
 	agentID := trimRunes(in.AgentID, 120)
-	if resource == "" {
-		return LeaseResult{}, errors.New("resource is required")
+	if resource == "" && leaseID == "" {
+		return LeaseResult{}, errors.New("resource or lease_id is required")
 	}
 	if agentID == "" {
 		return LeaseResult{}, errors.New("agent_id is required")
@@ -1755,7 +2076,6 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 		return LeaseResult{}, err
 	}
 
-	key := normalizeResourceKey(resource)
 	var (
 		res       LeaseResult
 		needFlush bool
@@ -1771,29 +2091,50 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 		now := s.now()
 		nowUnix := now.Unix()
 
-		raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
-		if gErr != nil {
-			err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
-			return
-		}
-		if len(raw) == 0 {
-			res = LeaseResult{
-				OK:       false,
-				Conflict: "LEASE_NOT_FOUND",
+		var (
+			key string
+			rec LeaseRecord
+		)
+		if resource != "" {
+			key = normalizeResourceKey(resource)
+			raw, gErr := doccodec.GetJSON(s.leaseCol, []byte(key))
+			if gErr != nil {
+				err = fmt.Errorf("coord: read lease %q: %w", resource, gErr)
+				return
 			}
-			return
-		}
-		var rec LeaseRecord
-		if dErr := DecodeLeaseRecord(raw, &rec); dErr != nil {
-			err = dErr
-			return
+			if len(raw) == 0 {
+				res = LeaseResult{
+					OK:       false,
+					Conflict: "LEASE_NOT_FOUND",
+				}
+				return
+			}
+			if dErr := DecodeLeaseRecord(raw, &rec); dErr != nil {
+				err = dErr
+				return
+			}
+		} else {
+			resolvedKey, resolvedRec, found, fErr := s.findLeaseByIDLocked(leaseID)
+			if fErr != nil {
+				err = fErr
+				return
+			}
+			if !found {
+				res = LeaseResult{
+					OK:       false,
+					Conflict: "LEASE_NOT_FOUND",
+				}
+				return
+			}
+			key = resolvedKey
+			rec = resolvedRec
 		}
 		rec = hydrateLease(rec, now)
-		if rec.State == "released" {
+		if rec.State == "released" && (leaseID == "" || rec.LeaseID == leaseID) {
 			res = LeaseResult{OK: true, Released: true, Lease: &rec}
 			return
 		}
-		if !strings.EqualFold(rec.HolderAgentID, agentID) || (strings.TrimSpace(in.LeaseID) != "" && rec.LeaseID != strings.TrimSpace(in.LeaseID)) {
+		if !s.isLeaseHolderLocked(rec, agentID, in.SessionID) || (leaseID != "" && rec.LeaseID != leaseID) {
 			res = LeaseResult{
 				OK:            false,
 				Conflict:      "NOT_LEASE_HOLDER",
@@ -1824,7 +2165,7 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 			OK:             true,
 			Released:       true,
 			Lease:          &rec,
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
 		}
 		needFlush = true
 	}()
@@ -1861,7 +2202,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 		return LeaseResult{}, errors.New("reason is required for lease override (audited)")
 	}
 	summary := trimRunes(in.Summary, 400)
-	repo := trimRunes(in.Repo, 160)
+	repo := trimRunes(s.canonicalizeRepo(in.Repo), 160)
 	branch := trimRunes(in.Branch, 160)
 	taskRef := trimRunes(in.TaskRef, 160)
 	ownedPaths := normalizeOwnedPaths(in.OwnedPaths)
@@ -1929,7 +2270,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 			prevLeaseID = existing.LeaseID
 			prevState = existing.State
 			if repo == "" {
-				repo = existing.Repo
+				repo = trimRunes(s.canonicalizeRepo(existing.Repo), 160)
 			}
 			if taskRef == "" {
 				taskRef = existing.TaskRef
@@ -1959,6 +2300,8 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 			rec = existing
 			if !hasExisting {
 				rec.Resource = resource
+				rec.Repo = repo
+			} else if repo != "" {
 				rec.Repo = repo
 			}
 			rec.FenceToken = nextFence
@@ -2013,13 +2356,14 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 				actionDesc = "retired/revoked"
 			}
 			_, _ = s.sendMessageLocked(SendMessageInput{
-				FromAgentID: agentID,
-				ToAgentID:   prevHolder,
-				Subject:     fmt.Sprintf("Lease overridden: %s", resource),
-				Body:        fmt.Sprintf("Your lease (%s) on %s was %s by %s (new fence_token=%d). Reason: %s", prevLeaseID, resource, actionDesc, agentID, nextFence, reason),
-				Repo:        repo,
-				TaskRef:     taskRef,
-				Priority:    "urgent",
+				FromAgentID:   agentID,
+				FromSessionID: in.SessionID,
+				ToAgentID:     prevHolder,
+				Subject:       fmt.Sprintf("Lease overridden: %s", resource),
+				Body:          fmt.Sprintf("Your lease (%s) on %s was %s by %s (new fence_token=%d). Reason: %s", prevLeaseID, resource, actionDesc, agentID, nextFence, reason),
+				Repo:          repo,
+				TaskRef:       taskRef,
+				Priority:      "urgent",
 			})
 		}
 		hydrated := hydrateLease(rec, now)
@@ -2030,7 +2374,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 			Overridden:     true,
 			PreviousHolder: prevHolder,
 			Lease:          &hydrated,
-			UnreadMessages: s.countUnreadLocked(agentID, nowUnix),
+			UnreadMessages: s.countUnreadForSessionLocked(agentID, in.SessionID, nowUnix),
 		}
 		needFlush = true
 	}()
@@ -2076,6 +2420,34 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 	return &hydrated, nil
 }
 
+// InspectLeaseByID returns the current hydrated lease record matching leaseID
+// via TreeDB's agent_leases.lease_id secondary index, or nil if none.
+func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRecord, error) {
+	if s == nil || s.leaseCol == nil {
+		return nil, nil
+	}
+	lid := strings.TrimSpace(leaseID)
+	if lid == "" {
+		return nil, errors.New("lease_id is required")
+	}
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return nil, nil
+	}
+	_, rec, found, err := s.findLeaseByIDLocked(lid)
+	now := s.now()
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, nil
+	}
+	hydrated := hydrateLease(rec, now)
+	return &hydrated, nil
+}
+
 // ListLeases returns leases matching f, with live active/stale state hydrated against now.
 func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	if s == nil || s.leaseCol == nil {
@@ -2088,7 +2460,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	if limit > 500 {
 		limit = 500
 	}
-	repoLower := strings.ToLower(strings.TrimSpace(f.Repo))
+	repoKeys := s.repoMatchKeys(f.Repo)
 	agentLower := strings.ToLower(strings.TrimSpace(f.AgentID))
 	statusLower := strings.ToLower(strings.TrimSpace(f.Status))
 	queryLower := strings.ToLower(strings.TrimSpace(f.Query))
@@ -2107,8 +2479,8 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	var usedIdx []string
 	canUseNormalized := !s.readOnly || (collectionHasIndex(s.leaseCol, "repo_lower") && collectionHasIndex(s.leaseCol, "holder_lower"))
 	if canUseNormalized {
-		if repoLower != "" {
-			if ids, err := s.leaseCol.FindByIndexValue("repo_lower", repoLower); err == nil {
+		if len(repoKeys) > 0 {
+			if ids, err := findByRepoLowerKeys(s.leaseCol, repoKeys); err == nil {
 				idSets = append(idSets, ids)
 				usedIdx = append(usedIdx, "repo_lower")
 			}
@@ -2156,7 +2528,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	var out []LeaseRecord
 	for _, rec := range candidates {
 		rec = hydrateLease(rec, now)
-		if repoLower != "" && strings.ToLower(rec.Repo) != repoLower {
+		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
 			continue
 		}
 		if agentLower != "" && strings.ToLower(rec.HolderAgentID) != agentLower {
@@ -2258,7 +2630,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 			AgentID:      agentID,
 			SessionID:    sessionID,
 			Host:         trimRunes(in.Host, 120),
-			Repo:         trimRunes(in.Repo, 160),
+			Repo:         trimRunes(s.canonicalizeRepo(in.Repo), 160),
 			TaskRef:      trimRunes(in.TaskRef, 160),
 			Branch:       trimRunes(in.Branch, 160),
 			HeadSHA:      trimRunes(in.HeadSHA, 64),
@@ -2314,7 +2686,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 	if limit > 200 {
 		limit = 200
 	}
-	repoLower := strings.ToLower(strings.TrimSpace(repo))
+	repoKeys := s.repoMatchKeys(repo)
 	agentLower := strings.ToLower(strings.TrimSpace(agentID))
 	statusLower := strings.ToLower(strings.TrimSpace(status))
 
@@ -2338,7 +2710,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 		if cutoff > 0 && rec.CreatedAt < cutoff {
 			return nil
 		}
-		if repoLower != "" && strings.ToLower(rec.Repo) != repoLower {
+		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
 			return nil
 		}
 		if agentLower != "" && strings.ToLower(rec.AgentID) != agentLower {
@@ -2363,7 +2735,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 			ss.LastSeenAt = rec.CreatedAt
 			ss.LastSeenISO = rec.CreatedAtISO
 			ss.Host = rec.Host
-			ss.Repo = rec.Repo
+			ss.Repo = s.canonicalizeRepo(rec.Repo)
 			ss.Branch = rec.Branch
 			ss.TaskRef = rec.TaskRef
 			ss.Status = rec.Status

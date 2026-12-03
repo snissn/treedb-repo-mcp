@@ -1,0 +1,513 @@
+package mcpserver_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+	"github.com/snissn/treedb-repo-mcp/internal/telemetry"
+)
+
+func TestMultiRepoMCP178CanonicalRepoSessionMailboxAndLeaseIDOnly(t *testing.T) {
+	tmp := t.TempDir()
+	makeRepo := func(name, code string) string {
+		dir := filepath.Join(tmp, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(code), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "snissn/physics",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "snissn/astra-work",
+				Aliases: []string{"kpx-work", "snissn/kpx-work"},
+				Path:    makeRepo("astra", "package astra\nfunc AstraEntry() {}\n"),
+				DataDir: filepath.Join(tmp, "data", "astra"),
+				Pinned:  true,
+			},
+			{
+				Name:    "snissn/physics",
+				Path:    makeRepo("physics", "package physics\nfunc PhysicsEntry() {}\n"),
+				DataDir: filepath.Join(tmp, "data", "physics"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	type contentItem struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	postMCP := func(headers map[string]string, name string, args map[string]any) ([]contentItem, bool) {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				Content []contentItem `json:"content"`
+				IsError bool          `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		return env.Result.Content, env.Result.IsError
+	}
+
+	const canonSess = "414b3b4d-e378-4651-8f1d-b31ba2f5380d"
+	const peerSess = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+
+	// 1. Canonical repo normalization across register_turn, agent_lease, agent_message.
+	turnOut, isErr := postMCP(
+		map[string]string{"Mcp-Session-Id": "mcp-transport-1"},
+		"register_turn",
+		map[string]any{
+			"agent_id":   "antigravity-laptop",
+			"session_id": canonSess,
+			"repo":       "snissn/kpx-work",
+			"status":     "working",
+			"summary":    "Starting wave 1 via alias",
+		},
+	)
+	if isErr {
+		t.Fatalf("register_turn failed: %+v", turnOut)
+	}
+	var turnRec telemetry.TurnRecord
+	if err := json.Unmarshal([]byte(turnOut[0].Text), &turnRec); err != nil {
+		t.Fatalf("decode register_turn: %v", err)
+	}
+	if turnRec.Repo != "snissn/astra-work" {
+		t.Fatalf("register_turn repo = %q, want snissn/astra-work", turnRec.Repo)
+	}
+
+	// Acquire lease using short alias "kpx-work".
+	acqOut, isErr := postMCP(
+		map[string]string{"Mcp-Session-Id": "mcp-transport-1"},
+		"agent_lease",
+		map[string]any{
+			"action":      "acquire",
+			"resource":    "snissn/astra-work#PR-1",
+			"repo":        "kpx-work",
+			"agent_id":    "antigravity-laptop",
+			"session_id":  canonSess,
+			"owned_paths": []string{"internal/coord"},
+			"ttl_sec":     600,
+		},
+	)
+	if isErr {
+		t.Fatalf("agent_lease acquire failed: %+v", acqOut)
+	}
+	var acqRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(acqOut[0].Text), &acqRes); err != nil {
+		t.Fatalf("decode acquire: %v", err)
+	}
+	if !acqRes.OK || acqRes.Lease == nil || acqRes.Lease.Repo != "snissn/astra-work" {
+		t.Fatalf("unexpected acquire result: %+v", acqRes)
+	}
+	leaseID := acqRes.Lease.LeaseID
+
+	// Send direct message using alias "snissn/kpx-work".
+	msgOut, isErr := postMCP(
+		nil,
+		"agent_message",
+		map[string]any{
+			"action":        "send",
+			"from_agent_id": "codex-laptop",
+			"session_id":    peerSess,
+			"to_agent_id":   "antigravity-laptop",
+			"repo":          "snissn/kpx-work",
+			"subject":       "Direct ping",
+			"body":          "Check PR-1",
+		},
+	)
+	if isErr {
+		t.Fatalf("agent_message send failed: %+v", msgOut)
+	}
+	var sentMsg coord.MessageRecord
+	if err := json.Unmarshal([]byte(msgOut[0].Text), &sentMsg); err != nil {
+		t.Fatalf("decode send: %v", err)
+	}
+	if sentMsg.Repo != "snissn/astra-work" {
+		t.Fatalf("agent_message send repo = %q, want snissn/astra-work", sentMsg.Repo)
+	}
+
+	// 2. Calling list_repos and agent_activity WITHOUT repo must NOT silently attribute
+	//    the agent or telemetry event to default_repo ("snissn/physics")!
+	listOut, isErr := postMCP(
+		map[string]string{
+			"Mcp-Session-Id": "mcp-transport-1",
+			"X-Agent-Id":     "antigravity-laptop",
+			"X-Session-Id":   canonSess,
+		},
+		"list_repos",
+		map[string]any{},
+	)
+	if isErr {
+		t.Fatalf("list_repos failed: %+v", listOut)
+	}
+	// Because antigravity-laptop had an unread message, piggyback MUST arrive as Content[1]!
+	if len(listOut) != 2 || !strings.Contains(listOut[1].Text, "Check PR-1") {
+		t.Fatalf("expected piggyback push on list_repos, got %+v", listOut)
+	}
+
+	// Verify agent is still attributed to snissn/astra-work (NOT snissn/physics!) in agent_activity.
+	for _, queryRepo := range []string{"snissn/astra-work", "snissn/kpx-work", "kpx-work"} {
+		actOut, isErr := postMCP(nil, "agent_activity", map[string]any{"repo": queryRepo})
+		if isErr {
+			t.Fatalf("agent_activity(%q) failed: %+v", queryRepo, actOut)
+		}
+		var actResp struct {
+			ActiveLeases []coord.LeaseRecord  `json:"active_leases"`
+			ActiveAgents []coord.AgentSummary `json:"active_agents"`
+		}
+		if err := json.Unmarshal([]byte(actOut[0].Text), &actResp); err != nil {
+			t.Fatalf("decode agent_activity(%q): %v", queryRepo, err)
+		}
+		if len(actResp.ActiveLeases) != 1 || actResp.ActiveLeases[0].LeaseID != leaseID {
+			t.Fatalf("agent_activity(%q): expected 1 active lease %s, got %+v", queryRepo, leaseID, actResp.ActiveLeases)
+		}
+		foundAgy := false
+		for _, a := range actResp.ActiveAgents {
+			if a.SessionID == canonSess {
+				foundAgy = true
+				if a.Repo != "snissn/astra-work" {
+					t.Fatalf("agent_activity(%q): agent repo = %q, want snissn/astra-work (must NOT leak default_repo)", queryRepo, a.Repo)
+				}
+			}
+		}
+		if !foundAgy {
+			t.Fatalf("agent_activity(%q): expected antigravity-laptop in active_agents, got %+v", queryRepo, actResp.ActiveAgents)
+		}
+	}
+
+	// Verify the telemetry event for list_repos has Repo == "" (NOT "snissn/physics").
+	listEvents, err := md.ControlStore().ListEvents(telemetry.EventFilter{Tool: "list_repos", Limit: 10})
+	if err != nil || len(listEvents) == 0 {
+		t.Fatalf("ListEvents(list_repos): err=%v len=%d", err, len(listEvents))
+	}
+	if listEvents[0].Repo != "" {
+		t.Fatalf("expected list_repos telemetry event repo == \"\", got %q (default_repo leaked!)", listEvents[0].Repo)
+	}
+
+	// 3. Session-bound mailbox across aliases + self-broadcast suppression via MCP tools.
+	// Register second alias under the same canonical session_id.
+	_, isErr = postMCP(
+		map[string]string{"Mcp-Session-Id": "mcp-transport-1"},
+		"agent_activity",
+		map[string]any{
+			"agent_id":   "antigravity-coordinator-laptop",
+			"session_id": canonSess,
+			"heartbeat":  true,
+			"repo":       "snissn/kpx-work",
+			"status":     "working",
+		},
+	)
+	if isErr {
+		t.Fatal("heartbeat alias2 failed")
+	}
+
+	// Alias 2 acks the message originally sent to alias 1.
+	ackOut, isErr := postMCP(
+		nil,
+		"agent_message",
+		map[string]any{
+			"action":     "ack",
+			"agent_id":   "antigravity-coordinator-laptop",
+			"session_id": canonSess,
+			"message_id": sentMsg.ID,
+		},
+	)
+	if isErr {
+		t.Fatalf("ack failed: %+v", ackOut)
+	}
+
+	// Alias 2 sends "*" broadcast -> must NOT echo back as piggyback or inbox for alias 1!
+	_, isErr = postMCP(
+		map[string]string{"Mcp-Session-Id": "mcp-transport-1"},
+		"agent_message",
+		map[string]any{
+			"action":        "send",
+			"from_agent_id": "antigravity-coordinator-laptop",
+			"session_id":    canonSess,
+			"to_agent_id":   "*",
+			"repo":          "kpx-work",
+			"body":          "Broadcast from coordinator alias",
+		},
+	)
+	if isErr {
+		t.Fatal("broadcast send failed")
+	}
+
+	// Alias 1 calls list_repos -> MUST NOT receive self-broadcast in piggyback!
+	noEchoOut, isErr := postMCP(
+		map[string]string{
+			"Mcp-Session-Id": "mcp-transport-1",
+			"X-Agent-Id":     "antigravity-laptop",
+			"X-Session-Id":   canonSess,
+		},
+		"list_repos",
+		map[string]any{},
+	)
+	if isErr {
+		t.Fatalf("list_repos after broadcast failed: %+v", noEchoOut)
+	}
+	if len(noEchoOut) != 1 {
+		t.Fatalf("expected self-broadcast suppressed on alias1 piggyback (len=1), got %+v", noEchoOut)
+	}
+
+	// Peer (codex-laptop) MUST see the broadcast in inbox!
+	peerInboxOut, isErr := postMCP(
+		nil,
+		"agent_message",
+		map[string]any{
+			"action":     "inbox",
+			"agent_id":   "codex-laptop",
+			"session_id": peerSess,
+			"repo":       "snissn/kpx-work",
+		},
+	)
+	if isErr {
+		t.Fatalf("peer inbox failed: %+v", peerInboxOut)
+	}
+	var peerInbox coord.InboxResponse
+	if err := json.Unmarshal([]byte(peerInboxOut[0].Text), &peerInbox); err != nil {
+		t.Fatalf("decode peer inbox: %v", err)
+	}
+	if peerInbox.UnreadCount != 1 {
+		t.Fatalf("expected peer unread_count == 1, got %+v", peerInbox)
+	}
+
+	// 4. lease_id-only inspect / heartbeat / release via MCP agent_lease tool.
+	inspOut, isErr := postMCP(nil, "agent_lease", map[string]any{
+		"action":   "inspect",
+		"lease_id": leaseID,
+	})
+	if isErr {
+		t.Fatalf("agent_lease inspect by lease_id failed: %+v", inspOut)
+	}
+	var inspResp struct {
+		Resource string             `json:"resource"`
+		LeaseID  string             `json:"lease_id"`
+		Lease    *coord.LeaseRecord `json:"lease"`
+	}
+	if err := json.Unmarshal([]byte(inspOut[0].Text), &inspResp); err != nil {
+		t.Fatalf("decode inspect: %v", err)
+	}
+	if inspResp.Resource != "snissn/astra-work#PR-1" || inspResp.LeaseID != leaseID || inspResp.Lease == nil {
+		t.Fatalf("unexpected lease_id-only inspect response: %+v", inspResp)
+	}
+
+	hbOut, isErr := postMCP(nil, "agent_lease", map[string]any{
+		"action":     "heartbeat",
+		"lease_id":   leaseID,
+		"agent_id":   "antigravity-coordinator-laptop",
+		"session_id": canonSess,
+		"ttl_sec":    600,
+	})
+	if isErr {
+		t.Fatalf("agent_lease heartbeat by lease_id failed: %+v", hbOut)
+	}
+	var hbRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(hbOut[0].Text), &hbRes); err != nil {
+		t.Fatalf("decode heartbeat: %v", err)
+	}
+	if !hbRes.OK || !hbRes.Renewed {
+		t.Fatalf("expected lease_id-only heartbeat OK, got %+v", hbRes)
+	}
+
+	// Wrong agent + different session release -> NOT_LEASE_HOLDER.
+	wrongRelOut, isErr := postMCP(nil, "agent_lease", map[string]any{
+		"action":     "release",
+		"lease_id":   leaseID,
+		"agent_id":   "codex-laptop",
+		"session_id": peerSess,
+	})
+	if isErr {
+		t.Fatalf("unexpected RPC error on wrong release: %+v", wrongRelOut)
+	}
+	var wrongRelRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(wrongRelOut[0].Text), &wrongRelRes); err != nil {
+		t.Fatalf("decode wrong release: %v", err)
+	}
+	if wrongRelRes.OK || wrongRelRes.Conflict != "NOT_LEASE_HOLDER" {
+		t.Fatalf("expected NOT_LEASE_HOLDER on wrong release, got %+v", wrongRelRes)
+	}
+
+	// Unknown lease_id release -> LEASE_NOT_FOUND.
+	missRelOut, isErr := postMCP(nil, "agent_lease", map[string]any{
+		"action":   "release",
+		"lease_id": "lease-missing-xyz",
+		"agent_id": "antigravity-laptop",
+	})
+	if isErr {
+		t.Fatalf("unexpected RPC error on missing release: %+v", missRelOut)
+	}
+	var missRelRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(missRelOut[0].Text), &missRelRes); err != nil {
+		t.Fatalf("decode missing release: %v", err)
+	}
+	if missRelRes.OK || missRelRes.Conflict != "LEASE_NOT_FOUND" {
+		t.Fatalf("expected LEASE_NOT_FOUND on missing release, got %+v", missRelRes)
+	}
+
+	// Release by lease_id-only from same canonical session alias -> OK.
+	relOut, isErr := postMCP(nil, "agent_lease", map[string]any{
+		"action":     "release",
+		"lease_id":   leaseID,
+		"agent_id":   "antigravity-coordinator-laptop",
+		"session_id": canonSess,
+		"reason":     "done",
+	})
+	if isErr {
+		t.Fatalf("agent_lease release by lease_id failed: %+v", relOut)
+	}
+	var relRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(relOut[0].Text), &relRes); err != nil {
+		t.Fatalf("decode release: %v", err)
+	}
+	if !relRes.OK || relRes.Lease == nil || relRes.Lease.State != "released" {
+		t.Fatalf("expected released lease, got %+v", relRes)
+	}
+
+	if stats := md.ControlStore().Coord().IndexStats(); stats.FullScanQueries != 0 {
+		t.Fatalf("expected 0 FullScanQueries in end-to-end MCP test, got %+v", stats)
+	}
+}
+
+func TestConcurrentSwapStoreAndCanonicalRepoResolutionRace(t *testing.T) {
+	tmp := t.TempDir()
+	openDB := func(name string) *store.Store {
+		t.Helper()
+		dir := filepath.Join(tmp, name)
+		st, err := store.Open(config.Config{
+			RepoDir:       tmp,
+			DataDir:       dir,
+			GitHubRepo:    "snissn/astra-work",
+			DisableGitHub: true,
+			DisableWatch:  true,
+		}, false)
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		return st
+	}
+
+	st0 := openDB("db0")
+	srv := mcpserver.New(st0, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	defer func() {
+		if st := srv.Store(); st != nil {
+			_ = st.Close()
+		}
+	}()
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	// Concurrent tool calls (exercising dispatchTool, recordToolTelemetry, attachPiggybackMessages,
+	// and serveMCPSSE's unlocked canonicalRepoName path) racing against SwapStore!
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "agent_activity",
+					"arguments": map[string]any{
+						"repo":     "astra-work",
+						"agent_id": "race-agent",
+					},
+				},
+			})
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				resp, err := http.Post(ts.URL+"/mcp", "application/json", bytes.NewReader(payload))
+				if err == nil {
+					resp.Body.Close()
+				}
+			}
+		}(g)
+	}
+
+	// Repeatedly swap active store while readers/telemetry/SSE run concurrently.
+	for i := 1; i <= 6; i++ {
+		next := openDB("db-" + string(rune('0'+i)))
+		if err := srv.SwapStore(next); err != nil {
+			t.Fatalf("SwapStore #%d: %v", i, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(stopCh)
+	wg.Wait()
+}
