@@ -1442,7 +1442,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				}
 			}
 			merged := append(filtered, ovHits...)
-			merged, omittedDedup, hasMore := finalizeCodeHits(merged, topK, dedupeContent, df.mode == ResponseModePassage, false)
+			merged, _, omittedDedup, hasMore := finalizeCodeHits(merged, topK, 0, dedupeContent, df.mode == ResponseModePassage, false, opts.Query)
 			baseRes.Hits = merged
 			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
@@ -1528,9 +1528,13 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		resp.Explain = tResp.Explain
 		resp.TextStats = &tResp.Stats
 		decoded := decodeRepoTextResultsWithFormat(repoSpec, tResp.Results, opts.Query, df)
+		if !opts.internalSkipArchivePenalty && !queryRequestsReferences(opts.Query) {
+			applyReferencesDownWeight(decoded)
+			sortCodeHits(decoded)
+		}
 		collapsed, omittedCap, moreAfterCollapse := collapseCodeHitsDetailed(decoded, reqTopK, maxPerFile)
 		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, max(reqTopK, len(collapsed)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
-		collapsed, omittedDedup, moreAfterFinal := finalizeCodeHits(collapsed, topK, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty)
+		collapsed, _, omittedDedup, moreAfterFinal := finalizeCodeHits(collapsed, topK, 0, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty, "")
 		resp.Hits = collapsed
 		projectResponseForMode(&resp, df)
 		cands := int(tResp.Stats.CandidatesScored)
@@ -1569,12 +1573,19 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		reqTopK = max(reqTopK, min(topK*8, 200))
 	}
 	hasPageFilter := opts.PageMin > 0 || opts.PageMax > 0
+	deferParentCollapseForRefs := !hasPageFilter && !opts.internalSkipArchivePenalty && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0
 	hybridMaxPerParent := maxPerFile
 	if hasPageFilter {
 		// Defer per-file collapse until after page-range post-filtering so
 		// higher-scoring chunks on other pages cannot shadow chunks in [PageMin, PageMax].
 		hybridMaxPerParent = 0
 		reqTopK = max(reqTopK, min(topK*16, 400))
+	} else if deferParentCollapseForRefs {
+		// Allow extra per-PDF candidates before doc fetch so high-scoring
+		// bibliography chunks cannot evict main-body chunks prior to
+		// is_references down-weighting and final per-file collapse.
+		hybridMaxPerParent = max(maxPerFile*3, 6)
+		reqTopK = max(reqTopK, min(topK*3, 120))
 	}
 	if filter != nil && (mode == "vector" || mode == "hybrid") {
 		// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
@@ -1699,6 +1710,10 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	}
 	omittedCapExtra := 0
 	if hasPageFilter {
+		if !opts.internalSkipArchivePenalty && !queryRequestsReferences(opts.Query) {
+			applyReferencesDownWeight(hits)
+			sortCodeHits(hits)
+		}
 		var moreAfterCap bool
 		hits, omittedCapExtra, moreAfterCap = collapseCodeHitsDetailed(hits, reqTopK, maxPerFile)
 		if moreAfterCap {
@@ -1708,7 +1723,17 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 	if mode != "vector" && !hasPDFMetaFilter {
 		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, max(reqTopK, len(hits)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
 	}
-	hits, omittedDedup, moreAfterFinal := finalizeCodeHits(hits, topK, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty)
+	finalMaxPerFile := 0
+	finalRefQuery := opts.Query
+	if hasPageFilter {
+		// Already applied references down-weighting before page-filtered collapse.
+		finalRefQuery = ""
+	} else if deferParentCollapseForRefs {
+		finalMaxPerFile = maxPerFile
+	}
+	var omittedCapFinal int
+	hits, omittedCapFinal, omittedDedup, moreAfterFinal := finalizeCodeHits(hits, topK, finalMaxPerFile, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty, finalRefQuery)
+	omittedCapExtra += omittedCapFinal
 	omittedPost += omittedDedup
 	if moreAfterFinal {
 		moreAfterTopK = true
@@ -5107,9 +5132,72 @@ func collapseCodeHitsDetailed(hits []Hit, topK, maxPerFile int) ([]Hit, int, boo
 }
 
 const (
-	archivePathScoreMultiplier = 0.85
-	minPassageDedupRunes       = 80
+	archivePathScoreMultiplier     = 0.85
+	referencesChunkScoreMultiplier = 0.70
+	minPassageDedupRunes           = 80
 )
+
+func (e *Engine) hasIndexedPDFs() bool {
+	if e == nil || e.store == nil {
+		return false
+	}
+	if e.store.Config().EffectiveIndexPDFs() {
+		return true
+	}
+	if rec, ok, err := e.store.GetSyncState("repo"); err == nil && ok && strings.Contains(rec.ChunkConfigFingerprint, "|pdf:") {
+		return true
+	}
+	return false
+}
+
+// queryRequestsReferences reports whether the caller explicitly asks for
+// references, bibliography, or citation entries (matching whole words only so
+// unrelated terms like "preference" do not bypass bibliography down-weighting).
+func queryRequestsReferences(query string) bool {
+	if strings.TrimSpace(query) == "" {
+		return false
+	}
+	start := -1
+	checkWord := func(w string) bool {
+		switch strings.ToLower(w) {
+		case "reference", "references", "bibliography", "bibliographies",
+			"citation", "citations", "cited", "citing", "bibtex":
+			return true
+		default:
+			return false
+		}
+	}
+	for i, r := range query {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 {
+			if checkWord(query[start:i]) {
+				return true
+			}
+			start = -1
+		}
+	}
+	if start >= 0 {
+		return checkWord(query[start:])
+	}
+	return false
+}
+
+func applyReferencesDownWeight(hits []Hit) {
+	for i := range hits {
+		if hits[i].Source == "repo" && hits[i].IsReferences {
+			if hits[i].Score > 0 {
+				hits[i].Score *= referencesChunkScoreMultiplier
+			} else if hits[i].Score < 0 {
+				hits[i].Score /= referencesChunkScoreMultiplier
+			}
+		}
+	}
+}
 
 func boolPtr(v bool) *bool {
 	return &v
@@ -5327,11 +5415,19 @@ func dedupeCodeHits(hits []Hit, usePassageHash bool) ([]Hit, int) {
 	return deduped, omitted
 }
 
-func finalizeCodeHits(hits []Hit, topK int, dedupeContent, usePassageHash, skipArchivePenalty bool) ([]Hit, int, bool) {
+func finalizeCodeHits(hits []Hit, topK, maxPerFile int, dedupeContent, usePassageHash, skipArchivePenalty bool, query string) ([]Hit, int, int, bool) {
 	if !skipArchivePenalty {
 		applyArchiveDownWeight(hits)
+		if query != "" && !queryRequestsReferences(query) {
+			applyReferencesDownWeight(hits)
+		}
 	}
 	sortCodeHits(hits)
+	omittedCap := 0
+	moreAfterCap := false
+	if maxPerFile > 0 && len(hits) > 1 {
+		hits, omittedCap, moreAfterCap = collapseCodeHitsDetailed(hits, len(hits), maxPerFile)
+	}
 	omittedDedup := 0
 	if dedupeContent && len(hits) > 1 {
 		hits, omittedDedup = dedupeCodeHits(hits, usePassageHash)
@@ -5339,7 +5435,7 @@ func finalizeCodeHits(hits []Hit, topK int, dedupeContent, usePassageHash, skipA
 			sortCodeHits(hits)
 		}
 	}
-	moreAfterTopK := false
+	moreAfterTopK := moreAfterCap
 	if topK > 0 && len(hits) > topK {
 		hits = hits[:topK]
 		moreAfterTopK = true
@@ -5347,7 +5443,7 @@ func finalizeCodeHits(hits []Hit, topK int, dedupeContent, usePassageHash, skipA
 	for i := range hits {
 		hits[i].Rank = i + 1
 	}
-	return hits, omittedDedup, moreAfterTopK
+	return hits, omittedCap, omittedDedup, moreAfterTopK
 }
 
 func normalizeTopDirFilter(raw string) string {

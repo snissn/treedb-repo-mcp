@@ -570,3 +570,135 @@ func TestChunkExtractedPDFCodeRabbitRegressions(t *testing.T) {
 		})
 	}
 }
+
+func TestChunkExtractedPDFPlainTextAcademicHeadingsTitleAndReferences(t *testing.T) {
+	doc := &extract.ExtractedDoc{
+		PageCount:        5,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "arXiv:2402.03300v3 [cs.CL] 27 Apr 2024\n\n" +
+					"DeepSeekMath: Pushing the Limits of Mathematical\n" +
+					"Reasoning in Open Language Models\n\n" +
+					"Zhihong Shao1, Peiyi Wang1, Qihao Zhu1\n" +
+					"1DeepSeek-AI\n" +
+					"Abstract\n\n" +
+					"Mathematical reasoning poses a challenge for language models.\n\n" +
+					"1. Introduction                                                     1\n" +
+					"2. Methods                                                          2\n",
+			},
+			{
+				PageNum: 2,
+				Text: "1. Introduction\n\n" +
+					"We introduce GRPO for reinforcement learning [1, 2, 3].\n\n" +
+					"1.1. Scaled Dot-Product Attention\n\n" +
+					"Attention computes softmax over scaled dot products.\n",
+			},
+			{
+				PageNum: 3,
+				Text: "References\n\n" +
+					"[1] Jimmy Lei Ba and Geoffrey E Hinton. Layer normalization. arXiv:1607.06450, 2016.\n" +
+					"[2] Nitish Srivastava et al. Dropout: a simple way to prevent overfitting. JMLR, 2014.\n",
+			},
+			{
+				PageNum: 4,
+				Text: "A. Appendix\n\n" +
+					"A.1. Analysis of Reinforcement Learning\n\n" +
+					"Detailed gradient derivations for policy optimization.\n",
+			},
+		},
+	}
+
+	cfg := config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	}
+	res, err := ChunkExtractedPDF("paper.pdf", "paper.pdf", doc, cfg)
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF plain-text: %v", err)
+	}
+	wantTitle := "DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models"
+	if res.Title != wantTitle {
+		t.Fatalf("Title = %q, want %q", res.Title, wantTitle)
+	}
+
+	var introCh, subCh, refCh, appCh *PDFChunk
+	for i := range res.Chunks {
+		ch := &res.Chunks[i]
+		switch {
+		case strings.Contains(ch.Chunk.Text, "We introduce GRPO"):
+			introCh = ch
+		case strings.Contains(ch.Chunk.Text, "Attention computes softmax"):
+			subCh = ch
+		case strings.Contains(ch.Chunk.Text, "Jimmy Lei Ba"):
+			refCh = ch
+		case strings.Contains(ch.Chunk.Text, "Detailed gradient derivations"):
+			appCh = ch
+		}
+	}
+	if introCh == nil || subCh == nil || refCh == nil || appCh == nil {
+		t.Fatalf("missing expected plain-text PDF chunks (got %d total)", len(res.Chunks))
+	}
+	if introCh.Heading != "1. Introduction" || introCh.IsReferences {
+		t.Fatalf("intro chunk: heading=%q isRefs=%v", introCh.Heading, introCh.IsReferences)
+	}
+	if subCh.Heading != "1. Introduction > 1.1. Scaled Dot-Product Attention" || subCh.IsReferences {
+		t.Fatalf("sub chunk: heading=%q isRefs=%v", subCh.Heading, subCh.IsReferences)
+	}
+	if !strings.Contains(string(subCh.EmbedText), wantTitle+" | 1. Introduction > 1.1. Scaled Dot-Product Attention | Pages p2") {
+		t.Fatalf("sub chunk EmbedText missing inferred title + section header:\n%s", string(subCh.EmbedText))
+	}
+	if !refCh.IsReferences || refCh.Heading != "References" {
+		t.Fatalf("references chunk: heading=%q isRefs=%v, want References + true", refCh.Heading, refCh.IsReferences)
+	}
+	if appCh.IsReferences || !strings.Contains(appCh.Heading, "A. Appendix") {
+		t.Fatalf("post-references appendix must clear IsReferences: heading=%q isRefs=%v", appCh.Heading, appCh.IsReferences)
+	}
+
+	// Verify unlabeled PRL-style bibliography detection without a "References" heading.
+	prlDoc := &extract.ExtractedDoc{
+		PageCount:        2,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "PRL 116, 061102 (2016) PHYSICAL REVIEW LETTERS\n" +
+					"Observation of Gravitational Waves from a Binary Black Hole Merger\n" +
+					"B. P. Abbott et al.\n\n" +
+					strings.Repeat("The binary black hole inspiral signal was observed by LIGO [1, 2]. ", 28),
+			},
+			{
+				PageNum: 2,
+				Text: "[10] R. W. P. Drever, K. S. Thorne, and R. Weiss, LIGO Report, 1989.\n" +
+					"[11] J. Hough et al., Interferometric gravitational wave detector, 1989.\n" +
+					"[12] B. P. Abbott et al., Observation of Gravitational Waves, PRL 116, 2016.\n",
+			},
+		},
+	}
+	prlRes, err := ChunkExtractedPDF("ligo.pdf", "ligo.pdf", prlDoc, cfg)
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF PRL: %v", err)
+	}
+	if prlRes.Title != "Observation of Gravitational Waves from a Binary Black Hole Merger" {
+		t.Fatalf("PRL Title = %q", prlRes.Title)
+	}
+	foundBody, foundPRLRef := false, false
+	for _, ch := range prlRes.Chunks {
+		if strings.Contains(ch.Chunk.Text, "inspiral signal") && !strings.Contains(ch.Chunk.Text, "[10]") {
+			foundBody = true
+			if ch.IsReferences {
+				t.Fatalf("PRL main-body chunk falsely tagged IsReferences=true")
+			}
+		}
+		if strings.Contains(ch.Chunk.Text, "R. W. P. Drever") {
+			foundPRLRef = true
+			if !ch.IsReferences {
+				t.Fatalf("unlabeled PRL-style bibliography chunk must be tagged IsReferences=true")
+			}
+		}
+	}
+	if !foundBody || !foundPRLRef {
+		t.Fatalf("PRL chunks missing: foundBody=%v foundPRLRef=%v", foundBody, foundPRLRef)
+	}
+}

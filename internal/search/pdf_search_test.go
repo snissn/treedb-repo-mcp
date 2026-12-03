@@ -882,6 +882,174 @@ func TestSearchUnifiedPageFilterExcludesGitHubEvenWithExplicitSources(t *testing
 	}
 }
 
+func TestPDFSearchIsReferencesDownWeightingAndExplicitBypass(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(corpusDir, "paper.pdf"), []byte("%PDF-1.7\n%paper.pdf\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corpusDir, "solver.go"), []byte("package solver\n\nfunc SolveCodeOnlyToken() string { return \"code_only_regression_guard\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Construct a realistic bibliography-collision PDF:
+	// - Page 2 (main body) discusses "kontsevich genus expansion" once with surrounding prose.
+	// - Pages 8 & 9 (# References) repeat "kontsevich genus expansion" heavily across two distinct chunks,
+	//   so raw BM25F scores BOTH bibliography chunks higher than the main-body chunk.
+	doc := &extract.ExtractedDoc{
+		Title:            "Matrix Models and Genus Expansion",
+		Author:           "C. Itzykson and J.-B. Zuber",
+		PageCount:        9,
+		ExtractorVersion: "liteparse-mock-v1",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "Abstract\n\nWe study algebraic aspects of matrix integrals and moduli space curves.",
+			},
+			{
+				PageNum: 2,
+				Text:    "1. Genus Expansion\n\nIn this section we derive the kontsevich genus expansion and preference schedule for intersection numbers over moduli space.",
+			},
+			{
+				PageNum: 8,
+				Text:    "References\n\n[1] Kontsevich genus expansion: kontsevich genus expansion in 2D gravity, preference notes, 1991.\n[2] Kazakov, kontsevich genus expansion and kontsevich genus expansion matrix models, 1990.\n[3] Witten, kontsevich genus expansion over moduli space, 1991.",
+			},
+			{
+				PageNum: 9,
+				Text:    "[4] Brezin, kontsevich genus expansion and kontsevich genus expansion scaling, preference review, 1990.\n[5] Gross and Migdal, kontsevich genus expansion in non-perturbative gravity, 1990.\n[6] Douglas and Shenker, kontsevich genus expansion strings, 1990.",
+			},
+		},
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "pdf-refs-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.PDFChunkSizeRunes = 320
+	cfg.PDFChunkOverlapRunes = 0
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{"paper.pdf": doc},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if err := st.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. Default query without "references": main-body prose (page 2, IsReferences=false)
+	// must rank #1 above BOTH higher-TF bibliography chunks under MaxChunksPerFile=2.
+	for _, explain := range []bool{false, true} {
+		resp, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:            "kontsevich genus expansion",
+			TopK:             5,
+			MaxChunksPerFile: 2,
+			Explain:          explain,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode(explain=%v): %v", explain, err)
+		}
+		if len(resp.Hits) == 0 {
+			t.Fatalf("SearchCode(explain=%v): expected hits", explain)
+		}
+		if resp.Hits[0].StartPage != 2 || resp.Hits[0].IsReferences {
+			t.Fatalf("SearchCode(explain=%v): expected main-body page 2 at rank 1, got page=%d is_refs=%v score=%f hits=%+v",
+				explain, resp.Hits[0].StartPage, resp.Hits[0].IsReferences, resp.Hits[0].Score, resp.Hits)
+		}
+	}
+
+	// 2. SearchUnified delegates to SearchCode and must also rank main-body page 2 at rank 1.
+	uniResp, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query: "kontsevich genus expansion",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified: %v", err)
+	}
+	if len(uniResp.Hits) == 0 || uniResp.Hits[0].StartPage != 2 || uniResp.Hits[0].IsReferences {
+		t.Fatalf("SearchUnified: expected main-body page 2 at rank 1, got %+v", uniResp.Hits)
+	}
+
+	// 3. Whole-word boundary check: "preference" contains substring "reference" but MUST NOT bypass penalty!
+	prefResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "preference kontsevich genus expansion",
+		TopK:             5,
+		MaxChunksPerFile: 2,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(preference): %v", err)
+	}
+	if len(prefResp.Hits) == 0 || prefResp.Hits[0].StartPage != 2 || prefResp.Hits[0].IsReferences {
+		t.Fatalf("SearchCode(preference): substring 'reference' in 'preference' must not bypass penalty, got %+v", prefResp.Hits)
+	}
+
+	// 4. Explicit bibliography/references/citation queries MUST bypass the penalty.
+	for _, q := range []string{
+		"references kontsevich genus expansion",
+		"bibliography kontsevich genus expansion",
+		"citation kontsevich genus expansion",
+	} {
+		refResp, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:            q,
+			TopK:             5,
+			MaxChunksPerFile: 2,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode(%q): %v", q, err)
+		}
+		if len(refResp.Hits) == 0 || !refResp.Hits[0].IsReferences {
+			t.Fatalf("SearchCode(%q): explicit reference query should NOT penalize bibliography hits, got top=%+v", q, refResp.Hits)
+		}
+	}
+
+	// 5. Code search parity check: solver.go still ranks #1 cleanly with zero PDF fields.
+	codeResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "code_only_regression_guard",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(code parity): %v", err)
+	}
+	if len(codeResp.Hits) != 1 || codeResp.Hits[0].Path != "solver.go" || codeResp.Hits[0].IsReferences {
+		t.Fatalf("unexpected code parity hit: %+v", codeResp.Hits)
+	}
+
+	// 6. Zero-clone --pack (ReadOnlyPackConfig) preserves is_references down-weighting via persisted sync state.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	packCfg := config.ReadOnlyPackConfig(cfg.DataDir, "demo/refs-corpus", "pack-v1")
+	packStore, err := store.Open(packCfg, true)
+	if err != nil {
+		t.Fatalf("store.Open ReadOnlyPackConfig: %v", err)
+	}
+	defer packStore.Close()
+	packEng := search.NewEngine(packStore)
+	packResp, err := packEng.SearchCode(ctx, search.CodeOptions{
+		Query:            "kontsevich genus expansion",
+		TopK:             5,
+		MaxChunksPerFile: 2,
+	})
+	if err != nil {
+		t.Fatalf("pack SearchCode: %v", err)
+	}
+	if len(packResp.Hits) == 0 || packResp.Hits[0].StartPage != 2 || packResp.Hits[0].IsReferences {
+		t.Fatalf("pack SearchCode: expected main-body page 2 at rank 1, got %+v", packResp.Hits)
+	}
+}
+
 func BenchmarkPDFGetFileContextPageSliceVsFull(b *testing.B) {
 	ctx := context.Background()
 	corpusDir := b.TempDir()
