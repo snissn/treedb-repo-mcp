@@ -27,6 +27,8 @@ const (
 	defaultRangeRequestTimeout = 30 * time.Second
 )
 
+var nextRangeReaderID atomic.Uint64
+
 // HTTPRangeStats captures thread-safe byte and request telemetry for an
 // HTTPRangeReaderAt.
 type HTTPRangeStats struct {
@@ -37,21 +39,121 @@ type HTTPRangeStats struct {
 	RedirectRefreshes int64 `json:"redirect_refreshes"`
 }
 
+type rangeCacheKey struct {
+	readerID uint64
+	blockIdx int64
+}
+
+type rangeCacheEntry struct {
+	key  rangeCacheKey
+	data []byte
+}
+
+// SharedRangeBlockCache is a thread-safe, strictly bounded LRU block cache
+// shared across all remote segments of a release pack so total cached block
+// bytes never exceed maxBytes regardless of segment count.
+type SharedRangeBlockCache struct {
+	mu       sync.Mutex
+	maxBytes int64
+	curBytes int64
+	lru      *list.List
+	entries  map[rangeCacheKey]*list.Element
+}
+
+// NewSharedRangeBlockCache creates a shared LRU block cache bounded by maxBytes.
+func NewSharedRangeBlockCache(maxBytes int64) *SharedRangeBlockCache {
+	if maxBytes <= 0 {
+		maxBytes = DefaultRangeCacheBytes
+	}
+	return &SharedRangeBlockCache{
+		maxBytes: maxBytes,
+		lru:      list.New(),
+		entries:  make(map[rangeCacheKey]*list.Element),
+	}
+}
+
+// Bytes returns the current total cached bytes across all segments.
+func (c *SharedRangeBlockCache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.curBytes
+}
+
+func (c *SharedRangeBlockCache) get(key rangeCacheKey) ([]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		return elem.Value.(*rangeCacheEntry).data, true
+	}
+	return nil, false
+}
+
+func (c *SharedRangeBlockCache) put(key rangeCacheKey, data []byte) {
+	if c == nil || int64(len(data)) > c.maxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(elem)
+		return
+	}
+	for c.curBytes+int64(len(data)) > c.maxBytes && c.lru.Len() > 0 {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*rangeCacheEntry)
+		c.lru.Remove(back)
+		delete(c.entries, old.key)
+		c.curBytes -= int64(len(old.data))
+	}
+	if c.curBytes+int64(len(data)) > c.maxBytes {
+		return
+	}
+	entry := &rangeCacheEntry{key: key, data: data}
+	elem := c.lru.PushFront(entry)
+	c.entries[key] = elem
+	c.curBytes += int64(len(data))
+}
+
+func (c *SharedRangeBlockCache) evictReader(readerID uint64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, elem := range c.entries {
+		if k.readerID == readerID {
+			old := elem.Value.(*rangeCacheEntry)
+			c.lru.Remove(elem)
+			delete(c.entries, k)
+			c.curBytes -= int64(len(old.data))
+		}
+	}
+}
+
 // HTTPRangeReaderOptions configures a block-cached HTTP Range io.ReaderAt.
 type HTTPRangeReaderOptions struct {
 	URL           string
 	Size          int64
 	BlockSize     int64
 	MaxCacheBytes int64
-	Token         string
-	APIBaseURL    string
-	HTTPClient    *http.Client
-	RequestCtx    context.Context
-}
-
-type rangeCacheEntry struct {
-	blockIdx int64
-	data     []byte
+	SharedCache   *SharedRangeBlockCache
+	// Token is an optional explicit bearer token; it is ONLY attached to
+	// requests matching APIBaseURL's exact origin (never read from env here and
+	// never leaked across redirects).
+	Token      string
+	APIBaseURL string
+	HTTPClient *http.Client
+	RequestCtx context.Context
 }
 
 type rangeBlockFlight struct {
@@ -61,28 +163,25 @@ type rangeBlockFlight struct {
 }
 
 // HTTPRangeReaderAt serves immutable random-access reads over HTTP using
-// aligned Range requests, an in-memory LRU block cache, single-flight per-block
+// aligned Range requests, a bounded LRU block cache, single-flight per-block
 // deduplication, and automatic 302 redirect URL caching + expiry refresh (so
 // GitHub Releases signed CDN URLs avoid a redirect round-trip per miss while
 // transparently re-resolving on 401/403/410).
 type HTTPRangeReaderAt struct {
+	id          uint64
 	sourceURL   string
 	size        int64
 	blockSize   int64
-	maxCache    int64
 	token       string
 	apiBase     string
 	trustedBase *url.URL
-	client      *http.Client
 	noRedirHTTP *http.Client
 	baseCtx     context.Context
+	cache       *SharedRangeBlockCache
 
 	mu          sync.Mutex
 	closed      bool
 	resolvedURL string
-	cacheBytes  int64
-	lru         *list.List
-	entries     map[int64]*list.Element
 	inflight    map[int64]*rangeBlockFlight
 
 	requests          atomic.Int64
@@ -99,6 +198,10 @@ func NewHTTPRangeReaderAt(opts HTTPRangeReaderOptions) (*HTTPRangeReaderAt, erro
 	if rawURL == "" {
 		return nil, errors.New("releasepack: empty URL for HTTP range reader")
 	}
+	parsedSource, err := url.Parse(rawURL)
+	if err != nil || parsedSource.Host == "" || (parsedSource.Scheme != "http" && parsedSource.Scheme != "https") {
+		return nil, fmt.Errorf("releasepack: invalid URL %q for HTTP range reader", rawURL)
+	}
 	if opts.Size < 0 {
 		return nil, fmt.Errorf("releasepack: negative size %d for HTTP range reader", opts.Size)
 	}
@@ -112,24 +215,37 @@ func NewHTTPRangeReaderAt(opts HTTPRangeReaderOptions) (*HTTPRangeReaderAt, erro
 	if blockSize > MaxRangeBlockBytes {
 		blockSize = MaxRangeBlockBytes
 	}
-	maxCache := opts.MaxCacheBytes
-	if maxCache <= 0 {
-		maxCache = DefaultRangeCacheBytes
+
+	cache := opts.SharedCache
+	if cache == nil {
+		maxCache := opts.MaxCacheBytes
+		if maxCache <= 0 {
+			maxCache = DefaultRangeCacheBytes
+		}
+		cache = NewSharedRangeBlockCache(maxCache)
 	}
-	if maxCache < blockSize {
-		maxCache = blockSize
+
+	apiBase := strings.TrimSpace(opts.APIBaseURL)
+	var trustedBase *url.URL
+	if apiBase != "" {
+		trustedBase, err = validateTrustedAPIBase(apiBase)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Default redirect trust boundary to the source URL's own origin (no
+		// ambient GitHub API origin or environment token fallback).
+		origin := parsedSource.Scheme + "://" + parsedSource.Host
+		trustedBase, err = validateTrustedAPIBase(origin)
+		if err != nil {
+			return nil, err
+		}
+		apiBase = origin
 	}
-	client, apiBase, token, err := resolveFetchHTTP(FetchOptions{
-		HTTPClient: opts.HTTPClient,
-		APIBaseURL: opts.APIBaseURL,
-		Token:      opts.Token,
-	})
-	if err != nil {
-		return nil, err
-	}
-	trustedBase, err := validateTrustedAPIBase(apiBase)
-	if err != nil {
-		return nil, err
+
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultRangeRequestTimeout}
 	}
 	// Clone client with CheckRedirect disabled so we can explicitly validate and
 	// cache 302 signed CDN URLs without leaking Authorization headers.
@@ -142,18 +258,16 @@ func NewHTTPRangeReaderAt(opts HTTPRangeReaderOptions) (*HTTPRangeReaderAt, erro
 		baseCtx = context.Background()
 	}
 	return &HTTPRangeReaderAt{
+		id:          nextRangeReaderID.Add(1),
 		sourceURL:   rawURL,
 		size:        opts.Size,
 		blockSize:   blockSize,
-		maxCache:    maxCache,
-		token:       token,
+		token:       strings.TrimSpace(opts.Token),
 		apiBase:     apiBase,
 		trustedBase: trustedBase,
-		client:      client,
 		noRedirHTTP: &noRedir,
 		baseCtx:     baseCtx,
-		lru:         list.New(),
-		entries:     make(map[int64]*list.Element),
+		cache:       cache,
 		inflight:    make(map[int64]*rangeBlockFlight),
 	}, nil
 }
@@ -180,18 +294,16 @@ func (r *HTTPRangeReaderAt) Stats() HTTPRangeStats {
 	}
 }
 
-// Close releases cached block buffers and marks the reader closed.
+// Close releases cached blocks belonging to this reader and marks it closed.
 func (r *HTTPRangeReaderAt) Close() error {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
 	r.closed = true
-	r.lru.Init()
-	clear(r.entries)
-	r.cacheBytes = 0
 	r.resolvedURL = ""
 	r.mu.Unlock()
+	r.cache.evictReader(r.id)
 	return nil
 }
 
@@ -243,14 +355,13 @@ func (r *HTTPRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (r *HTTPRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
+	key := rangeCacheKey{readerID: r.id, blockIdx: blockIdx}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return nil, errors.New("releasepack: HTTP range reader closed")
 	}
-	if elem, ok := r.entries[blockIdx]; ok {
-		r.lru.MoveToFront(elem)
-		data := elem.Value.(*rangeCacheEntry).data
+	if data, ok := r.cache.get(key); ok {
 		r.mu.Unlock()
 		r.cacheHits.Add(1)
 		return data, nil
@@ -270,7 +381,7 @@ func (r *HTTPRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
 	r.mu.Lock()
 	delete(r.inflight, blockIdx)
 	if err == nil && !r.closed {
-		r.insertCacheLocked(blockIdx, data)
+		r.cache.put(key, data)
 	}
 	flight.data = data
 	flight.err = err
@@ -278,27 +389,6 @@ func (r *HTTPRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
 	r.mu.Unlock()
 
 	return data, err
-}
-
-func (r *HTTPRangeReaderAt) insertCacheLocked(blockIdx int64, data []byte) {
-	if elem, ok := r.entries[blockIdx]; ok {
-		r.lru.MoveToFront(elem)
-		return
-	}
-	entry := &rangeCacheEntry{blockIdx: blockIdx, data: data}
-	elem := r.lru.PushFront(entry)
-	r.entries[blockIdx] = elem
-	r.cacheBytes += int64(len(data))
-	for r.cacheBytes > r.maxCache && r.lru.Len() > 1 {
-		back := r.lru.Back()
-		if back == nil {
-			break
-		}
-		old := back.Value.(*rangeCacheEntry)
-		r.lru.Remove(back)
-		delete(r.entries, old.blockIdx)
-		r.cacheBytes -= int64(len(old.data))
-	}
 }
 
 func (r *HTTPRangeReaderAt) fetchBlock(blockIdx int64) ([]byte, error) {

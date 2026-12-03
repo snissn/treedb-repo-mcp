@@ -206,9 +206,16 @@ func TestFetchRemoteRange_DirectHTTPAndGitHubReleaseEndToEnd(t *testing.T) {
 	}
 
 	// 2A. Test Direct HTTP / S3-style prefix hosting (serving unpacked treedb/ + manifest).
+	// Also verify ambient GITHUB_TOKEN / GH_TOKEN env vars are NEVER sent to direct HTTP hosts,
+	// and that CacheBytes is strictly bounded across all segment readers.
 	t.Run("direct-http-s3-prefix", func(t *testing.T) {
+		t.Setenv("GITHUB_TOKEN", "ghp_ambient_must_not_leak_to_http_host")
+		t.Setenv("GH_TOKEN", "ghp_ambient_must_not_leak_to_http_host")
 		var rangeReqCount atomic.Int64
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Authorization"); got != "" {
+				t.Errorf("ambient GitHub token leaked to direct HTTP pack host: %q", got)
+			}
 			rel := strings.TrimPrefix(r.URL.Path, "/")
 			if rel == ManifestFileName {
 				http.ServeFile(w, r, packRes.ManifestPath)
@@ -225,14 +232,17 @@ func TestFetchRemoteRange_DirectHTTPAndGitHubReleaseEndToEnd(t *testing.T) {
 		}))
 		defer httpSrv.Close()
 
+		cacheDir := t.TempDir()
+		const cacheBudget = 32 << 10
 		rr, err := FetchRemoteRange(context.Background(), FetchRemoteRangeOptions{
 			FetchOptions: FetchOptions{
-				Spec:       httpSrv.URL,
-				CacheDir:   t.TempDir(),
-				HTTPClient: httpSrv.Client(),
+				Spec:          httpSrv.URL,
+				CacheDir:      cacheDir,
+				HTTPClient:    httpSrv.Client(),
+				PinGeneration: true,
 			},
-			BlockSize:  16 << 10,
-			CacheBytes: 1 << 20,
+			BlockSize:  8 << 10,
+			CacheBytes: cacheBudget,
 		})
 		if err != nil {
 			t.Fatalf("FetchRemoteRange(HTTP): %v", err)
@@ -247,6 +257,13 @@ func TestFetchRemoteRange_DirectHTTPAndGitHubReleaseEndToEnd(t *testing.T) {
 		verifyRemoteRangeQueries(t, rr)
 		if rangeReqCount.Load() == 0 {
 			t.Fatal("expected HTTP Range requests against direct HTTP/S3 server")
+		}
+		if rr.SharedBlockCache != nil && rr.SharedBlockCache.Bytes() > cacheBudget {
+			t.Fatalf("shared block cache exceeded budget: got %d > %d", rr.SharedBlockCache.Bytes(), cacheBudget)
+		}
+		// Verify generation uses standard gen-* layout discoverable by CacheList.
+		if !strings.HasPrefix(filepath.Base(rr.PackDir), "gen-") {
+			t.Fatalf("expected gen-* generation dir name, got %q", rr.PackDir)
 		}
 	})
 
