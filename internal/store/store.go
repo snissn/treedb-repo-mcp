@@ -608,9 +608,9 @@ func compactStorageHasUnsupportedLeafPack(phases []backenddb.CompactStoragePhase
 // settleRetiringLeafGenerations converges the alternate durable fallback root
 // slot and physically reclaims any leaf_vlog generations left in state="retiring"
 // after CompactStorage packs outer leaves post-vacuum.
-func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *backenddb.CompactStorageStats) {
+func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *backenddb.CompactStorageStats) error {
 	if s == nil || s.backend == nil || storage == nil {
-		return
+		return nil
 	}
 	if compactStorageHasUnsupportedLeafPack(storage.Phases) {
 		s.leafPackUnsupported.Store(true)
@@ -618,14 +618,14 @@ func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *back
 	if storage.RemainingDebt.LeafGCGenerations == 0 &&
 		storage.RemainingDebt.LeafGCBytes == 0 &&
 		storage.LeafGenerationGC.GenerationsRetiring == 0 {
-		return
+		return nil
 	}
 	gcStats, err := s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
 		ConvergeFallback:           true,
 		DetachSealedCurrentWriters: true,
 	})
 	if err != nil {
-		return
+		return fmt.Errorf("settle retiring leaf generations: %w", err)
 	}
 	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
 	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
@@ -635,6 +635,7 @@ func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *back
 		storage.RemainingDebt.LeafGCGenerations = 0
 		storage.RemainingDebt.LeafGCBytes = 0
 	}
+	return nil
 }
 
 // CompactStorage flushes all pending collection writes and runs TreeDB storage
@@ -652,8 +653,7 @@ func (s *Store) CompactStorage(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.settleRetiringLeafGenerations(ctx, &res.Storage)
-	return nil
+	return s.settleRetiringLeafGenerations(ctx, &res.Storage)
 }
 
 // Maintain runs TreeDB text-v2 logical rewrite (sealing posting blocks for
@@ -678,7 +678,9 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		return stats, err
 	}
 	if stats.StorageCompacted && stats.StorageCompaction != nil {
-		s.settleRetiringLeafGenerations(ctx, &stats.StorageCompaction.Storage)
+		if err := s.settleRetiringLeafGenerations(ctx, &stats.StorageCompaction.Storage); err != nil {
+			return stats, err
+		}
 	}
 	if s.HasEmbedder() {
 		var readyCols []*collections.Collection
@@ -1966,7 +1968,7 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 			continue
 		}
 		cs := col.Meta().Options.ColumnStore
-		if cs == nil || !cs.Enabled {
+		if cs == nil || !cs.Enabled || cs.ActiveManifest == nil {
 			continue
 		}
 		dry, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})

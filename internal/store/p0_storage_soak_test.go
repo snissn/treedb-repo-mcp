@@ -439,6 +439,10 @@ func TestStore_50PollIncrementalSoak_BoundedStorageAndZeroSpuriousRebuilds(t *te
 		gUpdIdx := poll % 10
 		gUpdID := fmt.Sprintf("seed_comment_%04d#0", gUpdIdx)
 		gUpdToken := fmt.Sprintf("soak_gh_update_%03d_v2_tuv", poll)
+		gUpdSupersededToken := fmt.Sprintf("token_seed_%04d", gUpdIdx)
+		if poll >= 10 {
+			gUpdSupersededToken = fmt.Sprintf("soak_gh_update_%03d_v2_tuv", poll-10)
+		}
 		gUpdBody := fmt.Sprintf("Updated seed comment %d on poll %d with %s marker.", gUpdIdx, poll, gUpdToken)
 		gUpdDoc := makeSoakGHCommentDoc(t, gUpdID, int64(100+gUpdIdx%20), "alice", gUpdBody, ts)
 
@@ -498,8 +502,154 @@ func TestStore_50PollIncrementalSoak_BoundedStorageAndZeroSpuriousRebuilds(t *te
 				poll, gPreMaint.BaseGraphGeneration, prevGenGH, gPreMaint)
 		}
 
+		assertPollSearchVisibility := func(stage string) {
+			t.Helper()
+			// Verify live quantized_rerank + IndexStatePostfilter queries!
+			for _, mode := range []string{"vector", "hybrid"} {
+				rNewResp, err := eng.SearchCode(ctx, search.CodeOptions{
+					Query: rNewBody,
+					Mode:  mode,
+					Ext:   "go",
+					TopK:  5,
+				})
+				if err != nil {
+					t.Fatalf("poll %d (%s) SearchCode(mode=%s, new): %v", poll, stage, mode, err)
+				}
+				foundNew := false
+				for _, h := range rNewResp.Hits {
+					if h.Path == rNewPath {
+						foundNew = true
+						break
+					}
+				}
+				if !foundNew {
+					t.Fatalf("poll %d (%s) SearchCode(mode=%s) missed newly inserted %q (hits=%+v)", poll, stage, mode, rNewPath, rNewResp.Hits)
+				}
+
+				rUpdResp, err := eng.SearchCode(ctx, search.CodeOptions{
+					Query: rUpdBody,
+					Mode:  mode,
+					Ext:   "go",
+					TopK:  5,
+				})
+				if err != nil {
+					t.Fatalf("poll %d (%s) SearchCode(mode=%s, upd): %v", poll, stage, mode, err)
+				}
+				foundUpd := false
+				for _, h := range rUpdResp.Hits {
+					if h.Path == rUpdPath && strings.Contains(strings.ReplaceAll(h.Snippet, "**", ""), rUpdToken) {
+						foundUpd = true
+						break
+					}
+				}
+				if !foundUpd {
+					t.Fatalf("poll %d (%s) SearchCode(mode=%s) missed updated %q token=%s (hits=%+v)", poll, stage, mode, rUpdPath, rUpdToken, rUpdResp.Hits)
+				}
+
+				if deletedRepoPath != "" {
+					rDelResp, err := eng.SearchCode(ctx, search.CodeOptions{
+						Query: deletedRepoToken,
+						Mode:  mode,
+						Ext:   "go",
+						TopK:  5,
+					})
+					if err != nil {
+						t.Fatalf("poll %d (%s) SearchCode(mode=%s, del): %v", poll, stage, mode, err)
+					}
+					for _, h := range rDelResp.Hits {
+						if h.Path == deletedRepoPath {
+							t.Fatalf("poll %d (%s) SearchCode(mode=%s) returned deleted doc %q", poll, stage, mode, deletedRepoPath)
+						}
+					}
+				}
+
+				gNewResp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+					Query:  gNewBody,
+					Scope:  "comments",
+					Author: "alice",
+					Mode:   mode,
+					TopK:   5,
+				})
+				if err != nil {
+					t.Fatalf("poll %d (%s) SearchGitHub(mode=%s, new): %v", poll, stage, mode, err)
+				}
+				foundGHNew := false
+				for _, h := range gNewResp.Hits {
+					if strings.Contains(strings.ReplaceAll(h.Snippet, "**", ""), gNewToken) {
+						foundGHNew = true
+						break
+					}
+				}
+				if !foundGHNew {
+					t.Fatalf("poll %d (%s) SearchGitHub(mode=%s) missed newly inserted comment %q", poll, stage, mode, gNewToken)
+				}
+
+				gUpdResp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+					Query:  gUpdBody,
+					Scope:  "comments",
+					Author: "alice",
+					Mode:   mode,
+					TopK:   5,
+				})
+				if err != nil {
+					t.Fatalf("poll %d (%s) SearchGitHub(mode=%s, upd): %v", poll, stage, mode, err)
+				}
+				foundGHUpd := false
+				for _, h := range gUpdResp.Hits {
+					plain := strings.ReplaceAll(h.Snippet, "**", "")
+					if h.ID == gUpdID && strings.Contains(plain, gUpdToken) {
+						if strings.Contains(plain, gUpdSupersededToken) {
+							t.Fatalf("poll %d (%s) SearchGitHub(mode=%s) returned superseded token %q on %q", poll, stage, mode, gUpdSupersededToken, gUpdID)
+						}
+						foundGHUpd = true
+						break
+					}
+				}
+				if !foundGHUpd {
+					t.Fatalf("poll %d (%s) SearchGitHub(mode=%s) missed updated comment %q token=%s (hits=%+v)", poll, stage, mode, gUpdID, gUpdToken, gUpdResp.Hits)
+				}
+				gSupResp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+					Query:  gUpdSupersededToken,
+					Scope:  "comments",
+					Author: "alice",
+					Mode:   mode,
+					TopK:   5,
+				})
+				if err != nil {
+					t.Fatalf("poll %d (%s) SearchGitHub(mode=%s, superseded): %v", poll, stage, mode, err)
+				}
+				for _, h := range gSupResp.Hits {
+					if h.ID == gUpdID && strings.Contains(strings.ReplaceAll(h.Snippet, "**", ""), gUpdSupersededToken) {
+						t.Fatalf("poll %d (%s) SearchGitHub(mode=%s) still returned superseded body %q for %q", poll, stage, mode, gUpdSupersededToken, gUpdID)
+					}
+				}
+
+				if deletedGHToken != "" {
+					gDelResp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
+						Query:  deletedGHToken,
+						Scope:  "comments",
+						Author: "alice",
+						Mode:   mode,
+						TopK:   5,
+					})
+					if err != nil {
+						t.Fatalf("poll %d (%s) SearchGitHub(mode=%s, del): %v", poll, stage, mode, err)
+					}
+					for _, h := range gDelResp.Hits {
+						if strings.Contains(strings.ReplaceAll(h.Snippet, "**", ""), deletedGHToken) {
+							t.Fatalf("poll %d (%s) SearchGitHub(mode=%s) returned deleted comment %q", poll, stage, mode, deletedGHToken)
+						}
+					}
+				}
+			}
+		}
+
+		// Assert live online_delta visibility BEFORE periodic Maintain on EVERY poll!
+		assertPollSearchVisibility("pre-maintain")
+
 		// Periodic Maintain(false, true) every 10 polls (and on the final poll).
-		if (poll+1)%10 == 0 || poll == numPolls-1 {
+		ranMaintain := (poll+1)%10 == 0 || poll == numPolls-1
+		if ranMaintain {
 			if _, err := st.Maintain(ctx, false, true); err != nil {
 				t.Fatalf("poll %d Maintain(false, true): %v", poll, err)
 			}
@@ -533,103 +683,8 @@ func TestStore_50PollIncrementalSoak_BoundedStorageAndZeroSpuriousRebuilds(t *te
 			}
 		}
 
-		// Verify live quantized_rerank + IndexStatePostfilter queries on EVERY poll!
-		for _, mode := range []string{"vector", "hybrid"} {
-			rNewResp, err := eng.SearchCode(ctx, search.CodeOptions{
-				Query: rNewBody,
-				Mode:  mode,
-				Ext:   "go",
-				TopK:  5,
-			})
-			if err != nil {
-				t.Fatalf("poll %d SearchCode(mode=%s, new): %v", poll, mode, err)
-			}
-			foundNew := false
-			for _, h := range rNewResp.Hits {
-				if h.Path == rNewPath {
-					foundNew = true
-					break
-				}
-			}
-			if !foundNew {
-				t.Fatalf("poll %d SearchCode(mode=%s) missed newly inserted %q (hits=%+v)", poll, mode, rNewPath, rNewResp.Hits)
-			}
-
-			rUpdResp, err := eng.SearchCode(ctx, search.CodeOptions{
-				Query: rUpdBody,
-				Mode:  mode,
-				Ext:   "go",
-				TopK:  5,
-			})
-			if err != nil {
-				t.Fatalf("poll %d SearchCode(mode=%s, upd): %v", poll, mode, err)
-			}
-			foundUpd := false
-			for _, h := range rUpdResp.Hits {
-				if h.Path == rUpdPath && strings.Contains(strings.ReplaceAll(h.Snippet, "**", ""), rUpdToken) {
-					foundUpd = true
-					break
-				}
-			}
-			if !foundUpd {
-				t.Fatalf("poll %d SearchCode(mode=%s) missed updated %q token=%s (hits=%+v)", poll, mode, rUpdPath, rUpdToken, rUpdResp.Hits)
-			}
-
-			if deletedRepoPath != "" {
-				rDelResp, err := eng.SearchCode(ctx, search.CodeOptions{
-					Query: deletedRepoToken,
-					Mode:  mode,
-					Ext:   "go",
-					TopK:  5,
-				})
-				if err != nil {
-					t.Fatalf("poll %d SearchCode(mode=%s, del): %v", poll, mode, err)
-				}
-				for _, h := range rDelResp.Hits {
-					if h.Path == deletedRepoPath {
-						t.Fatalf("poll %d SearchCode(mode=%s) returned deleted doc %q", poll, mode, deletedRepoPath)
-					}
-				}
-			}
-
-			gNewResp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
-				Query:  gNewBody,
-				Scope:  "comments",
-				Author: "alice",
-				Mode:   mode,
-				TopK:   5,
-			})
-			if err != nil {
-				t.Fatalf("poll %d SearchGitHub(mode=%s, new): %v", poll, mode, err)
-			}
-			foundGHNew := false
-			for _, h := range gNewResp.Hits {
-				if strings.Contains(strings.ReplaceAll(h.Snippet, "**", ""), gNewToken) {
-					foundGHNew = true
-					break
-				}
-			}
-			if !foundGHNew {
-				t.Fatalf("poll %d SearchGitHub(mode=%s) missed newly inserted comment %q", poll, mode, gNewToken)
-			}
-
-			if deletedGHToken != "" {
-				gDelResp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
-					Query:  deletedGHToken,
-					Scope:  "comments",
-					Author: "alice",
-					Mode:   mode,
-					TopK:   5,
-				})
-				if err != nil {
-					t.Fatalf("poll %d SearchGitHub(mode=%s, del): %v", poll, mode, err)
-				}
-				for _, h := range gDelResp.Hits {
-					if strings.Contains(strings.ReplaceAll(h.Snippet, "**", ""), deletedGHToken) {
-						t.Fatalf("poll %d SearchGitHub(mode=%s) returned deleted comment %q", poll, mode, deletedGHToken)
-					}
-				}
-			}
+		if ranMaintain {
+			assertPollSearchVisibility("post-maintain")
 		}
 	}
 
@@ -747,6 +802,9 @@ func TestStore_50PollIncrementalSoak_BoundedStorageAndZeroSpuriousRebuilds(t *te
 			t.Fatalf("effective total DB bytes=%d exceeds 1.50x fresh bulk=%d (ratio=%.2fx)",
 				effectiveTotal, freshUsage.TotalBytes, effectiveRatio)
 		}
+	}
+	if len(hygiene.Errors) != 0 {
+		t.Fatalf("expected 0 InspectStoreStorageHygiene errors after steady-state Maintain, got %+v", hygiene.Errors)
 	}
 	if len(hygiene.Warnings) != 0 {
 		t.Fatalf("expected 0 InspectStoreStorageHygiene warnings after steady-state Maintain, got %+v", hygiene.Warnings)
@@ -966,6 +1024,30 @@ func TestStore_LegacyJSONVectorDBReopenAndMigrateToTemplateV1(t *testing.T) {
 		if err != nil || len(resp.Hits) == 0 {
 			t.Fatalf("legacy reopened SearchCode(mode=%s) failed: hits=%d err=%v", mode, len(resp.Hits), err)
 		}
+		foundLegacy2 := false
+		for _, h := range resp.Hits {
+			if h.Path == "pkg/legacy2.go" {
+				foundLegacy2 = true
+				break
+			}
+		}
+		if !foundLegacy2 {
+			t.Fatalf("legacy reopened SearchCode(mode=%s) missed incremental pkg/legacy2.go (hits=%+v)", mode, resp.Hits)
+		}
+	}
+
+	decodeStoredEmbedding := func(label string, raw []byte) []float32 {
+		t.Helper()
+		var parsed struct {
+			Embedding []float32 `json:"embedding"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("unmarshal %s embedding: %v", label, err)
+		}
+		if len(parsed.Embedding) != dims {
+			t.Fatalf("%s embedding len=%d, want %d", label, len(parsed.Embedding), dims)
+		}
+		return parsed.Embedding
 	}
 
 	// Verify full reconstructed JSON from legacy DB contains exact vectors so
@@ -978,6 +1060,8 @@ func TestStore_LegacyJSONVectorDBReopenAndMigrateToTemplateV1(t *testing.T) {
 	if err != nil || !strings.Contains(string(full2), `"embedding"`) {
 		t.Fatalf("legacy Get(doc2) missing embedding: len=%d err=%v", len(full2), err)
 	}
+	beforeVec1 := decodeStoredEmbedding("legacy doc1", full1)
+	beforeVec2 := decodeStoredEmbedding("legacy doc2", full2)
 	if err := stLegacy.Close(); err != nil {
 		t.Fatalf("close legacy store: %v", err)
 	}
@@ -1026,6 +1110,26 @@ func TestStore_LegacyJSONVectorDBReopenAndMigrateToTemplateV1(t *testing.T) {
 	}
 	if _, err := stMig.Maintain(ctx, true, true); err != nil {
 		t.Fatalf("migrated Maintain: %v", err)
+	}
+
+	// Compare decoded stored float32 vectors before vs after migration!
+	for _, tc := range []struct {
+		id   string
+		want []float32
+	}{
+		{id: "pkg/legacy1.go#0", want: beforeVec1},
+		{id: "pkg/legacy2.go#0", want: beforeVec2},
+	} {
+		afterRaw, err := stMig.RepoChunks.Get([]byte(tc.id))
+		if err != nil || len(afterRaw) == 0 {
+			t.Fatalf("migrated Get(%s): len=%d err=%v", tc.id, len(afterRaw), err)
+		}
+		afterVec := decodeStoredEmbedding("migrated "+tc.id, afterRaw)
+		for i := range tc.want {
+			if math.Abs(float64(afterVec[i]-tc.want[i])) > 1e-6 {
+				t.Fatalf("migrated %s vector[%d]=%v, want %v (full before=%v after=%v)", tc.id, i, afterVec[i], tc.want[i], tc.want, afterVec)
+			}
+		}
 	}
 	engMig := search.NewEngine(stMig)
 	for _, want := range []struct {
