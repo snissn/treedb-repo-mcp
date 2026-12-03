@@ -263,9 +263,11 @@ func (s *Service) MaintainIfNeeded(ctx context.Context) (MaintainStats, error) {
 	if err := ctx.Err(); err != nil {
 		return MaintainStats{}, err
 	}
+	// Note: repairable unknown-segment states (live protected bytes inside an
+	// unknown segment) are already signaled via ts.RemainingPartCompactionDebt
+	// by CompactStoragePlan; unrepairable fail-closed reachability states
+	// remain alert-only to avoid futile hourly maintenance retries.
 	needsMaintain := snap.ReclaimableColumnSegments > 0 ||
-		snap.UnknownColumnSegments > 0 ||
-		snap.IncompleteColumnReachability > 0 ||
 		snap.CompactReclaimableBytes >= 256<<10
 	if !needsMaintain {
 		for _, ts := range snap.TypedStorageDebt {

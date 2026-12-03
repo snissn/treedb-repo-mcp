@@ -269,13 +269,21 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 	}
 
 	if db.UnknownColumnSegments > 0 || db.IncompleteColumnReachability > 0 {
+		count := db.UnknownColumnSegments
+		var msg string
+		if db.UnknownColumnSegments > 0 {
+			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (%d unknown segment(s)); ColumnAssetGC is fail-closed until evacuated", db.Target, db.IncompleteColumnReachability, db.UnknownColumnSegments)
+		} else {
+			count = db.IncompleteColumnReachability
+			msg = fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (missing/uncertain/out-of-bounds refs or unconvertible pins); ColumnAssetGC is fail-closed", db.Target, db.IncompleteColumnReachability)
+		}
 		db.Warnings = append(db.Warnings, StorageWarning{
 			Target:   db.Target,
 			Kind:     "column_reachability_incomplete",
 			Severity: "critical",
 			Path:     filepath.Join(db.DBDir, "column_assets"),
-			Count:    db.UnknownColumnSegments,
-			Message:  fmt.Sprintf("%s: column_assets reachability incomplete across %d collection(s) (%d unknown segment(s)); ColumnAssetGC is fail-closed until evacuated", db.Target, db.IncompleteColumnReachability, db.UnknownColumnSegments),
+			Count:    count,
+			Message:  msg,
 		})
 	}
 
