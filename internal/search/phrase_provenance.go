@@ -11,10 +11,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/zeebo/xxh3"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 const phrasePositionMatchBudget = 4096
@@ -259,10 +263,17 @@ func normalizeSafeRelPath(rawPath string) (string, bool) {
 }
 
 // classifyUnindexedFile explains why a path returned zero chunks from repo_chunks.
+func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReason, detail string) {
+	return classifyUnindexedFileWithStore(nil, cfg, rawPath)
+}
+
+// classifyUnindexedFileWithStore explains why a path returned zero chunks from
+// repo_chunks, consulting st.RepoFilesMeta when available for PDF extraction
+// diagnostics (such as scanned_no_text or extractor_unavailable).
 // It confines filesystem inspection to cfg.RepoDir via os.OpenRoot and checks
 // every path component with Lstat so symlinked parent directories cannot escape
 // the repository root.
-func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReason, detail string) {
+func classifyUnindexedFileWithStore(st *store.Store, cfg config.Config, rawPath string) (status, skipReason, detail string) {
 	norm, ok := normalizeSafeRelPath(rawPath)
 	if !ok {
 		return "excluded", "invalid_path", "path must be relative within repository root"
@@ -330,7 +341,7 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 		}
 	}
 
-	ext, _, include, classReason := cfg.ClassifyRepoFile(norm)
+	ext, lang, include, classReason := cfg.ClassifyRepoFile(norm)
 	if !include {
 		reason := classReason
 		switch classReason {
@@ -341,6 +352,51 @@ func classifyUnindexedFile(cfg config.Config, rawPath string) (status, skipReaso
 			return "excluded", reason, fmt.Sprintf("extension .%s is excluded (%s); read the file directly or via git show", ext, classReason)
 		}
 		return "excluded", reason, fmt.Sprintf("file is excluded by ingest policy (%s)", classReason)
+	}
+
+	if lang == "pdf" {
+		maxDoc := cfg.EffectiveMaxDocBytes()
+		if maxDoc > 0 && info.Size() > maxDoc {
+			return "excluded", "too_large", fmt.Sprintf("pdf size %d exceeds max_doc_bytes %d", info.Size(), maxDoc)
+		}
+		if info.Size() == 0 {
+			return "excluded", "empty_or_binary", "file is empty"
+		}
+		f, openErr := root.Open(filepath.FromSlash(norm))
+		if openErr != nil {
+			return "excluded", "read_error", openErr.Error()
+		}
+		fInfo, fStatErr := f.Stat()
+		_ = f.Close()
+		if fStatErr != nil || !os.SameFile(info, fInfo) {
+			return "excluded", "symlink_or_non_regular", "file changed or resolved to different object during open"
+		}
+		if st != nil && st.RepoFilesMeta != nil {
+			if metaRaw, metaErr := doccodec.GetJSON(st.RepoFilesMeta, []byte(store.EncodeParentID(norm))); metaErr == nil && len(metaRaw) > 0 {
+				var quality, skipped string
+				var scratch []byte
+				_ = jsoncodec.DecodeObject(metaRaw, func(key, val []byte, dt jsonparser.ValueType) error {
+					switch string(key) {
+					case "extraction_quality":
+						quality, _ = jsoncodec.String(val, dt, &scratch)
+					case "skipped_reason":
+						skipped, _ = jsoncodec.String(val, dt, &scratch)
+					}
+					return nil
+				})
+				switch {
+				case quality == "scanned_no_text" || skipped == "scanned_no_text":
+					return "excluded", "scanned_no_text", "PDF contains no extractable text (scanned document; OCR required)"
+				case quality == "extractor_unavailable" || skipped == "extractor_unavailable":
+					return "excluded", "extractor_unavailable", "PDF extractor unavailable (lit_required)"
+				case quality == "corrupt_pdf" || skipped == "corrupt_pdf":
+					return "excluded", "corrupt_pdf", "PDF is corrupt or unreadable"
+				case quality == "extract_error" || skipped == "extract_error":
+					return "excluded", "extract_error", "PDF extraction failed"
+				}
+			}
+		}
+		return "unindexed", "not_indexed_yet", "eligible PDF exists on disk but is not in the current index snapshot; run sync_now"
 	}
 
 	if cfg.MaxFileBytes > 0 && info.Size() > cfg.MaxFileBytes {

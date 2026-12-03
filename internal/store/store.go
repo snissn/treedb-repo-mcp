@@ -34,6 +34,7 @@ const (
 	ColRepoEdges     = "repo_edges"
 	ColCodeGraphAdj  = "code_graph_adj"
 	ColRepoFilesMeta = "repo_files_meta"
+	ColDocOutlines   = "doc_outlines"
 	ColGHItems       = "gh_items"
 	ColGHComments    = "gh_comments"
 	ColAgentMemories = "agent_memories"
@@ -114,6 +115,7 @@ type Store struct {
 	RepoEdges     *collections.Collection
 	CodeGraphAdj  *collections.Collection
 	RepoFilesMeta *collections.Collection
+	DocOutlines   *collections.Collection
 	GHItems       *collections.Collection
 	GHComments    *collections.Collection
 	AgentMemories *collections.Collection
@@ -944,8 +946,8 @@ func upgradeRepoEdgesToV2(col *collections.Collection) error {
 }
 
 func (s *Store) ensureCollections() error {
-	// All 9 non-BSON repo collections use DocumentFormatTemplateV1 (alongside
-	// the 7 control/coord collections = 16 total TemplateV1 collections), with
+	// All 10 non-BSON repo collections use DocumentFormatTemplateV1 (alongside
+	// the 7 control/coord collections = 17 total TemplateV1 collections), with
 	// ColumnRetainedPayloadEncodingTemplateV1 on the 4 vector-enabled
 	// ColumnStore collections; only code_graph_adj stays DocumentFormatBSON.
 	// Reopening pre-existing DocumentFormatJSON stores remains supported.
@@ -1019,6 +1021,14 @@ func (s *Store) ensureCollections() error {
 		},
 		{
 			Name: ColRepoFilesMeta,
+			Options: collections.CollectionOptions{
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
+				DataRootStoragePolicy:   collections.RootStorageDefault,
+				IndexStateStoragePolicy: collections.RootStorageDefault,
+			},
+		},
+		{
+			Name: ColDocOutlines,
 			Options: collections.CollectionOptions{
 				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
@@ -1167,7 +1177,7 @@ func (s *Store) ensureCollections() error {
 		col, err := s.manager.OpenCollection(meta.Name)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if s.readOnly {
-				if meta.Name == ColRepoSymbols || meta.Name == ColRepoEdges || meta.Name == ColCodeGraphAdj || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
+				if meta.Name == ColRepoSymbols || meta.Name == ColRepoEdges || meta.Name == ColCodeGraphAdj || meta.Name == ColDocOutlines || meta.Name == ColAgentMemories || meta.Name == ColMemoryEdges {
 					continue
 				}
 				return fmt.Errorf("collection %q not found in read-only db %q", meta.Name, s.cfg.DBDir())
@@ -1188,6 +1198,7 @@ func (s *Store) ensureCollections() error {
 	s.RepoEdges = opened[ColRepoEdges]
 	s.CodeGraphAdj = opened[ColCodeGraphAdj]
 	s.RepoFilesMeta = opened[ColRepoFilesMeta]
+	s.DocOutlines = opened[ColDocOutlines]
 	s.GHItems = opened[ColGHItems]
 	s.GHComments = opened[ColGHComments]
 	s.AgentMemories = opened[ColAgentMemories]
@@ -1218,6 +1229,9 @@ func (s *Store) ensureCollections() error {
 	}
 	if s.MemoryEdges != nil {
 		s.colNames[s.MemoryEdges] = ColMemoryEdges
+	}
+	if s.DocOutlines != nil {
+		s.colNames[s.DocOutlines] = ColDocOutlines
 	}
 
 	if s.HasEmbedder() {

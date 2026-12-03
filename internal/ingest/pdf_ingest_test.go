@@ -1,0 +1,263 @@
+package ingest_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections/chunking"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+type mockPDFExtractor struct {
+	version string
+	calls   atomic.Int64
+	byBase  map[string]func() (*extract.ExtractedDoc, error)
+}
+
+func (m *mockPDFExtractor) Name() string    { return "mock-pdf" }
+func (m *mockPDFExtractor) Version() string { return m.version }
+func (m *mockPDFExtractor) Extract(_ context.Context, pdfPath string, _ extract.ExtractOptions) (*extract.ExtractedDoc, error) {
+	m.calls.Add(1)
+	if fn, ok := m.byBase[filepath.Base(pdfPath)]; ok {
+		return fn()
+	}
+	return &extract.ExtractedDoc{
+		Title:            "Default Mock Doc",
+		Author:           "Dr. Tester",
+		PageCount:        2,
+		ExtractorVersion: m.version,
+		Outline: []extract.OutlineNode{
+			{Title: "Overview", Level: 1, Page: 1},
+			{Title: "Results", Level: 1, Page: 2},
+		},
+		Pages: []extract.ExtractedPage{
+			{PageNum: 1, PageLabel: "1", Text: "# Overview\n\nQuantum entanglement theorem_alpha_9912 verified."},
+			{PageNum: 2, PageLabel: "2", Text: "# Results\n\nLatency improved across all benchmarks."},
+		},
+	}, nil
+}
+
+func TestPDFIngestLifecycleDefaultOffIncrementalVersionBumpAndDelete(t *testing.T) {
+	// Create a git-marked repo dir containing a Go file and a binary PDF payload (with NUL bytes!).
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codePath := filepath.Join(repoDir, "main.go")
+	if err := os.WriteFile(codePath, []byte("package main\n\nfunc HelloWorld() string { return \"hello_code_token\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pdfRel := "papers/theorem.pdf"
+	pdfFull := filepath.Join(repoDir, pdfRel)
+	if err := os.MkdirAll(filepath.Dir(pdfFull), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Include NUL bytes to verify LooksBinary is bypassed for enabled PDFs.
+	rawPDF := append([]byte("%PDF-1.7\n"), 0x00, 0x01, 0x02, 0x00, '%', '%', 'E', 'O', 'F', '\n')
+	if err := os.WriteFile(pdfFull, rawPDF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Default-off on git_repo skips .pdf completely and keeps code chunk JSON clean (0 PDF fields).
+	cfgOff, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgOff.DataDir = filepath.Join(t.TempDir(), "db-off")
+	cfgOff.DisableGitHub = true
+	stOff, err := store.Open(cfgOff, false)
+	if err != nil {
+		t.Fatalf("open stOff: %v", err)
+	}
+	extOff := &mockPDFExtractor{version: "lit-v1"}
+	statsOff, err := ingest.SyncRepo(context.Background(), stOff, ingest.RepoSyncOptions{PDFExtractor: extOff})
+	if err != nil {
+		t.Fatalf("SyncRepo default-off: %v", err)
+	}
+	if statsOff.FilesIndexed != 1 || extOff.calls.Load() != 0 {
+		t.Fatalf("default-off expected 1 code file and 0 PDF extractor calls, got stats=%+v calls=%d", statsOff, extOff.calls.Load())
+	}
+	rawCodeChunk, err := doccodec.GetJSON(stOff.RepoChunks, []byte(chunking.ChildDocumentID(store.EncodeParentID("main.go"), 0)))
+	if err != nil || len(rawCodeChunk) == 0 {
+		t.Fatalf("expected main.go chunk stored, err=%v", err)
+	}
+	for _, pdfKey := range []string{"media_kind", "start_page", "end_page", "page_label", "is_references"} {
+		if strings.Contains(string(rawCodeChunk), `"`+pdfKey+`"`) {
+			t.Fatalf("code chunk must omit %q via omitempty, got: %s", pdfKey, string(rawCodeChunk))
+		}
+	}
+	_ = stOff.Close()
+
+	// (b) Enabling IndexPDFs indexes both main.go and papers/theorem.pdf (including doc_outlines) and makes PDF searchable.
+	cfgOn, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgOn.DataDir = filepath.Join(t.TempDir(), "db-on")
+	cfgOn.DisableGitHub = true
+	cfgOn.SetIndexPDFs(true)
+	stOn, err := store.Open(cfgOn, false)
+	if err != nil {
+		t.Fatalf("open stOn: %v", err)
+	}
+	defer stOn.Close()
+
+	extV1 := &mockPDFExtractor{version: "lit-v1"}
+	stats1, err := ingest.SyncRepo(context.Background(), stOn, ingest.RepoSyncOptions{PDFExtractor: extV1})
+	if err != nil {
+		t.Fatalf("SyncRepo PDF enabled: %v", err)
+	}
+	if stats1.FilesIndexed != 2 || extV1.calls.Load() != 1 {
+		t.Fatalf("sync 1 expected 2 indexed files and 1 PDF extract call, got stats=%+v calls=%d", stats1, extV1.calls.Load())
+	}
+
+	// Verify doc_outlines persisted in TreeDB.
+	outlineRaw, err := doccodec.GetJSON(stOn.DocOutlines, []byte(store.EncodeParentID(pdfRel)))
+	if err != nil || len(outlineRaw) == 0 {
+		t.Fatalf("expected doc_outline persisted for %s, err=%v", pdfRel, err)
+	}
+	var outline ingest.DocOutlineRecord
+	if err := ingest.DecodeDocOutlineRecord(outlineRaw, &outline); err != nil {
+		t.Fatalf("DecodeDocOutlineRecord: %v", err)
+	}
+	if outline.DocTitle != "Default Mock Doc" || outline.PageCount != 2 || len(outline.Pages) != 2 || len(outline.Outline) != 2 {
+		t.Fatalf("unexpected persisted doc_outline: %+v", outline)
+	}
+
+	// Verify PDF content is searchable via search.Engine.
+	eng := search.NewEngine(stOn)
+	resp, err := eng.SearchCode(context.Background(), search.CodeOptions{
+		Query: "theorem_alpha_9912",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode PDF token: %v", err)
+	}
+	if len(resp.Hits) == 0 || resp.Hits[0].Path != pdfRel {
+		t.Fatalf("expected search hit for %s, got %+v", pdfRel, resp.Hits)
+	}
+
+	// (c) Unchanged second sync skips extraction completely (call count stays 1).
+	stats2, err := ingest.SyncRepo(context.Background(), stOn, ingest.RepoSyncOptions{PDFExtractor: extV1})
+	if err != nil {
+		t.Fatalf("SyncRepo unchanged: %v", err)
+	}
+	if stats2.FilesIndexed != 0 || stats2.FilesUnchanged != 2 || extV1.calls.Load() != 1 {
+		t.Fatalf("sync 2 expected 0 indexed, 2 unchanged, 1 total extract call; got stats=%+v calls=%d", stats2, extV1.calls.Load())
+	}
+
+	// (d) ExtractorVersion bump re-indexes ONLY the PDF (main.go remains untouched!).
+	extV2 := &mockPDFExtractor{version: "lit-v2"}
+	stats3, err := ingest.SyncRepo(context.Background(), stOn, ingest.RepoSyncOptions{PDFExtractor: extV2})
+	if err != nil {
+		t.Fatalf("SyncRepo ExtractorVersion bump: %v", err)
+	}
+	if stats3.FilesIndexed != 1 || stats3.FilesUnchanged != 1 || extV2.calls.Load() != 1 {
+		t.Fatalf("sync 3 expected 1 indexed (PDF only), 1 unchanged (code), 1 extract call; got stats=%+v calls=%d", stats3, extV2.calls.Load())
+	}
+	metaRaw, err := doccodec.GetJSON(stOn.RepoFilesMeta, []byte(store.EncodeParentID(pdfRel)))
+	if err != nil {
+		t.Fatalf("GetJSON meta: %v", err)
+	}
+	var meta ingest.RepoFileMeta
+	if err := ingest.DecodeRepoFileMeta(metaRaw, &meta); err != nil {
+		t.Fatalf("DecodeRepoFileMeta: %v", err)
+	}
+	if meta.ExtractorVersion != "lit-v2" || meta.PageCount != 2 || meta.OutlineCount != 2 {
+		t.Fatalf("unexpected updated RepoFileMeta: %+v", meta)
+	}
+
+	// (e) Deleting the PDF removes its chunks, RepoFilesMeta, and doc_outlines atomically.
+	if err := os.Remove(pdfFull); err != nil {
+		t.Fatal(err)
+	}
+	stats4, err := ingest.SyncRepo(context.Background(), stOn, ingest.RepoSyncOptions{PDFExtractor: extV2})
+	if err != nil {
+		t.Fatalf("SyncRepo after delete: %v", err)
+	}
+	if stats4.FilesDeleted != 1 {
+		t.Fatalf("expected FilesDeleted=1, got %+v", stats4)
+	}
+	if gotOutline, _ := doccodec.GetJSON(stOn.DocOutlines, []byte(store.EncodeParentID(pdfRel))); len(gotOutline) != 0 {
+		t.Fatalf("expected doc_outline deleted, still present: %s", string(gotOutline))
+	}
+	respAfter, err := eng.SearchCode(context.Background(), search.CodeOptions{Query: "theorem_alpha_9912", TopK: 5})
+	if err != nil {
+		t.Fatalf("SearchCode after delete: %v", err)
+	}
+	if len(respAfter.Hits) != 0 {
+		t.Fatalf("expected 0 hits after PDF delete, got %+v", respAfter.Hits)
+	}
+}
+
+func TestPDFIngestScannedNoTextRecordsMetaAndSkipsReextract(t *testing.T) {
+	corpusDir := t.TempDir()
+	pdfFull := filepath.Join(corpusDir, "scanned.pdf")
+	if err := os.WriteFile(pdfFull, []byte("%PDF-1.7\n\x00\x00%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-scanned")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ext := &mockPDFExtractor{
+		version: "lit-v1",
+		byBase: map[string]func() (*extract.ExtractedDoc, error){
+			"scanned.pdf": func() (*extract.ExtractedDoc, error) {
+				return &extract.ExtractedDoc{
+					PageCount:         5,
+					ExtractorVersion:  "lit-v1",
+					ExtractionQuality: "scanned_no_text",
+					Pages:             []extract.ExtractedPage{{PageNum: 1, Text: "   "}},
+				}, extract.ErrScannedNoText
+			},
+		},
+	}
+
+	s1, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("SyncRepo scanned: %v", err)
+	}
+	if s1.FilesIndexed != 0 || s1.FilesSkipped != 1 || ext.calls.Load() != 1 {
+		t.Fatalf("unexpected scanned sync1: stats=%+v calls=%d", s1, ext.calls.Load())
+	}
+	rawMeta, err := doccodec.GetJSON(st.RepoFilesMeta, []byte(store.EncodeParentID("scanned.pdf")))
+	if err != nil || len(rawMeta) == 0 {
+		t.Fatalf("expected RepoFileMeta persisted for scanned.pdf, err=%v", err)
+	}
+	var m ingest.RepoFileMeta
+	if err := ingest.DecodeRepoFileMeta(rawMeta, &m); err != nil {
+		t.Fatalf("DecodeRepoFileMeta: %v", err)
+	}
+	if m.ExtractionQuality != "scanned_no_text" || m.SkippedReason != "scanned_no_text" || m.PageCount != 5 {
+		t.Fatalf("unexpected scanned meta: %+v", m)
+	}
+
+	// Second sync on unchanged scanned.pdf must NOT re-extract.
+	s2, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("SyncRepo scanned 2: %v", err)
+	}
+	if s2.FilesUnchanged != 1 || ext.calls.Load() != 1 {
+		t.Fatalf("expected unchanged skip on scanned.pdf, got stats=%+v calls=%d", s2, ext.calls.Load())
+	}
+}

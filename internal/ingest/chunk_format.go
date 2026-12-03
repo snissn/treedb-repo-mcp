@@ -49,9 +49,18 @@ func chunkConfigForLang(cfg config.Config, lang string) chunking.Config {
 	}
 }
 
+type protectedBlockKind uint8
+
+const (
+	protectedBlockGeneric protectedBlockKind = iota
+	protectedBlockHTMLTable
+	protectedBlockMDTable
+)
+
 type runeSpan struct {
 	start int
 	end   int
+	kind  protectedBlockKind
 }
 
 // parseFenceLine detects CommonMark fenced code block delimiters (``` or ~~~)
@@ -100,25 +109,99 @@ func isFenceOpenLine(line string) (byte, int, bool) {
 	return ch, n, true
 }
 
-// findProtectedBlocks locates Markdown fenced code blocks (``` / ~~~) and
-// Markdown/LaTeX display-math blocks ($$...$$) as half-open rune spans [start, end).
+// isMarkdownTableSeparator reports whether line is a valid GFM pipe-table
+// delimiter row (e.g. "| --- | :---: | ---: |" or "--- | ---").
+func isMarkdownTableSeparator(line string) bool {
+	s := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	if s == "" || !strings.ContainsRune(s, '-') || !strings.ContainsRune(s, '|') {
+		return false
+	}
+	s = strings.TrimPrefix(s, "|")
+	s = strings.TrimSuffix(s, "|")
+	cells := strings.Split(s, "|")
+	if len(cells) == 0 {
+		return false
+	}
+	validCells := 0
+	for _, cell := range cells {
+		c := strings.TrimSpace(cell)
+		if c == "" {
+			return false
+		}
+		dashes := 0
+		for i := 0; i < len(c); i++ {
+			switch c[i] {
+			case '-':
+				dashes++
+			case ':':
+				if i != 0 && i != len(c)-1 {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		if dashes == 0 {
+			return false
+		}
+		validCells++
+	}
+	return validCells > 0
+}
+
+func isMarkdownTableRow(line string) bool {
+	s := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+	return s != "" && strings.ContainsRune(s, '|')
+}
+
+func indexCaseInsensitive(s, sub string) int {
+	if len(sub) == 0 {
+		return 0
+	}
+	if len(sub) > len(s) {
+		return -1
+	}
+	return strings.Index(strings.ToLower(s), strings.ToLower(sub))
+}
+
+func containsHTMLTableOpen(line string) bool {
+	lower := strings.ToLower(line)
+	idx := strings.Index(lower, "<table")
+	if idx < 0 {
+		return false
+	}
+	after := idx + len("<table")
+	if after >= len(lower) {
+		return true
+	}
+	c := lower[after]
+	return c == '>' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func containsHTMLTableClose(line string) bool {
+	return strings.Contains(strings.ToLower(line), "</table>")
+}
+
+// findProtectedBlocks locates Markdown/PDF fenced code blocks (``` / ~~~),
+// display-math blocks ($$...$$ and \[...\]), HTML <table>...</table> blocks,
+// and Markdown pipe tables as half-open rune spans [start, end).
 func findProtectedBlocks(text, lang string) []runeSpan {
 	l := strings.ToLower(strings.TrimSpace(lang))
 	isMarkdown := l == "markdown"
+	isPDF := l == "pdf"
+	isMarkdownLike := isMarkdown || isPDF
 	isLaTeX := l == "latex" || l == "tex"
-	if !isMarkdown && !isLaTeX {
+	if !isMarkdownLike && !isLaTeX {
 		return nil
 	}
 
-	var blocks []runeSpan
-	inFence := false
-	var fenceChar byte
-	fenceLen := 0
-	fenceStart := 0
-
-	inMath := false
-	mathStart := 0
-
+	type lineInfo struct {
+		raw       string
+		noNL      string
+		runeStart int
+		runeEnd   int
+	}
+	var lines []lineInfo
 	runeOff := 0
 	for i := 0; i < len(text); {
 		nl := strings.IndexByte(text[i:], '\n')
@@ -133,19 +216,50 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 			i += nl + 1
 		}
 		lineRunes := utf8.RuneCountInString(lineWithNL)
-		lineStart := runeOff
-		lineEnd := runeOff + lineRunes
-		runeOff = lineEnd
+		lines = append(lines, lineInfo{
+			raw:       lineWithNL,
+			noNL:      line,
+			runeStart: runeOff,
+			runeEnd:   runeOff + lineRunes,
+		})
+		runeOff += lineRunes
+	}
 
-		if isMarkdown {
+	var blocks []runeSpan
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	fenceStart := 0
+
+	inDollarMath := false
+	inBracketMath := false
+	mathStart := 0
+
+	inHTMLTable := false
+	htmlTableStart := 0
+
+	for li := 0; li < len(lines); li++ {
+		cur := lines[li]
+		line := cur.noNL
+		lineStart := cur.runeStart
+		lineEnd := cur.runeEnd
+
+		if isMarkdownLike {
 			if inFence {
 				if isFenceCloseLine(line, fenceChar, fenceLen) {
-					blocks = append(blocks, runeSpan{start: fenceStart, end: lineEnd})
+					blocks = append(blocks, runeSpan{start: fenceStart, end: lineEnd, kind: protectedBlockGeneric})
 					inFence = false
 				}
 				continue
 			}
-			if !inMath {
+			if inHTMLTable {
+				if containsHTMLTableClose(line) {
+					blocks = append(blocks, runeSpan{start: htmlTableStart, end: lineEnd, kind: protectedBlockHTMLTable})
+					inHTMLTable = false
+				}
+				continue
+			}
+			if !inDollarMath && !inBracketMath {
 				if ch, n, ok := isFenceOpenLine(line); ok {
 					inFence = true
 					fenceChar = ch
@@ -157,25 +271,285 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 		}
 
 		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if inMath {
+		if inDollarMath {
 			if strings.Contains(trimmed, "$$") {
-				blocks = append(blocks, runeSpan{start: mathStart, end: lineEnd})
-				inMath = false
+				blocks = append(blocks, runeSpan{start: mathStart, end: lineEnd, kind: protectedBlockGeneric})
+				inDollarMath = false
 			}
 			continue
 		}
+		if inBracketMath {
+			if strings.Contains(trimmed, `\]`) {
+				blocks = append(blocks, runeSpan{start: mathStart, end: lineEnd, kind: protectedBlockGeneric})
+				inBracketMath = false
+			}
+			continue
+		}
+
 		if strings.HasPrefix(trimmed, "$$") {
 			rest := trimmed[2:]
 			if strings.Contains(rest, "$$") {
-				// Single-line display math $$...$$
-				blocks = append(blocks, runeSpan{start: lineStart, end: lineEnd})
+				blocks = append(blocks, runeSpan{start: lineStart, end: lineEnd, kind: protectedBlockGeneric})
 			} else {
-				inMath = true
+				inDollarMath = true
 				mathStart = lineStart
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, `\[`) {
+			rest := trimmed[2:]
+			if strings.Contains(rest, `\]`) {
+				blocks = append(blocks, runeSpan{start: lineStart, end: lineEnd, kind: protectedBlockGeneric})
+			} else {
+				inBracketMath = true
+				mathStart = lineStart
+			}
+			continue
+		}
+
+		if isMarkdownLike {
+			if containsHTMLTableOpen(line) {
+				if containsHTMLTableClose(line) {
+					blocks = append(blocks, runeSpan{start: lineStart, end: lineEnd, kind: protectedBlockHTMLTable})
+				} else {
+					inHTMLTable = true
+					htmlTableStart = lineStart
+				}
+				continue
+			}
+			if li+1 < len(lines) && isMarkdownTableRow(line) && isMarkdownTableSeparator(lines[li+1].noNL) {
+				endIdx := li + 1
+				for endIdx+1 < len(lines) && isMarkdownTableRow(lines[endIdx+1].noNL) {
+					endIdx++
+				}
+				blocks = append(blocks, runeSpan{
+					start: lineStart,
+					end:   lines[endIdx].runeEnd,
+					kind:  protectedBlockMDTable,
+				})
+				li = endIdx
+				continue
 			}
 		}
 	}
 	return blocks
+}
+
+func splitOversizedTableChunk(parentID, tableText string, kind protectedBlockKind, tableStartRune, maxSize int) []chunking.Chunk {
+	switch kind {
+	case protectedBlockMDTable:
+		return splitOversizedMarkdownTable(parentID, tableText, tableStartRune, maxSize)
+	case protectedBlockHTMLTable:
+		return splitOversizedHTMLTable(parentID, tableText, tableStartRune, maxSize)
+	default:
+		return nil
+	}
+}
+
+func splitOversizedMarkdownTable(parentID, tableText string, tableStartRune, maxSize int) []chunking.Chunk {
+	type tblLine struct {
+		text      string
+		runeStart int
+		runeEnd   int
+	}
+	var lines []tblLine
+	rOff := tableStartRune
+	for i := 0; i < len(tableText); {
+		nl := strings.IndexByte(tableText[i:], '\n')
+		var seg string
+		if nl < 0 {
+			seg = tableText[i:]
+			i = len(tableText)
+		} else {
+			seg = tableText[i : i+nl+1]
+			i += nl + 1
+		}
+		rc := utf8.RuneCountInString(seg)
+		lines = append(lines, tblLine{text: seg, runeStart: rOff, runeEnd: rOff + rc})
+		rOff += rc
+	}
+	if len(lines) < 3 {
+		return []chunking.Chunk{{
+			ParentID:    parentID,
+			Kind:        chunking.KindChunk,
+			Text:        tableText,
+			StartOffset: tableStartRune,
+			EndOffset:   rOff,
+		}}
+	}
+	header := lines[0].text + lines[1].text
+	headerRunes := utf8.RuneCountInString(header)
+	dataLines := lines[2:]
+
+	var out []chunking.Chunk
+	for i := 0; i < len(dataLines); {
+		var sb strings.Builder
+		sb.WriteString(header)
+		curRunes := headerRunes
+		chunkStart := dataLines[i].runeStart
+		if i == 0 {
+			chunkStart = tableStartRune
+		}
+		chunkEnd := dataLines[i].runeEnd
+		rowsInChunk := 0
+		for i < len(dataLines) {
+			rowRunes := utf8.RuneCountInString(dataLines[i].text)
+			if rowsInChunk > 0 && curRunes+rowRunes > maxSize {
+				break
+			}
+			sb.WriteString(dataLines[i].text)
+			curRunes += rowRunes
+			chunkEnd = dataLines[i].runeEnd
+			rowsInChunk++
+			i++
+		}
+		out = append(out, chunking.Chunk{
+			ParentID:    parentID,
+			Kind:        chunking.KindChunk,
+			Text:        sb.String(),
+			StartOffset: chunkStart,
+			EndOffset:   chunkEnd,
+		})
+	}
+	return out
+}
+
+func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize int) []chunking.Chunk {
+	totalRunes := utf8.RuneCountInString(tableText)
+	lower := strings.ToLower(tableText)
+	openIdx := strings.Index(lower, "<table")
+	closeIdx := strings.LastIndex(lower, "</table>")
+	if openIdx < 0 || closeIdx < 0 || closeIdx <= openIdx {
+		return []chunking.Chunk{{
+			ParentID:    parentID,
+			Kind:        chunking.KindChunk,
+			Text:        tableText,
+			StartOffset: tableStartRune,
+			EndOffset:   tableStartRune + totalRunes,
+		}}
+	}
+	openTagEnd := strings.IndexByte(tableText[openIdx:], '>')
+	if openTagEnd < 0 {
+		return []chunking.Chunk{{
+			ParentID:    parentID,
+			Kind:        chunking.KindChunk,
+			Text:        tableText,
+			StartOffset: tableStartRune,
+			EndOffset:   tableStartRune + totalRunes,
+		}}
+	}
+	openTagEnd += openIdx + 1
+	closeTagEnd := closeIdx + len("</table>")
+	openTag := tableText[openIdx:openTagEnd]
+	closeTag := tableText[closeIdx:closeTagEnd]
+
+	// Locate <thead>...</thead> or fall back to the first <tr>...</tr> as header.
+	headerHTML := ""
+	bodySearchStart := openTagEnd
+	if theadStart := strings.Index(lower[openTagEnd:closeIdx], "<thead"); theadStart >= 0 {
+		absStart := openTagEnd + theadStart
+		if theadEnd := strings.Index(lower[absStart:closeIdx], "</thead>"); theadEnd >= 0 {
+			absEnd := absStart + theadEnd + len("</thead>")
+			headerHTML = tableText[absStart:absEnd]
+			bodySearchStart = absEnd
+		}
+	}
+	if headerHTML == "" {
+		if trStart := strings.Index(lower[openTagEnd:closeIdx], "<tr"); trStart >= 0 {
+			absStart := openTagEnd + trStart
+			if trEnd := strings.Index(lower[absStart:closeIdx], "</tr>"); trEnd >= 0 {
+				absEnd := absStart + trEnd + len("</tr>")
+				headerHTML = tableText[absStart:absEnd]
+				bodySearchStart = absEnd
+			}
+		}
+	}
+
+	// Collect all remaining <tr>...</tr> row byte spans inside [bodySearchStart, closeIdx).
+	type byteSpan struct {
+		start int
+		end   int
+	}
+	var rows []byteSpan
+	pos := bodySearchStart
+	for pos < closeIdx {
+		relStart := strings.Index(lower[pos:closeIdx], "<tr")
+		if relStart < 0 {
+			break
+		}
+		absStart := pos + relStart
+		relEnd := strings.Index(lower[absStart:closeIdx], "</tr>")
+		if relEnd < 0 {
+			break
+		}
+		absEnd := absStart + relEnd + len("</tr>")
+		rows = append(rows, byteSpan{start: absStart, end: absEnd})
+		pos = absEnd
+	}
+	if len(rows) < 2 {
+		return []chunking.Chunk{{
+			ParentID:    parentID,
+			Kind:        chunking.KindChunk,
+			Text:        tableText,
+			StartOffset: tableStartRune,
+			EndOffset:   tableStartRune + totalRunes,
+		}}
+	}
+
+	hasTBody := strings.Contains(lower[bodySearchStart:closeIdx], "<tbody")
+	prefix := openTag
+	if headerHTML != "" {
+		prefix += "\n" + headerHTML
+	}
+	suffix := "\n" + closeTag
+	if hasTBody {
+		prefix += "\n<tbody>"
+		suffix = "\n</tbody>" + suffix
+	}
+	overheadRunes := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(suffix)
+
+	// Map byte offsets to rune offsets relative to tableStartRune.
+	byteToRune := func(byteOff int) int {
+		return tableStartRune + utf8.RuneCountInString(tableText[:byteOff])
+	}
+
+	var out []chunking.Chunk
+	for i := 0; i < len(rows); {
+		var sb strings.Builder
+		sb.WriteString(prefix)
+		curRunes := overheadRunes
+		chunkStart := byteToRune(rows[i].start)
+		if i == 0 {
+			chunkStart = tableStartRune
+		}
+		chunkEnd := byteToRune(rows[i].end)
+		rowsInChunk := 0
+		for i < len(rows) {
+			rowStr := tableText[rows[i].start:rows[i].end]
+			rowRunes := utf8.RuneCountInString(rowStr) + 1
+			if rowsInChunk > 0 && curRunes+rowRunes > maxSize {
+				break
+			}
+			sb.WriteByte('\n')
+			sb.WriteString(rowStr)
+			curRunes += rowRunes
+			chunkEnd = byteToRune(rows[i].end)
+			rowsInChunk++
+			i++
+		}
+		if i >= len(rows) {
+			chunkEnd = tableStartRune + totalRunes
+		}
+		sb.WriteString(suffix)
+		out = append(out, chunking.Chunk{
+			ParentID:    parentID,
+			Kind:        chunking.KindChunk,
+			Text:        sb.String(),
+			StartOffset: chunkStart,
+			EndOffset:   chunkEnd,
+		})
+	}
+	return out
 }
 
 func enclosingProtectedBlock(blocks []runeSpan, pos int) (runeSpan, bool) {
@@ -221,6 +595,72 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 			EndOffset:   totalRunes,
 		}}, nil
 	}
+
+	blocks := findProtectedBlocks(text, lang)
+	var oversizedTables []runeSpan
+	for _, blk := range blocks {
+		if (blk.kind == protectedBlockHTMLTable || blk.kind == protectedBlockMDTable) && blk.end-blk.start > chunkCfg.Size {
+			oversizedTables = append(oversizedTables, blk)
+		}
+	}
+	if len(oversizedTables) > 0 {
+		ascii := totalRunes == len(text)
+		var cursor runeByteCursor
+		if !ascii {
+			cursor = runeByteCursor{text: text}
+		}
+		sliceByRune := func(startOff, endOff int) string {
+			if ascii {
+				return text[startOff:endOff]
+			}
+			sb := cursor.byteOffset(startOff)
+			cursor.setMark(startOff, sb)
+			eb := cursor.byteOffset(endOff)
+			return text[sb:eb]
+		}
+		var combined []chunking.Chunk
+		pos := 0
+		for _, tbl := range oversizedTables {
+			if tbl.start > pos {
+				segText := sliceByRune(pos, tbl.start)
+				if strings.TrimSpace(segText) != "" {
+					sub, subErr := splitFormattedChunks(parentID, segText, lang, chunkCfg)
+					if subErr != nil {
+						return nil, subErr
+					}
+					for _, ch := range sub {
+						ch.StartOffset += pos
+						ch.EndOffset += pos
+						combined = append(combined, ch)
+					}
+				}
+			}
+			tblText := sliceByRune(tbl.start, tbl.end)
+			tblChunks := splitOversizedTableChunk(parentID, tblText, tbl.kind, tbl.start, chunkCfg.Size)
+			combined = append(combined, tblChunks...)
+			pos = tbl.end
+		}
+		if pos < totalRunes {
+			segText := sliceByRune(pos, totalRunes)
+			if strings.TrimSpace(segText) != "" {
+				sub, subErr := splitFormattedChunks(parentID, segText, lang, chunkCfg)
+				if subErr != nil {
+					return nil, subErr
+				}
+				for _, ch := range sub {
+					ch.StartOffset += pos
+					ch.EndOffset += pos
+					combined = append(combined, ch)
+				}
+			}
+		}
+		for i := range combined {
+			combined[i].Ordinal = i
+			combined[i].ID = chunking.ChildDocumentID(parentID, i)
+		}
+		return combined, nil
+	}
+
 	chunks, err := chunking.SplitChunks(parentID, text, chunkCfg)
 	if err != nil || len(chunks) <= 1 {
 		return chunks, err
@@ -255,7 +695,6 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 	if len(chunks) <= 1 {
 		return chunks, nil
 	}
-	blocks := findProtectedBlocks(text, lang)
 	if len(blocks) == 0 {
 		return chunks, nil
 	}
