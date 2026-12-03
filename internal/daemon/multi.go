@@ -967,6 +967,10 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 		}
 		return
 	}
+	if st.Deferred {
+		m.logf("[telemetry] deferred control-db compaction due to concurrent writes (%dms); will retry on next maintenance cycle", st.DurationMs)
+		return
+	}
 	if st.Compacted {
 		trigger := "periodic"
 		if pruned {

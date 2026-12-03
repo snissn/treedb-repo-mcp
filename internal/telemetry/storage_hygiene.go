@@ -122,12 +122,25 @@ func dirSizeBytes(dir string) int64 {
 	return total
 }
 
-func scanOrphanedDirs(dirs ...string) []OrphanedDirInfo {
-	seenRoots := make(map[string]struct{}, len(dirs))
+func scanOrphanedDirsForDB(rootDir, dbDir string) []OrphanedDirInfo {
+	nestedMainDB := store.IsLiveNestedMainDBLayout(dbDir)
+	cleanDBDir := filepath.Clean(strings.TrimSpace(dbDir))
+	liveProtected := make(map[string]struct{}, 2)
+	scanDirs := []string{rootDir, dbDir}
+	if nestedMainDB && cleanDBDir != "" && cleanDBDir != "." {
+		liveMain := filepath.Clean(filepath.Join(cleanDBDir, "maindb"))
+		liveDict := filepath.Clean(filepath.Join(cleanDBDir, "dictdb"))
+		liveProtected[liveMain] = struct{}{}
+		liveProtected[liveDict] = struct{}{}
+		// Also inspect inside live maindb/ for orphaned backup/temp subdirectories.
+		scanDirs = append(scanDirs, liveMain)
+	}
+
+	seenRoots := make(map[string]struct{}, len(scanDirs))
 	seenPaths := make(map[string]struct{})
 	var out []OrphanedDirInfo
 
-	for _, rawDir := range dirs {
+	for _, rawDir := range scanDirs {
 		cleanDir := filepath.Clean(strings.TrimSpace(rawDir))
 		if cleanDir == "" || cleanDir == "." {
 			continue
@@ -150,6 +163,9 @@ func scanOrphanedDirs(dirs ...string) []OrphanedDirInfo {
 				continue
 			}
 			fullPath := filepath.Clean(filepath.Join(cleanDir, entry.Name()))
+			if _, live := liveProtected[fullPath]; live {
+				continue
+			}
 			if _, dup := seenPaths[fullPath]; dup {
 				continue
 			}
@@ -277,7 +293,7 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 	rootDir := filepath.Clean(c.dir)
 	dbDir := filepath.Join(rootDir, "db")
 	usage := store.ScanDBDirStorageUsage(dbDir)
-	orphans := scanOrphanedDirs(rootDir, dbDir)
+	orphans := scanOrphanedDirsForDB(rootDir, dbDir)
 
 	totalBytes := usage.TotalBytes
 	for _, o := range orphans {
@@ -325,7 +341,7 @@ func InspectStoreStorageHygiene(ctx context.Context, target string, st *store.St
 		return DBStorageHygiene{Target: target}
 	}
 	snap := st.InspectStorageHygiene(ctx)
-	orphans := scanOrphanedDirs(snap.DataDir, snap.DBDir)
+	orphans := scanOrphanedDirsForDB(snap.DataDir, snap.DBDir)
 
 	totalBytes := snap.TotalBytes
 	for _, o := range orphans {
@@ -364,7 +380,7 @@ func InspectStoreStorageHygiene(ctx context.Context, target string, st *store.St
 // repository's Store handle is temporarily unavailable (e.g., during startup).
 func InspectDirStorageHygiene(target, rootDir, dbDir string) DBStorageHygiene {
 	usage := store.ScanDBDirStorageUsage(dbDir)
-	orphans := scanOrphanedDirs(rootDir, dbDir)
+	orphans := scanOrphanedDirsForDB(rootDir, dbDir)
 	totalBytes := usage.TotalBytes
 	for _, o := range orphans {
 		if !pathWithinDir(o.Path, dbDir) {

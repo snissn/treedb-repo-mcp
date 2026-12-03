@@ -481,6 +481,7 @@ func (c *ControlStore) flushAllWithRetry() error {
 // ControlStoreCompactStats summarizes a ControlStore.CompactIfNeeded execution.
 type ControlStoreCompactStats struct {
 	Compacted           bool                         `json:"compacted"`
+	Deferred            bool                         `json:"deferred,omitempty"`
 	LeafPackUnsupported bool                         `json:"leaf_pack_unsupported,omitempty"`
 	BeforeBytes         int64                        `json:"before_bytes"`
 	AfterBytes          int64                        `json:"after_bytes"`
@@ -606,6 +607,18 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	compactRes, err := c.compactStorageWithRetry(ctx, opts)
 	c.syncMu.Unlock()
 	if err != nil {
+		if isRetriableRootPublishErr(err) {
+			// Under sustained concurrent telemetry writes, ordered root group
+			// publications can conflict with compaction checkpoints. Defer
+			// cleanly so the next maintenance tick retries without failing.
+			stats.Deferred = true
+			stats.AfterBytes = store.ScanDBDirStorageUsage(dbDir).TotalBytes
+			if stats.BeforeBytes > stats.AfterBytes {
+				stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
+			}
+			stats.DurationMs = time.Since(start).Milliseconds()
+			return stats, nil
+		}
 		return stats, fmt.Errorf("telemetry: compact storage: %w", err)
 	}
 

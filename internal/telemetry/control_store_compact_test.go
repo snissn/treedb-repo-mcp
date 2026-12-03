@@ -333,7 +333,8 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 		t.Fatalf("Prune: %v", err)
 	}
 
-	stopCh := make(chan struct{})
+	stopReaders := make(chan struct{})
+	stopWriter := make(chan struct{})
 	var latMu sync.Mutex
 	latencies := make([]time.Duration, 0, 512)
 	var errCount atomic.Int64
@@ -348,15 +349,16 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 		errMu.Unlock()
 	}
 
-	var wg sync.WaitGroup
-	// Continuous dashboard readers measuring per-call latency.
+	var readerWG sync.WaitGroup
+	// Continuous dashboard readers measuring per-call latency across both
+	// write-contended and settling compaction phases.
 	for r := 0; r < 2; r++ {
-		wg.Add(1)
+		readerWG.Add(1)
 		go func() {
-			defer wg.Done()
+			defer readerWG.Done()
 			for {
 				select {
-				case <-stopCh:
+				case <-stopReaders:
 					return
 				default:
 				}
@@ -371,13 +373,14 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 		}()
 	}
 
-	// Continuous passive event writer.
-	wg.Add(1)
+	// Continuous passive event writer during overlapping compaction attempts.
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
 	go func() {
-		defer wg.Done()
+		defer writerWG.Done()
 		for i := 0; ; i++ {
 			select {
-			case <-stopCh:
+			case <-stopWriter:
 				return
 			default:
 			}
@@ -395,9 +398,12 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 		}
 	}()
 
-	// Run two overlapping CompactIfNeeded goroutines to verify compactMu serialization.
+	// Phase 1: Two overlapping CompactIfNeeded goroutines under continuous
+	// RecordEvent writes must serialize cleanly and either compact or defer
+	// without surfacing transient root-publish errors.
 	var compactWG sync.WaitGroup
 	var compactedAny atomic.Bool
+	var deferredAny atomic.Bool
 	for c := 0; c < 2; c++ {
 		compactWG.Add(1)
 		go func() {
@@ -410,17 +416,35 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 			if st.Compacted {
 				compactedAny.Store(true)
 			}
+			if st.Deferred {
+				deferredAny.Store(true)
+			}
 		}()
 	}
 	compactWG.Wait()
-	close(stopCh)
-	wg.Wait()
+
+	// Stop the write burst while keeping dashboard readers active so a deferred
+	// pass completes compaction with concurrent readers still hammering the DB.
+	close(stopWriter)
+	writerWG.Wait()
+
+	if !compactedAny.Load() {
+		st, err := cs.CompactIfNeeded(ctx)
+		if err != nil {
+			recordErr("CompactIfNeeded(post-burst)", err)
+		} else if st.Compacted {
+			compactedAny.Store(true)
+		}
+	}
+
+	close(stopReaders)
+	readerWG.Wait()
 
 	if errCount.Load() > 0 {
 		t.Fatalf("unexpected concurrent errors (%d): %v", errCount.Load(), firstErrs)
 	}
 	if !compactedAny.Load() {
-		t.Fatalf("expected at least one CompactIfNeeded call to compact")
+		t.Fatalf("expected CompactIfNeeded to compact control-db (deferredAny=%v)", deferredAny.Load())
 	}
 	if len(latencies) < 10 {
 		t.Fatalf("expected >= 10 dashboard read samples during compaction, got %d", len(latencies))
@@ -428,10 +452,40 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
 	p99Idx := int(float64(len(latencies)-1) * 0.99)
 	p99 := latencies[p99Idx]
-	t.Logf("concurrent dashboard reads during CompactIfNeeded: samples=%d p50=%s p99=%s max=%s",
-		len(latencies), latencies[len(latencies)/2], p99, latencies[len(latencies)-1])
-	if p99 >= 15*time.Millisecond {
-		t.Fatalf("dashboard p99 read latency during CompactIfNeeded = %s, want < 15ms", p99)
+	maxP99 := 15 * time.Millisecond
+	if testRaceEnabled {
+		// Go's race detector adds 5-10x instrumentation and GC overhead;
+		// keep a strict non-blocking bound while enforcing < 15ms on non-race builds.
+		maxP99 = 100 * time.Millisecond
+	}
+	t.Logf("concurrent dashboard reads during CompactIfNeeded: samples=%d p50=%s p99=%s max=%s deferredDuringBurst=%v (race=%v, limit=%s)",
+		len(latencies), latencies[len(latencies)/2], p99, latencies[len(latencies)-1], deferredAny.Load(), testRaceEnabled, maxP99)
+	if p99 >= maxP99 {
+		t.Fatalf("dashboard p99 read latency during CompactIfNeeded = %s, want < %s", p99, maxP99)
+	}
+
+	// Deterministic non-blocking verification: even while both compactMu and
+	// syncMu are held (simulating an in-flight CompactStorage I/O), dashboard
+	// reads must not stall behind mu.Lock().
+	cs.compactMu.Lock()
+	cs.syncMu.Lock()
+	readDone := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		_, _, _, _, _ = cs.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 20, 20)
+		readDone <- time.Since(start)
+	}()
+	select {
+	case d := <-readDone:
+		cs.syncMu.Unlock()
+		cs.compactMu.Unlock()
+		if d >= maxP99 {
+			t.Fatalf("DashboardSnapshotFiltered latency while compactMu+syncMu held = %s, want < %s", d, maxP99)
+		}
+	case <-time.After(250 * time.Millisecond):
+		cs.syncMu.Unlock()
+		cs.compactMu.Unlock()
+		t.Fatal("DashboardSnapshotFiltered stalled while compactMu+syncMu were held")
 	}
 }
 

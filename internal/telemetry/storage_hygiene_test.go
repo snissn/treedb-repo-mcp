@@ -162,3 +162,64 @@ func TestStorageHygiene_ThresholdsForHNSWPinningAndCompactDebt(t *testing.T) {
 		t.Fatalf("expected compact_storage_debt warning from >3x bloat ratio, got warnings=%+v ratio=%.2f", ratioDB.Warnings, ratioDB.CompactBloatRatio)
 	}
 }
+
+func TestStorageHygiene_LiveNestedMainDBLayout(t *testing.T) {
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "legacy-repo")
+	dbDir := filepath.Join(rootDir, "treedb")
+	mainDB := filepath.Join(dbDir, "maindb")
+	dictDB := filepath.Join(dbDir, "dictdb")
+
+	for _, d := range []string{
+		filepath.Join(mainDB, "leaf_vlog"),
+		filepath.Join(mainDB, "value_vlog"),
+		dictDB,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mainDB, "index.db"), make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainDB, "leaf_vlog", "0001.log"), make([]byte, 16384), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainDB, "value_vlog", "0001.log"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dictDB, "index.db"), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Backup dir inside live nested layout must still be detected as orphaned.
+	bakDir := filepath.Join(rootDir, "treedb.bak.1")
+	if err := os.MkdirAll(bakDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bakDir, "old.bin"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	nested := InspectDirStorageHygiene("org/legacy", rootDir, dbDir)
+	if nested.IndexDBBytes != 8192 || nested.LeafLogBytes != 16384 || nested.ValueLogBytes != 4096 {
+		t.Fatalf("expected live nested layout byte breakdown (idx=8192 leaf=16384 vlog=4096), got idx=%d leaf=%d vlog=%d",
+			nested.IndexDBBytes, nested.LeafLogBytes, nested.ValueLogBytes)
+	}
+	if len(nested.OrphanedDirs) != 1 || nested.OrphanedDirs[0].Path != bakDir {
+		t.Fatalf("expected only treedb.bak.1 to be orphaned in live nested layout (not live maindb/dictdb), got %+v", nested.OrphanedDirs)
+	}
+
+	// Once a flat root index.db exists, maindb/ and dictdb/ become orphaned legacy dirs.
+	if err := os.WriteFile(filepath.Join(dbDir, "index.db"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flat := InspectDirStorageHygiene("org/legacy", rootDir, dbDir)
+	if flat.IndexDBBytes != 4096 || flat.LeafLogBytes != 0 || flat.ValueLogBytes != 0 {
+		t.Fatalf("expected flat layout to report only root index.db (4096) and not count orphaned maindb, got idx=%d leaf=%d vlog=%d",
+			flat.IndexDBBytes, flat.LeafLogBytes, flat.ValueLogBytes)
+	}
+	if len(flat.OrphanedDirs) != 3 {
+		t.Fatalf("expected 3 orphaned dirs (treedb.bak.1, maindb, dictdb) once flat index.db exists, got %+v", flat.OrphanedDirs)
+	}
+}

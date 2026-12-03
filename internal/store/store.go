@@ -1605,14 +1605,31 @@ type DBDirStorageUsage struct {
 	ColumnAssetSegmentFiles int
 }
 
+// IsLiveNestedMainDBLayout reports whether dbDir uses the legacy nested TreeDB
+// directory layout (maindb/index.db exists while root index.db does not).
+func IsLiveNestedMainDBLayout(dbDir string) bool {
+	cleanDir := filepath.Clean(strings.TrimSpace(dbDir))
+	if cleanDir == "" || cleanDir == "." {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(cleanDir, "index.db")); err == nil {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(cleanDir, "maindb", "index.db"))
+	return err == nil
+}
+
 // ScanDBDirStorageUsage walks dbDir once and aggregates total bytes, index.db,
 // leaf_vlog, value_vlog, column_assets bytes, and column-asset segment file count.
+// It supports both the flat layout (dbDir/{index.db,leaf_vlog,value_vlog}) and
+// the legacy live nested layout (dbDir/maindb/{index.db,leaf_vlog,value_vlog}).
 func ScanDBDirStorageUsage(dbDir string) DBDirStorageUsage {
 	var out DBDirStorageUsage
 	cleanDir := filepath.Clean(strings.TrimSpace(dbDir))
 	if cleanDir == "" || cleanDir == "." {
 		return out
 	}
+	nestedMainDB := IsLiveNestedMainDBLayout(cleanDir)
 	_ = filepath.WalkDir(cleanDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -1632,6 +1649,9 @@ func ScanDBDirStorageUsage(dbDir string) DBDirStorageUsage {
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
+		if nestedMainDB && strings.HasPrefix(rel, "maindb/") {
+			rel = strings.TrimPrefix(rel, "maindb/")
+		}
 		if rel == "index.db" {
 			out.IndexDBBytes += sz
 			return nil
