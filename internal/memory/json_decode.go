@@ -45,6 +45,8 @@ func DecodeMemoryRecord(data []byte, rec *MemoryRecord) error {
 			rec.LinkedText, err = jsoncodec.String(val, dt, &scratch)
 		case "linked_commit_sha":
 			rec.LinkedCommitSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "linked_file_hashes":
+			rec.LinkedFileHashes, err = jsoncodec.StringMap(val, dt)
 		case "source_turn_id":
 			rec.SourceTurnID, err = jsoncodec.String(val, dt, &scratch)
 		case "source_agent_id":
@@ -188,6 +190,8 @@ func DecodeRetainInput(data []byte, out *RetainInput) error {
 			}
 		case "linked_commit_sha":
 			out.LinkedCommitSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "linked_file_hashes":
+			out.LinkedFileHashes, err = jsoncodec.StringMap(val, dt)
 		case "source_turn_id":
 			out.SourceTurnID, err = jsoncodec.String(val, dt, &scratch)
 		case "source_agent_id":
@@ -358,6 +362,8 @@ func DecodeHandoffInput(data []byte, out *HandoffInput) error {
 			out.Entities, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "linked_commit_sha":
 			out.LinkedCommitSHA, err = jsoncodec.String(val, dt, &scratch)
+		case "linked_file_hashes":
+			out.LinkedFileHashes, err = jsoncodec.StringMap(val, dt)
 		case "source_agent_id":
 			out.SourceAgentID, err = jsoncodec.String(val, dt, &scratch)
 		case "source_turn_id":

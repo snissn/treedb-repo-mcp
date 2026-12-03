@@ -3,11 +3,18 @@ package extract
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"time"
 )
 
 const (
 	DefaultMaxPages          = 2500
 	DefaultMaxExtractedBytes = 16 << 20 // 16 MiB
+	DefaultOCRConcurrency    = 2
+	DefaultOCRMaxPages       = 200
+	DefaultOCRTimeout        = 60 * time.Second
+	DefaultOCRDPI            = 200
 )
 
 var (
@@ -27,6 +34,15 @@ var (
 	// ErrTruncatedNoText indicates extraction was truncated by page or byte caps
 	// before any extractable text was encountered.
 	ErrTruncatedNoText = errors.New("pdf truncated before any extractable text was found")
+
+	// ErrOCRTransient indicates a transient OCR backend failure (unreachable
+	// server, timeout, empty response, or non-zero harness exit) so callers can
+	// retain prior indexed chunks and retry on the next sync.
+	ErrOCRTransient = errors.New("pdf ocr transient error")
+
+	// ErrOCRRecursionGuard indicates the CLI OCR harness refused execution
+	// because TREEDB_PDF_OCR_CHILD=1 is already set in the environment.
+	ErrOCRRecursionGuard = errors.New("pdf ocr harness recursion guard: TREEDB_PDF_OCR_CHILD=1 is already set")
 )
 
 // PDFExtractor is the backend-agnostic extraction seam implemented by built-in
@@ -38,7 +54,7 @@ type PDFExtractor interface {
 }
 
 // PageOCR is the backend-agnostic per-page OCR seam for scanned or complex
-// document pages (wired to LightOnOCR in Phase 3).
+// document pages (wired to LightOnOCR-3-0.8B or CLI harness in Phase 3).
 type PageOCR interface {
 	Name() string
 	Version() string
@@ -51,6 +67,10 @@ type ExtractOptions struct {
 	MaxExtractedBytes int64
 	OCRMode           string
 	OCR               PageOCR
+	OCRConcurrency    int
+	OCRMaxPages       int
+	OCRTimeout        time.Duration
+	OCRCmd            string
 }
 
 // EffectiveMaxPages returns a positive page cap.
@@ -67,6 +87,63 @@ func (o ExtractOptions) EffectiveMaxExtractedBytes() int64 {
 		return o.MaxExtractedBytes
 	}
 	return DefaultMaxExtractedBytes
+}
+
+// EffectiveOCRMode returns the normalized OCR mode ("auto", "all", "off", or "cmd").
+func (o ExtractOptions) EffectiveOCRMode() string {
+	v := strings.ToLower(strings.TrimSpace(o.OCRMode))
+	if v == "" {
+		if strings.TrimSpace(o.OCRCmd) != "" {
+			return "cmd"
+		}
+		return "auto"
+	}
+	return v
+}
+
+// EffectiveOCRConcurrency returns a positive per-document OCR worker cap.
+func (o ExtractOptions) EffectiveOCRConcurrency() int {
+	if o.OCRConcurrency > 0 {
+		return o.OCRConcurrency
+	}
+	return DefaultOCRConcurrency
+}
+
+// EffectiveOCRMaxPages returns a positive per-document OCR page cap.
+func (o ExtractOptions) EffectiveOCRMaxPages() int {
+	if o.OCRMaxPages > 0 {
+		return o.OCRMaxPages
+	}
+	return DefaultOCRMaxPages
+}
+
+// EffectiveOCRTimeout returns a positive per-page OCR timeout.
+func (o ExtractOptions) EffectiveOCRTimeout() time.Duration {
+	if o.OCRTimeout > 0 {
+		return o.OCRTimeout
+	}
+	return DefaultOCRTimeout
+}
+
+// FormatExtractorVersionWithOCR appends the active OCR mode and backend version
+// to baseVersion so toggling OCR modes or backends triggers incremental PDF
+// re-extraction while unchanged OCR-indexed PDFs skip re-extraction.
+func FormatExtractorVersionWithOCR(baseVersion, ocrMode string, ocr PageOCR) string {
+	mode := strings.ToLower(strings.TrimSpace(ocrMode))
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode == "off" || ocr == nil {
+		return baseVersion
+	}
+	ver := strings.TrimSpace(ocr.Version())
+	if ver == "" {
+		ver = strings.TrimSpace(ocr.Name())
+	}
+	if ver == "" {
+		return baseVersion
+	}
+	return fmt.Sprintf("%s+ocr:%s:%s", baseVersion, mode, ver)
 }
 
 // ExtractedDoc is the normalized document representation emitted by a PDFExtractor.

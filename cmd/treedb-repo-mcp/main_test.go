@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -635,6 +636,45 @@ func TestResolveCLIProfile(t *testing.T) {
 		}
 		if err != nil || got != tc.want {
 			t.Fatalf("resolveCLIProfile(%q, %v) = (%q, %v), want (%q, nil)", tc.profile, tc.codeOnly, got, err, tc.want)
+		}
+	}
+}
+
+func TestPDFOCRCLIFlagsAndDaemonAutoStartArgs(t *testing.T) {
+	corpusDir := t.TempDir()
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf commonFlags
+	bindCommonFlags(fs, &cf)
+	if err := fs.Parse([]string{
+		"--repo", corpusDir,
+		"--pdf-ocr", "cmd",
+		"--pdf-ocr-cmd", "my-ocr-bin {image}",
+		"--pdf-ocr-concurrency", "3",
+		"--pdf-ocr-max-pages", "75",
+		"--pdf-ocr-timeout", "30s",
+	}); err != nil {
+		t.Fatalf("parse pdf-ocr flags: %v", err)
+	}
+	cfg, err := cf.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig: %v", err)
+	}
+	if cfg.EffectivePDFOCR() != "cmd" || cfg.EffectivePDFOCRCmd() != "my-ocr-bin {image}" ||
+		cfg.EffectivePDFOCRConcurrency() != 3 || cfg.EffectivePDFOCRMaxPages() != 75 ||
+		cfg.EffectivePDFOCRTimeout() != 30*time.Second {
+		t.Fatalf("unexpected PDF OCR config from flags: %+v", cfg)
+	}
+	args := cf.daemonAutoStartArgs(cfg)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--pdf-ocr cmd",
+		"--pdf-ocr-cmd my-ocr-bin {image}",
+		"--pdf-ocr-concurrency 3",
+		"--pdf-ocr-max-pages 75",
+		"--pdf-ocr-timeout 30s",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in daemonAutoStartArgs, got: %s", want, joined)
 		}
 	}
 }

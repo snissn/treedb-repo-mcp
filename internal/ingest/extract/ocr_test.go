@@ -1,0 +1,459 @@
+package extract_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/snissn/treedb-repo-mcp/internal/localembed"
+)
+
+func writeFakePNG(t *testing.T, dir, name string, payload string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	raw := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte(payload)...)
+	if err := os.WriteFile(p, raw, 0o644); err != nil {
+		t.Fatalf("write fake png: %v", err)
+	}
+	return p
+}
+
+func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
+	tmp := t.TempDir()
+	pngPath := writeFakePNG(t, tmp, "page_3.png", "sample_image_bytes_for_page_3")
+	rawPNG, err := os.ReadFile(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawPNG)
+
+	// 1. Construction must NOT wake llama-server.
+	mgr := localembed.NewManager()
+	defer mgr.Shutdown()
+	lazyOCR := &extract.LlamaPageOCR{Manager: mgr}
+	if st := mgr.Status(); len(st) != 0 {
+		t.Fatalf("expected 0 manager instances on LlamaPageOCR construction, got %+v", st)
+	}
+	if lazyOCR.Name() != "lightonocr-llama" || lazyOCR.Version() != localembed.LightOnOCR3Version {
+		t.Fatalf("unexpected LlamaPageOCR identity: name=%q ver=%q", lazyOCR.Name(), lazyOCR.Version())
+	}
+
+	// 2. Mock loopback /v1/chat/completions verifying payload, temperature=0, verbatim prompt, and decode.
+	var gotBody []byte
+	var gotPath string
+	var mode atomic.Int32 // 0=ok string, 1=ok array content, 2=empty, 3=slow timeout
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotBody, _ = io.ReadAll(r.Body)
+		switch mode.Load() {
+		case 0:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"# Theorem 1\n\n$$E = mc^2$$\n\n| A | B |\n|---|---|\n| 1 | 2 |"}}]}`))
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":[{"type":"text","text":"Line one"},{"type":"text","text":"Line two"}]}}]}`))
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"   "}}]}`))
+		case 3:
+			time.Sleep(350 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"late"}}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	ocr := &extract.LlamaPageOCR{
+		EndpointURL: srv.URL,
+		Timeout:     5 * time.Second,
+	}
+	got, err := ocr.OCRPage(context.Background(), pngPath, 3)
+	if err != nil {
+		t.Fatalf("LlamaPageOCR.OCRPage: %v", err)
+	}
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("request path = %q, want /v1/chat/completions", gotPath)
+	}
+	if !strings.Contains(got, "$$E = mc^2$$") || !strings.Contains(got, "| A | B |") {
+		t.Fatalf("unexpected decoded OCR output: %q", got)
+	}
+
+	// Validate request JSON structure using stdlib encoding/json (allowed in *_test.go as oracle).
+	var reqMap map[string]any
+	if err := json.Unmarshal(gotBody, &reqMap); err != nil {
+		t.Fatalf("unmarshal request payload: %v", err)
+	}
+	if temp, ok := reqMap["temperature"].(float64); !ok || temp != 0 {
+		t.Fatalf("expected temperature=0, got %#v", reqMap["temperature"])
+	}
+	msgs, ok := reqMap["messages"].([]any)
+	if !ok || len(msgs) != 1 {
+		t.Fatalf("expected 1 user message, got %#v", reqMap["messages"])
+	}
+	parts := msgs[0].(map[string]any)["content"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 content parts (image_url + text), got %#v", parts)
+	}
+	imgPart := parts[0].(map[string]any)
+	if imgPart["type"] != "image_url" || imgPart["image_url"].(map[string]any)["url"] != wantDataURL {
+		t.Fatalf("image_url mismatch: got %#v", imgPart)
+	}
+	txtPart := parts[1].(map[string]any)
+	if txtPart["type"] != "text" || txtPart["text"] != extract.LightOnOCRVerbatimPrompt {
+		t.Fatalf("prompt mismatch: got %#v want %q", txtPart["text"], extract.LightOnOCRVerbatimPrompt)
+	}
+
+	// 3. Array content parts decode cleanly.
+	mode.Store(1)
+	gotArr, err := ocr.OCRPage(context.Background(), pngPath, 3)
+	if err != nil || gotArr != "Line one\nLine two" {
+		t.Fatalf("array content decode = %q, err=%v", gotArr, err)
+	}
+
+	// 4. Empty content fails closed with ErrOCRTransient.
+	mode.Store(2)
+	if _, err := ocr.OCRPage(context.Background(), pngPath, 3); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient on empty content, got %v", err)
+	}
+
+	// 5. Timeout fails closed with ErrOCRTransient.
+	mode.Store(3)
+	shortOCR := &extract.LlamaPageOCR{
+		EndpointURL: srv.URL,
+		Timeout:     80 * time.Millisecond,
+	}
+	if _, err := shortOCR.OCRPage(context.Background(), pngPath, 3); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient on timeout, got %v", err)
+	}
+}
+
+func TestHarnessPageOCRIsolationRecursionGuardTimeoutAndCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "workspace")
+	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := writeFakePNG(t, workspaceDir, "page_7.png", "harness_png_payload")
+	reportFile := filepath.Join(tmp, "report.txt")
+
+	// Script records its cwd, TREEDB_PDF_OCR_CHILD, arg1, and directory listing, then prints OCR text.
+	scriptPath := writeExecutableScript(t, tmp, "fake-ocr-cmd.sh", fmt.Sprintf(`#!/bin/sh
+{
+  echo "PWD=$(pwd)"
+  echo "CHILD=$TREEDB_PDF_OCR_CHILD"
+  echo "ARG1=$1"
+  echo "PAGE=$TREEDB_PDF_OCR_PAGE"
+  echo "LS=$(ls -1)"
+} > %q
+echo "Harness transcribed page $TREEDB_PDF_OCR_PAGE"
+`, reportFile))
+
+	// 1. Normal execution with {image} placeholder: isolated temp dir, TREEDB_PDF_OCR_CHILD=1, cleanup after return.
+	h := &extract.HarnessPageOCR{
+		Command: scriptPath + " {image}",
+		Timeout: 5 * time.Second,
+	}
+	got, err := h.OCRPage(context.Background(), pngPath, 7)
+	if err != nil {
+		t.Fatalf("HarnessPageOCR.OCRPage: %v", err)
+	}
+	if got != "Harness transcribed page 7" {
+		t.Fatalf("unexpected harness output: %q", got)
+	}
+
+	rawReport, err := os.ReadFile(reportFile)
+	if err != nil {
+		t.Fatalf("read harness report: %v", err)
+	}
+	report := string(rawReport)
+	var childPWD string
+	for _, line := range strings.Split(strings.TrimSpace(report), "\n") {
+		if strings.HasPrefix(line, "PWD=") {
+			childPWD = strings.TrimPrefix(line, "PWD=")
+		}
+	}
+	if childPWD == "" || childPWD == workspaceDir || !strings.Contains(filepath.Base(childPWD), "treedb-ocr-harness-") {
+		t.Fatalf("expected isolated temp cmd.Dir, got PWD=%q (workspace=%q)", childPWD, workspaceDir)
+	}
+	if !strings.Contains(report, "CHILD=1") {
+		t.Fatalf("expected TREEDB_PDF_OCR_CHILD=1 in child env, got:\n%s", report)
+	}
+	if !strings.Contains(report, "LS=page_7.png") {
+		t.Fatalf("expected isolated dir to contain only page_7.png, got:\n%s", report)
+	}
+	// Verify defer os.RemoveAll cleaned up the temp directory.
+	if _, err := os.Stat(childPWD); !os.IsNotExist(err) {
+		t.Fatalf("expected isolated temp dir %q to be removed after OCRPage, stat err=%v", childPWD, err)
+	}
+
+	// 2. Omitted {image} still passes isolated image as final arg safely.
+	hImplicit := &extract.HarnessPageOCR{
+		Command: scriptPath,
+		Timeout: 5 * time.Second,
+	}
+	got2, err := hImplicit.OCRPage(context.Background(), pngPath, 2)
+	if err != nil || got2 != "Harness transcribed page 2" {
+		t.Fatalf("implicit arg harness failed: got=%q err=%v", got2, err)
+	}
+
+	// 3. Recursion guard rejects immediately when TREEDB_PDF_OCR_CHILD=1 is already set.
+	t.Setenv(extract.OCRChildEnvVar, "1")
+	if _, err := h.OCRPage(context.Background(), pngPath, 7); !errors.Is(err, extract.ErrOCRRecursionGuard) {
+		t.Fatalf("expected ErrOCRRecursionGuard when TREEDB_PDF_OCR_CHILD=1, got %v", err)
+	}
+	t.Setenv(extract.OCRChildEnvVar, "")
+
+	// 4. Timeout fails closed with ErrOCRTransient.
+	slowScript := writeExecutableScript(t, tmp, "slow-ocr.sh", "#!/bin/sh\nsleep 2\necho late\n")
+	hSlow := &extract.HarnessPageOCR{
+		Command: slowScript + " {image}",
+		Timeout: 100 * time.Millisecond,
+	}
+	if _, err := hSlow.OCRPage(context.Background(), pngPath, 1); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient on harness timeout, got %v", err)
+	}
+}
+
+type recordingPageOCR struct {
+	version       string
+	delay         time.Duration
+	failPage      int
+	mu            sync.Mutex
+	pagesCalled   []int
+	inFlight      int
+	maxConcurrent int
+}
+
+func (r *recordingPageOCR) Name() string    { return "recording-ocr" }
+func (r *recordingPageOCR) Version() string { return r.version }
+func (r *recordingPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum int) (string, error) {
+	if _, err := os.Stat(imagePath); err != nil {
+		return "", fmt.Errorf("missing image %s: %w", imagePath, err)
+	}
+	r.mu.Lock()
+	r.inFlight++
+	if r.inFlight > r.maxConcurrent {
+		r.maxConcurrent = r.inFlight
+	}
+	r.pagesCalled = append(r.pagesCalled, pageNum)
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.inFlight--
+		r.mu.Unlock()
+	}()
+	if r.delay > 0 {
+		select {
+		case <-time.After(r.delay):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if r.failPage > 0 && pageNum == r.failPage {
+		return "", fmt.Errorf("%w: simulated backend error on page %d", extract.ErrOCRTransient, pageNum)
+	}
+	return fmt.Sprintf("OCR_TRANSCRIPTION_PAGE_%d", pageNum), nil
+}
+
+func writeFakeTenPageLit(t *testing.T, dir string, complexPages []int, screenshotLog string) string {
+	t.Helper()
+	isComplex := make(map[int]bool, len(complexPages))
+	for _, p := range complexPages {
+		isComplex[p] = true
+	}
+	var icParts []string
+	var parseParts []string
+	for p := 1; p <= 10; p++ {
+		if isComplex[p] {
+			icParts = append(icParts, fmt.Sprintf(`{"page_number":%d,"text_length":10,"image_coverage":0.9,"needs_ocr":true,"reasons":["scanned_formula"]}`, p))
+		} else {
+			icParts = append(icParts, fmt.Sprintf(`{"page_number":%d,"text_length":300,"image_coverage":0.02,"needs_ocr":false,"reasons":[]}`, p))
+		}
+		parseParts = append(parseParts, fmt.Sprintf(`{"page":%d,"text":"# Chapter %c\n\nDigital text for page %d with distinct topic %c."}`, p, 'A'+p-1, p, 'A'+p-1))
+	}
+	icRC := 0
+	if len(complexPages) > 0 {
+		icRC = 1
+	}
+	icJSON := "[" + strings.Join(icParts, ",") + "]"
+	parseJSON := fmt.Sprintf(`{"total_pages":10,"title":"Ten Page Paper","pages":[%s]}`, strings.Join(parseParts, ","))
+
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "lit 2.21.5 (liteparse)"
+  exit 0
+fi
+if [ "$1" = "is-complex" ]; then
+  printf '%%s\n' '%s'
+  exit %d
+fi
+if [ "$1" = "parse" ]; then
+  printf '%%s\n' '%s'
+  exit 0
+fi
+if [ "$1" = "screenshot" ]; then
+  echo "$@" >> %q
+  out=""
+  pages=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$arg"; fi
+    if [ "$prev" = "--target-pages" ]; then pages="$arg"; fi
+    prev="$arg"
+  done
+  mkdir -p "$out"
+  OLDIFS="$IFS"
+  IFS=","
+  for p in $pages; do
+    printf '\211PNG\r\n\032\npage_%%s' "$p" > "$out/page_${p}.png"
+  done
+  IFS="$OLDIFS"
+  exit 0
+fi
+exit 2
+`, icJSON, icRC, parseJSON, screenshotLog)
+
+	return writeExecutableScript(t, dir, fmt.Sprintf("lit-%d", len(complexPages)), script)
+}
+
+func TestSelectiveOCROrchestrationModesConcurrencyAndCaps(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	pdfPath := writeDummyPDF(t, tmp, "ten_pages.pdf")
+
+	// (a) Clean digital PDF (0 complex pages): 0 RenderPagesPNG and 0 OCRPage calls!
+	shotLogClean := filepath.Join(tmp, "shot_clean.log")
+	litClean := writeFakeTenPageLit(t, tmp, nil, shotLogClean)
+	ocrClean := &recordingPageOCR{version: "rec-v1"}
+	extClean := &extract.LiteParseExtractor{BinPath: litClean, DisableAutoDownload: true, SkipPATH: true}
+	docClean, err := extClean.Extract(ctx, pdfPath, extract.ExtractOptions{
+		OCRMode: "auto",
+		OCR:     ocrClean,
+	})
+	if err != nil {
+		t.Fatalf("Extract clean digital PDF: %v", err)
+	}
+	if len(ocrClean.pagesCalled) != 0 {
+		t.Fatalf("expected 0 OCRPage calls on clean digital PDF, got %v", ocrClean.pagesCalled)
+	}
+	if _, err := os.Stat(shotLogClean); !os.IsNotExist(err) {
+		t.Fatalf("expected 0 RenderPagesPNG (screenshot) calls on clean digital PDF, log exists")
+	}
+	if docClean.ExtractionQuality != "liteparse" {
+		t.Fatalf("clean digital quality = %q, want liteparse", docClean.ExtractionQuality)
+	}
+
+	// (b) 10-page PDF with 2 complex pages (pages 3 and 8) in "auto" mode:
+	// OCRs ONLY those 2 pages with bounded concurrency <= 2.
+	shotLogAuto := filepath.Join(tmp, "shot_auto.log")
+	litMixed := writeFakeTenPageLit(t, tmp, []int{3, 8}, shotLogAuto)
+	ocrAuto := &recordingPageOCR{version: "rec-v1", delay: 30 * time.Millisecond}
+	extMixed := &extract.LiteParseExtractor{BinPath: litMixed, DisableAutoDownload: true, SkipPATH: true}
+	docAuto, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
+		OCRMode:        "auto",
+		OCR:            ocrAuto,
+		OCRConcurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("Extract mixed auto OCR: %v", err)
+	}
+	if len(ocrAuto.pagesCalled) != 2 {
+		t.Fatalf("expected exactly 2 OCRPage calls in auto mode, got %v", ocrAuto.pagesCalled)
+	}
+	if ocrAuto.maxConcurrent > 2 {
+		t.Fatalf("max OCR concurrency = %d, want <= 2", ocrAuto.maxConcurrent)
+	}
+	for _, p := range docAuto.Pages {
+		if p.PageNum == 3 || p.PageNum == 8 {
+			if !p.OCRUsed || p.Text != fmt.Sprintf("OCR_TRANSCRIPTION_PAGE_%d", p.PageNum) {
+				t.Fatalf("page %d expected OCRUsed=true with OCR text, got %+v", p.PageNum, p)
+			}
+		} else {
+			if p.OCRUsed || !strings.Contains(p.Text, "Digital text for page") {
+				t.Fatalf("page %d expected digital text without OCR, got %+v", p.PageNum, p)
+			}
+		}
+	}
+	if docAuto.ExtractionQuality != "liteparse_ocr" {
+		t.Fatalf("auto OCR quality = %q, want liteparse_ocr", docAuto.ExtractionQuality)
+	}
+	if !strings.Contains(docAuto.ExtractorVersion, "+ocr:auto:rec-v1") {
+		t.Fatalf("expected OCR version in ExtractorVersion, got %q", docAuto.ExtractorVersion)
+	}
+	shotRaw, err := os.ReadFile(shotLogAuto)
+	if err != nil || !strings.Contains(string(shotRaw), "--target-pages 3,8 --dpi 200") {
+		t.Fatalf("expected screenshot for pages 3,8 at 200 DPI, got err=%v log=%q", err, string(shotRaw))
+	}
+
+	// (c) "all" mode OCRs all pages up to OCRMaxPages with bounded concurrency <= 2.
+	ocrAll := &recordingPageOCR{version: "rec-v1", delay: 15 * time.Millisecond}
+	docAll, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
+		OCRMode:        "all",
+		OCR:            ocrAll,
+		OCRConcurrency: 2,
+		OCRMaxPages:    4,
+	})
+	if err != nil {
+		t.Fatalf("Extract all mode OCR: %v", err)
+	}
+	if len(ocrAll.pagesCalled) != 4 {
+		t.Fatalf("expected 4 OCRPage calls (capped by OCRMaxPages=4), got %v", ocrAll.pagesCalled)
+	}
+	if ocrAll.maxConcurrent > 2 {
+		t.Fatalf("max OCR concurrency in all mode = %d, want <= 2", ocrAll.maxConcurrent)
+	}
+	for i := 0; i < 4; i++ {
+		if !docAll.Pages[i].OCRUsed {
+			t.Fatalf("page %d expected OCRUsed=true in all mode", i+1)
+		}
+	}
+	for i := 4; i < 10; i++ {
+		if docAll.Pages[i].OCRUsed {
+			t.Fatalf("page %d beyond OCRMaxPages=4 should not be OCR'd", i+1)
+		}
+	}
+
+	// (d) "off" mode: 0 OCR calls and 0 screenshots even with complex pages.
+	shotLogOff := filepath.Join(tmp, "shot_off.log")
+	litOff := writeFakeTenPageLit(t, tmp, []int{3, 8}, shotLogOff)
+	ocrOff := &recordingPageOCR{version: "rec-v1"}
+	extOff := &extract.LiteParseExtractor{BinPath: litOff, DisableAutoDownload: true, SkipPATH: true}
+	docOff, err := extOff.Extract(ctx, pdfPath, extract.ExtractOptions{
+		OCRMode: "off",
+		OCR:     ocrOff,
+	})
+	if err != nil {
+		t.Fatalf("Extract off mode: %v", err)
+	}
+	if len(ocrOff.pagesCalled) != 0 {
+		t.Fatalf("expected 0 OCR calls in off mode, got %v", ocrOff.pagesCalled)
+	}
+	if _, err := os.Stat(shotLogOff); !os.IsNotExist(err) {
+		t.Fatalf("expected 0 screenshots in off mode")
+	}
+	if strings.Contains(docOff.ExtractorVersion, "+ocr:") {
+		t.Fatalf("off mode ExtractorVersion must not include +ocr:, got %q", docOff.ExtractorVersion)
+	}
+
+	// (e) Transient OCR error on a page with digital text returns wrapped ErrOCRTransient cleanly.
+	ocrFail := &recordingPageOCR{version: "rec-v1", failPage: 8}
+	if _, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
+		OCRMode: "auto",
+		OCR:     ocrFail,
+	}); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient when OCR fails on page 8, got %v", err)
+	}
+}
