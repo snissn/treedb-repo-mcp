@@ -287,7 +287,12 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 			if isRemoteRangeCacheIntact(genDir, m, localEntries) {
 				cacheHit = true
 			} else {
-				return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: install remote cache dir: %w", err)
+				// Under target lock: replace a corrupted/partial non-intact generation dir.
+				_ = os.RemoveAll(genDir)
+				if retryErr := os.Rename(tmpDir, genDir); retryErr != nil {
+					return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: install remote cache dir: %w", retryErr)
+				}
+				cleanupTmp = false
 			}
 		} else {
 			cleanupTmp = false
@@ -383,6 +388,9 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 	if err != nil {
 		return FetchRemoteRangeResult{}, err
 	}
+	if !manifestMatchesTarget(m, target) {
+		return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: manifest repo/tag (%s@%s) does not match requested target %s@%s", m.Repo, m.Tag, target.Repo, target.Tag)
+	}
 	if err := checkEmbedFingerprint(m, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
 		return FetchRemoteRangeResult{}, err
 	}
@@ -477,7 +485,12 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 			if isRemoteRangeCacheIntact(genDir, m, localEntries) {
 				cacheHit = true
 			} else {
-				return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: install remote cache dir: %w", err)
+				// Under target lock: replace a corrupted/partial non-intact generation dir.
+				_ = os.RemoveAll(genDir)
+				if retryErr := os.Rename(tmpDir, genDir); retryErr != nil {
+					return FetchRemoteRangeResult{}, fmt.Errorf("releasepack: install remote cache dir: %w", retryErr)
+				}
+				cleanupTmp = false
 			}
 		} else {
 			cleanupTmp = false
@@ -587,7 +600,7 @@ func isRemoteRangeCacheIntact(genDir string, want Manifest, localEntries []FileE
 		if err != nil || !fi.Mode().IsRegular() {
 			return false
 		}
-		if le.Path == "treedb/index.db" && fi.Size() != le.Bytes {
+		if le.Path == "treedb/index.db" && fi.Size() < le.Bytes {
 			return false
 		}
 	}
