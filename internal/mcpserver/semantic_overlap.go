@@ -17,6 +17,9 @@ import (
 const (
 	defaultSemanticOverlapThreshold     = 0.78
 	maxSemanticOverlapCandidatesPerKind = 25
+	semanticOverlapLeaseFetchLimit      = 60
+	semanticOverlapAgentFetchLimit      = 100
+	semanticOverlapGitHubFetchLimit     = 60
 	maxSemanticOverlapResults           = 5
 	semanticOverlapBudget               = 500 * time.Millisecond
 )
@@ -140,6 +143,19 @@ func (s *Server) detectSemanticOverlaps(ctx context.Context, req semanticOverlap
 	excludeResKey := coord.NormalizeResourceKey(req.ExcludeResource)
 	excludedIssues := extractReferencedIssueNumbers(req.ExcludeTaskRef, req.ExcludeResource)
 
+	differentSession := func(otherCanon string) bool {
+		if otherCanon == "" {
+			return false
+		}
+		if reqSessTrim != "" && !strings.EqualFold(reqSessTrim, otherCanon) {
+			return true
+		}
+		if canonSessionLower != "" && canonSessionLower != otherCanon {
+			return true
+		}
+		return false
+	}
+
 	isSelfLease := func(l coord.LeaseRecord) bool {
 		holderSessTrim := strings.TrimSpace(l.HolderSessionID)
 		holderCanon := ""
@@ -150,7 +166,7 @@ func (s *Server) detectSemanticOverlaps(ctx context.Context, req semanticOverlap
 			return true
 		}
 		if reqAgentLower != "" && strings.EqualFold(strings.TrimSpace(l.HolderAgentID), reqAgentTrim) {
-			if holderCanon != "" && reqSessTrim != "" && !strings.EqualFold(reqSessTrim, holderCanon) {
+			if differentSession(holderCanon) {
 				return false
 			}
 			return true
@@ -174,7 +190,7 @@ func (s *Server) detectSemanticOverlaps(ctx context.Context, req semanticOverlap
 		if canonSessionLower != "" && aCanon != "" && aCanon == canonSessionLower {
 			return true
 		}
-		differentExplicitSession := aCanon != "" && reqSessTrim != "" && !strings.EqualFold(reqSessTrim, aCanon)
+		differentExplicitSession := differentSession(aCanon)
 		if aLow := strings.ToLower(strings.TrimSpace(a.AgentID)); aLow != "" {
 			if reqAgentLower != "" && aLow == reqAgentLower && !differentExplicitSession {
 				return true
@@ -212,7 +228,7 @@ func (s *Server) detectSemanticOverlaps(ctx context.Context, req semanticOverlap
 		leases := coordSvc.ListLeases(octx, coord.LeaseFilter{
 			Repo:   targetRepo,
 			Status: "active",
-			Limit:  maxSemanticOverlapCandidatesPerKind,
+			Limit:  semanticOverlapLeaseFetchLimit,
 		})
 		leaseAdded := 0
 		for _, l := range leases {
@@ -258,11 +274,12 @@ func (s *Server) detectSemanticOverlaps(ctx context.Context, req semanticOverlap
 
 		// 2. Active / online peer sessions in the same canonical repo.
 		// CRITICAL: State MUST be "active_or_online" so recently active/push-connected
-		// peers in "online" state are included.
+		// peers in "online" state are included. Fetch with headroom (Limit: 100) so
+		// cross-repo SSE peers or self/duplicate rows cannot crowd out same-repo peers.
 		agents, _ := coordSvc.ListActiveAgents(octx, coord.ActiveAgentsOptions{
 			Repo:                    targetRepo,
 			State:                   "active_or_online",
-			Limit:                   maxSemanticOverlapCandidatesPerKind,
+			Limit:                   semanticOverlapAgentFetchLimit,
 			IncludeSubagentChildren: "none",
 		})
 		sessionAdded := 0
@@ -270,7 +287,7 @@ func (s *Server) detectSemanticOverlaps(ctx context.Context, req semanticOverlap
 			if sessionAdded >= maxSemanticOverlapCandidatesPerKind {
 				break
 			}
-			if !a.IsActive {
+			if !a.IsActive || isInactiveOverlapStatus(a.Status) {
 				continue
 			}
 			aRepo := strings.TrimSpace(s.canonicalRepoNameLocked(a.Repo))
@@ -332,7 +349,7 @@ func (s *Server) detectSemanticOverlaps(ctx context.Context, req semanticOverlap
 			State:       "open",
 			Scope:       "all",
 			ExcludeBots: true,
-			Limit:       maxSemanticOverlapCandidatesPerKind,
+			Limit:       semanticOverlapGitHubFetchLimit,
 		}); ghErr == nil {
 			ghAdded := 0
 			for _, item := range ghResp.Items {
@@ -465,6 +482,15 @@ func trimSemanticText(s string, maxRunes int) string {
 	return string(r[:maxRunes-1]) + "…"
 }
 
+func isInactiveOverlapStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "idle", "inactive", "failed", "offline":
+		return true
+	default:
+		return false
+	}
+}
+
 func isASCIIAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
@@ -474,8 +500,9 @@ func isASCIIDigit(b byte) bool {
 }
 
 // extractReferencedIssueNumbers parses explicit issue/PR numbers from task_ref
-// and resource strings (e.g. "#42", "owner/repo#42", "PR#42", "pr:42",
-// "issue:42", ".../issues/42", ".../pull/42").
+// and resource strings (e.g. "#42", "owner/repo#42", "owner/repo#PR-3848",
+// "PR#42", "PR-42", "pr:42", "issue-42", "issue:42", ".../issues/42",
+// ".../pull/42").
 func extractReferencedIssueNumbers(texts ...string) map[int]struct{} {
 	var out map[int]struct{}
 	add := func(n int) {
@@ -520,7 +547,7 @@ func extractReferencedIssueNumbers(texts ...string) map[int]struct{} {
 					continue
 				}
 				sep := low[sepIdx]
-				if sep != ':' && sep != '/' && sep != '#' {
+				if sep != ':' && sep != '/' && sep != '#' && sep != '-' {
 					continue
 				}
 				start := sepIdx + 1

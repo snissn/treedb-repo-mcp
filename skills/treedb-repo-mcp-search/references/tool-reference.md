@@ -6,7 +6,7 @@ All 26 MCP tools exposed by `treedb-repo-mcp` over Streamable HTTP (`POST /mcp` 
 
 - **`repo`** (`string`): Target a single mounted repository (e.g. `"snissn/gomap"`). Registered repo aliases and unambiguous short names automatically resolve and normalize to canonical `owner/repo` across search, GitHub, memory, telemetry, and coordination tools. On multi-repo servers with `default_repo` configured, single-repo tools fall back to `default_repo` when omitted; pass `repo` explicitly for clarity.
 - **`repos`** (`string[]`): Fan out search, GitHub listing, symbol, and memory queries across multiple mounted repositories in parallel.
-- **`ref`** (`string`): Optional git commit SHA, branch, or `"HEAD"` for commit-exact fail-closed overlay search (`search`, `search_code`, `phrase_search`, `find_symbol`, `code_graph`, `get_file_context`, `memory_recall`).
+- **`ref`** (`string`): Optional git commit SHA, branch, or `"HEAD"` for commit-exact fail-closed overlay search (`search`, `search_code`, `phrase_search`, `find_symbol`, `code_graph`, `get_file_context`, `memory_recall`, `memory_pack`).
 - **Telemetry & Push Headers (HTTP)**: `Mcp-Session-Id`, `X-Agent-Id`, `X-Session-Id`, `X-Agent-Host` bind Streamable HTTP sessions (including `GET /mcp` SSE notifications) and attribute passive tool calls on `/dashboard`.
 
 ## Repository Lifecycle, Coordination & Telemetry Tools
@@ -36,9 +36,9 @@ All 26 MCP tools exposed by `treedb-repo-mcp` over Streamable HTTP (`POST /mcp` 
 17. **`memory_retain`** — Persist code-linked bi-temporal memory with secret scanning & immutable versioning (`repo`, `namespace`, `kind`, `tier`, `title`, `body`, `tags`, `entities`, `relations`, `linked_paths`, `linked_symbols`, `linked_commit_sha`, `supersedes_id`, `ttl_seconds`).
 18. **`memory_recall`** — Recall retained memories with automatic git code-drift warnings (`repo`, `repos`, `query`, `namespace`, `kind`, `tag`, `linked_path`, `as_of`, `ref`, `include_inactive`, `include_expired`, `top_k`).
 19. **`memory_link`** — Add typed entity-relation edges (`src`, `relation`, `dst`, `repo`, `namespace`).
-20. **`memory_graph`** — Traverse `memory_edges` up to `hops` (`repo`, `entity`, `namespace`, `hops`, `limit`).
+20. **`memory_graph`** — Traverse `memory_edges` up to `hops` (`repo`, `repos`, `entity`, `namespace`, `hops`, `max_edges`).
 21. **`memory_handoff`** — Persist compact scoped session handoff (`repo`, `namespace`, `branch`, `summary`, `completed`, `next_steps`, `linked_paths`).
-22. **`memory_pack`** — Token-budgeted context assembly combining recalled memories, graph neighbors, and latest scoped handoff (`repo`, `namespace`, `branch`, `query`, `max_tokens`, `graph_hops`, `include_handoff`).
+22. **`memory_pack`** — Token-budgeted context assembly combining recalled memories, graph neighbors, and latest scoped handoff (`repo`, `namespace`, `branch`, `query`, `ref`, `max_tokens`, `graph_hops`, `include_handoff`).
 23. **`memory_consolidate`** — Deterministic deduplication/compaction of active memories (`repo`, `namespace`, `dry_run`).
 24. **`memory_invalidate`** — Soft-invalidate a memory with `reason` or `superseded_by` (`repo`, `id`).
 25. **`sync_now`** — Trigger immediate incremental repo/GitHub sync and/or maintenance (`target_repo`, `repo`, `github`, `maintain`).

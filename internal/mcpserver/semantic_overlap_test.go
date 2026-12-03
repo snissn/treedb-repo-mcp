@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -27,14 +28,19 @@ import (
 )
 
 const (
-	semOverlapDetProvider  = "sem_overlap_det_v1"
-	semOverlapFailProvider = "sem_overlap_fail_v1"
-	semOverlapSlowProvider = "sem_overlap_slow_v1"
+	semOverlapDetProvider       = "sem_overlap_det_v1"
+	semOverlapFailProvider      = "sem_overlap_fail_v1"
+	semOverlapSlowProvider      = "sem_overlap_slow_v1"
+	semOverlapContendedProvider = "sem_overlap_contended_v1"
 )
 
 var (
 	registerSemOverlapProvidersOnce sync.Once
 	semOverlapDetCalls              atomic.Int64
+
+	contendedMu      sync.Mutex
+	contendedEntered chan struct{}
+	contendedRelease chan struct{}
 )
 
 type topicDetEmbedder struct {
@@ -111,6 +117,42 @@ func (e *slowEmbedder) EmbedBatch(ctx context.Context, _ [][]byte) ([][]float32,
 	}
 }
 
+type contendedEmbedder struct {
+	dims int
+}
+
+func (e *contendedEmbedder) Dimensions() int { return e.dims }
+
+func (e *contendedEmbedder) EmbedBatch(ctx context.Context, texts [][]byte) ([][]float32, error) {
+	if len(texts) == 1 && strings.Contains(string(texts[0]), "hold-query-slot") {
+		contendedMu.Lock()
+		entered := contendedEntered
+		release := contendedRelease
+		contendedMu.Unlock()
+		if entered != nil {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-release:
+			vec := make([]float32, e.dims)
+			vec[0] = 1.0
+			return [][]float32{vec}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		vec := make([]float32, e.dims)
+		vec[0] = 1.0
+		out[i] = vec
+	}
+	return out, nil
+}
+
 func ensureSemOverlapTestProviders() {
 	registerSemOverlapProvidersOnce.Do(func() {
 		_ = embedding.DefaultRegistry().Register(semOverlapDetProvider, func(cfg embedding.Config) (embedding.Embedder, error) {
@@ -125,6 +167,13 @@ func ensureSemOverlapTestProviders() {
 		})
 		_ = embedding.DefaultRegistry().Register(semOverlapSlowProvider, func(cfg embedding.Config) (embedding.Embedder, error) {
 			return &slowEmbedder{dims: cfg.Dimensions}, nil
+		})
+		_ = embedding.DefaultRegistry().Register(semOverlapContendedProvider, func(cfg embedding.Config) (embedding.Embedder, error) {
+			dims := cfg.Dimensions
+			if dims < 4 {
+				dims = 4
+			}
+			return &contendedEmbedder{dims: dims}, nil
 		})
 	})
 }
@@ -954,6 +1003,287 @@ func TestSemanticOverlapFailOpenOnSlowOrFailingEmbedder(t *testing.T) {
 	})
 }
 
+func TestSemanticOverlapFailsOpenWhileEmbedQuerySlotContended(t *testing.T) {
+	st := openSemOverlapTestStore(t, "snissn/contended-demo", semOverlapContendedProvider, t.Name(), nil)
+	srv := New(st, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Seed a peer lease so overlap detection attempts to embed candidates.
+	if out, isErr := postTestMCPTool(t, ts.URL, nil, "agent_lease", map[string]any{
+		"action":     "acquire",
+		"resource":   "snissn/contended-demo#lease-peer",
+		"repo":       "snissn/contended-demo",
+		"agent_id":   "agent-peer",
+		"session_id": "session-peer",
+		"summary":    "Fixing TreeDB WAL compaction recovery crash",
+		"ttl_sec":    600,
+	}); isErr {
+		t.Fatalf("seed peer lease failed: %+v", out)
+	}
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	contendedMu.Lock()
+	contendedEntered = entered
+	contendedRelease = release
+	contendedMu.Unlock()
+	defer func() {
+		contendedMu.Lock()
+		contendedEntered = nil
+		contendedRelease = nil
+		contendedMu.Unlock()
+	}()
+
+	slowCtx, slowCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer slowCancel()
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := st.EmbedQuery(slowCtx, "hold-query-slot-concurrent-search")
+		slowDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow EmbedQuery to hold query-embedder slot")
+	}
+
+	// Both agent_lease(acquire) and register_turn(working) must fail open cleanly
+	// within the 500ms semantic overlap budget instead of blocking for 4s behind EmbedQuery.
+	startLease := time.Now()
+	leaseOut, isErr := postTestMCPTool(t, ts.URL, nil, "agent_lease", map[string]any{
+		"action":     "acquire",
+		"resource":   "snissn/contended-demo#lease-caller",
+		"repo":       "snissn/contended-demo",
+		"agent_id":   "agent-caller",
+		"session_id": "session-caller",
+		"summary":    "Debugging TreeDB WAL compaction recovery crash under contention",
+		"ttl_sec":    600,
+	})
+	elapsedLease := time.Since(startLease)
+	if isErr {
+		t.Fatalf("agent_lease failed while EmbedQuery held slot: %+v", leaseOut)
+	}
+	if len(leaseOut) != 1 || strings.Contains(leaseOut[0].Text, "semantic_overlaps") {
+		t.Fatalf("expected clean fail-open lease result while slot contended, got %+v", leaseOut)
+	}
+	if elapsedLease > 1500*time.Millisecond {
+		t.Fatalf("agent_lease blocked behind slow EmbedQuery for %v", elapsedLease)
+	}
+	var leaseRes coord.LeaseResult
+	if err := json.Unmarshal([]byte(leaseOut[0].Text), &leaseRes); err != nil {
+		t.Fatalf("decode lease result: %v", err)
+	}
+	if !leaseRes.OK || !leaseRes.Acquired {
+		t.Fatalf("expected acquired=true while slot contended, got %+v", leaseRes)
+	}
+
+	startTurn := time.Now()
+	turnOut, isErr := postTestMCPTool(t, ts.URL, nil, "register_turn", map[string]any{
+		"agent_id":   "agent-caller-turn",
+		"session_id": "session-caller-turn",
+		"repo":       "snissn/contended-demo",
+		"status":     "working",
+		"summary":    "Debugging TreeDB WAL compaction recovery crash via register_turn",
+	})
+	elapsedTurn := time.Since(startTurn)
+	if isErr {
+		t.Fatalf("register_turn failed while EmbedQuery held slot: %+v", turnOut)
+	}
+	if len(turnOut) != 1 || strings.Contains(turnOut[0].Text, "semantic_overlaps") {
+		t.Fatalf("expected clean fail-open turn result while slot contended, got %+v", turnOut)
+	}
+	if elapsedTurn > 1500*time.Millisecond {
+		t.Fatalf("register_turn blocked behind slow EmbedQuery for %v", elapsedTurn)
+	}
+
+	close(release)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow EmbedQuery failed after release: %v", err)
+	}
+}
+
+func TestSemanticOverlapSSEInactiveStatusCrossRepoHeadroomAndMovedSession(t *testing.T) {
+	st := openSemOverlapTestStore(t, "snissn/demo", semOverlapDetProvider, t.Name(), nil)
+	srv := New(st, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	coordSvc, err := srv.activeCoord()
+	if err != nil {
+		t.Fatalf("activeCoord: %v", err)
+	}
+
+	// 1. Push-connected SSE peers that reported status="done" or "idle" keep
+	// IsActive=true via PushConnected, but must NOT trigger false-positive overlaps.
+	_, unsubDone, err := coordSvc.SubscribeSessionMessages("mcp-done-sse", "agent-done-sse", "mcp-sse", "session-done-sse", "host", "snissn/demo")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages(done): %v", err)
+	}
+	defer unsubDone()
+	_, unsubIdle, err := coordSvc.SubscribeSessionMessages("mcp-idle-sse", "agent-idle-sse", "mcp-sse", "session-idle-sse", "host", "snissn/demo")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages(idle): %v", err)
+	}
+	defer unsubIdle()
+
+	if out, isErr := postTestMCPTool(t, ts.URL, nil, "register_turn", map[string]any{
+		"agent_id":   "agent-done-sse",
+		"session_id": "session-done-sse",
+		"repo":       "snissn/demo",
+		"status":     "done",
+		"summary":    "Completed TreeDB WAL compaction recovery crash fix",
+	}); isErr {
+		t.Fatalf("seed done SSE turn: %+v", out)
+	}
+	if out, isErr := postTestMCPTool(t, ts.URL, nil, "register_turn", map[string]any{
+		"agent_id":   "agent-idle-sse",
+		"session_id": "session-idle-sse",
+		"repo":       "snissn/demo",
+		"status":     "idle",
+		"summary":    "Idle after TreeDB WAL compaction recovery crash investigation",
+	}); isErr {
+		t.Fatalf("seed idle SSE turn: %+v", out)
+	}
+
+	// Verify both SSE peers still show IsActive=true in ListActiveAgents (proving the
+	// explicit inactive-status filter in detectSemanticOverlaps is load-bearing).
+	checkAgents, _ := coordSvc.ListActiveAgents(context.Background(), coord.ActiveAgentsOptions{
+		Repo:                    "snissn/demo",
+		State:                   "active_or_online",
+		Limit:                   100,
+		IncludeSubagentChildren: "none",
+	})
+	var foundDoneActive, foundIdleActive bool
+	for _, a := range checkAgents {
+		if a.AgentID == "agent-done-sse" && a.IsActive && a.PushConnected {
+			foundDoneActive = true
+		}
+		if a.AgentID == "agent-idle-sse" && a.IsActive && a.PushConnected {
+			foundIdleActive = true
+		}
+	}
+	if !foundDoneActive || !foundIdleActive {
+		t.Fatalf("expected push-connected done/idle peers to remain IsActive in ListActiveAgents (done=%v idle=%v)", foundDoneActive, foundIdleActive)
+	}
+
+	// 2. Attach 30 cross-repo/global SSE peers (exceeding the 25-per-kind embed cap
+	// and ranked first via PushConnected) so they would starve same-repo peers without headroom.
+	for i := 1; i <= 30; i++ {
+		aid := fmt.Sprintf("agent-xrepo-%02d", i)
+		sid := fmt.Sprintf("session-xrepo-%02d", i)
+		_, unsub, sErr := coordSvc.SubscribeSessionMessages("mcp-"+sid, aid, "mcp-sse", sid, "host", "")
+		if sErr != nil {
+			t.Fatalf("SubscribeSessionMessages(%s): %v", aid, sErr)
+		}
+		defer unsub()
+	}
+
+	// 3. Seed one real non-SSE working peer in snissn/demo.
+	if out, isErr := postTestMCPTool(t, ts.URL, nil, "register_turn", map[string]any{
+		"agent_id":   "agent-real-peer",
+		"session_id": "session-real-peer",
+		"repo":       "snissn/demo",
+		"status":     "working",
+		"summary":    "Working on TreeDB WAL compaction recovery crash",
+	}); isErr {
+		t.Fatalf("seed real peer turn: %+v", out)
+	}
+
+	// Caller acquires a lease on snissn/demo: must see agent-real-peer and MUST NOT
+	// see agent-done-sse, agent-idle-sse, or any agent-xrepo-* peer.
+	out, isErr := postTestMCPTool(t, ts.URL, nil, "agent_lease", map[string]any{
+		"action":     "acquire",
+		"resource":   "snissn/demo#lease-caller",
+		"repo":       "snissn/demo",
+		"agent_id":   "agent-caller",
+		"session_id": "session-caller",
+		"summary":    "Debugging TreeDB WAL compaction recovery crash",
+		"ttl_sec":    600,
+	})
+	if isErr {
+		t.Fatalf("caller acquire failed: %+v", out)
+	}
+	if len(out) != 2 {
+		t.Fatalf("expected 2 content blocks, got %d: %+v", len(out), out)
+	}
+	var res struct {
+		coord.LeaseResult
+		SemanticOverlaps []SemanticOverlap `json:"semantic_overlaps"`
+	}
+	if err := json.Unmarshal([]byte(out[0].Text), &res); err != nil {
+		t.Fatalf("decode caller acquire: %v", err)
+	}
+	var sawRealPeer bool
+	for _, ov := range res.SemanticOverlaps {
+		if ov.AgentID == "agent-done-sse" || ov.AgentID == "agent-idle-sse" {
+			t.Fatalf("inactive push-connected SSE peer emitted false-positive overlap: %+v", ov)
+		}
+		if strings.HasPrefix(ov.AgentID, "agent-xrepo-") {
+			t.Fatalf("cross-repo SSE peer leaked into overlaps: %+v", ov)
+		}
+		if ov.Kind == "active_session" && ov.AgentID == "agent-real-peer" {
+			sawRealPeer = true
+		}
+	}
+	if !sawRealPeer {
+		t.Fatalf("same-repo active peer was starved by cross-repo SSE peers: %+v", res.SemanticOverlaps)
+	}
+
+	// 4. Moved agent session exclusion check:
+	// agent-moved holds an active lease explicitly bound to session-moved-s1,
+	// then later records presence under session-moved-s2. A subsequent acquire
+	// by agent-moved with omitted session_id resolves via presence to session-moved-s2
+	// and must NOT misclassify the session-moved-s1 lease as self.
+	if outOld, isErr := postTestMCPTool(t, ts.URL, nil, "agent_lease", map[string]any{
+		"action":     "acquire",
+		"resource":   "snissn/demo#lease-moved-old",
+		"repo":       "snissn/demo",
+		"agent_id":   "agent-moved",
+		"session_id": "session-moved-s1",
+		"summary":    "Adding OAuth billing invoice webhook handler",
+		"ttl_sec":    600,
+	}); isErr {
+		t.Fatalf("seed moved old lease: %+v", outOld)
+	}
+	if _, pErr := coordSvc.TouchPresence(context.Background(), coord.TouchPresenceInput{
+		AgentID:   "agent-moved",
+		SessionID: "session-moved-s2",
+		Repo:      "snissn/demo",
+		Status:    "working",
+		Summary:   "Starting new OAuth billing invoice session",
+	}); pErr != nil {
+		t.Fatalf("TouchPresence moved s2: %v", pErr)
+	}
+	outNew, isErr := postTestMCPTool(t, ts.URL, nil, "agent_lease", map[string]any{
+		"action":   "acquire",
+		"resource": "snissn/demo#lease-moved-new",
+		"repo":     "snissn/demo",
+		"agent_id": "agent-moved",
+		"summary":  "Implementing OAuth billing invoice webhook retry",
+		"ttl_sec":  600,
+	})
+	if isErr {
+		t.Fatalf("moved new lease acquire: %+v", outNew)
+	}
+	var movedRes struct {
+		coord.LeaseResult
+		SemanticOverlaps []SemanticOverlap `json:"semantic_overlaps"`
+	}
+	if err := json.Unmarshal([]byte(outNew[0].Text), &movedRes); err != nil {
+		t.Fatalf("decode moved new acquire: %v", err)
+	}
+	var sawOldMovedLease bool
+	for _, ov := range movedRes.SemanticOverlaps {
+		if ov.Kind == "active_lease" && ov.Resource == "snissn/demo#lease-moved-old" {
+			sawOldMovedLease = true
+		}
+	}
+	if !sawOldMovedLease {
+		t.Fatalf("expected lease from previous canonical session S1 to be reported when caller resolved to S2, got %+v", movedRes.SemanticOverlaps)
+	}
+}
+
 func TestExtractReferencedIssueNumbers(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -963,9 +1293,10 @@ func TestExtractReferencedIssueNumbers(t *testing.T) {
 		{name: "hash_only", inputs: []string{"#42"}, want: []int{42}},
 		{name: "repo_hash", inputs: []string{"snissn/treedb-repo-mcp#180"}, want: []int{180}},
 		{name: "pr_prefixes", inputs: []string{"PR#12", "pr:34", "issue:56"}, want: []int{12, 34, 56}},
+		{name: "hyphenated_canonical_keys", inputs: []string{"snissn/gomap#PR-3848", "PR-42", "issue-99"}, want: []int{3848, 42, 99}},
 		{name: "github_urls", inputs: []string{"https://github.com/snissn/demo/issues/42#issuecomment-99", "https://github.com/snissn/demo/pull/77"}, want: []int{42, 77}},
 		{name: "multiple_adjacent", inputs: []string{"#42,#43", "#44#45"}, want: []int{42, 43, 44, 45}},
-		{name: "ignore_hex_and_paths", inputs: []string{"#42deadbeef", "internal/store/wal_v42.go", "commit_12345"}, want: nil},
+		{name: "ignore_hex_paths_and_embedded", inputs: []string{"#42deadbeef", "pr-42deadbeef", "sprint-42", "internal/store/wal_v42.go", "commit_12345"}, want: nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
