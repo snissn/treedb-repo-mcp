@@ -412,7 +412,7 @@ func TestFetchIdempotentAndSafePaths(t *testing.T) {
 	if err != nil || strings.HasPrefix(rel, "..") {
 		t.Fatalf("submodule pack dir %q escaped cache root %q", subRes.PackDir, cacheDir)
 	}
-	if !strings.Contains(filepath.ToSlash(rel), "sub%2Fv1.2.3") {
+	if !strings.Contains(filepath.ToSlash(rel), "sub%2fv1.2.3") {
 		t.Fatalf("expected escaped submodule tag directory, got rel=%q", rel)
 	}
 	assertPackSearchable(t, subRes.PackDir, "snissn/demo", "sub/v1.2.3", "SubmoduleTagSentinel")
@@ -763,4 +763,289 @@ func TestFetchIntoDirValidatesTargetIdentityAndExactMaxBytesAndSelfHealsCorruptG
 		t.Fatalf("expected CacheHit=false when self-healing corrupt generation")
 	}
 	assertPackSearchable(t, rHealed.PackDir, "snissn/upgrade", "v1.0.0", "UpgradeSentinelV1")
+}
+
+func TestFetchTargetLockHonorsContextCancelInProcess(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "pack-cache")
+	pack := buildPhysicalPackFixture(t, "snissn/lockcancel", "v1.0.0", "5555555555555555555555555555555555555555", "LockCancelSentinel", "")
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var enteredOnce sync.Once
+
+	gh := newMockGitHubReleaseServer(t)
+	gh.setRelease("snissn/lockcancel", "v1.0.0", &mockReleaseAsset{pack: pack, etag: `"lc-v1"`})
+
+	blockingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/repos/") {
+			enteredOnce.Do(func() { close(firstEntered) })
+			<-releaseFirst
+		}
+		gh.srv.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer blockingSrv.Close()
+
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := releasepack.Fetch(context.Background(), releasepack.FetchOptions{
+			Spec:       "snissn/lockcancel@v1.0.0",
+			CacheDir:   cacheDir,
+			APIBaseURL: blockingSrv.URL,
+		})
+		firstErrCh <- err
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first Fetch to reach asset download")
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel2()
+	start := time.Now()
+	_, err2 := releasepack.Fetch(ctx2, releasepack.FetchOptions{
+		Spec:       "snissn/lockcancel@v1.0.0",
+		CacheDir:   cacheDir,
+		APIBaseURL: blockingSrv.URL,
+	})
+	elapsed := time.Since(start)
+	close(releaseFirst)
+
+	if !errors.Is(err2, context.DeadlineExceeded) {
+		t.Fatalf("second Fetch err = %v, want context.DeadlineExceeded", err2)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("second Fetch waited %v instead of honoring context deadline", elapsed)
+	}
+	if err1 := <-firstErrCh; err1 != nil {
+		t.Fatalf("first Fetch failed after unblock: %v", err1)
+	}
+}
+
+func TestPinnedGenerationNotPrunedBySupersededOrCachePrune(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := filepath.Join(t.TempDir(), "pack-cache")
+	gh := newMockGitHubReleaseServer(t)
+
+	packV1 := buildPhysicalPackFixture(t, "snissn/pintarget", releasepack.DefaultReleaseTag, "6666666666666666666666666666666666666666", "PinSentinelV1", "")
+	packV2 := buildPhysicalPackFixture(t, "snissn/pintarget", releasepack.DefaultReleaseTag, "7777777777777777777777777777777777777777", "PinSentinelV2", "")
+	gh.setRelease("snissn/pintarget", releasepack.DefaultReleaseTag, &mockReleaseAsset{pack: packV1, etag: `"pin-v1"`})
+
+	r1, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:          "snissn/pintarget",
+		CacheDir:      cacheDir,
+		APIBaseURL:    gh.srv.URL,
+		PinGeneration: true,
+	})
+	if err != nil {
+		t.Fatalf("Fetch v1 pinned: %v", err)
+	}
+	if r1.ReleasePin == nil {
+		t.Fatal("expected non-nil ReleasePin for v1")
+	}
+	defer func() {
+		if r1.ReleasePin != nil {
+			r1.ReleasePin()
+		}
+	}()
+
+	gh.setRelease("snissn/pintarget", releasepack.DefaultReleaseTag, &mockReleaseAsset{pack: packV2, etag: `"pin-v2"`})
+	r2, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:          "snissn/pintarget",
+		CacheDir:      cacheDir,
+		APIBaseURL:    gh.srv.URL,
+		PinGeneration: true,
+	})
+	if err != nil {
+		t.Fatalf("Fetch v2 pinned: %v", err)
+	}
+	if r2.ReleasePin == nil {
+		t.Fatal("expected non-nil ReleasePin for v2")
+	}
+	defer func() {
+		if r2.ReleasePin != nil {
+			r2.ReleasePin()
+		}
+	}()
+
+	targetDir := filepath.Dir(r2.PackDir)
+	if err := releasepack.PruneTargetSuperseded(targetDir, filepath.Base(r2.PackDir)); err != nil {
+		t.Fatalf("PruneTargetSuperseded while v1 pinned: %v", err)
+	}
+	if _, err := os.Stat(r1.PackDir); err != nil {
+		t.Fatalf("pinned superseded generation v1 was pruned unexpectedly: %v", err)
+	}
+
+	pruneRes, err := releasepack.CachePrune(cacheDir, 0)
+	if err != nil {
+		t.Fatalf("CachePrune(0) while both pinned: %v", err)
+	}
+	if len(pruneRes.Removed) != 0 {
+		t.Fatalf("expected 0 removed generations while pinned, removed=%d", len(pruneRes.Removed))
+	}
+	assertPackSearchable(t, r1.PackDir, "snissn/pintarget", releasepack.DefaultReleaseTag, "PinSentinelV1")
+	assertPackSearchable(t, r2.PackDir, "snissn/pintarget", releasepack.DefaultReleaseTag, "PinSentinelV2")
+
+	// Releasing v1 pin lets PruneTargetSuperseded reclaim v1 while keeping pinned v2.
+	r1.ReleasePin()
+	r1.ReleasePin = nil
+	if err := releasepack.PruneTargetSuperseded(targetDir, filepath.Base(r2.PackDir)); err != nil {
+		t.Fatalf("PruneTargetSuperseded after unpinning v1: %v", err)
+	}
+	if _, err := os.Stat(r1.PackDir); !os.IsNotExist(err) {
+		t.Fatalf("expected unpinned superseded v1 to be removed, stat err=%v", err)
+	}
+	assertPackSearchable(t, r2.PackDir, "snissn/pintarget", releasepack.DefaultReleaseTag, "PinSentinelV2")
+
+	// Releasing v2 pin lets CachePrune(0) reclaim v2 as well.
+	r2.ReleasePin()
+	r2.ReleasePin = nil
+	pruneRes2, err := releasepack.CachePrune(cacheDir, 0)
+	if err != nil {
+		t.Fatalf("CachePrune(0) after unpinning v2: %v", err)
+	}
+	if len(pruneRes2.Removed) != 1 {
+		t.Fatalf("expected 1 removed generation after unpinning v2, got %d", len(pruneRes2.Removed))
+	}
+	if _, err := os.Stat(r2.PackDir); !os.IsNotExist(err) {
+		t.Fatalf("expected unpinned v2 to be removed, stat err=%v", err)
+	}
+}
+
+func TestCodeRabbitHardeningRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Case-distinct tags encode distinctly even on case-insensitive volumes.
+	low, err := releasepack.EscapeCacheTag("v1")
+	if err != nil {
+		t.Fatalf("EscapeCacheTag(v1): %v", err)
+	}
+	high, err := releasepack.EscapeCacheTag("V1")
+	if err != nil {
+		t.Fatalf("EscapeCacheTag(V1): %v", err)
+	}
+	if strings.EqualFold(low, high) {
+		t.Fatalf("expected case-distinct cache tags for v1 vs V1, got %q vs %q", low, high)
+	}
+
+	// 2. Truncated treedb/index.db fails ValidateGenerationDir -> offline miss & online self-heal.
+	cacheDir := filepath.Join(t.TempDir(), "pack-cache")
+	gh := newMockGitHubReleaseServer(t)
+	pack := buildPhysicalPackFixture(t, "snissn/trunc", "v1.0.0", "8888888888888888888888888888888888888888", "TruncSentinel", "")
+	gh.setRelease("snissn/trunc", "v1.0.0", &mockReleaseAsset{pack: pack, etag: `"t1"`})
+
+	r1, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/trunc@v1.0.0",
+		CacheDir:   cacheDir,
+		APIBaseURL: gh.srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Fetch trunc #1: %v", err)
+	}
+	if err := os.Truncate(filepath.Join(r1.PackDir, "treedb", "index.db"), 0); err != nil {
+		t.Fatalf("truncate index.db: %v", err)
+	}
+	if _, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/trunc@v1.0.0",
+		CacheDir:   cacheDir,
+		Offline:    true,
+		APIBaseURL: gh.srv.URL,
+	}); !errors.Is(err, releasepack.ErrOfflineCacheMiss) {
+		t.Fatalf("offline Fetch after 0-byte index.db err = %v, want ErrOfflineCacheMiss", err)
+	}
+	rHealed, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/trunc@v1.0.0",
+		CacheDir:   cacheDir,
+		APIBaseURL: gh.srv.URL,
+	})
+	if err != nil || rHealed.CacheHit {
+		t.Fatalf("online Fetch self-heal after 0-byte index.db = (%+v, %v), want fresh repair", rHealed, err)
+	}
+	assertPackSearchable(t, rHealed.PackDir, "snissn/trunc", "v1.0.0", "TruncSentinel")
+
+	// 3. Remote manifest targeting a different repo/tag is rejected (not ErrPackNotFound).
+	wrongPack := buildPhysicalPackFixture(t, "other/repo", "v9.9.9", "9999999999999999999999999999999999999999", "WrongTargetSentinel", "")
+	gh.setRelease("snissn/trunc", "v2.0.0", &mockReleaseAsset{pack: wrongPack, etag: `"wrong"`})
+	_, mismatchErr := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/trunc@v2.0.0",
+		CacheDir:   cacheDir,
+		APIBaseURL: gh.srv.URL,
+	})
+	if mismatchErr == nil || errors.Is(mismatchErr, releasepack.ErrPackNotFound) {
+		t.Fatalf("expected explicit target mismatch error (not ErrPackNotFound), got %v", mismatchErr)
+	}
+
+	// 4. Cross-origin asset URL does NOT receive Authorization bearer token,
+	//    and slash-containing release tag encodes "/" as "%2F" on the wire.
+	var sawAssetAuth atomic.Bool
+	var sawEncodedSlash atomic.Bool
+	crossAssetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			sawAssetAuth.Store(true)
+		}
+		gh.srv.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer crossAssetSrv.Close()
+
+	slashPack := buildPhysicalPackFixture(t, "snissn/authscope", "sub/v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "AuthScopeSentinel", "")
+	gh.setRelease("snissn/authscope", "sub/v1.0.0", &mockReleaseAsset{pack: slashPack, etag: `"a1"`})
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.EscapedPath(), "sub%2Fv1.0.0") {
+			sawEncodedSlash.Store(true)
+		}
+		if strings.HasPrefix(r.URL.Path, "/repos/") && strings.Contains(r.URL.Path, "/releases/tags/") {
+			if r.Header.Get("Authorization") != "Bearer secret-test-token" {
+				http.Error(w, "missing expected api auth", http.StatusUnauthorized)
+				return
+			}
+			// Point asset URLs to the separate cross-origin server (different port).
+			mName := releasepack.ManifestFileName
+			cName := releasepack.ChecksumFileName
+			aName := slashPack.Result.Manifest.ArchiveName
+			base := crossAssetSrv.URL + "/dl/snissn/authscope@sub/v1.0.0/"
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"tag_name":"sub/v1.0.0","assets":[`+
+				`{"name":%q,"url":%q,"browser_download_url":%q},`+
+				`{"name":%q,"url":%q,"browser_download_url":%q},`+
+				`{"name":%q,"url":%q,"browser_download_url":%q}`+
+				`]}`,
+				mName, base+mName, base+mName,
+				cName, base+cName, base+cName,
+				aName, base+aName, base+aName,
+			)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer apiSrv.Close()
+
+	rAuth, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/authscope@sub/v1.0.0",
+		CacheDir:   cacheDir,
+		APIBaseURL: apiSrv.URL,
+		Token:      "secret-test-token",
+	})
+	if err != nil {
+		t.Fatalf("Fetch with cross-origin asset server: %v", err)
+	}
+	if !sawEncodedSlash.Load() {
+		t.Fatal("expected slash tag to be percent-encoded (%2F) in GitHub release API URL")
+	}
+	if sawAssetAuth.Load() {
+		t.Fatal("Authorization bearer token leaked to cross-origin asset server")
+	}
+	assertPackSearchable(t, rAuth.PackDir, "snissn/authscope", "sub/v1.0.0", "AuthScopeSentinel")
+
+	// 5. Unreadable/corrupt .current.json fails closed during prune instead of deleting active gen.
+	targetDir := filepath.Dir(rAuth.PackDir)
+	if err := os.WriteFile(filepath.Join(targetDir, releasepack.CurrentPointerFileName), []byte("{corrupt"), 0o644); err != nil {
+		t.Fatalf("corrupt .current.json: %v", err)
+	}
+	if err := releasepack.PruneTargetSuperseded(targetDir, "gen-nonexistent"); err == nil {
+		t.Fatal("expected PruneTargetSuperseded to fail closed on corrupt .current.json")
+	}
+	if _, err := os.Stat(rAuth.PackDir); err != nil {
+		t.Fatalf("expected active generation to survive failed prune on corrupt pointer: %v", err)
+	}
 }

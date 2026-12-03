@@ -154,6 +154,16 @@ type resolvedPackSource struct {
 	IsRemote      bool
 	FetchOpts     releasepack.FetchOptions
 	PackSource    string
+	ReleasePin    func()
+}
+
+func (r *resolvedPackSource) Release() {
+	if r == nil || r.ReleasePin == nil {
+		return
+	}
+	rel := r.ReleasePin
+	r.ReleasePin = nil
+	rel()
 }
 
 func looksLikeLocalPackPath(spec string) bool {
@@ -219,6 +229,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 		Offline:                  pf.offline,
 		ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
 		APIBaseURL:               strings.TrimSpace(pf.apiBase),
+		PinGeneration:            true,
 	}
 	fRes, err := releasepack.Fetch(ctx, fetchOpts)
 	if err != nil {
@@ -233,6 +244,7 @@ func resolvePackSource(ctx context.Context, pf packFlags, embedCfg config.Embedd
 		IsRemote:      true,
 		FetchOpts:     fetchOpts,
 		PackSource:    fRes.Repo + "@" + fRes.Tag,
+		ReleasePin:    fRes.ReleasePin,
 	}, nil
 }
 
@@ -256,6 +268,7 @@ type packSyncController struct {
 	currentPackTag    string
 	currentGenDir     string
 	targetDir         string
+	currentPin        func()
 	srv               *mcpserver.Server
 	stderr            io.Writer
 }
@@ -272,7 +285,18 @@ func newPackSyncController(resolved resolvedPackSource, embedCfg config.Embeddin
 		currentPackTag:    resolved.Tag,
 		currentGenDir:     filepath.Base(resolved.DataDir),
 		targetDir:         filepath.Dir(resolved.DataDir),
+		currentPin:        resolved.ReleasePin,
 		stderr:            stderr,
+	}
+}
+
+func (c *packSyncController) releaseCurrentPin() {
+	c.mu.Lock()
+	rel := c.currentPin
+	c.currentPin = nil
+	c.mu.Unlock()
+	if rel != nil {
+		rel()
 	}
 }
 
@@ -317,14 +341,20 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 
 	opts := c.fetchOpts
 	opts.Refresh = true
+	opts.PinGeneration = true
 	res, err := releasepack.Fetch(ctx, opts)
 	if err != nil {
 		return false, releasepack.FetchResult{}, err
 	}
+	newPin := res.ReleasePin
+	res.ReleasePin = nil
 
 	newGenDir := filepath.Base(res.PackDir)
 	newTargetDir := filepath.Dir(res.PackDir)
 	if strings.EqualFold(res.ArchiveSHA256, c.currentArchiveSHA) && newGenDir == c.currentGenDir && newTargetDir == c.targetDir {
+		if newPin != nil {
+			newPin()
+		}
 		return false, res, nil
 	}
 
@@ -333,6 +363,9 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 	newCfg.Embedding = c.embedCfg
 	newStore, err := store.Open(newCfg, true)
 	if err != nil {
+		if newPin != nil {
+			newPin()
+		}
 		return false, res, fmt.Errorf("open refreshed pack store: %w", err)
 	}
 	newStatus := daemon.BuildStatusReport(newStore, nil)
@@ -345,16 +378,24 @@ func (c *packSyncController) RefreshNow(ctx context.Context) (bool, releasepack.
 	c.currentPackTag = res.Tag
 	c.statusMu.Unlock()
 
+	oldPin := c.currentPin
+	c.currentPin = newPin
 	c.currentArchiveSHA = res.ArchiveSHA256
 	c.currentGenDir = newGenDir
 	c.targetDir = newTargetDir
+
+	// Release the previous generation pin only AFTER SwapStore has drained active
+	// tool calls and closed the previous store, and BEFORE pruning superseded
+	// generations so this process's old generation can be reclaimed while any
+	// other live consumer's pin still protects its generation.
+	if oldPin != nil {
+		oldPin()
+	}
 
 	if c.stderr != nil {
 		fmt.Fprintf(c.stderr, "[pack-mcp] hot-swapped %s -> gen=%s sha=%s\n", c.packSource, newGenDir, res.IndexedSHA)
 	}
 
-	// Prune old unpinned generations only AFTER SwapStore has drained active
-	// tool calls and closed the previous store.
 	_ = releasepack.PruneTargetSuperseded(newTargetDir, newGenDir)
 	return true, res, swapErr
 }
@@ -386,6 +427,7 @@ func runPackMCPWithIO(
 	cfg := buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
 	st, err := store.Open(cfg, true)
 	if err != nil {
+		resolved.Release()
 		return err
 	}
 
@@ -425,6 +467,7 @@ func runPackMCPWithIO(
 		if active := srv.Store(); active != nil {
 			_ = active.Close()
 		}
+		ctrl.releaseCurrentPin()
 	}()
 
 	addr := strings.TrimSpace(cf.httpAddr)

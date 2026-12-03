@@ -2,10 +2,13 @@ package releasepack
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -64,6 +67,10 @@ type FetchOptions struct {
 	APIBaseURL string
 	// HTTPClient optionally overrides the HTTP client used for GitHub API & asset downloads.
 	HTTPClient *http.Client
+	// PinGeneration, when true, acquires a shared cross-process pin lease on the
+	// returned cache generation before releasing the per-target lock. Callers MUST
+	// invoke FetchResult.ReleasePin() once they close the opened store.
+	PinGeneration bool
 }
 
 // FetchResult summarizes a fetched or cached physical release pack.
@@ -77,6 +84,9 @@ type FetchResult struct {
 	ArchiveBytes  int64    `json:"archive_bytes"`
 	UnpackedBytes int64    `json:"unpacked_bytes"`
 	Manifest      Manifest `json:"manifest"`
+	// ReleasePin releases the shared generation lease acquired when
+	// FetchOptions.PinGeneration is true (nil when unpinned).
+	ReleasePin func() `json:"-"`
 }
 
 type ghReleaseAsset struct {
@@ -136,6 +146,18 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 	}
 	defer unlock()
 
+	finish := func(genDir string, cacheHit bool, m Manifest) (FetchResult, error) {
+		res := buildFetchResult(target, genDir, cacheHit, m)
+		if opts.PinGeneration {
+			relPin, pinErr := PinGeneration(genDir)
+			if pinErr != nil {
+				return FetchResult{}, pinErr
+			}
+			res.ReleasePin = relPin
+		}
+		return res, nil
+	}
+
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 
 	var (
@@ -146,7 +168,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 	)
 	if ptr, err := ReadCurrentPointer(targetDir); err == nil {
 		if genDir, joinErr := safeJoinUnder(targetDir, ptr.GenerationDir); joinErr == nil {
-			if m, valErr := ValidateGenerationDir(genDir, ptr.ArchiveSHA256); valErr == nil {
+			if m, valErr := ValidateGenerationDir(genDir, ptr.ArchiveSHA256); valErr == nil && manifestMatchesTarget(m, target) {
 				cachedOK = true
 				cachedPtr = ptr
 				cachedManifest = m
@@ -165,7 +187,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		}
 		cachedPtr.LastAccessedAt = nowStr
 		_ = WriteCurrentPointer(targetDir, cachedPtr)
-		return buildFetchResult(target, cachedGenDir, true, cachedManifest), nil
+		return finish(cachedGenDir, true, cachedManifest)
 	}
 
 	// Versioned tags (non-latest) with !Refresh return immediately with 0 HTTP requests.
@@ -175,10 +197,13 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		}
 		cachedPtr.LastAccessedAt = nowStr
 		_ = WriteCurrentPointer(targetDir, cachedPtr)
-		return buildFetchResult(target, cachedGenDir, true, cachedManifest), nil
+		return finish(cachedGenDir, true, cachedManifest)
 	}
 
-	client, apiBase, token := resolveFetchHTTP(opts)
+	client, apiBase, token, err := resolveFetchHTTP(opts)
+	if err != nil {
+		return FetchResult{}, err
+	}
 
 	rel, err := fetchGitHubRelease(ctx, client, apiBase, target, token)
 	if err != nil {
@@ -194,7 +219,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 	if cachedOK {
 		ifNoneMatch = strings.TrimSpace(cachedPtr.ManifestETag)
 	}
-	manifestRaw, newETag, notModified, err := fetchManifestAsset(ctx, client, manifestURL, token, ifNoneMatch)
+	manifestRaw, newETag, notModified, err := fetchManifestAsset(ctx, client, apiBase, manifestURL, token, ifNoneMatch)
 	if err != nil {
 		return FetchResult{}, err
 	}
@@ -204,26 +229,29 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		}
 		cachedPtr.LastAccessedAt = nowStr
 		_ = WriteCurrentPointer(targetDir, cachedPtr)
-		return buildFetchResult(target, cachedGenDir, true, cachedManifest), nil
+		return finish(cachedGenDir, true, cachedManifest)
 	}
 
 	outerManifest, err := parseAndValidateFetchedManifest(manifestRaw)
 	if err != nil {
 		return FetchResult{}, err
 	}
+	if !manifestMatchesTarget(outerManifest, target) {
+		return FetchResult{}, fmt.Errorf("releasepack: remote manifest target mismatch: got %s@%s, want %s@%s", outerManifest.Repo, outerManifest.Tag, target.Repo, target.Tag)
+	}
 	if err := checkEmbedFingerprint(outerManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
 		return FetchResult{}, err
 	}
 
-	// Rolling tag / refresh hit when archive_sha256 matches the cached generation: 0 archive GETs.
-	if cachedOK && strings.EqualFold(cachedPtr.ArchiveSHA256, outerManifest.ArchiveSHA256) {
+	// Rolling tag / refresh hit when archive_sha256 AND verified pack metadata match the cached generation: 0 archive GETs.
+	if cachedOK && strings.EqualFold(cachedPtr.ArchiveSHA256, outerManifest.ArchiveSHA256) && manifestsMatchMetadata(outerManifest, cachedManifest) {
 		cachedPtr.LastAccessedAt = nowStr
 		if newETag != "" {
 			cachedPtr.ManifestETag = newETag
 		}
-		cachedPtr.IndexedSHA = outerManifest.IndexedSHA
+		cachedPtr.IndexedSHA = cachedManifest.IndexedSHA
 		_ = WriteCurrentPointer(targetDir, cachedPtr)
-		return buildFetchResult(target, cachedGenDir, true, outerManifest), nil
+		return finish(cachedGenDir, true, cachedManifest)
 	}
 
 	// Enforce size guardrail BEFORE issuing archive download GET.
@@ -241,24 +269,25 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		return FetchResult{}, err
 	}
 
-	// If this exact immutable generation already exists intact (for example,
-	// rollback to a previously cached commit), promote .current.json with 0 archive GETs.
-	if existingM, valErr := ValidateGenerationDir(genDir, outerManifest.ArchiveSHA256); valErr == nil {
+	// If this exact immutable generation already exists intact with matching
+	// verified metadata (for example, rollback to a previously cached commit),
+	// promote .current.json with 0 archive GETs.
+	if existingM, valErr := ValidateGenerationDir(genDir, outerManifest.ArchiveSHA256); valErr == nil && manifestsMatchMetadata(outerManifest, existingM) {
 		ptr := CurrentPointer{
 			GenerationDir:  genName,
-			ArchiveSHA256:  strings.ToLower(outerManifest.ArchiveSHA256),
-			IndexedSHA:     outerManifest.IndexedSHA,
+			ArchiveSHA256:  strings.ToLower(existingM.ArchiveSHA256),
+			IndexedSHA:     existingM.IndexedSHA,
 			ManifestETag:   newETag,
 			Tag:            target.Tag,
 			Repo:           target.Repo,
-			ArchiveBytes:   outerManifest.ArchiveBytes,
-			UnpackedBytes:  outerManifest.UnpackedBytes,
+			ArchiveBytes:   existingM.ArchiveBytes,
+			UnpackedBytes:  existingM.UnpackedBytes,
 			LastAccessedAt: nowStr,
 		}
 		if err := WriteCurrentPointer(targetDir, ptr); err != nil {
 			return FetchResult{}, err
 		}
-		return buildFetchResult(target, genDir, true, existingM), nil
+		return finish(genDir, true, existingM)
 	}
 
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
@@ -273,7 +302,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 	defer os.RemoveAll(stageDir)
 
 	extractDir := filepath.Join(stageDir, "extract")
-	if err := downloadAndExtractVerified(ctx, client, rel, token, target, outerManifest, stageDir, extractDir, maxUnpacked); err != nil {
+	if err := downloadAndExtractVerified(ctx, client, apiBase, rel, token, target, outerManifest, stageDir, extractDir, maxUnpacked); err != nil {
 		return FetchResult{}, err
 	}
 
@@ -310,7 +339,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		return FetchResult{}, err
 	}
 
-	return buildFetchResult(target, genDir, false, outerManifest), nil
+	return finish(genDir, false, outerManifest)
 }
 
 // FetchIntoDir fetches and verifies a physical TreeDB release pack into a
@@ -329,6 +358,10 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		return FetchResult{}, errors.New("releasepack: destDataDir is required")
 	}
 	destClean = filepath.Clean(destClean)
+	absDest, err := filepath.Abs(destClean)
+	if err != nil {
+		return FetchResult{}, fmt.Errorf("releasepack: resolve destDataDir %q: %w", destClean, err)
+	}
 
 	spec := strings.TrimSpace(opts.Spec)
 	if spec == "" {
@@ -338,6 +371,15 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 	if err != nil {
 		return FetchResult{}, err
 	}
+
+	// Serialize direct installs by destination directory across goroutines and
+	// processes so two concurrent FetchIntoDir calls targeting the same directory
+	// can never interleave treedb/ and treedb-index-manifest.json updates.
+	unlockDest, err := acquireTargetLock(ctx, destInstallLockPath(absDest))
+	if err != nil {
+		return FetchResult{}, err
+	}
+	defer unlockDest()
 
 	existingM, hasExisting := Manifest{}, false
 	if m, valErr := ValidateGenerationDir(destClean, ""); valErr == nil {
@@ -363,7 +405,10 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		return buildFetchResult(target, destClean, true, existingM), nil
 	}
 
-	client, apiBase, token := resolveFetchHTTP(opts)
+	client, apiBase, token, err := resolveFetchHTTP(opts)
+	if err != nil {
+		return FetchResult{}, err
+	}
 	rel, err := fetchGitHubRelease(ctx, client, apiBase, target, token)
 	if err != nil {
 		return FetchResult{}, err
@@ -373,7 +418,7 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 	if manifestURL == "" {
 		return FetchResult{}, fmt.Errorf("%w: asset %s missing from release %s@%s", ErrPackNotFound, ManifestFileName, target.Repo, target.Tag)
 	}
-	manifestRaw, _, _, err := fetchManifestAsset(ctx, client, manifestURL, token, "")
+	manifestRaw, _, _, err := fetchManifestAsset(ctx, client, apiBase, manifestURL, token, "")
 	if err != nil {
 		return FetchResult{}, err
 	}
@@ -382,12 +427,15 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 	if err != nil {
 		return FetchResult{}, err
 	}
+	if !manifestMatchesTarget(outerManifest, target) {
+		return FetchResult{}, fmt.Errorf("releasepack: remote manifest target mismatch: got %s@%s, want %s@%s", outerManifest.Repo, outerManifest.Tag, target.Repo, target.Tag)
+	}
 	if err := checkEmbedFingerprint(outerManifest, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
 		return FetchResult{}, err
 	}
 
-	if existingMatchesTarget && strings.EqualFold(existingM.ArchiveSHA256, outerManifest.ArchiveSHA256) {
-		return buildFetchResult(target, destClean, true, outerManifest), nil
+	if existingMatchesTarget && strings.EqualFold(existingM.ArchiveSHA256, outerManifest.ArchiveSHA256) && manifestsMatchMetadata(outerManifest, existingM) {
+		return buildFetchResult(target, destClean, true, existingM), nil
 	}
 
 	maxUnpacked, err := checkFetchSizeGuardrail(outerManifest, opts.MaxBytes, opts.Yes)
@@ -403,10 +451,22 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("releasepack: create staging dir: %w", err)
 	}
-	defer os.RemoveAll(stageDir)
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
 
 	extractDir := filepath.Join(stageDir, "extract")
-	if err := downloadAndExtractVerified(ctx, client, rel, token, target, outerManifest, stageDir, extractDir, maxUnpacked); err != nil {
+	if err := downloadAndExtractVerified(ctx, client, apiBase, rel, token, target, outerManifest, stageDir, extractDir, maxUnpacked); err != nil {
+		return FetchResult{}, err
+	}
+
+	// Prepare manifest bytes BEFORE replacing treedb/ so encoding cannot fail
+	// mid-commit.
+	outerBytes, err := EncodeManifestJSON(outerManifest)
+	if err != nil {
 		return FetchResult{}, err
 	}
 
@@ -420,18 +480,24 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		}
 		hadPrevDB = true
 	}
-	if err := os.Rename(srcDB, dstDB); err != nil {
-		if hadPrevDB {
-			_ = os.Rename(backupDB, dstDB)
+	rollbackDB := func() {
+		if !hadPrevDB {
+			_ = os.RemoveAll(dstDB)
+			return
 		}
+		_ = os.RemoveAll(dstDB)
+		if rbErr := os.Rename(backupDB, dstDB); rbErr != nil {
+			// Retain stageDir containing backupDB so the previous DB is not lost.
+			cleanupStage = false
+		}
+	}
+	if err := os.Rename(srcDB, dstDB); err != nil {
+		rollbackDB()
 		return FetchResult{}, fmt.Errorf("releasepack: install treedb into %q: %w", destClean, err)
 	}
 
-	outerBytes, err := EncodeManifestJSON(outerManifest)
-	if err != nil {
-		return FetchResult{}, err
-	}
 	if err := writeFileAtomic(filepath.Join(destClean, ManifestFileName), outerBytes, 0o644); err != nil {
+		rollbackDB()
 		return FetchResult{}, fmt.Errorf("releasepack: write installed manifest: %w", err)
 	}
 
@@ -441,6 +507,7 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 func downloadAndExtractVerified(
 	ctx context.Context,
 	client *http.Client,
+	apiBase string,
 	rel ghReleasePayload,
 	token string,
 	target PackTarget,
@@ -456,7 +523,7 @@ func downloadAndExtractVerified(
 
 	checksumPath := ""
 	if csURL := rel.assetURL(ChecksumFileName, token); csURL != "" {
-		csRaw, err := downloadAssetBytes(ctx, client, csURL, token, maxChecksumReadBytes)
+		csRaw, err := downloadAssetBytes(ctx, client, apiBase, csURL, token, maxChecksumReadBytes)
 		if err != nil {
 			return fmt.Errorf("releasepack: download checksum sidecar: %w", err)
 		}
@@ -474,7 +541,7 @@ func downloadAndExtractVerified(
 	if maxArchiveDownload <= 0 {
 		maxArchiveDownload = DefaultMaxFetchBytes
 	}
-	if err := downloadAssetToFile(ctx, client, archiveURL, token, tmpArchive, maxArchiveDownload); err != nil {
+	if err := downloadAssetToFile(ctx, client, apiBase, archiveURL, token, tmpArchive, maxArchiveDownload); err != nil {
 		return fmt.Errorf("releasepack: download archive %s: %w", outerManifest.ArchiveName, err)
 	}
 
@@ -500,7 +567,7 @@ func downloadAndExtractVerified(
 	return nil
 }
 
-func resolveFetchHTTP(opts FetchOptions) (*http.Client, string, string) {
+func resolveFetchHTTP(opts FetchOptions) (*http.Client, string, string, error) {
 	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
 	if apiBase == "" {
 		apiBase = strings.TrimRight(strings.TrimSpace(os.Getenv("TREEDB_MCP_RELEASEPACK_API_BASE")), "/")
@@ -508,10 +575,32 @@ func resolveFetchHTTP(opts FetchOptions) (*http.Client, string, string) {
 	if apiBase == "" {
 		apiBase = "https://api.github.com"
 	}
-	client := opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
+	baseURL, err := validateTrustedAPIBase(apiBase)
+	if err != nil {
+		return nil, "", "", err
 	}
+	baseClient := opts.HTTPClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 5 * time.Minute}
+	}
+	clientCopy := *baseClient
+	prevCheckRedirect := baseClient.CheckRedirect
+	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := validateAssetRedirectURL(req.URL, baseURL); err != nil {
+			return err
+		}
+		if !sameOriginURL(req.URL, baseURL) {
+			req.Header.Del("Authorization")
+		}
+		if prevCheckRedirect != nil {
+			return prevCheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+
 	token := strings.TrimSpace(opts.Token)
 	if token == "" {
 		token = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
@@ -519,15 +608,72 @@ func resolveFetchHTTP(opts FetchOptions) (*http.Client, string, string) {
 			token = strings.TrimSpace(os.Getenv("GH_TOKEN"))
 		}
 	}
-	return client, apiBase, token
+	return &clientCopy, apiBase, token, nil
 }
 
-func escapeTagPathSegments(tag string) string {
-	segs := strings.Split(tag, "/")
-	for i, s := range segs {
-		segs[i] = url.PathEscape(s)
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
 	}
-	return strings.Join(segs, "/")
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func validateTrustedAPIBase(apiBase string) (*url.URL, error) {
+	u, err := url.Parse(apiBase)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("releasepack: invalid API base URL %q", apiBase)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
+		return u, nil
+	}
+	if scheme == "http" && isLoopbackHost(u.Hostname()) {
+		return u, nil
+	}
+	return nil, fmt.Errorf("releasepack: API base URL %q must use https (or loopback http for tests)", apiBase)
+}
+
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func validateAssetRedirectURL(targetURL, trustedAPIBase *url.URL) error {
+	if targetURL == nil || targetURL.Host == "" {
+		return errors.New("releasepack: invalid empty asset URL")
+	}
+	scheme := strings.ToLower(targetURL.Scheme)
+	if scheme == "https" {
+		return nil
+	}
+	if scheme == "http" && isLoopbackHost(targetURL.Hostname()) && trustedAPIBase != nil && strings.EqualFold(trustedAPIBase.Scheme, "http") && isLoopbackHost(trustedAPIBase.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("releasepack: refusing non-HTTPS asset URL %q", targetURL.String())
+}
+
+func shouldAttachBearerToken(rawURL, apiBase string) (bool, error) {
+	baseURL, err := validateTrustedAPIBase(apiBase)
+	if err != nil {
+		return false, err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false, fmt.Errorf("releasepack: invalid asset URL %q: %w", rawURL, err)
+	}
+	if err := validateAssetRedirectURL(u, baseURL); err != nil {
+		return false, err
+	}
+	return sameOriginURL(u, baseURL), nil
+}
+
+func destInstallLockPath(absDest string) string {
+	sum := sha256.Sum256([]byte(absDest))
+	return filepath.Join(filepath.Dir(absDest), ".treedb-pack-into-"+hex.EncodeToString(sum[:8])+".lock")
 }
 
 func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBase string, target PackTarget, token string) (ghReleasePayload, error) {
@@ -535,15 +681,19 @@ func fetchGitHubRelease(ctx context.Context, client *http.Client, apiBase string
 		apiBase,
 		url.PathEscape(target.Owner),
 		url.PathEscape(target.Name),
-		escapeTagPathSegments(target.Tag),
+		url.PathEscape(target.Tag),
 	)
+	attachAuth, err := shouldAttachBearerToken(relURL, apiBase)
+	if err != nil {
+		return ghReleasePayload{}, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relURL, nil)
 	if err != nil {
 		return ghReleasePayload{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "treedb-repo-mcp")
-	if token != "" {
+	if token != "" && attachAuth {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
@@ -615,14 +765,18 @@ func decodeGHReleasePayload(raw []byte) (ghReleasePayload, error) {
 	return out, nil
 }
 
-func fetchManifestAsset(ctx context.Context, client *http.Client, assetURL, token, ifNoneMatch string) ([]byte, string, bool, error) {
+func fetchManifestAsset(ctx context.Context, client *http.Client, apiBase, assetURL, token, ifNoneMatch string) ([]byte, string, bool, error) {
+	attachAuth, err := shouldAttachBearerToken(assetURL, apiBase)
+	if err != nil {
+		return nil, "", false, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return nil, "", false, err
 	}
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "treedb-repo-mcp")
-	if token != "" {
+	if token != "" && attachAuth {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	if ifNoneMatch != "" {
@@ -650,14 +804,18 @@ func fetchManifestAsset(ctx context.Context, client *http.Client, assetURL, toke
 	return raw, strings.TrimSpace(resp.Header.Get("ETag")), false, nil
 }
 
-func downloadAssetBytes(ctx context.Context, client *http.Client, assetURL, token string, maxBytes int64) ([]byte, error) {
+func downloadAssetBytes(ctx context.Context, client *http.Client, apiBase, assetURL, token string, maxBytes int64) ([]byte, error) {
+	attachAuth, err := shouldAttachBearerToken(assetURL, apiBase)
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "treedb-repo-mcp")
-	if token != "" {
+	if token != "" && attachAuth {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
@@ -678,14 +836,18 @@ func downloadAssetBytes(ctx context.Context, client *http.Client, assetURL, toke
 	return raw, nil
 }
 
-func downloadAssetToFile(ctx context.Context, client *http.Client, assetURL, token, dstPath string, expectedMaxBytes int64) error {
+func downloadAssetToFile(ctx context.Context, client *http.Client, apiBase, assetURL, token, dstPath string, expectedMaxBytes int64) error {
+	attachAuth, err := shouldAttachBearerToken(assetURL, apiBase)
+	if err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("User-Agent", "treedb-repo-mcp")
-	if token != "" {
+	if token != "" && attachAuth {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
@@ -751,6 +913,15 @@ func checkEmbedFingerprint(m Manifest, expectedFP string, allowMismatch bool) er
 func manifestMatchesTarget(m Manifest, target PackTarget) bool {
 	return strings.EqualFold(strings.TrimSpace(m.Repo), strings.TrimSpace(target.Repo)) &&
 		strings.TrimSpace(m.Tag) == strings.TrimSpace(target.Tag)
+}
+
+func manifestsMatchMetadata(outer, installed Manifest) bool {
+	if verifyManifestParity(outer, installed) != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(outer.ArchiveSHA256), strings.TrimSpace(installed.ArchiveSHA256)) &&
+		outer.ArchiveBytes == installed.ArchiveBytes &&
+		outer.UnpackedBytes == installed.UnpackedBytes
 }
 
 func addManifestExtractHeadroom(base int64) int64 {

@@ -192,17 +192,25 @@ func validateReleaseTag(tag string) error {
 }
 
 // EscapeCacheTag encodes a validated GitHub release tag (including submodule tags
-// containing "/") into a collision-free single filesystem path component.
+// containing "/") into a collision-free single filesystem path component that
+// stays unambiguous even on case-insensitive volumes (macOS/Windows) by emitting
+// only lowercase ASCII characters and lowercase percent-escapes (%xx).
 func EscapeCacheTag(tag string) (string, error) {
 	if err := validateReleaseTag(tag); err != nil {
 		return "", err
 	}
-	escaped := url.PathEscape(tag)
-	if strings.HasPrefix(escaped, ".") {
-		escaped = "%2E" + escaped[1:]
+	var b strings.Builder
+	b.Grow(len(tag) + 8)
+	for i := 0; i < len(tag); i++ {
+		c := tag[i]
+		isLowerSafe := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || (c == '.' && i > 0)
+		if isLowerSafe {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02x", c)
+		}
 	}
-	// Guard against colon or other platform-unsafe chars.
-	escaped = strings.ReplaceAll(escaped, ":", "%3A")
+	escaped := b.String()
 	if err := ValidateArchiveBaseName(escaped); err != nil {
 		return "", fmt.Errorf("releasepack: escape tag %q: %w", tag, err)
 	}
@@ -339,16 +347,21 @@ func generationDirNameForSHA(archiveSHA256 string) (string, error) {
 }
 
 // ValidateGenerationDir checks that genDir contains an intact physical TreeDB
-// index (treedb/index.db) and a valid treedb-index-manifest.json matching
-// expectedArchiveSHA (when non-empty).
+// index (treedb/index.db), a valid treedb-index-manifest.json matching
+// expectedArchiveSHA (when non-empty), and every regular file declared in
+// manifest.Files with intact non-truncated sizes.
 func ValidateGenerationDir(genDir, expectedArchiveSHA string) (Manifest, error) {
-	indexPath := filepath.Join(genDir, "treedb", "index.db")
-	fi, err := os.Stat(indexPath)
+	dbDir := filepath.Join(genDir, "treedb")
+	indexPath := filepath.Join(dbDir, "index.db")
+	fi, err := os.Lstat(indexPath)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("releasepack: missing %q: %w", indexPath, err)
 	}
 	if !fi.Mode().IsRegular() {
 		return Manifest{}, fmt.Errorf("releasepack: %q is not a regular file", indexPath)
+	}
+	if fi.Size() <= 0 {
+		return Manifest{}, fmt.Errorf("releasepack: %q is empty", indexPath)
 	}
 	m, err := ReadManifestFile(filepath.Join(genDir, ManifestFileName))
 	if err != nil {
@@ -356,6 +369,32 @@ func ValidateGenerationDir(genDir, expectedArchiveSHA string) (Manifest, error) 
 	}
 	if err := validateOuterManifest(m); err != nil {
 		return Manifest{}, err
+	}
+	if len(m.Files) == 0 {
+		return Manifest{}, errors.New("releasepack: cached generation manifest has empty files list")
+	}
+	for _, mf := range m.Files {
+		fp, joinErr := safeJoinUnder(genDir, mf.Path)
+		if joinErr != nil {
+			return Manifest{}, fmt.Errorf("releasepack: invalid manifest file path %q: %w", mf.Path, joinErr)
+		}
+		stat, statErr := os.Lstat(fp)
+		if statErr != nil {
+			return Manifest{}, fmt.Errorf("releasepack: missing installed file %q: %w", mf.Path, statErr)
+		}
+		if !stat.Mode().IsRegular() {
+			return Manifest{}, fmt.Errorf("releasepack: installed file %q is not a regular file", mf.Path)
+		}
+		if mf.Path == "treedb/index.db" {
+			// RebindDurableRootSnapshotLayoutWithContextV1 updates durable-root
+			// metadata inside index.db after extraction, which may preserve or
+			// grow its page count, so require non-empty and >= manifest size.
+			if stat.Size() <= 0 || stat.Size() < mf.Bytes {
+				return Manifest{}, fmt.Errorf("releasepack: installed file %q truncated (got %d, want >= %d)", mf.Path, stat.Size(), mf.Bytes)
+			}
+		} else if stat.Size() != mf.Bytes {
+			return Manifest{}, fmt.Errorf("releasepack: installed file %q size mismatch (got %d, want %d)", mf.Path, stat.Size(), mf.Bytes)
+		}
 	}
 	if want := strings.ToLower(strings.TrimSpace(expectedArchiveSHA)); want != "" {
 		if !strings.EqualFold(m.ArchiveSHA256, want) {
@@ -382,8 +421,12 @@ func PruneTargetSuperseded(targetDir, keepGen string) error {
 
 	keepClean := strings.TrimSpace(keepGen)
 	activeGen := keepClean
-	if ptr, err := ReadCurrentPointer(targetClean); err == nil && ptr.GenerationDir != "" {
-		activeGen = ptr.GenerationDir
+	if ptr, ptrErr := ReadCurrentPointer(targetClean); ptrErr == nil {
+		if ptr.GenerationDir != "" {
+			activeGen = ptr.GenerationDir
+		}
+	} else if !errors.Is(ptrErr, os.ErrNotExist) {
+		return fmt.Errorf("releasepack: read active pointer before prune in %q: %w", targetClean, ptrErr)
 	}
 	entries, err := os.ReadDir(targetClean)
 	if err != nil {
@@ -400,7 +443,11 @@ func PruneTargetSuperseded(targetDir, keepGen string) error {
 		if e.Name() == keepClean || e.Name() == activeGen {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(targetClean, e.Name())); err != nil && firstErr == nil {
+		genPath := filepath.Join(targetClean, e.Name())
+		if isGenerationPinned(genPath) {
+			continue
+		}
+		if err := os.RemoveAll(genPath); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -559,7 +606,17 @@ func CachePrune(cacheDir string, budgetBytes int64) (CachePruneResult, error) {
 		if err != nil {
 			return CachePruneResult{}, err
 		}
-		if ptr, ptrErr := ReadCurrentPointer(e.TargetDir); ptrErr == nil && ptr.GenerationDir == e.GenerationDir {
+		ptr, ptrErr := ReadCurrentPointer(e.TargetDir)
+		if ptrErr != nil && !errors.Is(ptrErr, os.ErrNotExist) {
+			unlock()
+			return CachePruneResult{}, fmt.Errorf("releasepack: read active pointer before prune in %q: %w", e.TargetDir, ptrErr)
+		}
+		if ptrErr == nil && ptr.GenerationDir == e.GenerationDir {
+			unlock()
+			kept = append(kept, e)
+			continue
+		}
+		if isGenerationPinned(e.PackDir) {
 			unlock()
 			kept = append(kept, e)
 			continue
@@ -585,6 +642,11 @@ func CachePrune(cacheDir string, budgetBytes int64) (CachePruneResult, error) {
 		unlock, err := acquireTargetLock(context.Background(), targetLockPathFromTargetDir(e.TargetDir))
 		if err != nil {
 			return CachePruneResult{}, err
+		}
+		if isGenerationPinned(e.PackDir) {
+			unlock()
+			kept = append(kept, e)
+			continue
 		}
 		ptr, ptrErr := ReadCurrentPointer(e.TargetDir)
 		// Only remove .current.json when it still points to this exact generation

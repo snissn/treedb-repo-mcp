@@ -129,6 +129,9 @@ func runCacheWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 		if err := fs.Parse(subArgs); err != nil {
 			return err
 		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("cache ls does not accept positional arguments: %s", strings.Join(fs.Args(), " "))
+		}
 		resolved := releasepack.ResolveCacheDir(*cacheDir)
 		entries, err := releasepack.CacheList(resolved)
 		if err != nil {
@@ -174,6 +177,9 @@ func runCacheWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 		asJSON := fs.Bool("json", false, "Print prune summary as JSON")
 		if err := fs.Parse(subArgs); err != nil {
 			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("cache prune does not accept positional arguments: %s", strings.Join(fs.Args(), " "))
 		}
 		res, err := releasepack.CachePrune(*cacheDir, *budgetBytes)
 		if err != nil {

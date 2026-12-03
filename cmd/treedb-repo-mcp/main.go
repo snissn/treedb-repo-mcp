@@ -836,6 +836,12 @@ func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 
 	var cfg config.Config
 	var err error
+	var releasePackPin func()
+	defer func() {
+		if releasePackPin != nil {
+			releasePackPin()
+		}
+	}()
 	isPackMode := strings.TrimSpace(pf.pack) != ""
 	if isPackMode {
 		explicit := collectExplicitFlags(fs)
@@ -850,6 +856,7 @@ func runQueryWithWriters(ctx context.Context, args []string, stdout, stderr io.W
 		if err != nil {
 			return err
 		}
+		releasePackPin = resolved.ReleasePin
 		cfg = buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
 	} else {
 		if strings.TrimSpace(cf.configPath) != "" {
@@ -1097,6 +1104,7 @@ func runStatusWithWriters(ctx context.Context, args []string, stdout, stderr io.
 		if err != nil {
 			return err
 		}
+		defer resolved.Release()
 		cfg := buildReadOnlyPackConfigFromResolved(resolved, embedCfg)
 		st, err := store.Open(cfg, true)
 		if err != nil {

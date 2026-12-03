@@ -454,6 +454,14 @@ func TestCLIFetchCacheQueryStatusAndMCPPack(t *testing.T) {
 		t.Fatalf("mcp --pack --http shutdown error: %v", err)
 	}
 
+	// 7b. `cache ls` and `cache prune` reject unexpected positional operands.
+	if err := runCacheWithWriters(ctx, []string{"ls", "--cache-dir", cacheDir, "snissn/cli-pack"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatalf("expected cache ls with extra operand to fail")
+	}
+	if err := runCacheWithWriters(ctx, []string{"prune", "--cache-dir", cacheDir, "--budget-bytes", "0", "snissn/cli-pack"}, &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatalf("expected cache prune with extra operand to fail")
+	}
+
 	// 8. `cache prune --budget-bytes 0 --json` reclaims all cached entries cleanly.
 	out.Reset()
 	errBuf.Reset()
