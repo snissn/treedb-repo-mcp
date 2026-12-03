@@ -311,7 +311,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		// If an intact genDir already exists, reuse it; if it is corrupt or
 		// incomplete, move it aside under the per-target lock and promote the
 		// verified replacement so the cache self-heals.
-		if _, valErr := ValidateGenerationDir(genDir, outerManifest.ArchiveSHA256); valErr != nil {
+		if existingM, valErr := ValidateGenerationDir(genDir, outerManifest.ArchiveSHA256); valErr != nil || !manifestsMatchMetadata(outerManifest, existingM) {
 			brokenPath := filepath.Join(targetDir, fmt.Sprintf(".broken-%s-%d", genName, time.Now().UnixNano()))
 			if mvErr := os.Rename(genDir, brokenPath); mvErr == nil {
 				_ = os.RemoveAll(brokenPath)
