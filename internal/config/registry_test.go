@@ -547,6 +547,14 @@ data_dir = "` + filepath.Join(tmp, "data-mixed-custom") + `"
 [sources.embedding]
 preset = "embeddinggemma-2"
 query_prefix = "custom-doc-prefix: "
+
+[[sources]]
+name = "explicit-code-prefix-corpus"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-explicit-code") + `"
+[sources.embedding]
+preset = "embeddinggemma-2"
+query_prefix = "task: code retrieval | query: "
 `
 	mixedPath := filepath.Join(tmp, "mixed.toml")
 	if err := os.WriteFile(mixedPath, []byte(mixedTOML), 0o644); err != nil {
@@ -560,8 +568,8 @@ query_prefix = "custom-doc-prefix: "
 	if err != nil {
 		t.Fatalf("ResolveRepoConfigs mixed: %v", err)
 	}
-	if len(mixedRes) != 3 {
-		t.Fatalf("mixed resolved count = %d, want 3", len(mixedRes))
+	if len(mixedRes) != 4 {
+		t.Fatalf("mixed resolved count = %d, want 4", len(mixedRes))
 	}
 	if got := mixedRes[0].Config.Embedding.QueryPrefix; got != "task: code retrieval | query: " {
 		t.Fatalf("mixed git_repo QueryPrefix = %q, want code retrieval prefix", got)
@@ -571,5 +579,8 @@ query_prefix = "custom-doc-prefix: "
 	}
 	if got := mixedRes[2].Config.Embedding.QueryPrefix; got != "custom-doc-prefix: " {
 		t.Fatalf("mixed custom QueryPrefix = %q, want custom override preserved", got)
+	}
+	if got := mixedRes[3].Config.Embedding.QueryPrefix; got != "task: code retrieval | query: " {
+		t.Fatalf("mixed explicit code-prefix corpus QueryPrefix = %q, want explicit per-source override preserved", got)
 	}
 }

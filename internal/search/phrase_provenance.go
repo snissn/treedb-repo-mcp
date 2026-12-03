@@ -1,6 +1,7 @@
 package search
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -366,14 +367,16 @@ func classifyUnindexedFileWithStore(st *store.Store, cfg config.Config, rawPath 
 		if openErr != nil {
 			return "excluded", "read_error", openErr.Error()
 		}
+		defer func() { _ = f.Close() }()
 		fInfo, fStatErr := f.Stat()
-		_ = f.Close()
 		if fStatErr != nil || !os.SameFile(info, fInfo) {
 			return "excluded", "symlink_or_non_regular", "file changed or resolved to different object during open"
 		}
 		if st != nil && st.RepoFilesMeta != nil {
 			if metaRaw, metaErr := doccodec.GetJSON(st.RepoFilesMeta, []byte(store.EncodeParentID(norm))); metaErr == nil && len(metaRaw) > 0 {
-				var quality, skipped string
+				var quality, skipped, metaSHA string
+				var metaSize int64
+				var hasMetaSize bool
 				var scratch []byte
 				_ = jsoncodec.DecodeObject(metaRaw, func(key, val []byte, dt jsonparser.ValueType) error {
 					switch string(key) {
@@ -381,12 +384,38 @@ func classifyUnindexedFileWithStore(st *store.Store, cfg config.Config, rawPath 
 						quality, _ = jsoncodec.String(val, dt, &scratch)
 					case "skipped_reason":
 						skipped, _ = jsoncodec.String(val, dt, &scratch)
+					case "sha256":
+						metaSHA, _ = jsoncodec.String(val, dt, &scratch)
+					case "size_bytes":
+						if n, err := jsoncodec.Int64(val, dt); err == nil {
+							metaSize = n
+							hasMetaSize = true
+						}
 					}
 					return nil
 				})
+				metaFresh := true
+				if hasMetaSize && metaSize != fInfo.Size() {
+					metaFresh = false
+				}
+				if metaFresh && metaSHA != "" {
+					h := sha256.New()
+					n, copyErr := io.Copy(h, io.LimitReader(f, fInfo.Size()+1))
+					if copyErr != nil {
+						return "excluded", "read_error", copyErr.Error()
+					}
+					if n != fInfo.Size() || hex.EncodeToString(h.Sum(nil)) != metaSHA {
+						metaFresh = false
+					}
+				}
+				if !metaFresh {
+					return "unindexed", "not_indexed_yet", "eligible PDF changed on disk since last sync; run sync_now"
+				}
 				switch {
 				case quality == "scanned_no_text" || skipped == "scanned_no_text":
 					return "excluded", "scanned_no_text", "PDF contains no extractable text (scanned document; OCR required)"
+				case quality == "truncated_no_text" || skipped == "truncated_no_text":
+					return "excluded", "truncated_no_text", "PDF exceeded extraction limits before any text was found (increase pdf_max_pages or pdf_max_extracted_bytes)"
 				case quality == "extractor_unavailable" || skipped == "extractor_unavailable":
 					return "excluded", "extractor_unavailable", "PDF extractor unavailable (lit_required)"
 				case quality == "corrupt_pdf" || skipped == "corrupt_pdf":

@@ -20,15 +20,19 @@ import (
 )
 
 type mockPDFExtractor struct {
-	version   string
-	calls     atomic.Int64
-	extractFn func(pdfPath string) (*extract.ExtractedDoc, error)
+	version           string
+	calls             atomic.Int64
+	extractFn         func(pdfPath string) (*extract.ExtractedDoc, error)
+	extractWithOptsFn func(pdfPath string, opts extract.ExtractOptions) (*extract.ExtractedDoc, error)
 }
 
 func (m *mockPDFExtractor) Name() string    { return "mock-pdf" }
 func (m *mockPDFExtractor) Version() string { return m.version }
-func (m *mockPDFExtractor) Extract(_ context.Context, pdfPath string, _ extract.ExtractOptions) (*extract.ExtractedDoc, error) {
+func (m *mockPDFExtractor) Extract(_ context.Context, pdfPath string, opts extract.ExtractOptions) (*extract.ExtractedDoc, error) {
 	m.calls.Add(1)
+	if m.extractWithOptsFn != nil {
+		return m.extractWithOptsFn(pdfPath, opts)
+	}
 	if m.extractFn != nil {
 		return m.extractFn(pdfPath)
 	}
@@ -614,5 +618,136 @@ func TestPDFIngestReplaceIndexedWithScannedOrCorruptReportsMutationAndUpdatesWat
 	stateAfterCorrupt, ok, err := st.GetSyncState("repo")
 	if err != nil || !ok || stateAfterCorrupt.FilesIndexed != 1 || stateAfterCorrupt.ChunksIndexed != 1 {
 		t.Fatalf("sync_state totals not updated after corrupt replacement: ok=%v err=%v rec=%+v", ok, err, stateAfterCorrupt)
+	}
+}
+
+func TestPDFIngestTruncatedNoTextAndOrphanCleanup(t *testing.T) {
+	corpusDir := t.TempDir()
+	pdfPath := filepath.Join(corpusDir, "late_text.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\nlate-text-doc\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orphanPath := filepath.Join(corpusDir, "orphan_scanned.pdf")
+	if err := os.WriteFile(orphanPath, []byte("%PDF-1.7\norphan-scanned\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-trunc-orphan")
+	cfg.DisableGitHub = true
+	cfg.PDFMaxPages = 1
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Truncated extraction with zero text in the first page -> recorded as truncated_no_text,
+	// skips re-extract when unchanged, and re-extracts once PDFMaxPages is raised.
+	var calls int
+	ext := &mockPDFExtractor{
+		version: "lit-v1",
+		extractWithOptsFn: func(_ string, opts extract.ExtractOptions) (*extract.ExtractedDoc, error) {
+			calls++
+			if opts.MaxPages <= 1 {
+				return &extract.ExtractedDoc{
+					PageCount: 2,
+					Truncated: true,
+					Pages:     []extract.ExtractedPage{{PageNum: 1, Text: ""}},
+				}, extract.ErrTruncatedNoText
+			}
+			return &extract.ExtractedDoc{
+				Title:            "Recovered Late Text",
+				PageCount:        2,
+				ExtractorVersion: "lit-v1",
+				Pages: []extract.ExtractedPage{
+					{PageNum: 1, Text: ""},
+					{PageNum: 2, Text: "# Chapter 1\n\nBody text starts on page 2."},
+				},
+			}, nil
+		},
+	}
+
+	if _, err := ingest.SyncRepoPaths(context.Background(), st, []string{"late_text.pdf"}, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepoPaths truncated: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls after first truncated sync = %d, want 1", calls)
+	}
+	rawMeta, err := doccodec.GetJSON(st.RepoFilesMeta, []byte(store.EncodeParentID("late_text.pdf")))
+	if err != nil {
+		t.Fatalf("get truncated meta: %v", err)
+	}
+	if !strings.Contains(string(rawMeta), `"extraction_quality":"truncated_no_text"`) {
+		t.Fatalf("expected truncated_no_text meta, got %s", string(rawMeta))
+	}
+
+	// Second sync with same PDFMaxPages=1 must skip re-extraction.
+	if _, err := ingest.SyncRepoPaths(context.Background(), st, []string{"late_text.pdf"}, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepoPaths repeat truncated: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("unchanged truncated_no_text PDF should skip re-extraction, got calls=%d", calls)
+	}
+
+	// Raise PDFMaxPages to 5 -> fingerprint changes -> re-extracts and indexes page 2!
+	_ = st.Close()
+	cfg.PDFMaxPages = 5
+	st, err = store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen store with PDFMaxPages=5: %v", err)
+	}
+	defer st.Close()
+	s2, err := ingest.SyncRepoPaths(context.Background(), st, []string{"late_text.pdf"}, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths raised max pages: %v", err)
+	}
+	if calls != 2 || s2.FilesIndexed != 1 {
+		t.Fatalf("expected re-extract and index after raising PDFMaxPages, calls=%d stats=%+v", calls, s2)
+	}
+
+	// 2. Simulate orphaned chunks + outline without RepoFilesMeta (partial failure), then sync as scanned_no_text:
+	// orphaned chunks and doc_outline must be purged while FilesDeleted stays 0 (no prior indexed meta).
+	goodOrphanExt := &mockPDFExtractor{
+		version: "lit-v1",
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return &extract.ExtractedDoc{
+				Title:            "Orphan",
+				PageCount:        1,
+				ExtractorVersion: "lit-v1",
+				Pages:            []extract.ExtractedPage{{PageNum: 1, Text: "# Orphan\n\nTemporary orphan chunk."}},
+			}, nil
+		},
+	}
+	if _, err := ingest.SyncRepoPaths(context.Background(), st, []string{"orphan_scanned.pdf"}, ingest.RepoSyncOptions{PDFExtractor: goodOrphanExt}); err != nil {
+		t.Fatalf("seed orphan_scanned.pdf: %v", err)
+	}
+	orphanParent := []byte(store.EncodeParentID("orphan_scanned.pdf"))
+	// Remove RepoFilesMeta only, leaving orphaned chunks and doc_outline behind.
+	if _, err := st.RepoFilesMeta.DeleteBatch([][]byte{orphanParent}); err != nil {
+		t.Fatalf("delete orphan meta: %v", err)
+	}
+	scannedExt := &mockPDFExtractor{
+		version: "lit-v1",
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return &extract.ExtractedDoc{PageCount: 1}, extract.ErrScannedNoText
+		},
+	}
+	sOrphan, err := ingest.SyncRepoPaths(context.Background(), st, []string{"orphan_scanned.pdf"}, ingest.RepoSyncOptions{PDFExtractor: scannedExt})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths orphan scanned: %v", err)
+	}
+	if sOrphan.FilesDeleted != 0 {
+		t.Fatalf("brand-new/no-prev-meta scanned PDF must not inflate FilesDeleted, got %+v", sOrphan)
+	}
+	if rawChunk, gErr := doccodec.GetJSON(st.RepoChunks, []byte(store.EncodeParentID("orphan_scanned.pdf")+"#0")); gErr == nil && len(rawChunk) > 0 {
+		t.Fatalf("expected orphaned chunk purged, still present: %s", string(rawChunk))
+	}
+	if rawOutline, gErr := doccodec.GetJSON(st.DocOutlines, orphanParent); gErr == nil && len(rawOutline) > 0 {
+		t.Fatalf("expected orphaned doc_outline purged, still present: %s", string(rawOutline))
 	}
 }

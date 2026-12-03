@@ -20,9 +20,13 @@ var (
 	// parsing due to corruption/truncation.
 	ErrCorruptPDF = errors.New("corrupt or invalid pdf")
 
-	// ErrScannedNoText indicates the PDF parsed successfully but yielded zero
+	// ErrScannedNoText indicates the PDF parsed completely but yielded zero
 	// extractable text (typically a scanned image-only document requiring OCR).
 	ErrScannedNoText = errors.New("scanned pdf contains no extractable text")
+
+	// ErrTruncatedNoText indicates extraction was truncated by page or byte caps
+	// before any extractable text was encountered.
+	ErrTruncatedNoText = errors.New("pdf truncated before any extractable text was found")
 )
 
 // PDFExtractor is the backend-agnostic extraction seam implemented by built-in

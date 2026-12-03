@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -19,7 +20,29 @@ const (
 	pdfMagicHeader          = "%PDF-"
 	pdfHeaderScanLimitBytes = 1024
 	defaultExtractTimeout   = 60 * time.Second
+	maxPDFToTextStderrBytes = 8192
 )
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (w *limitedBuffer) Write(p []byte) (int, error) {
+	rem := w.max - w.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			w.buf.Write(p[:rem])
+		} else {
+			w.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *limitedBuffer) String() string {
+	return w.buf.String()
+}
 
 // FallbackExtractor is the safe, zero-CGO offline PDF extractor used when no
 // specialized backend (such as lit) is configured. It validates PDF magic
@@ -130,16 +153,35 @@ func (e *FallbackExtractor) Extract(ctx context.Context, pdfPath string, opts Ex
 	if err != nil {
 		return nil, fmt.Errorf("pdftotext stdout pipe: %w", err)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{max: maxPDFToTextStderrBytes}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start pdftotext: %w", err)
 	}
 
-	limited := io.LimitReader(stdout, maxBytes+1)
+	readDone := make(chan struct{})
+	cancelWatchDone := make(chan struct{})
+	go func() {
+		defer close(cancelWatchDone)
+		select {
+		case <-runCtx.Done():
+			_ = stdout.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-readDone:
+		}
+	}()
+
+	limit := maxBytes + 1
+	if maxBytes >= math.MaxInt64-1 {
+		limit = math.MaxInt64
+	}
+	limited := io.LimitReader(stdout, limit)
 	rawOut, readErr := io.ReadAll(limited)
-	// Drain any remaining bytes up to a small bound so Wait doesn't hang on SIGPIPE
-	// before killing if byte cap was exceeded.
+	close(readDone)
+	<-cancelWatchDone
+
 	byteTruncated := int64(len(rawOut)) > maxBytes
 	if byteTruncated {
 		rawOut = truncateValidUTF8(rawOut[:maxBytes])
@@ -198,6 +240,10 @@ func (e *FallbackExtractor) Extract(ctx context.Context, pdfPath string, opts Ex
 		Truncated:        byteTruncated || pageTruncated,
 	}
 	if !hasText {
+		if res.Truncated {
+			res.ExtractionQuality = "truncated_no_text"
+			return res, ErrTruncatedNoText
+		}
 		res.ExtractionQuality = "scanned_no_text"
 		return res, ErrScannedNoText
 	}
@@ -216,10 +262,11 @@ func SafeExtract(ctx context.Context, ext PDFExtractor, pdfPath string, opts Ext
 	if ext == nil {
 		return nil, ErrExtractorUnavailable
 	}
+	extType := fmt.Sprintf("%T", ext)
 	defer func() {
 		if r := recover(); r != nil {
 			doc = nil
-			err = fmt.Errorf("%w: extractor %q panicked: %v", ErrCorruptPDF, ext.Name(), r)
+			err = fmt.Errorf("%w: extractor %s panicked: %v", ErrCorruptPDF, extType, r)
 		}
 	}()
 	if ctx == nil {
@@ -243,6 +290,10 @@ func SafeExtract(ctx context.Context, ext PDFExtractor, pdfPath string, opts Ext
 			}
 		}
 		if !hasText {
+			if doc.Truncated {
+				doc.ExtractionQuality = "truncated_no_text"
+				return doc, ErrTruncatedNoText
+			}
 			if doc.ExtractionQuality == "" {
 				doc.ExtractionQuality = "scanned_no_text"
 			}

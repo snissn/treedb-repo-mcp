@@ -545,9 +545,16 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 	if err := cfg.ValidateGitPoll(); err != nil {
 		return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
 	}
+	explicitEntryQueryPrefix := ""
+	if entry.RepoSettings.Embedding != nil && strings.TrimSpace(entry.RepoSettings.Embedding.QueryPrefix) != "" {
+		explicitEntryQueryPrefix = entry.RepoSettings.Embedding.QueryPrefix
+	}
 	if strings.TrimSpace(cfg.Embedding.Preset) != "" {
 		if err := ApplyEmbedPresetForSourceKind(&cfg.Embedding, cfg.Embedding.Preset, cfg.ResolvedSourceKind()); err != nil {
 			return NamedRepoConfig{}, fmt.Errorf("%s: %w", entry.Path, err)
+		}
+		if explicitEntryQueryPrefix != "" {
+			cfg.Embedding.QueryPrefix = explicitEntryQueryPrefix
 		}
 	}
 	if err := cfg.Embedding.Validate(); err != nil {

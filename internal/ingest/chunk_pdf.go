@@ -341,7 +341,15 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 		tocCrumb := outlineBreadcrumbForPage(doc.Outline, startPage)
 		mdCrumb := sanitizeUTF8(mdHeadings.headingAt(startByte, ch.Text))
 		heading := mergePDFBreadcrumbs(tocCrumb, mdCrumb)
-		isRefs := isReferencesBreadcrumb(heading) || chunkStartsWithReferencesHeading(ch.Text)
+		var isRefs bool
+		switch {
+		case chunkStartsWithReferencesHeading(ch.Text):
+			isRefs = true
+		case mdCrumb != "":
+			isRefs = isReferencesBreadcrumb(mdCrumb)
+		default:
+			isRefs = isReferencesBreadcrumb(tocCrumb)
+		}
 
 		bodySanitized := sanitizeUTF8(ch.Text)
 		ch.Text = bodySanitized
@@ -411,6 +419,7 @@ func splitPDFSectionsByHeading(text string) []pdfSectionSpan {
 	inDollarMath := false
 	inBracketMath := false
 	inHTMLTable := false
+	lastTableCloseByte := lastIndexFoldASCII(text, "</table>")
 
 	byteOff := 0
 	runeOff := 0
@@ -473,7 +482,7 @@ func splitPDFSectionsByHeading(text string) []pdfSectionSpan {
 			fenceLen = n
 			secHasBody = true
 		} else if containsHTMLTableOpen(line) {
-			if !containsHTMLTableClose(line) && indexFoldASCII(text[nextByte:], "</table>") >= 0 {
+			if !containsHTMLTableClose(line) && lastTableCloseByte >= nextByte {
 				inHTMLTable = true
 			}
 			secHasBody = true
@@ -638,20 +647,23 @@ func IsReferencesHeading(title string) bool {
 	s = strings.TrimLeft(s, "#")
 	s = strings.TrimSpace(s)
 	lower := strings.ToLower(s)
+	hadKeywordPrefix := false
 	for _, pref := range []string{"section ", "chapter ", "appendix "} {
 		if strings.HasPrefix(lower, pref) {
 			s = strings.TrimSpace(s[len(pref):])
 			lower = strings.ToLower(s)
+			hadKeywordPrefix = true
 			break
 		}
 	}
-	// Strip leading section numbers/letters like "7.", "7.1 ", "A:", "IV. ".
-	i := 0
-	for i < len(s) && (unicode.IsDigit(rune(s[i])) || s[i] == '.' || s[i] == ':' || s[i] == '-' || s[i] == ')') {
-		i++
-	}
-	if i > 0 && i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		s = strings.TrimSpace(s[i:])
+	// Strip leading section numbers/letters/Roman numerals like "7.", "7.1 ",
+	// "A:", "A. ", "IV. ", or bare "A "/"IV " after "Appendix "/"Chapter ".
+	if ws := strings.IndexAny(s, " \t"); ws > 0 {
+		tok := s[:ws]
+		rest := strings.TrimSpace(s[ws+1:])
+		if rest != "" && isSectionMarkerToken(tok, hadKeywordPrefix) {
+			s = rest
+		}
 	}
 	s = strings.TrimRight(strings.ToLower(strings.TrimSpace(s)), ".:; ")
 	switch s {
@@ -660,6 +672,57 @@ func IsReferencesHeading(title string) bool {
 	default:
 		return false
 	}
+}
+
+func isSectionMarkerToken(tok string, allowBareAlphaOrRoman bool) bool {
+	if tok == "" {
+		return false
+	}
+	// Numeric section markers: "7", "7.", "7.1", "7.2:", "7)", "7-".
+	hasDigit := false
+	allNumMarker := true
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if unicode.IsDigit(rune(c)) {
+			hasDigit = true
+			continue
+		}
+		if c != '.' && c != ':' && c != '-' && c != ')' {
+			allNumMarker = false
+			break
+		}
+	}
+	if hasDigit && allNumMarker {
+		return true
+	}
+
+	core := tok
+	hasDelim := false
+	if last := core[len(core)-1]; last == '.' || last == ':' || last == '-' || last == ')' {
+		hasDelim = true
+		core = core[:len(core)-1]
+	}
+	if core == "" || (!hasDelim && !allowBareAlphaOrRoman) {
+		return false
+	}
+	if len(core) == 1 && ((core[0] >= 'a' && core[0] <= 'z') || (core[0] >= 'A' && core[0] <= 'Z')) {
+		return true
+	}
+	return isASCIIRomanNumeral(core)
+}
+
+func isASCIIRomanNumeral(s string) bool {
+	if len(s) == 0 || len(s) > 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'i', 'v', 'x', 'l', 'c', 'd', 'm', 'I', 'V', 'X', 'L', 'C', 'D', 'M':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func isReferencesBreadcrumb(breadcrumb string) bool {
@@ -771,18 +834,8 @@ func extractHTMLTableCells(rowHTML string) []string {
 	var cells []string
 	pos := 0
 	for pos < len(rowHTML) {
-		idxTH := indexHTMLTagOpen(rowHTML[pos:], "<th")
-		idxTD := indexHTMLTagOpen(rowHTML[pos:], "<td")
-		rel := -1
-		closeTag := ""
-		switch {
-		case idxTH >= 0 && (idxTD < 0 || idxTH < idxTD):
-			rel = idxTH
-			closeTag = "</th>"
-		case idxTD >= 0:
-			rel = idxTD
-			closeTag = "</td>"
-		default:
+		rel, closeTag := indexNextHTMLTableCellOpen(rowHTML[pos:])
+		if rel < 0 {
 			return cells
 		}
 		absStart := pos + rel
@@ -803,6 +856,34 @@ func extractHTMLTableCells(rowHTML string) []string {
 		cells = append(cells, stripHTMLTagsCompact(cellRaw))
 	}
 	return cells
+}
+
+func indexNextHTMLTableCellOpen(s string) (int, string) {
+	for i := 0; i+3 <= len(s); i++ {
+		if s[i] != '<' {
+			continue
+		}
+		if s[i+1] != 't' && s[i+1] != 'T' {
+			continue
+		}
+		var closeTag string
+		switch s[i+2] {
+		case 'h', 'H':
+			closeTag = "</th>"
+		case 'd', 'D':
+			closeTag = "</td>"
+		default:
+			continue
+		}
+		if i+3 < len(s) {
+			c := s[i+3]
+			if c != '>' && c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '/' {
+				continue
+			}
+		}
+		return i, closeTag
+	}
+	return -1, ""
 }
 
 func stripHTMLTagsCompact(s string) string {
@@ -858,11 +939,7 @@ func formatPDFEmbedTextWithTableContext(title, author, section string, startPage
 	var flatBody string
 	switch {
 	case isHTMLTable:
-		combined := sanitizedBody
-		if sanitizedHdr != "" {
-			combined = sanitizedHdr + "\n" + sanitizedBody
-		}
-		flatBody = strings.TrimSpace(flattenSingleHTMLTable(combined))
+		flatBody = flattenHTMLTableFragmentWithContext(sanitizedBody, sanitizedHdr)
 	case sanitizedHdr != "":
 		flatBody = strings.TrimSpace(sanitizedHdr + "\n" + strings.TrimLeft(FlattenHTMLTablesForEmbed(sanitizedBody), "\n"))
 	default:
@@ -876,4 +953,46 @@ func formatPDFEmbedTextWithTableContext(title, author, section string, startPage
 		return []byte(header)
 	}
 	return []byte(header + "\n\n" + flatBody)
+}
+
+func flattenHTMLTableFragmentWithContext(body, tableHeader string) string {
+	openIdx := indexHTMLTagOpen(body, "<table")
+	closeIdx := lastIndexFoldASCII(body, "</table>")
+	// Complete table(s) without injected continuation header: preserve any
+	// surrounding or interleaved prose directly via FlattenHTMLTablesForEmbed.
+	if tableHeader == "" && openIdx >= 0 && closeIdx >= 0 && openIdx < closeIdx {
+		return strings.TrimSpace(FlattenHTMLTablesForEmbed(body))
+	}
+	prefix := ""
+	tablePart := body
+	if openIdx > 0 && (closeIdx < 0 || openIdx < closeIdx) {
+		prefix = strings.TrimSpace(body[:openIdx])
+		tablePart = body[openIdx:]
+		if closeIdx >= 0 {
+			closeIdx -= openIdx
+		}
+	}
+	suffix := ""
+	if closeIdx >= 0 {
+		closeEnd := closeIdx + len("</table>")
+		if closeEnd < len(tablePart) {
+			suffix = strings.TrimSpace(tablePart[closeEnd:])
+			tablePart = tablePart[:closeEnd]
+		}
+	}
+	if tableHeader != "" {
+		tablePart = tableHeader + "\n" + tablePart
+	}
+	flatTable := strings.TrimSpace(flattenSingleHTMLTable(tablePart))
+	var parts []string
+	if prefix != "" {
+		parts = append(parts, prefix)
+	}
+	if flatTable != "" {
+		parts = append(parts, flatTable)
+	}
+	if suffix != "" {
+		parts = append(parts, suffix)
+	}
+	return strings.Join(parts, "\n")
 }

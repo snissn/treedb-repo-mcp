@@ -260,7 +260,10 @@ func ApplyEmbedPreset(cfg *EmbeddingConfig, presetName string) error {
 // ApplyEmbedPresetForSourceKind populates unset fields on cfg from the named preset
 // using source-kind-appropriate asymmetric query prefixes (corpus document retrieval
 // prefixes when sourceKind resolves to "corpus", code retrieval prefixes otherwise)
-// without overwriting explicit caller overrides.
+// without overwriting custom caller overrides. If cfg.QueryPrefix equals the opposite
+// source kind's preset default (e.g. inherited from persisted registry defaults), it
+// is adapted to sourceKind; callers accepting an explicit user override (such as CLI
+// --embed-query-prefix or per-source registry config) reapply that override afterward.
 func ApplyEmbedPresetForSourceKind(cfg *EmbeddingConfig, presetName, sourceKind string) error {
 	if cfg == nil {
 		return nil

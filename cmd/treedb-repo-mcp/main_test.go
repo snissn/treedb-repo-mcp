@@ -587,4 +587,23 @@ func TestCorpusAndPDFFlagsAndDaemonAutoStartArgs(t *testing.T) {
 	if err := validatePackFlagExclusion(map[string]bool{"dir": true}); err == nil {
 		t.Fatalf("expected validatePackFlagExclusion to reject --dir with --pack")
 	}
+
+	// 6. Explicit --embed-query-prefix on corpus is preserved even if equal to code retrieval default.
+	fs6 := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	var cf6 commonFlags
+	bindCommonFlags(fs6, &cf6)
+	if err := fs6.Parse([]string{
+		"--dir", corpusDir,
+		"--embed-preset", "embeddinggemma-2",
+		"--embed-query-prefix", "task: code retrieval | query: ",
+	}); err != nil {
+		t.Fatalf("parse explicit corpus query prefix: %v", err)
+	}
+	cfg6, err := cf6.toConfig()
+	if err != nil {
+		t.Fatalf("toConfig explicit corpus query prefix: %v", err)
+	}
+	if cfg6.Embedding.QueryPrefix != "task: code retrieval | query: " {
+		t.Fatalf("explicit --embed-query-prefix on corpus overwritten: got %q", cfg6.Embedding.QueryPrefix)
+	}
 }

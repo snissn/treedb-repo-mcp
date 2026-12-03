@@ -451,3 +451,122 @@ func TestChunkExtractedPDFSkipsEmptyIntermediatePage(t *testing.T) {
 		t.Fatalf("unexpected non-empty page chunk maps: p1=%v p3=%v", res.Outline.Pages[0].ChunkIDs, res.Outline.Pages[2].ChunkIDs)
 	}
 }
+
+func TestChunkExtractedPDFCodeRabbitRegressions(t *testing.T) {
+	// 1. Malformed `<table` missing `>` before `</table>` (openTagEnd >= closeIdx) must not panic.
+	malformedHTML := "<table class=\"x\" </table>" + strings.Repeat(" padding", 60)
+	chunks := splitOversizedHTMLTable("malformed.pdf", malformedHTML, 0, 80)
+	if len(chunks) != 1 || chunks[0].Chunk.Text != malformedHTML {
+		t.Fatalf("malformed <table split = %d chunks, want 1 unsplit chunk", len(chunks))
+	}
+
+	// 2. Page 1 with `# Introduction` + `# References` and a page-1 `References` TOC bookmark:
+	// `# Introduction` has an explicit non-references Markdown heading and must NOT be tagged IsReferences.
+	doc := &extract.ExtractedDoc{
+		Title:            "Short Note",
+		PageCount:        1,
+		ExtractorVersion: "mock-v1",
+		Outline: []extract.OutlineNode{
+			{Title: "Introduction", Level: 1, Page: 1},
+			{Title: "References", Level: 1, Page: 1},
+		},
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "# Introduction\n\nPrimary findings and methodology on page one.\n\n" +
+					"# References\n\n[1] Smith et al. (2025).\n",
+			},
+		},
+	}
+	res, err := ChunkExtractedPDF("short.pdf", "short.pdf", doc, config.Config{
+		PDFChunkSizeRunes:    800,
+		PDFChunkOverlapRunes: 100,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF short note: %v", err)
+	}
+	if len(res.Chunks) != 2 {
+		t.Fatalf("expected 2 section chunks on page 1, got %d", len(res.Chunks))
+	}
+	if res.Chunks[0].IsReferences {
+		t.Fatalf("Introduction chunk on page 1 must NOT be tagged IsReferences=true (heading=%q)", res.Chunks[0].Heading)
+	}
+	if !res.Chunks[1].IsReferences {
+		t.Fatalf("References chunk on page 1 MUST be tagged IsReferences=true (heading=%q)", res.Chunks[1].Heading)
+	}
+
+	// 3. IsReferencesHeading recognizes delimited letter & Roman numeral prefixes.
+	for _, wantTrue := range []string{
+		"7. References",
+		"Section 8: References",
+		"Appendix A: References",
+		"Appendix A. Bibliography",
+		"Appendix A References",
+		"A. References",
+		"A: Works Cited",
+		"IV. Bibliography",
+		"XII) References",
+	} {
+		if !IsReferencesHeading(wantTrue) {
+			t.Fatalf("IsReferencesHeading(%q) = false, want true", wantTrue)
+		}
+	}
+	for _, wantFalse := range []string{
+		"Appendix A: Proofs",
+		"I have references",
+		"A References",
+		"7. Introduction",
+	} {
+		if IsReferencesHeading(wantFalse) {
+			t.Fatalf("IsReferencesHeading(%q) = true, want false", wantFalse)
+		}
+	}
+
+	// 4. Adjacent prose before <table> and after </table> on the same line is preserved in EmbedText.
+	inlineTableDoc := &extract.ExtractedDoc{
+		Title:            "Inline Table",
+		PageCount:        1,
+		ExtractorVersion: "mock-v1",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "Lead prose before table. <table><tr><th>Metric</th><th>Value</th></tr>" +
+					"<tr><td>Alpha</td><td>100</td></tr>" +
+					"<tr><td>Beta</td><td>200</td></tr>" +
+					"<tr><td>Gamma</td><td>300</td></tr></table> Trailing prose after table.",
+			},
+		},
+	}
+	// Test both unsplit (large maxSize) and split (small maxSize) cases.
+	for _, tc := range []struct {
+		name    string
+		maxSize int
+	}{
+		{"unsplit", 1500},
+		{"split", 120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := ChunkExtractedPDF("inline.pdf", "inline.pdf", inlineTableDoc, config.Config{
+				PDFChunkSizeRunes:    tc.maxSize,
+				PDFChunkOverlapRunes: 20,
+			})
+			if err != nil {
+				t.Fatalf("ChunkExtractedPDF %s: %v", tc.name, err)
+			}
+			if len(r.Chunks) == 0 {
+				t.Fatalf("no chunks produced for %s", tc.name)
+			}
+			firstEmbed := string(r.Chunks[0].EmbedText)
+			lastEmbed := string(r.Chunks[len(r.Chunks)-1].EmbedText)
+			if !strings.Contains(firstEmbed, "Lead prose before table.") {
+				t.Fatalf("%s first EmbedText dropped leading prose: %q", tc.name, firstEmbed)
+			}
+			if !strings.Contains(lastEmbed, "Trailing prose after table.") {
+				t.Fatalf("%s last EmbedText dropped trailing prose: %q", tc.name, lastEmbed)
+			}
+			if !strings.Contains(firstEmbed, "Metric | Value") {
+				t.Fatalf("%s first EmbedText missing flattened table header: %q", tc.name, firstEmbed)
+			}
+		})
+	}
+}

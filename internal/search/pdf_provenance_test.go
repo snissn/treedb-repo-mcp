@@ -21,15 +21,25 @@ type scannedAndUnavailableExtractor struct {
 func (e scannedAndUnavailableExtractor) Name() string    { return "test-pdf" }
 func (e scannedAndUnavailableExtractor) Version() string { return "test-v1" }
 func (e scannedAndUnavailableExtractor) Extract(_ context.Context, pdfPath string, _ extract.ExtractOptions) (*extract.ExtractedDoc, error) {
-	if e.mode == "unavailable" {
+	switch e.mode {
+	case "unavailable":
 		return nil, extract.ErrExtractorUnavailable
+	case "truncated":
+		return &extract.ExtractedDoc{
+			PageCount:         5,
+			Truncated:         true,
+			ExtractorVersion:  "test-v1",
+			ExtractionQuality: "truncated_no_text",
+			Pages:             []extract.ExtractedPage{{PageNum: 1, Text: ""}},
+		}, extract.ErrTruncatedNoText
+	default:
+		return &extract.ExtractedDoc{
+			PageCount:         3,
+			ExtractorVersion:  "test-v1",
+			ExtractionQuality: "scanned_no_text",
+			Pages:             []extract.ExtractedPage{{PageNum: 1, Text: ""}},
+		}, extract.ErrScannedNoText
 	}
-	return &extract.ExtractedDoc{
-		PageCount:         3,
-		ExtractorVersion:  "test-v1",
-		ExtractionQuality: "scanned_no_text",
-		Pages:             []extract.ExtractedPage{{PageNum: 1, Text: ""}},
-	}, extract.ErrScannedNoText
 }
 
 func TestPDFUnindexedProvenanceClassification(t *testing.T) {
@@ -113,5 +123,31 @@ func TestPDFUnindexedProvenanceClassification(t *testing.T) {
 	}
 	if respUnavail.Status != "excluded" || respUnavail.SkipReason != "extractor_unavailable" {
 		t.Fatalf("mid.pdf unavailable provenance = (%q, %q), want (excluded, extractor_unavailable)", respUnavail.Status, respUnavail.SkipReason)
+	}
+
+	// Sync mid.pdf with truncated_no_text -> truncated_no_text
+	if _, err := ingest.SyncRepoPaths(context.Background(), st, []string{"mid.pdf"}, ingest.RepoSyncOptions{
+		PDFExtractor: scannedAndUnavailableExtractor{mode: "truncated"},
+	}); err != nil {
+		t.Fatalf("SyncRepoPaths truncated: %v", err)
+	}
+	respTrunc, err := eng.GetFileContextDetailed("mid.pdf", -1, 0, 0)
+	if err != nil {
+		t.Fatalf("GetFileContextDetailed truncated: %v", err)
+	}
+	if respTrunc.Status != "excluded" || respTrunc.SkipReason != "truncated_no_text" {
+		t.Fatalf("mid.pdf truncated provenance = (%q, %q), want (excluded, truncated_no_text)", respTrunc.Status, respTrunc.SkipReason)
+	}
+
+	// Modify scanned.pdf on disk without re-syncing -> must NOT return stale scanned_no_text!
+	if err := os.WriteFile(scannedPath, []byte("%PDF-1.7\nreplaced-with-searchable-text\n%%EOF"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	respModified, err := eng.GetFileContextDetailed("scanned.pdf", -1, 0, 0)
+	if err != nil {
+		t.Fatalf("GetFileContextDetailed modified scanned.pdf: %v", err)
+	}
+	if respModified.Status != "unindexed" || respModified.SkipReason != "not_indexed_yet" {
+		t.Fatalf("modified scanned.pdf provenance = (%q, %q), want (unindexed, not_indexed_yet)", respModified.Status, respModified.SkipReason)
 	}
 }

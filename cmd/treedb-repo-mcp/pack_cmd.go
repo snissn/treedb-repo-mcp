@@ -297,12 +297,16 @@ func (f commonFlags) buildEmbeddingConfigForSourceKind(sourceKind string) (confi
 		MaxContextTokens: f.embedMaxTokens,
 		QueryPrefix:      f.embedQueryPrefix,
 	}
+	explicitQueryPrefix := f.embedQueryPrefix
 	if preset != "" {
 		if f.embedBatch == config.DefaultOpenAICompatBatchSize && os.Getenv("TREEDB_MCP_EMBED_BATCH_SIZE") == "" {
 			emb.BatchSize = 0
 		}
 		if err := config.ApplyEmbedPresetForSourceKind(&emb, preset, sourceKind); err != nil {
 			return config.EmbeddingConfig{}, err
+		}
+		if strings.TrimSpace(explicitQueryPrefix) != "" {
+			emb.QueryPrefix = explicitQueryPrefix
 		}
 	}
 	if err := emb.Validate(); err != nil {

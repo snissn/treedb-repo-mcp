@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 )
@@ -69,6 +70,22 @@ func TestNormalizeDocPagesStripsRunningHeaderFooterOnFivePlusPages(t *testing.T)
 	if !strings.Contains(short[0].Text, "Journal of Distributed Systems") {
 		t.Fatalf("expected 4-page doc to retain header, got:\n%s", short[0].Text)
 	}
+
+	// Sole-line 5-page document ("Experiment 101".."Experiment 105") must NEVER lose its sole line.
+	soleLinePages := make([]extract.ExtractedPage, 5)
+	for i := range soleLinePages {
+		soleLinePages[i] = extract.ExtractedPage{
+			PageNum: i + 1,
+			Text:    fmt.Sprintf("Experiment %d", 101+i),
+		}
+	}
+	normSole := extract.NormalizeDocPages(soleLinePages)
+	for i, p := range normSole {
+		want := fmt.Sprintf("Experiment %d", 101+i)
+		if p.Text != want {
+			t.Fatalf("sole-line page %d = %q, want %q", i+1, p.Text, want)
+		}
+	}
 }
 
 func TestFallbackExtractorCorruptAndUnavailable(t *testing.T) {
@@ -106,10 +123,20 @@ func TestFallbackExtractorCorruptAndUnavailable(t *testing.T) {
 
 type panicMockExtractor struct{}
 
-func (panicMockExtractor) Name() string    { return "panic-mock" }
+func (panicMockExtractor) Name() string    { panic("Name() also panics") }
 func (panicMockExtractor) Version() string { return "panic-v1" }
 func (panicMockExtractor) Extract(context.Context, string, extract.ExtractOptions) (*extract.ExtractedDoc, error) {
 	panic("simulated parser crash on malformed xref")
+}
+
+type customPagesMockExtractor struct {
+	pages []extract.ExtractedPage
+}
+
+func (m customPagesMockExtractor) Name() string    { return "custom-mock" }
+func (m customPagesMockExtractor) Version() string { return "custom-v1" }
+func (m customPagesMockExtractor) Extract(context.Context, string, extract.ExtractOptions) (*extract.ExtractedDoc, error) {
+	return &extract.ExtractedDoc{PageCount: len(m.pages), Pages: m.pages}, nil
 }
 
 type oversizedMockExtractor struct {
@@ -155,15 +182,30 @@ func TestSafeExtractPanicRecoveryAndCaps(t *testing.T) {
 	}
 	totalBytes := 0
 	for _, p := range doc2.Pages {
+		if !utf8.ValidString(p.Text) {
+			t.Fatalf("truncated page %d contains invalid UTF-8: %q", p.PageNum, p.Text)
+		}
 		totalBytes += len(p.Text)
 	}
 	if totalBytes > 55 || !doc2.Truncated {
 		t.Fatalf("expected totalBytes <= 55 and Truncated=true, got bytes=%d truncated=%v", totalBytes, doc2.Truncated)
 	}
 
-	// 4. Empty extracted text classifies as ErrScannedNoText.
+	// 4. Complete extraction with zero text classifies as ErrScannedNoText.
 	doc3, err := extract.SafeExtract(context.Background(), oversizedMockExtractor{pages: 2, text: "   \n  "}, "dummy.pdf", extract.ExtractOptions{})
 	if !errors.Is(err, extract.ErrScannedNoText) || doc3 == nil || doc3.ExtractionQuality != "scanned_no_text" {
 		t.Fatalf("expected ErrScannedNoText, got doc=%+v err=%v", doc3, err)
+	}
+
+	// 5. Truncated extraction yielding zero text (e.g. MaxPages=1 cut before text on page 2)
+	// must return ErrTruncatedNoText (NOT ErrScannedNoText!).
+	doc4, err := extract.SafeExtract(context.Background(), customPagesMockExtractor{
+		pages: []extract.ExtractedPage{
+			{PageNum: 1, Text: "   "},
+			{PageNum: 2, Text: "Real text on page 2"},
+		},
+	}, "dummy.pdf", extract.ExtractOptions{MaxPages: 1})
+	if !errors.Is(err, extract.ErrTruncatedNoText) || doc4 == nil || doc4.ExtractionQuality != "truncated_no_text" || !doc4.Truncated {
+		t.Fatalf("expected ErrTruncatedNoText, got doc=%+v err=%v", doc4, err)
 	}
 }

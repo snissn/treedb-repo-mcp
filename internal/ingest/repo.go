@@ -1160,7 +1160,7 @@ func syncFileList(
 		prev, hadPrev := prevMetaSnap[norm]
 		isSkippedQuality := prev.ChunkCount == 0 &&
 			(prev.ExtractionQuality == "scanned_no_text" ||
-				prev.ExtractionQuality == "extractor_unavailable" ||
+				prev.ExtractionQuality == "truncated_no_text" ||
 				prev.ExtractionQuality == "corrupt_pdf")
 		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
@@ -1228,12 +1228,20 @@ func syncFileList(
 			if hasEdges {
 				meta.EdgesVersion = symbols.EdgesVersion
 			}
+			skipReplaceParent := replaceParent
+			skipDeleteOutline := deleteOutline
+			if quality == "scanned_no_text" || quality == "corrupt_pdf" || quality == "truncated_no_text" {
+				// Always purge any orphaned chunks/outlines on terminal skip outcomes,
+				// even if previous RepoFilesMeta was missing after an earlier partial failure.
+				skipReplaceParent = []byte(parentID)
+				skipDeleteOutline = []byte(parentID)
+			}
 			return processedRepoFile{
 				norm:            norm,
 				skipped:         true,
 				metaOnly:        true,
-				parentToReplace: replaceParent,
-				deleteOutline:   deleteOutline,
+				parentToReplace: skipReplaceParent,
+				deleteOutline:   skipDeleteOutline,
 				meta:            meta,
 			}
 		}
@@ -1252,6 +1260,8 @@ func syncFileList(
 				return buildSkippedPDFMeta("extractor_unavailable", pageCount)
 			case errors.Is(extErr, extract.ErrScannedNoText):
 				return buildSkippedPDFMeta("scanned_no_text", pageCount)
+			case errors.Is(extErr, extract.ErrTruncatedNoText):
+				return buildSkippedPDFMeta("truncated_no_text", pageCount)
 			case errors.Is(extErr, extract.ErrCorruptPDF):
 				return buildSkippedPDFMeta("corrupt_pdf", pageCount)
 			default:
@@ -1270,6 +1280,9 @@ func syncFileList(
 			return processedRepoFile{norm: norm, err: chunkErr}
 		}
 		if pdfRes == nil || len(pdfRes.Chunks) == 0 {
+			if doc.Truncated {
+				return buildSkippedPDFMeta("truncated_no_text", doc.PageCount)
+			}
 			return buildSkippedPDFMeta("scanned_no_text", doc.PageCount)
 		}
 

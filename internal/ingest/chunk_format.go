@@ -313,13 +313,14 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 	inHTMLTable := false
 	htmlTableStart := 0
 
-	hasClosingHTMLTable := func(fromLine int) bool {
-		for j := fromLine; j < len(lines); j++ {
+	lastHTMLTableCloseLine := -1
+	if isPDF {
+		for j := len(lines) - 1; j >= 0; j-- {
 			if containsHTMLTableClose(lines[j].noNL) {
-				return true
+				lastHTMLTableCloseLine = j
+				break
 			}
 		}
-		return false
 	}
 
 	for li := 0; li < len(lines); li++ {
@@ -395,7 +396,7 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 			if containsHTMLTableOpen(line) {
 				if containsHTMLTableClose(line) {
 					blocks = append(blocks, runeSpan{start: lineStart, end: lineEnd, kind: protectedBlockHTMLTable})
-				} else if hasClosingHTMLTable(li + 1) {
+				} else if lastHTMLTableCloseLine > li {
 					inHTMLTable = true
 					htmlTableStart = lineStart
 				}
@@ -533,8 +534,8 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 			IsHTMLTable: true,
 		}}
 	}
-	openTagEnd := strings.IndexByte(tableText[openIdx:], '>')
-	if openTagEnd < 0 {
+	openTagRel := strings.IndexByte(tableText[openIdx:closeIdx], '>')
+	if openTagRel < 0 {
 		return []FormattedChunk{{
 			Chunk: chunking.Chunk{
 				ParentID:    parentID,
@@ -546,7 +547,19 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 			IsHTMLTable: true,
 		}}
 	}
-	openTagEnd += openIdx + 1
+	openTagEnd := openIdx + openTagRel + 1
+	if openTagEnd >= closeIdx {
+		return []FormattedChunk{{
+			Chunk: chunking.Chunk{
+				ParentID:    parentID,
+				Kind:        chunking.KindChunk,
+				Text:        tableText,
+				StartOffset: tableStartRune,
+				EndOffset:   tableStartRune + totalRunes,
+			},
+			IsHTMLTable: true,
+		}}
+	}
 
 	type byteSpan struct {
 		start int
@@ -658,41 +671,40 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 		return rowStart
 	}
 
-	byteToRune := func(byteOff int) int {
-		return tableStartRune + utf8.RuneCountInString(tableText[:byteOff])
+	boundaries := make([]int, len(rows)+1)
+	boundaries[0] = 0
+	for k := 1; k < len(rows); k++ {
+		b := rowSplitBoundary(rows[k].start)
+		if b < boundaries[k-1] {
+			b = boundaries[k-1]
+		}
+		boundaries[k] = b
+	}
+	boundaries[len(rows)] = len(tableText)
+
+	boundaryRunes := make([]int, len(rows)+1)
+	boundaryRunes[0] = tableStartRune
+	for k := 1; k <= len(rows); k++ {
+		boundaryRunes[k] = boundaryRunes[k-1] + utf8.RuneCountInString(tableText[boundaries[k-1]:boundaries[k]])
 	}
 
 	var out []FormattedChunk
 	for i := 0; i < len(rows); {
 		isFirst := len(out) == 0
-		sliceStartByte := rowSplitBoundary(rows[i].start)
-		if isFirst {
-			sliceStartByte = 0
-		}
-		sliceStartRune := byteToRune(sliceStartByte)
+		sliceStartByte := boundaries[i]
+		sliceStartRune := boundaryRunes[i]
 
 		lastIdx := i
 		for j := i; j < len(rows); j++ {
-			var candEndByte int
-			if j+1 < len(rows) {
-				candEndByte = rowSplitBoundary(rows[j+1].start)
-			} else {
-				candEndByte = len(tableText)
-			}
-			candRunes := utf8.RuneCountInString(tableText[sliceStartByte:candEndByte])
+			candRunes := boundaryRunes[j+1] - sliceStartRune
 			if j > i && candRunes > maxSize {
 				break
 			}
 			lastIdx = j
 		}
 
-		var sliceEndByte int
-		if lastIdx+1 < len(rows) {
-			sliceEndByte = rowSplitBoundary(rows[lastIdx+1].start)
-		} else {
-			sliceEndByte = len(tableText)
-		}
-		sliceEndRune := byteToRune(sliceEndByte)
+		sliceEndByte := boundaries[lastIdx+1]
+		sliceEndRune := boundaryRunes[lastIdx+1]
 
 		tblHdr := ""
 		if !isFirst {

@@ -79,30 +79,82 @@ func normalizeCompatRunes(s string) string {
 	return b.String()
 }
 
+func parseExtractFence(line string) (fenceChar byte, fenceLen int, rest string, ok bool) {
+	lead := 0
+	for lead < len(line) && line[lead] == ' ' {
+		lead++
+	}
+	if lead > 3 || lead >= len(line) {
+		return 0, 0, "", false
+	}
+	ch := line[lead]
+	if ch != '`' && ch != '~' {
+		return 0, 0, "", false
+	}
+	n := 0
+	for lead+n < len(line) && line[lead+n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	return ch, n, line[lead+n:], true
+}
+
 func dehyphenateLines(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
 	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	inDollarMath := false
 	inBracketMath := false
+
+	var curBuilder strings.Builder
+	hasCur := false
+	flushCur := func() {
+		if hasCur {
+			out = append(out, curBuilder.String())
+			curBuilder.Reset()
+			hasCur = false
+		}
+	}
 
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], " \t")
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
+
+		if inFence {
+			flushCur()
+			if ch, n, rest, ok := parseExtractFence(line); ok && ch == fenceChar && n >= fenceLen && strings.Trim(rest, " \t") == "" {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
 			out = append(out, line)
 			continue
 		}
-		if !inFence && !inBracketMath && strings.HasPrefix(trimmed, "$$") {
+		if !inDollarMath && !inBracketMath {
+			if ch, n, rest, ok := parseExtractFence(line); ok && (ch != '`' || !strings.ContainsRune(rest, '`')) {
+				flushCur()
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				out = append(out, line)
+				continue
+			}
+		}
+		if !inBracketMath && strings.HasPrefix(trimmed, "$$") {
+			flushCur()
 			if !strings.Contains(trimmed[2:], "$$") {
 				inDollarMath = !inDollarMath
 			}
 			out = append(out, line)
 			continue
 		}
-		if !inFence && !inDollarMath {
+		if !inDollarMath {
 			if inBracketMath {
+				flushCur()
 				if strings.Contains(trimmed, `\]`) {
 					inBracketMath = false
 				}
@@ -110,6 +162,7 @@ func dehyphenateLines(s string) string {
 				continue
 			}
 			if strings.HasPrefix(trimmed, `\[`) {
+				flushCur()
 				if !strings.Contains(trimmed[2:], `\]`) {
 					inBracketMath = true
 				}
@@ -117,15 +170,21 @@ func dehyphenateLines(s string) string {
 				continue
 			}
 		}
-		if !inFence && !inDollarMath && !inBracketMath && len(out) > 0 {
-			prev := out[len(out)-1]
+		if !inDollarMath && !inBracketMath && hasCur {
+			prev := curBuilder.String()
 			if shouldJoinHyphenated(prev, trimmed) {
-				out[len(out)-1] = prev[:len(prev)-1] + trimmed
+				// Replace curBuilder contents with prev without trailing '-' + trimmed.
+				curBuilder.Reset()
+				curBuilder.WriteString(prev[:len(prev)-1])
+				curBuilder.WriteString(trimmed)
 				continue
 			}
 		}
-		out = append(out, line)
+		flushCur()
+		curBuilder.WriteString(line)
+		hasCur = true
 	}
+	flushCur()
 	return strings.Join(out, "\n")
 }
 
@@ -197,6 +256,7 @@ func NormalizeDocPages(pages []ExtractedPage) []ExtractedPage {
 	nonEmptyPages := 0
 	firstLines := make([]string, len(out))
 	lastLines := make([]string, len(out))
+	nonEmptyLineCounts := make([]int, len(out))
 
 	for i := range out {
 		if out[i].Text == "" {
@@ -204,6 +264,17 @@ func NormalizeDocPages(pages []ExtractedPage) []ExtractedPage {
 		}
 		nonEmptyPages++
 		lines := strings.Split(out[i].Text, "\n")
+		neCount := 0
+		for _, l := range lines {
+			if strings.TrimSpace(l) != "" {
+				neCount++
+			}
+		}
+		nonEmptyLineCounts[i] = neCount
+		// Never treat the sole non-empty line on a page as a strippable running banner.
+		if neCount < 2 {
+			continue
+		}
 		first := firstNonEmptyLine(lines)
 		last := lastNonEmptyLine(lines)
 		if first != "" && !isMarkdownHeadingLine(first) {
@@ -212,7 +283,7 @@ func NormalizeDocPages(pages []ExtractedPage) []ExtractedPage {
 				headerCounts[key]++
 			}
 		}
-		if last != "" && len(lines) > 1 && !isMarkdownHeadingLine(last) {
+		if last != "" && !isMarkdownHeadingLine(last) {
 			if key := runningBannerKey(last); key != "" {
 				lastLines[i] = key
 				footerCounts[key]++
@@ -231,11 +302,15 @@ func NormalizeDocPages(pages []ExtractedPage) []ExtractedPage {
 	}
 
 	for i := range out {
-		if out[i].Text == "" {
+		if out[i].Text == "" || nonEmptyLineCounts[i] < 2 {
 			continue
 		}
 		stripHeader := firstLines[i] != "" && headerCounts[firstLines[i]] >= threshold
 		stripFooter := lastLines[i] != "" && footerCounts[lastLines[i]] >= threshold
+		// Never strip every non-empty line on a page.
+		if stripHeader && stripFooter && nonEmptyLineCounts[i] < 3 {
+			stripFooter = false
+		}
 		if !stripHeader && !stripFooter {
 			continue
 		}
@@ -283,15 +358,31 @@ func isMarkdownHeadingLine(line string) bool {
 	return strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "### ")
 }
 
+// looksLikeNumberedBanner reports whether a candidate running header/footer
+// contains banner cues (such as "page", a banner separator like "|", "—", "·",
+// or a column-spaced leading/trailing page number) so digits may safely be
+// normalized without collapsing distinct prose lines like "Experiment 101".
+func looksLikeNumberedBanner(trimmed string) bool {
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "page ") || strings.Contains(lower, " p.") || strings.Contains(lower, "copyright") {
+		return true
+	}
+	if strings.ContainsAny(trimmed, "|—–·•/") || strings.Contains(trimmed, "  ") || strings.ContainsRune(trimmed, '\t') {
+		return true
+	}
+	return false
+}
+
 // runningBannerKey normalizes a candidate running header/footer line by
-// replacing digit runs with '#' and collapsing whitespace. Returns "" if the
-// line is too long (>160 runes) or contains fewer than 3 letters (preventing
-// bare page numbers or horizontal rules from being treated as running banners).
+// lowercasing and collapsing whitespace, and collapsing digit runs to '#' only
+// when the line has running-banner structure. Returns "" if the line is too
+// long (>160 runes) or contains fewer than 3 letters.
 func runningBannerKey(line string) string {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" || utf8.RuneCountInString(trimmed) > 160 {
 		return ""
 	}
+	collapseDigits := looksLikeNumberedBanner(trimmed)
 	var b strings.Builder
 	b.Grow(len(trimmed))
 	letters := 0
@@ -299,7 +390,7 @@ func runningBannerKey(line string) string {
 	inSpace := false
 	for _, r := range trimmed {
 		switch {
-		case unicode.IsDigit(r):
+		case collapseDigits && unicode.IsDigit(r):
 			if !inDigits {
 				b.WriteByte('#')
 				inDigits = true
