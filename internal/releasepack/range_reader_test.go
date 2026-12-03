@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
@@ -355,6 +356,409 @@ func TestFetchRemoteRange_DirectHTTPAndGitHubReleaseEndToEnd(t *testing.T) {
 		t.Logf("GitHub Release --remote-range stats: local_dl=%d B, remote_total=%d B, range_reqs=%d, range_bytes=%d B, cache_hits=%d",
 			rr.LocalBytesDownloaded, rr.RemoteSegmentBytes, st.Requests, st.BytesFetched, st.CacheHits)
 	})
+
+	// 2C. Test persistent disk block cache across FetchRemoteRange restarts (0 HTTP Range requests on 2nd open).
+	t.Run("direct-http-disk-cache-restart", func(t *testing.T) {
+		var rangeReqCount atomic.Int64
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rel := strings.TrimPrefix(r.URL.Path, "/")
+			if rel == ManifestFileName {
+				http.ServeFile(w, r, packRes.ManifestPath)
+				return
+			}
+			if strings.HasPrefix(rel, "treedb/") {
+				if r.Header.Get("Range") != "" {
+					rangeReqCount.Add(1)
+				}
+				http.ServeFile(w, r, filepath.Join(dataDir, filepath.FromSlash(rel)))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer httpSrv.Close()
+
+		cacheDir := t.TempDir()
+		opts := FetchRemoteRangeOptions{
+			FetchOptions: FetchOptions{
+				Spec:          httpSrv.URL,
+				CacheDir:      cacheDir,
+				HTTPClient:    httpSrv.Client(),
+				PinGeneration: true,
+			},
+			BlockSize:      8 << 10,
+			CacheBytes:     1 << 20,
+			DiskCacheBytes: 4 << 20,
+		}
+
+		rr1, err := FetchRemoteRange(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("FetchRemoteRange(1): %v", err)
+		}
+		verifyRemoteRangeQueries(t, rr1)
+		if rr1.ReleasePin != nil {
+			rr1.ReleasePin()
+		}
+		if rangeReqCount.Load() == 0 {
+			t.Fatal("expected HTTP Range requests on cold first open")
+		}
+		if rr1.DiskBlockCache == nil || rr1.DiskBlockCache.Bytes() == 0 {
+			t.Fatal("expected populated disk block cache after cold queries")
+		}
+
+		// Reset Range request counter and reopen fresh readers against the same cacheDir.
+		rangeReqCount.Store(0)
+		rr2, err := FetchRemoteRange(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("FetchRemoteRange(2): %v", err)
+		}
+		defer func() {
+			if rr2.ReleasePin != nil {
+				rr2.ReleasePin()
+			}
+		}()
+		verifyRemoteRangeQueries(t, rr2)
+		st2 := rr2.AggregateRangeStats()
+		if got := rangeReqCount.Load(); got != 0 {
+			t.Fatalf("expected 0 HTTP Range requests on warm disk-cached restart, got %d (stats=%+v)", got, st2)
+		}
+		if st2.DiskCacheHits == 0 {
+			t.Fatalf("expected non-zero DiskCacheHits on warm restart, got %+v", st2)
+		}
+	})
+}
+
+func TestHTTPRangeReaderAt_DiskCachePersistence(t *testing.T) {
+	// Include a non-block-aligned tail so partial tail block persistence is verified too.
+	const blockSize = 8 << 10
+	payload := make([]byte, 3*blockSize+1234)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	var rangeReqs atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeReqs.Add(1)
+		serveRangeBytes(w, r, payload)
+	}))
+	defer srv.Close()
+
+	diskDir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	dc1 := NewDiskRangeBlockCache(diskDir, 1<<20)
+	if dc1 == nil {
+		t.Fatal("expected non-nil DiskRangeBlockCache")
+	}
+
+	// Reader 1: cold HTTP fetches populate the disk block cache.
+	rr1, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:        srv.URL + "/seg.log",
+		Size:       int64(len(payload)),
+		BlockSize:  blockSize,
+		DiskCache:  dc1,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(1): %v", err)
+	}
+	got1 := make([]byte, len(payload))
+	if n, err := rr1.ReadAt(got1, 0); err != nil || n != len(payload) {
+		t.Fatalf("rr1.ReadAt: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(got1, payload) {
+		t.Fatal("rr1 payload mismatch")
+	}
+	if err := rr1.Close(); err != nil {
+		t.Fatalf("rr1.Close: %v", err)
+	}
+	if rangeReqs.Load() == 0 {
+		t.Fatal("expected HTTP Range requests from cold reader 1")
+	}
+	if dc1.Bytes() != int64(len(payload)) {
+		t.Fatalf("expected disk cache bytes %d, got %d", len(payload), dc1.Bytes())
+	}
+
+	// Reader 2: fresh reader + fresh DiskRangeBlockCache handle -> 100% DiskCacheHits, 0 HTTP requests!
+	rangeReqs.Store(0)
+	dc2 := NewDiskRangeBlockCache(diskDir, 1<<20)
+	rr2, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:        srv.URL + "/seg.log",
+		Size:       int64(len(payload)),
+		BlockSize:  blockSize,
+		DiskCache:  dc2,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(2): %v", err)
+	}
+	defer rr2.Close()
+
+	got2 := make([]byte, len(payload))
+	if n, err := rr2.ReadAt(got2, 0); err != nil || n != len(payload) {
+		t.Fatalf("rr2.ReadAt: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(got2, payload) {
+		t.Fatal("rr2 payload mismatch")
+	}
+	st2 := rr2.Stats()
+	if st2.Requests != 0 || rangeReqs.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests on warm disk cache, got stats=%+v server=%d", st2, rangeReqs.Load())
+	}
+	if st2.DiskCacheHits != 4 {
+		t.Fatalf("expected 4 DiskCacheHits (3 full + 1 tail block), got %+v", st2)
+	}
+	if st2.CacheMisses != 0 {
+		t.Fatalf("expected 0 CacheMisses, got %+v", st2)
+	}
+
+	// Second read on reader 2 should now be served from promoted RAM LRU.
+	got2Again := make([]byte, blockSize)
+	if n, err := rr2.ReadAt(got2Again, 0); err != nil || n != blockSize || !bytes.Equal(got2Again, payload[:blockSize]) {
+		t.Fatalf("rr2 second ReadAt failed: n=%d err=%v", n, err)
+	}
+	if rr2.Stats().CacheHits == 0 {
+		t.Fatalf("expected RAM CacheHits after disk promotion, got %+v", rr2.Stats())
+	}
+}
+
+func TestDiskRangeBlockCache_EvictionAndDisable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	if NewDiskRangeBlockCache(dir, 0) != nil {
+		t.Fatal("expected maxBytes=0 to disable disk cache")
+	}
+	if NewDiskRangeBlockCache(dir, -100) != nil {
+		t.Fatal("expected maxBytes<0 to disable disk cache")
+	}
+
+	const blockSize = 8 << 10
+	const capBytes = 3 * blockSize
+	dc := NewDiskRangeBlockCache(dir, capBytes)
+	segHash := diskCacheSegHash("seg-evict", 8*blockSize, blockSize)
+
+	for i := int64(0); i < 8; i++ {
+		blk := bytes.Repeat([]byte{byte(i + 1)}, blockSize)
+		if err := dc.Put(segHash, i, blk); err != nil {
+			t.Fatalf("Put(%d): %v", i, err)
+		}
+		// Ensure monotonic mtimes so oldest-mtime eviction order is deterministic.
+		p := dc.blockPath(segHash, i)
+		ts := time.Now().Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("Chtimes(%d): %v", i, err)
+		}
+		if got := dc.Bytes(); got > capBytes {
+			t.Fatalf("after Put(%d): disk cache bytes %d exceeded cap %d", i, got, capBytes)
+		}
+	}
+
+	if got := dc.Bytes(); got != capBytes {
+		t.Fatalf("expected final disk cache bytes %d, got %d", capBytes, got)
+	}
+	// Oldest blocks (0..4) should have been evicted; newest 3 (5, 6, 7) should remain.
+	for i := int64(0); i < 5; i++ {
+		if _, ok := dc.Get(segHash, i, blockSize); ok {
+			t.Fatalf("expected oldest block %d to be evicted", i)
+		}
+	}
+	for i := int64(5); i < 8; i++ {
+		got, ok := dc.Get(segHash, i, blockSize)
+		if !ok || len(got) != blockSize || got[0] != byte(i+1) {
+			t.Fatalf("expected newest block %d to remain cached, ok=%v len=%d", i, ok, len(got))
+		}
+	}
+}
+
+func TestHTTPRangeReaderAt_DiskCacheCorruptedBlockSelfHeals(t *testing.T) {
+	const blockSize = 8 << 10
+	payload := make([]byte, 2*blockSize)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	var rangeReqs atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeReqs.Add(1)
+		serveRangeBytes(w, r, payload)
+	}))
+	defer srv.Close()
+
+	diskDir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	dc := NewDiskRangeBlockCache(diskDir, 1<<20)
+	segURL := srv.URL + "/corrupt-test.log"
+
+	// Populate block 0 on disk.
+	rr1, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:        segURL,
+		Size:       int64(len(payload)),
+		BlockSize:  blockSize,
+		DiskCache:  dc,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(1): %v", err)
+	}
+	buf := make([]byte, blockSize)
+	if n, err := rr1.ReadAt(buf, 0); err != nil || n != blockSize {
+		t.Fatalf("rr1.ReadAt: n=%d err=%v", n, err)
+	}
+	_ = rr1.Close()
+
+	// Truncate the cached .blk file to simulate corruption.
+	blkPath := dc.blockPath(rr1.diskSegHash, 0)
+	if err := os.WriteFile(blkPath, []byte("truncated"), 0o644); err != nil {
+		t.Fatalf("corrupt .blk file: %v", err)
+	}
+
+	// Reader 2 should detect length mismatch, remove the bad file, refetch via HTTP, and heal disk cache.
+	rangeReqs.Store(0)
+	rr2, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:        segURL,
+		Size:       int64(len(payload)),
+		BlockSize:  blockSize,
+		DiskCache:  dc,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(2): %v", err)
+	}
+	got2 := make([]byte, blockSize)
+	if n, err := rr2.ReadAt(got2, 0); err != nil || n != blockSize {
+		t.Fatalf("rr2.ReadAt: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(got2, payload[:blockSize]) {
+		t.Fatal("rr2 data mismatch after self-heal")
+	}
+	st2 := rr2.Stats()
+	if st2.DiskCacheHits != 0 || st2.Requests != 1 || rangeReqs.Load() != 1 {
+		t.Fatalf("expected 0 disk hits and 1 HTTP refetch on corrupted block, got stats=%+v server=%d", st2, rangeReqs.Load())
+	}
+	_ = rr2.Close()
+
+	// Reader 3 should now hit the healed disk cache with 0 HTTP requests.
+	rangeReqs.Store(0)
+	rr3, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:        segURL,
+		Size:       int64(len(payload)),
+		BlockSize:  blockSize,
+		DiskCache:  dc,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(3): %v", err)
+	}
+	defer rr3.Close()
+	got3 := make([]byte, blockSize)
+	if n, err := rr3.ReadAt(got3, 0); err != nil || n != blockSize || !bytes.Equal(got3, payload[:blockSize]) {
+		t.Fatalf("rr3.ReadAt failed: n=%d err=%v", n, err)
+	}
+	st3 := rr3.Stats()
+	if st3.DiskCacheHits != 1 || st3.Requests != 0 || rangeReqs.Load() != 0 {
+		t.Fatalf("expected healed disk cache hit (0 HTTP reqs), got stats=%+v server=%d", st3, rangeReqs.Load())
+	}
+}
+
+func TestHTTPRangeReaderAt_ParallelMultiBlockAndStridePrefetch(t *testing.T) {
+	const blockSize = 8 << 10
+	const numBlocks = 10
+	payload := make([]byte, numBlocks*blockSize)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	var curInFlight atomic.Int64
+	var maxInFlight atomic.Int64
+	var reqCount atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		cur := curInFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		curInFlight.Add(-1)
+		serveRangeBytes(w, r, payload)
+	}))
+	defer srv.Close()
+
+	// 1. Parallel multi-block ReadAt spanning 6 blocks with MaxConcurrency=4.
+	rr, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:            srv.URL + "/parallel.log",
+		Size:           int64(len(payload)),
+		BlockSize:      blockSize,
+		MaxCacheBytes:  1 << 20,
+		MaxConcurrency: 4,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(parallel): %v", err)
+	}
+	multi := make([]byte, 6*blockSize)
+	if n, err := rr.ReadAt(multi, 0); err != nil || n != len(multi) {
+		t.Fatalf("multi-block ReadAt: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(multi, payload[:len(multi)]) {
+		t.Fatal("multi-block ReadAt payload mismatch")
+	}
+	if got := maxInFlight.Load(); got < 2 || got > 4 {
+		t.Fatalf("expected concurrent multi-block fetch in [2, 4], got maxInFlight=%d", got)
+	}
+	if err := rr.Close(); err != nil {
+		t.Fatalf("rr.Close: %v", err)
+	}
+
+	// 2. Sequential-stride read-ahead: reading block 0 then block 1 triggers async prefetch of blocks 2 and 3.
+	reqCount.Store(0)
+	rrSeq, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:            srv.URL + "/stride.log",
+		Size:           int64(len(payload)),
+		BlockSize:      blockSize,
+		MaxCacheBytes:  1 << 20,
+		MaxConcurrency: 4,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(stride): %v", err)
+	}
+
+	blkBuf := make([]byte, 4096)
+	if _, err := rrSeq.ReadAt(blkBuf, 0); err != nil || !bytes.Equal(blkBuf, payload[:4096]) {
+		t.Fatalf("ReadAt(block 0): %v", err)
+	}
+	if _, err := rrSeq.ReadAt(blkBuf, blockSize); err != nil || !bytes.Equal(blkBuf, payload[blockSize:blockSize+4096]) {
+		t.Fatalf("ReadAt(block 1): %v", err)
+	}
+
+	// Wait up to 1s for async prefetch of blocks 2 and 3 to populate RAM cache.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if reqCount.Load() >= 4 && rrSeq.cache.Bytes() >= 4*blockSize {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := reqCount.Load(); got < 4 {
+		t.Fatalf("expected stride prefetch to fetch blocks 2 & 3 (total >= 4 reqs), got %d", got)
+	}
+
+	// Subsequent reads to blocks 2 and 3 should be served directly from RAM cache with 0 new HTTP requests.
+	beforeReqs := reqCount.Load()
+	for _, idx := range []int64{2, 3} {
+		off := idx * blockSize
+		if _, err := rrSeq.ReadAt(blkBuf, off); err != nil || !bytes.Equal(blkBuf, payload[off:off+4096]) {
+			t.Fatalf("ReadAt(block %d): %v", idx, err)
+		}
+	}
+	if got := reqCount.Load(); got != beforeReqs {
+		t.Fatalf("expected prefetched blocks 2 & 3 to hit RAM (0 new reqs), got +%d", got-beforeReqs)
+	}
+
+	// Trigger another stride prefetch (blocks 4 -> 5 -> prefetch 6, 7) and immediately Close() to verify clean drain under -race.
+	_, _ = rrSeq.ReadAt(blkBuf, 4*blockSize)
+	_, _ = rrSeq.ReadAt(blkBuf, 5*blockSize)
+	if err := rrSeq.Close(); err != nil {
+		t.Fatalf("rrSeq.Close: %v", err)
+	}
 }
 
 func assertZeroLocalLogFiles(t *testing.T, packDir string) {

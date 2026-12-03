@@ -3,11 +3,17 @@ package releasepack
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,12 +25,18 @@ const (
 	DefaultRangeBlockBytes int64 = 128 << 10
 	// DefaultRangeCacheBytes is the default per-pack total in-memory block cache budget (64 MiB).
 	DefaultRangeCacheBytes int64 = 64 << 20
+	// DefaultRangeDiskCacheBytes is the default persistent local disk block cache budget (256 MiB).
+	DefaultRangeDiskCacheBytes int64 = 256 << 20
+	// DefaultRangeMaxConcurrency is the default maximum concurrent HTTP Range block fetches per reader.
+	DefaultRangeMaxConcurrency = 8
 	// MinRangeBlockBytes is the minimum allowed HTTP Range block size (4 KiB).
 	MinRangeBlockBytes int64 = 4 << 10
 	// MaxRangeBlockBytes is the maximum allowed HTTP Range block size (4 MiB).
 	MaxRangeBlockBytes int64 = 4 << 20
 
 	defaultRangeRequestTimeout = 30 * time.Second
+	rangeDiskBlocksDirName     = ".range-blocks"
+	rangePrefetchBlocks        = 2
 )
 
 var nextRangeReaderID atomic.Uint64
@@ -35,6 +47,7 @@ type HTTPRangeStats struct {
 	Requests          int64 `json:"requests"`
 	BytesFetched      int64 `json:"bytes_fetched"`
 	CacheHits         int64 `json:"cache_hits"`
+	DiskCacheHits     int64 `json:"disk_cache_hits"`
 	CacheMisses       int64 `json:"cache_misses"`
 	RedirectRefreshes int64 `json:"redirect_refreshes"`
 }
@@ -140,13 +153,234 @@ func (c *SharedRangeBlockCache) evictReader(readerID uint64) {
 	}
 }
 
+// DiskRangeBlockCache is a thread-safe, strictly bounded persistent local disk
+// block cache layered beneath SharedRangeBlockCache. Immutable aligned blocks
+// are stored atomically at <dir>/<segIDHash>/<blockIdx>.blk and evicted by
+// oldest mtime when total cached bytes exceed maxBytes.
+type DiskRangeBlockCache struct {
+	dir      string
+	maxBytes int64
+
+	mu          sync.Mutex
+	initialized bool
+	knownBytes  int64
+}
+
+// NewDiskRangeBlockCache creates a persistent disk block cache under dir
+// bounded by maxBytes. Passing an empty dir or maxBytes <= 0 disables the disk
+// cache and returns nil.
+func NewDiskRangeBlockCache(dir string, maxBytes int64) *DiskRangeBlockCache {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || maxBytes <= 0 {
+		return nil
+	}
+	return &DiskRangeBlockCache{
+		dir:      dir,
+		maxBytes: maxBytes,
+	}
+}
+
+// Dir returns the root directory of the disk block cache.
+func (c *DiskRangeBlockCache) Dir() string {
+	if c == nil {
+		return ""
+	}
+	return c.dir
+}
+
+// MaxBytes returns the configured byte budget of the disk block cache.
+func (c *DiskRangeBlockCache) MaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.maxBytes
+}
+
+// Bytes returns the current total size in bytes of all .blk files on disk.
+func (c *DiskRangeBlockCache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.scanBytesLocked()
+}
+
+func (c *DiskRangeBlockCache) blockPath(segHash string, blockIdx int64) string {
+	return filepath.Join(c.dir, segHash, strconv.FormatInt(blockIdx, 10)+".blk")
+}
+
+// Get reads a cached aligned block from disk, verifying its length matches
+// expectedLen. Corrupted or truncated files are removed and treated as a miss.
+func (c *DiskRangeBlockCache) Get(segHash string, blockIdx int64, expectedLen int) ([]byte, bool) {
+	if c == nil || segHash == "" || blockIdx < 0 || expectedLen <= 0 {
+		return nil, false
+	}
+	p := c.blockPath(segHash, blockIdx)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, false
+	}
+	if len(data) != expectedLen {
+		c.mu.Lock()
+		if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().IsRegular() && fi.Size() != int64(expectedLen) {
+			if rmErr := os.Remove(p); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+				if c.initialized {
+					c.knownBytes -= fi.Size()
+					if c.knownBytes < 0 {
+						c.knownBytes = 0
+					}
+				}
+			}
+		}
+		c.mu.Unlock()
+		return nil, false
+	}
+	now := time.Now()
+	_ = os.Chtimes(p, now, now)
+	return data, true
+}
+
+// Put atomically persists an aligned block to disk (temp file + rename) and
+// enforces the configured byte budget by evicting oldest-mtime .blk files.
+func (c *DiskRangeBlockCache) Put(segHash string, blockIdx int64, data []byte) error {
+	if c == nil || segHash == "" || blockIdx < 0 || len(data) == 0 || int64(len(data)) > c.maxBytes {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !c.initialized {
+		c.knownBytes = c.scanBytesLocked()
+		c.initialized = true
+	}
+
+	segDir := filepath.Join(c.dir, segHash)
+	if err := os.MkdirAll(segDir, 0o755); err != nil {
+		return err
+	}
+	finalPath := c.blockPath(segHash, blockIdx)
+	var prevSize int64
+	if fi, err := os.Stat(finalPath); err == nil && fi.Mode().IsRegular() {
+		prevSize = fi.Size()
+	}
+
+	tmp, err := os.CreateTemp(segDir, ".blk-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+
+	c.knownBytes += int64(len(data)) - prevSize
+	if c.knownBytes < 0 {
+		c.knownBytes = 0
+	}
+	if c.knownBytes > c.maxBytes {
+		c.evictLocked(finalPath)
+	}
+	return nil
+}
+
+type diskBlockFile struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+func (c *DiskRangeBlockCache) scanBytesLocked() int64 {
+	var total int64
+	_ = filepath.WalkDir(c.dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".blk") {
+			return nil
+		}
+		if fi, infoErr := d.Info(); infoErr == nil && fi.Mode().IsRegular() {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func (c *DiskRangeBlockCache) evictLocked(keepPath string) {
+	var files []diskBlockFile
+	var total int64
+	_ = filepath.WalkDir(c.dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".blk") {
+			return nil
+		}
+		fi, infoErr := d.Info()
+		if infoErr != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		sz := fi.Size()
+		total += sz
+		files = append(files, diskBlockFile{
+			path:    p,
+			size:    sz,
+			modTime: fi.ModTime(),
+		})
+		return nil
+	})
+	if total <= c.maxBytes {
+		c.knownBytes = total
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.Before(files[j].modTime)
+		}
+		return files[i].path < files[j].path
+	})
+	for _, f := range files {
+		if total <= c.maxBytes {
+			break
+		}
+		if f.path == keepPath {
+			continue
+		}
+		if err := os.Remove(f.path); err == nil || errors.Is(err, os.ErrNotExist) {
+			total -= f.size
+		}
+	}
+	if total < 0 {
+		total = 0
+	}
+	c.knownBytes = total
+}
+
+func diskCacheSegHash(segKey string, size, blockSize int64) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, segKey)
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, strconv.FormatInt(size, 10))
+	_, _ = io.WriteString(h, "\x00")
+	_, _ = io.WriteString(h, strconv.FormatInt(blockSize, 10))
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
 // HTTPRangeReaderOptions configures a block-cached HTTP Range io.ReaderAt.
 type HTTPRangeReaderOptions struct {
-	URL           string
-	Size          int64
-	BlockSize     int64
-	MaxCacheBytes int64
-	SharedCache   *SharedRangeBlockCache
+	URL            string
+	Size           int64
+	BlockSize      int64
+	MaxCacheBytes  int64
+	SharedCache    *SharedRangeBlockCache
+	DiskCache      *DiskRangeBlockCache
+	DiskCacheKey   string
+	MaxConcurrency int
 	// Token is an optional explicit bearer token; it is ONLY attached to
 	// requests matching APIBaseURL's exact origin (never read from env here and
 	// never leaked across redirects).
@@ -168,25 +402,34 @@ type rangeBlockFlight struct {
 // GitHub Releases signed CDN URLs avoid a redirect round-trip per miss while
 // transparently re-resolving on 401/403/410).
 type HTTPRangeReaderAt struct {
-	id          uint64
-	sourceURL   string
-	size        int64
-	blockSize   int64
-	token       string
-	apiBase     string
-	trustedBase *url.URL
-	noRedirHTTP *http.Client
-	baseCtx     context.Context
-	cache       *SharedRangeBlockCache
+	id             uint64
+	sourceURL      string
+	size           int64
+	blockSize      int64
+	maxConcurrency int
+	token          string
+	apiBase        string
+	trustedBase    *url.URL
+	noRedirHTTP    *http.Client
+	baseCtx        context.Context
+	closeCtx       context.Context
+	closeCancel    context.CancelFunc
+	cache          *SharedRangeBlockCache
+	diskCache      *DiskRangeBlockCache
+	diskSegHash    string
+	fetchSem       chan struct{}
+	prefetchWG     sync.WaitGroup
 
-	mu          sync.Mutex
-	closed      bool
-	resolvedURL string
-	inflight    map[int64]*rangeBlockFlight
+	mu            sync.Mutex
+	closed        bool
+	resolvedURL   string
+	inflight      map[int64]*rangeBlockFlight
+	lastMissBlock int64
 
 	requests          atomic.Int64
 	bytesFetched      atomic.Int64
 	cacheHits         atomic.Int64
+	diskCacheHits     atomic.Int64
 	cacheMisses       atomic.Int64
 	redirectRefreshes atomic.Int64
 }
@@ -257,18 +500,34 @@ func NewHTTPRangeReaderAt(opts HTTPRangeReaderOptions) (*HTTPRangeReaderAt, erro
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	closeCtx, closeCancel := context.WithCancel(baseCtx)
+	maxConc := opts.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = DefaultRangeMaxConcurrency
+	}
+	segKey := strings.TrimSpace(opts.DiskCacheKey)
+	if segKey == "" {
+		segKey = rawURL
+	}
 	return &HTTPRangeReaderAt{
-		id:          nextRangeReaderID.Add(1),
-		sourceURL:   rawURL,
-		size:        opts.Size,
-		blockSize:   blockSize,
-		token:       strings.TrimSpace(opts.Token),
-		apiBase:     apiBase,
-		trustedBase: trustedBase,
-		noRedirHTTP: &noRedir,
-		baseCtx:     baseCtx,
-		cache:       cache,
-		inflight:    make(map[int64]*rangeBlockFlight),
+		id:             nextRangeReaderID.Add(1),
+		sourceURL:      rawURL,
+		size:           opts.Size,
+		blockSize:      blockSize,
+		maxConcurrency: maxConc,
+		token:          strings.TrimSpace(opts.Token),
+		apiBase:        apiBase,
+		trustedBase:    trustedBase,
+		noRedirHTTP:    &noRedir,
+		baseCtx:        baseCtx,
+		closeCtx:       closeCtx,
+		closeCancel:    closeCancel,
+		cache:          cache,
+		diskCache:      opts.DiskCache,
+		diskSegHash:    diskCacheSegHash(segKey, opts.Size, blockSize),
+		fetchSem:       make(chan struct{}, maxConc),
+		inflight:       make(map[int64]*rangeBlockFlight),
+		lastMissBlock:  -2,
 	}, nil
 }
 
@@ -289,12 +548,14 @@ func (r *HTTPRangeReaderAt) Stats() HTTPRangeStats {
 		Requests:          r.requests.Load(),
 		BytesFetched:      r.bytesFetched.Load(),
 		CacheHits:         r.cacheHits.Load(),
+		DiskCacheHits:     r.diskCacheHits.Load(),
 		CacheMisses:       r.cacheMisses.Load(),
 		RedirectRefreshes: r.redirectRefreshes.Load(),
 	}
 }
 
-// Close releases cached blocks belonging to this reader and marks it closed.
+// Close releases cached blocks belonging to this reader, cancels and drains
+// background prefetch goroutines, and marks the reader closed.
 func (r *HTTPRangeReaderAt) Close() error {
 	if r == nil {
 		return nil
@@ -303,6 +564,10 @@ func (r *HTTPRangeReaderAt) Close() error {
 	r.closed = true
 	r.resolvedURL = ""
 	r.mu.Unlock()
+	if r.closeCancel != nil {
+		r.closeCancel()
+	}
+	r.prefetchWG.Wait()
 	r.cache.evictReader(r.id)
 	return nil
 }
@@ -329,16 +594,92 @@ func (r *HTTPRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		eofAfter = true
 	}
 
-	var copied int64
-	for copied < want {
-		curOff := off + copied
-		blockIdx := curOff / r.blockSize
-		inBlockOff := curOff % r.blockSize
-
-		blk, err := r.getBlock(blockIdx)
+	firstBlock := off / r.blockSize
+	lastBlock := (off + want - 1) / r.blockSize
+	if firstBlock == lastBlock {
+		blk, err := r.getBlock(firstBlock, true)
 		if err != nil {
-			return int(copied), err
+			return 0, err
 		}
+		inBlockOff := off % r.blockSize
+		if inBlockOff >= int64(len(blk)) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		n := copy(p[:want], blk[inBlockOff:])
+		if int64(n) < want {
+			return n, io.ErrUnexpectedEOF
+		}
+		if eofAfter {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+
+	numBlocks := int(lastBlock - firstBlock + 1)
+	blocks := make([][]byte, numBlocks)
+	errs := make([]error, numBlocks)
+	var missing []int
+	for i := 0; i < numBlocks; i++ {
+		blkIdx := firstBlock + int64(i)
+		data, closed, ok := r.tryGetCachedRAM(blkIdx)
+		if closed {
+			return 0, errors.New("releasepack: HTTP range reader closed")
+		}
+		if ok {
+			blocks[i] = data
+		} else {
+			missing = append(missing, i)
+		}
+	}
+
+	if len(missing) == 1 {
+		blkIdx := firstBlock + int64(missing[0])
+		blocks[missing[0]], errs[missing[0]] = r.getBlock(blkIdx, true)
+	} else if len(missing) > 1 {
+		shouldPrefetch := false
+		r.mu.Lock()
+		if !r.closed {
+			if r.lastMissBlock >= 0 && firstBlock == r.lastMissBlock+1 {
+				shouldPrefetch = true
+			}
+			r.lastMissBlock = lastBlock
+		}
+		r.mu.Unlock()
+		if shouldPrefetch {
+			r.schedulePrefetch(lastBlock+1, rangePrefetchBlocks)
+		}
+
+		workers := r.maxConcurrency
+		if len(missing) < workers {
+			workers = len(missing)
+		}
+		var nextPos atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(nextPos.Add(1) - 1)
+					if pos >= len(missing) {
+						return
+					}
+					idx := missing[pos]
+					blkIdx := firstBlock + int64(idx)
+					blocks[idx], errs[idx] = r.getBlock(blkIdx, false)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var copied int64
+	for i := 0; i < numBlocks && copied < want; i++ {
+		if errs[i] != nil {
+			return int(copied), errs[i]
+		}
+		blk := blocks[i]
+		inBlockOff := (off + copied) % r.blockSize
 		if inBlockOff >= int64(len(blk)) {
 			return int(copied), io.ErrUnexpectedEOF
 		}
@@ -354,7 +695,82 @@ func (r *HTTPRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return int(copied), nil
 }
 
-func (r *HTTPRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
+func (r *HTTPRangeReaderAt) tryGetCachedRAM(blockIdx int64) ([]byte, bool, bool) {
+	key := rangeCacheKey{readerID: r.id, blockIdx: blockIdx}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, true, false
+	}
+	if data, ok := r.cache.get(key); ok {
+		r.mu.Unlock()
+		r.cacheHits.Add(1)
+		return data, false, true
+	}
+	r.mu.Unlock()
+	return nil, false, false
+}
+
+func (r *HTTPRangeReaderAt) blockExpectedLen(blockIdx int64) int {
+	start := blockIdx * r.blockSize
+	if start < 0 || start >= r.size {
+		return 0
+	}
+	end := start + r.blockSize - 1
+	if end >= r.size {
+		end = r.size - 1
+	}
+	return int(end - start + 1)
+}
+
+func (r *HTTPRangeReaderAt) acquireFetchSlot(ctx context.Context) bool {
+	select {
+	case r.fetchSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (r *HTTPRangeReaderAt) releaseFetchSlot() {
+	<-r.fetchSem
+}
+
+func (r *HTTPRangeReaderAt) schedulePrefetch(startBlock int64, count int) {
+	if r == nil || count <= 0 || r.size <= 0 {
+		return
+	}
+	totalBlocks := (r.size + r.blockSize - 1) / r.blockSize
+	for i := 0; i < count; i++ {
+		target := startBlock + int64(i)
+		if target < 0 || target >= totalBlocks {
+			break
+		}
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return
+		}
+		key := rangeCacheKey{readerID: r.id, blockIdx: target}
+		if _, ok := r.cache.get(key); ok {
+			r.mu.Unlock()
+			continue
+		}
+		if _, ok := r.inflight[target]; ok {
+			r.mu.Unlock()
+			continue
+		}
+		r.prefetchWG.Add(1)
+		r.mu.Unlock()
+
+		go func(blk int64) {
+			defer r.prefetchWG.Done()
+			_, _ = r.getBlock(blk, false)
+		}(target)
+	}
+}
+
+func (r *HTTPRangeReaderAt) getBlock(blockIdx int64, allowPrefetch bool) ([]byte, error) {
 	key := rangeCacheKey{readerID: r.id, blockIdx: blockIdx}
 	r.mu.Lock()
 	if r.closed {
@@ -373,10 +789,45 @@ func (r *HTTPRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
 	}
 	flight := &rangeBlockFlight{done: make(chan struct{})}
 	r.inflight[blockIdx] = flight
+
+	shouldPrefetch := false
+	if allowPrefetch {
+		if r.lastMissBlock >= 0 && blockIdx == r.lastMissBlock+1 {
+			shouldPrefetch = true
+		}
+		r.lastMissBlock = blockIdx
+	}
 	r.mu.Unlock()
 
-	r.cacheMisses.Add(1)
-	data, err := r.fetchBlock(blockIdx)
+	if shouldPrefetch {
+		r.schedulePrefetch(blockIdx+1, rangePrefetchBlocks)
+	}
+
+	var data []byte
+	var err error
+	diskHit := false
+	if r.diskCache != nil {
+		if expectedLen := r.blockExpectedLen(blockIdx); expectedLen > 0 {
+			if cached, ok := r.diskCache.Get(r.diskSegHash, blockIdx, expectedLen); ok {
+				data = cached
+				diskHit = true
+				r.diskCacheHits.Add(1)
+			}
+		}
+	}
+
+	if !diskHit {
+		r.cacheMisses.Add(1)
+		if !r.acquireFetchSlot(r.closeCtx) {
+			err = errors.New("releasepack: HTTP range reader closed")
+		} else {
+			data, err = r.fetchBlock(blockIdx)
+			r.releaseFetchSlot()
+			if err == nil && r.diskCache != nil {
+				_ = r.diskCache.Put(r.diskSegHash, blockIdx, data)
+			}
+		}
+	}
 
 	r.mu.Lock()
 	delete(r.inflight, blockIdx)
@@ -432,7 +883,7 @@ func (r *HTTPRangeReaderAt) fetchBlock(blockIdx int64) ([]byte, error) {
 func (r *HTTPRangeReaderAt) doRangeFetch(targetURL string, start, end int64, expectedLen int, allowRedirect bool) ([]byte, int, error) {
 	curURL := targetURL
 	for hops := 0; hops < 6; hops++ {
-		ctx, cancel := context.WithTimeout(r.baseCtx, defaultRangeRequestTimeout)
+		ctx, cancel := context.WithTimeout(r.closeCtx, defaultRangeRequestTimeout)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curURL, nil)
 		if err != nil {
 			cancel()
