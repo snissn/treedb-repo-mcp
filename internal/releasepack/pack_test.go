@@ -820,6 +820,59 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 		}
 	})
 
+	t.Run("zstd_trailing_compressed_payload_past_tar_eof_exceeds_decoded_limit", func(t *testing.T) {
+		// Append a valid second zstd frame containing 18 MiB of zeros after a
+		// valid physical pack archive so tar.Reader hits EOF before the trailer.
+		origRaw, err := os.ReadFile(packRes.ArchivePath)
+		if err != nil {
+			t.Fatalf("read original archive: %v", err)
+		}
+		archPath := filepath.Join(t.TempDir(), "trailing-bomb.tar.zst")
+		f, err := os.Create(archPath)
+		if err != nil {
+			t.Fatalf("create archive: %v", err)
+		}
+		h := sha256.New()
+		mw := io.MultiWriter(f, h)
+		if _, err := mw.Write(origRaw); err != nil {
+			t.Fatalf("write original frame: %v", err)
+		}
+		zw, err := zstd.NewWriter(mw, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			t.Fatalf("zstd.NewWriter trailer: %v", err)
+		}
+		zeros := make([]byte, 1<<20)
+		for i := 0; i < 18; i++ {
+			if _, err := zw.Write(zeros); err != nil {
+				t.Fatalf("write trailer chunk %d: %v", i, err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("close trailer zstd: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close archive: %v", err)
+		}
+		fi, err := os.Stat(archPath)
+		if err != nil {
+			t.Fatalf("stat archive: %v", err)
+		}
+		dest := filepath.Join(t.TempDir(), "dest")
+		_, err = releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:      archPath,
+			DestDir:          dest,
+			ExpectedSHA256:   hex.EncodeToString(h.Sum(nil)),
+			ExpectedBytes:    fi.Size(),
+			MaxUnpackedBytes: packRes.Manifest.UnpackedBytes + (64 << 10),
+		})
+		if err == nil || !strings.Contains(err.Error(), "decompressed stream exceeds max unpacked limit") {
+			t.Fatalf("ExtractVerified err = %v, want decompressed stream exceeds max unpacked limit", err)
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("dest should not exist after trailing zstd bomb rejection")
+		}
+	})
+
 	t.Run("outer_manifest_parity_mismatch", func(t *testing.T) {
 		dir := copyPackDir(t)
 		m := packRes.Manifest

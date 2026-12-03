@@ -317,12 +317,21 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 		}
 	}
 
+	// Drain any remaining decompressed bytes through zstdBounded so trailing
+	// compressed payloads past the tar EOF markers are still subject to both the
+	// zstd decoder's integrity checks and the decoded-stream size limit.
+	if _, err := io.CopyBuffer(io.Discard, zstdBounded, copyBuf); err != nil {
+		if zstdBounded.exceeded {
+			return ExtractResult{}, fmt.Errorf("releasepack: decompressed stream exceeds max unpacked limit (%d bytes)", maxBytes)
+		}
+		return ExtractResult{}, fmt.Errorf("releasepack: drain compressed stream: %w", err)
+	}
 	if zstdBounded.exceeded {
 		return ExtractResult{}, fmt.Errorf("releasepack: decompressed stream exceeds max unpacked limit (%d bytes)", maxBytes)
 	}
 
-	// Drain any remaining bytes from the underlying file so archiveHasher covers
-	// the entire archive file on disk (catching trailing garbage or truncation).
+	// Drain any remaining raw bytes from the underlying file so archiveHasher
+	// covers the entire archive file on disk (catching trailing garbage or truncation).
 	if _, err := io.CopyBuffer(io.Discard, br, copyBuf); err != nil {
 		return ExtractResult{}, fmt.Errorf("releasepack: drain archive stream: %w", err)
 	}
