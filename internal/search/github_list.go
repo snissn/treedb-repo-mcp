@@ -160,6 +160,10 @@ func normalizeGitHubOpenOptions(opts GitHubOpenOptions) (normalizedGHOpenOpts, e
 // ListGitHubOpen lists GitHub issues and/or pull requests directly from TreeDB
 // secondary indexes on gh_items without calling the GitHub API or running text/vector scoring.
 func (e *Engine) ListGitHubOpen(ctx context.Context, opts GitHubOpenOptions) (GitHubOpenResponse, error) {
+	return e.listGitHubOpen(ctx, opts, bodyPreviewMaxRunes)
+}
+
+func (e *Engine) listGitHubOpen(ctx context.Context, opts GitHubOpenOptions, maxPreviewRunes int) (GitHubOpenResponse, error) {
 	start := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
@@ -169,6 +173,9 @@ func (e *Engine) ListGitHubOpen(ctx context.Context, opts GitHubOpenOptions) (Gi
 	}
 	if e == nil || e.store == nil || e.store.GHItems == nil {
 		return GitHubOpenResponse{}, errors.New("github items store is unavailable")
+	}
+	if maxPreviewRunes <= 0 {
+		maxPreviewRunes = bodyPreviewMaxRunes
 	}
 
 	norm, err := normalizeGitHubOpenOptions(opts)
@@ -405,7 +412,7 @@ func (e *Engine) ListGitHubOpen(ctx context.Context, opts GitHubOpenOptions) (Gi
 		}
 		var preview string
 		if norm.bodyPreview {
-			preview = truncateBodyPreview(doc.Body, bodyPreviewMaxRunes)
+			preview = truncateBodyPreview(doc.Body, maxPreviewRunes)
 		}
 		byItem[key] = dedupEntry{
 			ord:   doc.ChunkOrdinal,
@@ -474,7 +481,7 @@ func (e *Engine) populateGHListSyncMeta(resp *GitHubOpenResponse) {
 		}
 		if !rec.SyncedAt.IsZero() {
 			resp.GitHubSyncedAt = rec.SyncedAt.UTC().Format(time.RFC3339)
-			age := int64(time.Since(rec.SyncedAt).Seconds())
+			age := int64(time.Since(rec.SyncedAt) / time.Second)
 			if age < 0 {
 				age = 0
 			}
@@ -509,15 +516,18 @@ func (e *Engine) searchGitHubEmptyQuery(ctx context.Context, opts GitHubOptions)
 		return Response{}, errors.New("empty query metadata listing is only supported for issues/prs, not comments")
 	}
 
-	hasFilter := strings.TrimSpace(opts.State) != "" ||
+	stateRaw := strings.ToLower(strings.TrimSpace(opts.State))
+	hasStateFilter := stateRaw != "" && stateRaw != "all"
+	hasFilter := hasStateFilter ||
 		scope == "issues" || scope == "prs" ||
 		strings.TrimSpace(opts.Label) != "" ||
 		strings.TrimSpace(opts.Author) != "" ||
+		opts.ExcludeBots ||
 		opts.NumberMin > 0 || opts.NumberMax > 0 ||
 		strings.TrimSpace(opts.UpdatedAfter) != "" ||
 		strings.TrimSpace(opts.UpdatedBefore) != ""
 	if !hasFilter {
-		return Response{}, errors.New("search_github requires a non-empty query or at least one metadata filter (state, scope=issues|prs, label, author, number_min/number_max, updated_after/updated_before)")
+		return Response{}, errors.New("search_github requires a non-empty query or at least one metadata filter (state=open|closed|merged, scope=issues|prs, label, author, exclude_bots, number_min/number_max, updated_after/updated_before)")
 	}
 
 	topK := normalizeTopK(opts.TopK)
@@ -526,11 +536,15 @@ func (e *Engine) searchGitHubEmptyQuery(ctx context.Context, opts GitHubOptions)
 		return Response{}, err
 	}
 
-	listState := strings.TrimSpace(opts.State)
+	listState := stateRaw
 	if listState == "" {
 		listState = "all"
 	}
-	listResp, err := e.ListGitHubOpen(ctx, GitHubOpenOptions{
+	previewMaxRunes := bodyPreviewMaxRunes
+	if df.mode == ResponseModePassage && df.maxPassageRunes > 0 {
+		previewMaxRunes = df.maxPassageRunes
+	}
+	listResp, err := e.listGitHubOpen(ctx, GitHubOpenOptions{
 		Scope:              scope,
 		State:              listState,
 		Label:              opts.Label,
@@ -542,7 +556,7 @@ func (e *Engine) searchGitHubEmptyQuery(ctx context.Context, opts GitHubOptions)
 		UpdatedBefore:      opts.UpdatedBefore,
 		Limit:              topK,
 		IncludeBodyPreview: true,
-	})
+	}, previewMaxRunes)
 	if err != nil {
 		return Response{}, err
 	}
@@ -568,7 +582,7 @@ func (e *Engine) searchGitHubEmptyQuery(ctx context.Context, opts GitHubOptions)
 		if item.BodyPreview != "" {
 			switch df.mode {
 			case ResponseModePassage:
-				h.Passage = item.BodyPreview
+				h.Passage = truncateBodyPreview(item.BodyPreview, df.maxPassageRunes)
 			case ResponseModeChunk:
 				h.Snippet = item.BodyPreview
 				h.Body = item.BodyPreview

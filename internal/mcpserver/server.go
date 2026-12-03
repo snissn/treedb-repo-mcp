@@ -2274,13 +2274,13 @@ func toolDefinitions(hasEmbedder, memoryOnly, codeOnly, multiMode bool) []toolDe
 		},
 		{
 			Name:        "search_github",
-			Description: "Search GitHub issues, PRs, reviews, and comments with metadata filters (omit query with filters to list issues/PRs).",
+			Description: "Search GitHub issues/PRs/reviews/comments; omit query with state, scope=issues|prs, label, author, exclude_bots, number_min/max, or updated_after/before to list issues/PRs.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string"},
 					"repos":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"query":             map[string]any{"type": "string", "description": "Query text (optional when metadata filters are provided)."},
+					"query":             map[string]any{"type": "string", "description": "Optional when filtering issues/PRs by state, scope, label, author, exclude_bots, number, or updated_at."},
 					"scope":             map[string]any{"type": "string", "enum": []string{"all", "issues", "prs", "comments"}},
 					"mode":              map[string]any{"type": "string", "enum": []string{"lexical", "hybrid", "vector"}, "description": modeDesc},
 					"vector_mode":       map[string]any{"type": "string", "enum": []string{"quantized_rerank", "exact"}},

@@ -225,6 +225,57 @@ func TestMCPListGitHubOpenSingleAndMultiRepo(t *testing.T) {
 		ghResp.Hits[2].Repo != "snissn/repo-a" || ghResp.Hits[2].Number != 1 {
 		t.Fatalf("empty-query multi-repo search_github cross-repo order mismatch: %+v", ghResp.Hits)
 	}
+
+	// 4. Multi-repo equal-timestamp tie-break: Number DESC on indexed_list (even when higher number is in lexicographically later repo).
+	tieTS := time.Date(2026, 11, 1, 18, 0, 0, 0, time.UTC)
+	stTieA := openSeededGHStore(t, "snissn/alpha", time.Now().UTC(), []ingest.GitHubItem{
+		{
+			Kind:      "issue",
+			NodeID:    "TA_5",
+			Number:    5,
+			Title:     "Alpha issue #5 at tie timestamp",
+			Body:      "Body #5",
+			State:     "open",
+			Author:    "alice",
+			CreatedAt: tieTS,
+			UpdatedAt: tieTS,
+		},
+	})
+	stTieB := openSeededGHStore(t, "snissn/zeta", time.Now().UTC(), []ingest.GitHubItem{
+		{
+			Kind:      "issue",
+			NodeID:    "TB_50",
+			Number:    50,
+			Title:     "Zeta issue #50 at tie timestamp",
+			Body:      "Body #50",
+			State:     "open",
+			Author:    "bob",
+			CreatedAt: tieTS,
+			UpdatedAt: tieTS,
+		},
+	})
+	tieSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/alpha", Store: stTieA},
+		{Name: "snissn/zeta", Store: stTieB},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti tieSrv: %v", err)
+	}
+	txt, isErr = callToolJSON(t, tieSrv, "search_github", map[string]any{"state": "open"})
+	if isErr {
+		t.Fatalf("tie-break search_github error: %s", txt)
+	}
+	var tieResp search.Response
+	if err := json.Unmarshal([]byte(txt), &tieResp); err != nil {
+		t.Fatalf("unmarshal tieResp: %v", err)
+	}
+	if tieResp.Mode != "indexed_list" || len(tieResp.Hits) != 2 {
+		t.Fatalf("unexpected tieResp: mode=%q hits=%+v", tieResp.Mode, tieResp.Hits)
+	}
+	if tieResp.Hits[0].Number != 50 || tieResp.Hits[0].Repo != "snissn/zeta" ||
+		tieResp.Hits[1].Number != 5 || tieResp.Hits[1].Repo != "snissn/alpha" {
+		t.Fatalf("expected Number DESC tie-break (#50 zeta before #5 alpha), got %+v", tieResp.Hits)
+	}
 }
 
 func TestMCPListGitHubOpenMaxAgeSecAndSingleFlight(t *testing.T) {
@@ -261,6 +312,22 @@ func TestMCPListGitHubOpenMaxAgeSecAndSingleFlight(t *testing.T) {
 	}
 	if freshResp.Refreshed || ctrl.calls.Load() != 0 {
 		t.Fatalf("expected fresh cache to skip TriggerSync: refreshed=%v calls=%d", freshResp.Refreshed, ctrl.calls.Load())
+	}
+
+	// 1b. Huge max_age_sec (9223372037, which overflows int64 time.Duration if multiplied by time.Second)
+	// must NOT treat a fresh cache as stale.
+	txt, isErr = callToolJSON(t, srv, "list_github_open", map[string]any{
+		"max_age_sec": int64(9223372037),
+	})
+	if isErr {
+		t.Fatalf("large max_age_sec list_github_open error: %s", txt)
+	}
+	var hugeAgeResp search.GitHubOpenResponse
+	if err := json.Unmarshal([]byte(txt), &hugeAgeResp); err != nil {
+		t.Fatalf("unmarshal hugeAgeResp: %v", err)
+	}
+	if hugeAgeResp.Refreshed || ctrl.calls.Load() != 0 || len(hugeAgeResp.Notes) != 0 {
+		t.Fatalf("expected huge max_age_sec=9223372037 to stay fresh without TriggerSync: refreshed=%v calls=%d notes=%v", hugeAgeResp.Refreshed, ctrl.calls.Load(), hugeAgeResp.Notes)
 	}
 
 	// 2. Stale cache (age 120s > max_age_sec=30) triggers single-flight sync with 5 concurrent callers -> EXACTLY 1 TriggerSync!
@@ -341,8 +408,17 @@ func TestMCPListGitHubOpenMaxAgeSecAndSingleFlight(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for TriggerSync leader to start")
 	}
-	// Give the other 4 goroutines time to pile onto the single-flight waiter before releasing.
-	time.Sleep(40 * time.Millisecond)
+	// Deterministically wait until all remaining 4 callers have joined the active single-flight call.
+	waitDeadline := time.After(5 * time.Second)
+	waitTicker := time.NewTicker(1 * time.Millisecond)
+	defer waitTicker.Stop()
+	for srv.inflightGitHubRefreshWaiters("snissn/sf-repo") < concurrency-1 {
+		select {
+		case <-waitDeadline:
+			t.Fatalf("timed out waiting for %d coalesced waiters (got %d)", concurrency-1, srv.inflightGitHubRefreshWaiters("snissn/sf-repo"))
+		case <-waitTicker.C:
+		}
+	}
 	close(release)
 	wg.Wait()
 
@@ -487,17 +563,26 @@ func TestMCPListGitHubOpenSwapStoreNoDeadlock(t *testing.T) {
 	}
 
 	st0 := openRO(dirA, "v1")
-	ctrl := &fakeGHRefreshCtrl{}
-	srv := New(st0, ctrl)
+	st1 := openRO(dirB, "v2")
+	var swapped atomic.Bool
 	defer func() {
-		if st := srv.Store(); st != nil {
-			_ = st.Close()
+		if swapped.Load() {
+			_ = st1.Close()
+		} else {
+			_ = st0.Close()
+			_ = st1.Close()
 		}
 	}()
 
+	ctrl := &fakeGHRefreshCtrl{}
+	srv := New(st0, ctrl)
+
 	ctrl.onSync = func(context.Context) error {
-		nextSt := openRO(dirB, "v2")
-		return srv.SwapStore(nextSt)
+		if err := srv.SwapStore(st1); err != nil {
+			return err
+		}
+		swapped.Store(true)
+		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -678,5 +763,321 @@ func TestMCPListGitHubOpenTelemetryAndSchema(t *testing.T) {
 	}
 	if !foundListTool || !foundSearchGH {
 		t.Fatalf("missing tools in tools/list: list_github_open=%v search_github=%v", foundListTool, foundSearchGH)
+	}
+}
+
+func TestMCPListGitHubOpenBlockedRefreshTimeoutAndSingleFlight(t *testing.T) {
+	base := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	st := openSeededGHStore(t, "snissn/blocked-sync", time.Now().UTC().Add(-120*time.Second), []ingest.GitHubItem{
+		{
+			Kind:      "issue",
+			NodeID:    "BL_1",
+			Number:    1,
+			Title:     "Cached issue while TriggerSync blocks",
+			Body:      "Cached body",
+			State:     "open",
+			Author:    "alice",
+			CreatedAt: base,
+			UpdatedAt: base,
+		},
+	})
+
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	finished := make(chan struct{})
+	ctrl := &fakeGHRefreshCtrl{
+		onSync: func(context.Context) error {
+			// Deliberately ignore syncCtx to simulate daemon.Daemon.TriggerSync
+			// blocked on syncMu during a long-running background sync.
+			close(started)
+			<-unblock
+			err := st.PutSyncState("github", store.SyncStateRecord{
+				SchemaVersion: store.SchemaVersion,
+				GitHubRepo:    "snissn/blocked-sync",
+				IssuesCount:   1,
+				SyncedAt:      time.Now().UTC(),
+			})
+			close(finished)
+			return err
+		},
+	}
+	defer func() {
+		select {
+		case <-unblock:
+		default:
+			close(unblock)
+		}
+		select {
+		case <-started:
+			<-finished
+		default:
+		}
+	}()
+
+	srv := New(st, ctrl)
+	rawReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_github_open","arguments":{"max_age_sec":30}}}`)
+
+	callWithShortTimeout := func(label string) search.GitHubOpenResponse {
+		t.Helper()
+		shortCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		t0 := time.Now()
+		respBytes, err := srv.HandleMessage(shortCtx, rawReq)
+		elapsed := time.Since(t0)
+		if err != nil {
+			t.Fatalf("%s HandleMessage error: %v", label, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("%s did not respect short caller timeout (took %v)", label, elapsed)
+		}
+		var env struct {
+			Result toolCallResult `json:"result"`
+			Error  *rpcError      `json:"error"`
+		}
+		if err := json.Unmarshal(respBytes, &env); err != nil {
+			t.Fatalf("%s unmarshal env: %v", label, err)
+		}
+		if env.Error != nil || env.Result.IsError || len(env.Result.Content) == 0 {
+			t.Fatalf("%s expected fail-open cached result, got: %s", label, string(respBytes))
+		}
+		var resp search.GitHubOpenResponse
+		if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &resp); err != nil {
+			t.Fatalf("%s unmarshal resp: %v", label, err)
+		}
+		return resp
+	}
+
+	// 1. Leader caller times out promptly while TriggerSync remains blocked and serves cached items + stale note.
+	resp1 := callWithShortTimeout("caller-1")
+	if resp1.Refreshed {
+		t.Fatalf("caller-1 expected refreshed=false after timeout")
+	}
+	if len(resp1.Items) != 1 || resp1.Items[0].Number != 1 {
+		t.Fatalf("caller-1 expected cached issue #1, got %+v", resp1.Items)
+	}
+	if !strings.Contains(strings.Join(resp1.Notes, "\n"), "stale cache served: github refresh failed") {
+		t.Fatalf("caller-1 expected stale-cache note, got %v", resp1.Notes)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected TriggerSync owner goroutine to have started")
+	}
+
+	// 2. Second concurrent caller arriving while the first TriggerSync is STILL blocked
+	// must join the existing single-flight entry without starting a duplicate sync.
+	resp2 := callWithShortTimeout("caller-2")
+	if resp2.Refreshed || len(resp2.Items) != 1 || resp2.Items[0].Number != 1 {
+		t.Fatalf("caller-2 unexpected response: %+v", resp2)
+	}
+	if !strings.Contains(strings.Join(resp2.Notes, "\n"), "stale cache served: github refresh failed") {
+		t.Fatalf("caller-2 expected stale-cache note, got %v", resp2.Notes)
+	}
+	if got := ctrl.calls.Load(); got != 1 {
+		t.Fatalf("expected single-flight ownership to block duplicate TriggerSync while first is blocked, got %d calls", got)
+	}
+
+	// 3. Unblock the owner goroutine and verify clean completion before test cleanup.
+	close(unblock)
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for unblocked TriggerSync owner goroutine to finish")
+	}
+	// Wait until inflight entry is cleared and verify subsequent call sees fresh cache with 0 extra TriggerSync calls.
+	deadline := time.After(5 * time.Second)
+	for {
+		srv.ghRefreshMu.Lock()
+		_, stillInflight := srv.ghRefreshInflight[canonicalGHRefreshKey("snissn/blocked-sync")]
+		srv.ghRefreshMu.Unlock()
+		if !stillInflight {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for inflight refresh entry cleanup")
+		case <-time.After(1 * time.Millisecond):
+		}
+	}
+	txt, isErr := callToolJSON(t, srv, "list_github_open", map[string]any{"max_age_sec": 30})
+	if isErr {
+		t.Fatalf("post-completion list_github_open error: %s", txt)
+	}
+	if got := ctrl.calls.Load(); got != 1 {
+		t.Fatalf("expected fresh post-completion call not to trigger another sync, got %d calls", got)
+	}
+}
+
+func TestMCPListGitHubOpenNoSyncControllerAndPostRefreshStaleNotes(t *testing.T) {
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+
+	// Part A: target.Ctrl == nil behavior.
+	stRO := openSeededGHStore(t, "snissn/ro-repo", time.Now().UTC().Add(-5*time.Second), []ingest.GitHubItem{
+		{
+			Kind:      "issue",
+			NodeID:    "RO_1",
+			Number:    1,
+			Title:     "Read-only cached issue",
+			Body:      "Body",
+			State:     "open",
+			Author:    "alice",
+			CreatedAt: base,
+			UpdatedAt: base,
+		},
+	})
+	srvRO := New(stRO, nil)
+
+	// Fresh cache with max_age_sec=60 -> NO stale note.
+	txt, isErr := callToolJSON(t, srvRO, "list_github_open", map[string]any{"max_age_sec": 60})
+	if isErr {
+		t.Fatalf("ro fresh error: %s", txt)
+	}
+	var roFresh search.GitHubOpenResponse
+	if err := json.Unmarshal([]byte(txt), &roFresh); err != nil {
+		t.Fatal(err)
+	}
+	if len(roFresh.Notes) != 0 {
+		t.Fatalf("expected no stale note for fresh cache with nil Ctrl, got %v", roFresh.Notes)
+	}
+
+	// Rewind to stale: max_age_sec omitted -> NO stale note.
+	if err := stRO.PutSyncState("github", store.SyncStateRecord{
+		SchemaVersion: store.SchemaVersion,
+		GitHubRepo:    "snissn/ro-repo",
+		IssuesCount:   1,
+		SyncedAt:      time.Now().UTC().Add(-120 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	txt, isErr = callToolJSON(t, srvRO, "list_github_open", map[string]any{})
+	if isErr {
+		t.Fatalf("ro no max_age_sec error: %s", txt)
+	}
+	var roNoMax search.GitHubOpenResponse
+	if err := json.Unmarshal([]byte(txt), &roNoMax); err != nil {
+		t.Fatal(err)
+	}
+	if len(roNoMax.Notes) != 0 {
+		t.Fatalf("expected no stale note when max_age_sec <= 0, got %v", roNoMax.Notes)
+	}
+
+	// Stale cache with max_age_sec=30 and Ctrl==nil -> non-fatal stale note!
+	txt, isErr = callToolJSON(t, srvRO, "list_github_open", map[string]any{"max_age_sec": 30})
+	if isErr {
+		t.Fatalf("ro stale max_age_sec error: %s", txt)
+	}
+	var roStale search.GitHubOpenResponse
+	if err := json.Unmarshal([]byte(txt), &roStale); err != nil {
+		t.Fatal(err)
+	}
+	if roStale.Refreshed || len(roStale.Items) != 1 {
+		t.Fatalf("expected cached item served with refreshed=false, got %+v", roStale)
+	}
+	if !strings.Contains(strings.Join(roStale.Notes, "\n"), "stale cache served: refresh unavailable (no sync controller)") {
+		t.Fatalf("expected refresh unavailable stale note, got %v", roStale.Notes)
+	}
+
+	// Unsynced store (no github sync_state) with max_age_sec=30 and Ctrl==nil -> non-fatal stale note!
+	stUnsynced := openSeededGHStore(t, "snissn/unsynced-repo", time.Time{}, []ingest.GitHubItem{
+		{
+			Kind:      "issue",
+			NodeID:    "U_1",
+			Number:    1,
+			Title:     "Unsynced issue",
+			Body:      "Body",
+			State:     "open",
+			Author:    "alice",
+			CreatedAt: base,
+			UpdatedAt: base,
+		},
+	})
+	srvUnsynced := New(stUnsynced, nil)
+	txt, isErr = callToolJSON(t, srvUnsynced, "list_github_open", map[string]any{"max_age_sec": 30})
+	if isErr {
+		t.Fatalf("unsynced max_age_sec error: %s", txt)
+	}
+	var unsyncedResp search.GitHubOpenResponse
+	if err := json.Unmarshal([]byte(txt), &unsyncedResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(unsyncedResp.Notes, "\n"), "stale cache served: refresh unavailable (no sync controller)") {
+		t.Fatalf("expected refresh unavailable stale note for unsynced repo, got %v", unsyncedResp.Notes)
+	}
+
+	// Part B: Multi-repo post-refresh age check when Repo B becomes stale while Repo A refreshes.
+	stA := openSeededGHStore(t, "snissn/multi-a", time.Now().UTC().Add(-120*time.Second), []ingest.GitHubItem{
+		{
+			Kind:      "issue",
+			NodeID:    "MA_1",
+			Number:    1,
+			Title:     "Multi A open issue",
+			Body:      "Body A",
+			State:     "open",
+			Author:    "alice",
+			CreatedAt: base,
+			UpdatedAt: base,
+		},
+	})
+	stB := openSeededGHStore(t, "snissn/multi-b", time.Now().UTC().Add(-5*time.Second), []ingest.GitHubItem{
+		{
+			Kind:      "issue",
+			NodeID:    "MB_2",
+			Number:    2,
+			Title:     "Multi B open issue",
+			Body:      "Body B",
+			State:     "open",
+			Author:    "bob",
+			CreatedAt: base.Add(-time.Hour),
+			UpdatedAt: base.Add(-time.Hour),
+		},
+	})
+	ctrlA := &fakeGHRefreshCtrl{
+		onSync: func(context.Context) error {
+			// Repo A refreshes cleanly; meanwhile simulate Repo B aging past max_age_sec=30 before Step 3 read.
+			if err := stB.PutSyncState("github", store.SyncStateRecord{
+				SchemaVersion: store.SchemaVersion,
+				GitHubRepo:    "snissn/multi-b",
+				IssuesCount:   1,
+				SyncedAt:      time.Now().UTC().Add(-90 * time.Second),
+			}); err != nil {
+				return err
+			}
+			return stA.PutSyncState("github", store.SyncStateRecord{
+				SchemaVersion: store.SchemaVersion,
+				GitHubRepo:    "snissn/multi-a",
+				IssuesCount:   1,
+				SyncedAt:      time.Now().UTC(),
+			})
+		},
+	}
+	ctrlB := &fakeGHRefreshCtrl{}
+	multiSrv, err := NewMulti([]RepoTarget{
+		{Name: "snissn/multi-a", Store: stA, Ctrl: ctrlA},
+		{Name: "snissn/multi-b", Store: stB, Ctrl: ctrlB},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+
+	txt, isErr = callToolJSON(t, multiSrv, "list_github_open", map[string]any{"max_age_sec": 30})
+	if isErr {
+		t.Fatalf("multi post-refresh stale check error: %s", txt)
+	}
+	var multiResp search.GitHubOpenResponse
+	if err := json.Unmarshal([]byte(txt), &multiResp); err != nil {
+		t.Fatal(err)
+	}
+	if !multiResp.Refreshed || len(multiResp.Items) != 2 {
+		t.Fatalf("expected refreshed=true and 2 items, got %+v", multiResp)
+	}
+	if ctrlA.calls.Load() != 1 || ctrlB.calls.Load() != 0 {
+		t.Fatalf("expected only Repo A refreshed (A=%d B=%d)", ctrlA.calls.Load(), ctrlB.calls.Load())
+	}
+	joinedNotes := strings.Join(multiResp.Notes, "\n")
+	if !strings.Contains(joinedNotes, "[snissn/multi-b] stale cache served:") || !strings.Contains(joinedNotes, "exceeds max_age_sec=30") {
+		t.Fatalf("expected post-refresh stale-cache note for snissn/multi-b, got notes=%v", multiResp.Notes)
+	}
+	if strings.Contains(joinedNotes, "[snissn/multi-a]") {
+		t.Fatalf("did not expect stale note for freshly refreshed snissn/multi-a, got notes=%v", multiResp.Notes)
 	}
 }
