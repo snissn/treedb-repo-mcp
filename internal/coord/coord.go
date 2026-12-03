@@ -1006,13 +1006,15 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 				targetSessionLower, targetAliases = s.resolveSessionIdentityLocked("", rec.ToAgentID)
 			}
 		}
-		if accepted, acceptedSessions := s.broker.PublishWithIdentity(rec, senderSessionLower, senderAliases, targetSessionLower, targetAliases); len(accepted) > 0 {
+		if accepted, acceptedSessionless, acceptedSessions := s.broker.PublishWithIdentity(rec, senderSessionLower, senderAliases, targetSessionLower, targetAliases); len(accepted) > 0 {
 			rec.PushedLiveTo = accepted
 			rec.PushedLiveCount = len(accepted)
 			rec.DeliveryMode = "live_push"
-			rec.DeliveredBy = make(map[string]int64, len(accepted))
-			for _, target := range accepted {
-				rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
+			if len(acceptedSessionless) > 0 {
+				rec.DeliveredBy = make(map[string]int64, len(acceptedSessionless))
+				for _, target := range acceptedSessionless {
+					rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
+				}
 			}
 			if len(acceptedSessions) > 0 {
 				rec.DeliveredBySession = make(map[string]int64, len(acceptedSessions))
@@ -1049,28 +1051,27 @@ func countIdentityMarkers(agentMarkers, sessionMarkers map[string]int64) int {
 			agents++
 		}
 	}
-	if agents > 0 {
-		return agents
-	}
-	if len(sessionMarkers) > 0 {
-		return len(sessionMarkers)
+	total := agents + len(sessionMarkers)
+	if total > 0 {
+		return total
 	}
 	return len(agentMarkers)
 }
 
 func isFromSameIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
+	fromSess := strings.ToLower(strings.TrimSpace(rec.FromSessionID))
+	if fromSess == "" {
+		fromSess = strings.ToLower(strings.TrimSpace(rec.FromSessionLower))
+	}
+	if isCanonicalSessionID(fromSess) && canonSessionLower != "" {
+		// When both sender and recipient have canonical sessions, compare
+		// canonical sessions directly BEFORE bare agent aliases so an agent
+		// moving from S1 to S2 does not suppress S1's broadcast in S2.
+		return fromSess == canonSessionLower
+	}
 	fromLow := strings.ToLower(strings.TrimSpace(rec.FromAgentID))
 	if fromLow != "" {
 		if _, ok := aliasLowers[fromLow]; ok {
-			return true
-		}
-	}
-	if canonSessionLower != "" {
-		fromSess := strings.ToLower(strings.TrimSpace(rec.FromSessionID))
-		if fromSess == "" {
-			fromSess = strings.ToLower(strings.TrimSpace(rec.FromSessionLower))
-		}
-		if fromSess != "" && isCanonicalSessionID(fromSess) && fromSess == canonSessionLower {
 			return true
 		}
 	}
@@ -1482,20 +1483,21 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 				res.Missing = append(res.Missing, id)
 				continue
 			}
-			if rec.AckBy == nil {
-				rec.AckBy = make(map[string]int64, 1)
-			}
 			recChanged := false
-			if _, already := rec.AckBy[agentLower]; !already {
-				rec.AckBy[agentLower] = nowUnix
-				recChanged = true
-			}
 			if canonSessionLower != "" {
 				if rec.AckBySession == nil {
 					rec.AckBySession = make(map[string]int64, 1)
 				}
 				if _, already := rec.AckBySession[canonSessionLower]; !already {
 					rec.AckBySession[canonSessionLower] = nowUnix
+					recChanged = true
+				}
+			} else {
+				if rec.AckBy == nil {
+					rec.AckBy = make(map[string]int64, 1)
+				}
+				if _, already := rec.AckBy[agentLower]; !already {
+					rec.AckBy[agentLower] = nowUnix
 					recChanged = true
 				}
 			}

@@ -454,14 +454,14 @@ func (b *pushBroker) LiveTargetsForIdentity(
 		return strings.ToLower(sub.Repo) == repoLow
 	}
 	isSenderSub := func(low string, sub *PushSubscription) bool {
+		subSess := strings.ToLower(strings.TrimSpace(sub.SessionID))
+		if effSenderSess != "" && isCanonicalSessionID(subSess) {
+			return subSess == effSenderSess
+		}
 		if low != "" && low == fromLow {
 			return true
 		}
 		if _, ok := senderAliases[low]; ok {
-			return true
-		}
-		if effSenderSess != "" && isCanonicalSessionID(sub.SessionID) &&
-			strings.ToLower(strings.TrimSpace(sub.SessionID)) == effSenderSess {
 			return true
 		}
 		return false
@@ -521,28 +521,29 @@ func (b *pushBroker) LiveTargetsForIdentity(
 // respecting each subscriber's repo filter and channel capacity.
 // Returns the deduplicated agent IDs that actually accepted rec into their stream buffer.
 func (b *pushBroker) Publish(rec MessageRecord) []string {
-	accepted, _ := b.PublishWithIdentity(rec, rec.FromSessionLower, nil, "", nil)
+	accepted, _, _ := b.PublishWithIdentity(rec, rec.FromSessionLower, nil, "", nil)
 	return accepted
 }
 
 // PublishWithIdentity fans out rec to all matching live push subscribers across
 // canonical session aliases while suppressing self-broadcasts to the sender's
-// own aliases/session. Returns deduplicated accepted agent IDs and accepted
-// canonical lowercase session IDs.
+// own aliases/session. Returns deduplicated accepted agent IDs (for live-push
+// observability), sessionless accepted agent IDs (for DeliveredBy), and
+// accepted canonical lowercase session IDs (for DeliveredBySession).
 func (b *pushBroker) PublishWithIdentity(
 	rec MessageRecord,
 	senderSessionLower string,
 	senderAliases map[string]struct{},
 	targetSessionLower string,
 	targetAliases map[string]struct{},
-) ([]string, []string) {
+) ([]string, []string, []string) {
 	if b == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed || len(b.byAgent) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	fromLow := strings.ToLower(strings.TrimSpace(rec.FromAgentID))
 	if rec.FromLower != "" {
@@ -587,20 +588,21 @@ func (b *pushBroker) PublishWithIdentity(
 		return strings.ToLower(sub.Repo) == repoLow
 	}
 	isSenderSub := func(low string, sub *PushSubscription) bool {
+		subSess := strings.ToLower(strings.TrimSpace(sub.SessionID))
+		if effSenderSess != "" && isCanonicalSessionID(subSess) {
+			return subSess == effSenderSess
+		}
 		if low != "" && low == fromLow {
 			return true
 		}
 		if _, ok := senderAliases[low]; ok {
 			return true
 		}
-		if effSenderSess != "" && isCanonicalSessionID(sub.SessionID) &&
-			strings.ToLower(strings.TrimSpace(sub.SessionID)) == effSenderSess {
-			return true
-		}
 		return false
 	}
 
 	acceptedAgents := make(map[string]string)
+	acceptedSessionless := make(map[string]string)
 	acceptedSessions := make(map[string]struct{})
 	seenSubID := make(map[uint64]struct{})
 	trySend := func(low string, sub *PushSubscription) {
@@ -618,6 +620,8 @@ func (b *pushBroker) PublishWithIdentity(
 			}
 			if isCanonicalSessionID(sub.SessionID) {
 				acceptedSessions[strings.ToLower(strings.TrimSpace(sub.SessionID))] = struct{}{}
+			} else if _, exists := acceptedSessionless[low]; !exists {
+				acceptedSessionless[low] = sub.AgentID
 			}
 		default:
 			// Subscriber buffer full; do not mark delivered so piggyback/catch-up recovers it.
@@ -655,13 +659,21 @@ func (b *pushBroker) PublishWithIdentity(
 	}
 
 	if len(acceptedAgents) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := make([]string, 0, len(acceptedAgents))
 	for _, aid := range acceptedAgents {
 		out = append(out, aid)
 	}
 	sort.Strings(out)
+	var sessionlessOut []string
+	if len(acceptedSessionless) > 0 {
+		sessionlessOut = make([]string, 0, len(acceptedSessionless))
+		for _, aid := range acceptedSessionless {
+			sessionlessOut = append(sessionlessOut, aid)
+		}
+		sort.Strings(sessionlessOut)
+	}
 	var sessOut []string
 	if len(acceptedSessions) > 0 {
 		sessOut = make([]string, 0, len(acceptedSessions))
@@ -670,7 +682,7 @@ func (b *pushBroker) PublishWithIdentity(
 		}
 		sort.Strings(sessOut)
 	}
-	return out, sessOut
+	return out, sessionlessOut, sessOut
 }
 
 func (b *pushBroker) StreamCount(agentLower string) int {
@@ -1692,20 +1704,21 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 					continue
 				}
 			}
-			if rec.DeliveredBy == nil {
-				rec.DeliveredBy = make(map[string]int64, 1)
-			}
 			recChanged := false
-			if _, already := rec.DeliveredBy[low]; !already {
-				rec.DeliveredBy[low] = nowUnix
-				recChanged = true
-			}
 			if canonSessionLower != "" {
 				if rec.DeliveredBySession == nil {
 					rec.DeliveredBySession = make(map[string]int64, 1)
 				}
 				if _, already := rec.DeliveredBySession[canonSessionLower]; !already {
 					rec.DeliveredBySession[canonSessionLower] = nowUnix
+					recChanged = true
+				}
+			} else {
+				if rec.DeliveredBy == nil {
+					rec.DeliveredBy = make(map[string]int64, 1)
+				}
+				if _, already := rec.DeliveredBy[low]; !already {
+					rec.DeliveredBy[low] = nowUnix
 					recChanged = true
 				}
 			}

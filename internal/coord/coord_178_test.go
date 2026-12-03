@@ -1134,6 +1134,175 @@ func TestConcurrentPopPiggybackAtomicClaimNoDuplicates(t *testing.T) {
 	}
 }
 
+func TestBroadcastFromS1NotSuppressedInS2AfterAgentMovesSession(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const sess1 = "11111111-aaaa-4bbb-8ccc-111111111111"
+	const sess2 = "22222222-dddd-4eee-8fff-222222222222"
+
+	// Agent A moves presence to S2 alongside agent B.
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agent-a", SessionID: sess2, Repo: "snissn/astra-work", Status: "working"})
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agent-b", SessionID: sess2, Repo: "snissn/astra-work", Status: "working"})
+
+	// Subscribe B in S2 and verify a live broadcast from A in S1 reaches B in S2!
+	subB, unsubB, err := svc.SubscribeMessages("agent-b", "sse", sess2, "mac", "snissn/astra-work")
+	if err != nil {
+		t.Fatalf("SubscribeMessages B in S2: %v", err)
+	}
+	defer unsubB()
+
+	liveBC, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID:   "agent-a",
+		FromSessionID: sess1,
+		ToAgentID:     "*",
+		Repo:          "snissn/astra-work",
+		Body:          "live broadcast from S1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage liveBC: %v", err)
+	}
+	select {
+	case got := <-subB.Ch:
+		if got.ID != liveBC.ID {
+			t.Fatalf("subB got %s, want %s", got.ID, liveBC.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("broadcast from A in S1 was erroneously suppressed for live subscriber B in S2")
+	}
+
+	// Disconnect B and send a second broadcast from A in S1 -> B in S2 MUST see it
+	// in both Inbox and PopPiggybackMessagesForSession!
+	unsubB()
+	offlineBC, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID:   "agent-a",
+		FromSessionID: sess1,
+		ToAgentID:     "*",
+		Repo:          "snissn/astra-work",
+		Body:          "offline broadcast from S1",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage offlineBC: %v", err)
+	}
+
+	inbB, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-b", SessionID: sess2, Repo: "snissn/astra-work"})
+	if err != nil {
+		t.Fatalf("Inbox B in S2: %v", err)
+	}
+	if inbB.UnreadCount != 2 {
+		t.Fatalf("expected B in S2 to see 2 unread broadcasts from S1, got %d (%+v)", inbB.UnreadCount, inbB.Messages)
+	}
+
+	piggyB := svc.PopPiggybackMessagesForSession(ctx, "agent-b", sess2, 5)
+	if len(piggyB) != 1 || piggyB[0].ID != offlineBC.ID {
+		t.Fatalf("expected B in S2 piggyback to return offlineBC (%s), got %+v", offlineBC.ID, piggyB)
+	}
+
+	// Meanwhile S1 itself still suppresses its own broadcasts.
+	inbS1, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-a", SessionID: sess1, Repo: "snissn/astra-work"})
+	if err != nil {
+		t.Fatalf("Inbox A in S1: %v", err)
+	}
+	if inbS1.UnreadCount != 0 {
+		t.Fatalf("expected S1 self-broadcast suppressed, got unread=%d", inbS1.UnreadCount)
+	}
+}
+
+func TestCanonicalSessionDeliveryAndAckDoNotPolluteOtherSessionSharingBareAgent(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const sess1 = "11111111-aaaa-4bbb-8ccc-111111111111"
+	const sess2 = "22222222-dddd-4eee-8fff-222222222222"
+
+	// Agent A has live streams in S1 (repo-1) and S2 (repo-2); B also belongs to S2.
+	sub1, unsub1, err := svc.SubscribeMessages("agent-a", "sse", sess1, "mac", "org/repo-1")
+	if err != nil {
+		t.Fatalf("SubscribeMessages A in S1: %v", err)
+	}
+	defer unsub1()
+	_, unsub2, err := svc.SubscribeMessages("agent-a", "sse", sess2, "mac", "org/repo-2")
+	if err != nil {
+		t.Fatalf("SubscribeMessages A in S2: %v", err)
+	}
+	defer unsub2()
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agent-b", SessionID: sess2, Repo: "org/repo-1", Status: "working"})
+
+	// Broadcast in org/repo-1 delivers live ONLY to A's S1 stream -> must record
+	// DeliveredBySession[S1] ONLY (NOT bare DeliveredBy["agent-a"])!
+	bc, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "*",
+		Repo:        "org/repo-1",
+		Body:        "repo-1 broadcast",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	select {
+	case got := <-sub1.Ch:
+		if got.ID != bc.ID {
+			t.Fatalf("sub1 got %s, want %s", got.ID, bc.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for broadcast on sub1")
+	}
+	if len(bc.DeliveredBy) != 0 {
+		t.Fatalf("canonical session live push must NOT write bare agent DeliveredBy, got %+v", bc.DeliveredBy)
+	}
+	if _, ok := bc.DeliveredBySession[sess1]; !ok || bc.DeliveredCount != 1 {
+		t.Fatalf("expected DeliveredBySession[S1] with DeliveredCount=1, got count=%d map=%+v", bc.DeliveredCount, bc.DeliveredBySession)
+	}
+
+	// B in S2 (which shares bare agent "agent-a" via sub2) MUST still receive bc via piggyback!
+	piggyB := svc.PopPiggybackMessagesForSession(ctx, "agent-b", sess2, 5)
+	if len(piggyB) != 1 || piggyB[0].ID != bc.ID {
+		t.Fatalf("expected B in S2 to receive bc via piggyback despite S1 delivery to agent-a, got %+v", piggyB)
+	}
+
+	// Acking in S1 records AckBySession[S1] ONLY (NOT bare AckBy["agent-a"]),
+	// so B in S2 STILL sees unread=1!
+	if _, err := svc.AckMessages(ctx, AckInput{
+		AgentID:   "agent-a",
+		SessionID: sess1,
+		MessageID: bc.ID,
+	}); err != nil {
+		t.Fatalf("AckMessages S1: %v", err)
+	}
+	listed := svc.ListMessages(ctx, MessageListOptions{Repo: "org/repo-1", Limit: 10})
+	if len(listed) != 1 || len(listed[0].AckBy) != 0 || listed[0].AckCount != 1 {
+		t.Fatalf("expected AckBy empty and AckCount=1 after S1 ack, got %+v", listed)
+	}
+	inbB, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-b", SessionID: sess2, Repo: "org/repo-1"})
+	if err != nil {
+		t.Fatalf("Inbox B in S2 after S1 ack: %v", err)
+	}
+	if inbB.UnreadCount != 1 {
+		t.Fatalf("S1 ack polluted S2: expected B unread=1, got %d", inbB.UnreadCount)
+	}
+
+	// Acking in S2 increments AckCount to 2 and clears S2 unread.
+	if _, err := svc.AckMessages(ctx, AckInput{
+		AgentID:   "agent-b",
+		SessionID: sess2,
+		MessageID: bc.ID,
+	}); err != nil {
+		t.Fatalf("AckMessages S2: %v", err)
+	}
+	listed = svc.ListMessages(ctx, MessageListOptions{Repo: "org/repo-1", Limit: 10})
+	if len(listed) != 1 || listed[0].AckCount != 2 {
+		t.Fatalf("expected AckCount == 2 after both S1 and S2 ack, got %+v", listed)
+	}
+}
+
 func BenchmarkPopPiggybackMessagesForSession(b *testing.B) {
 	ctx := context.Background()
 	st, err := store.Open(config.Config{
