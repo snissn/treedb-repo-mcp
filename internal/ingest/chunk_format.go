@@ -419,7 +419,15 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 	return blocks
 }
 
-func splitOversizedTableChunk(parentID, tableText string, kind protectedBlockKind, tableStartRune, maxSize int) []chunking.Chunk {
+// FormattedChunk pairs a verbatim source-aligned chunk with optional
+// continuation table header context used strictly for embedding inputs.
+type FormattedChunk struct {
+	Chunk       chunking.Chunk
+	TableHeader string
+	IsHTMLTable bool
+}
+
+func splitOversizedTableChunk(parentID, tableText string, kind protectedBlockKind, tableStartRune, maxSize int) []FormattedChunk {
 	switch kind {
 	case protectedBlockMDTable:
 		return splitOversizedMarkdownTable(parentID, tableText, tableStartRune, maxSize)
@@ -430,7 +438,7 @@ func splitOversizedTableChunk(parentID, tableText string, kind protectedBlockKin
 	}
 }
 
-func splitOversizedMarkdownTable(parentID, tableText string, tableStartRune, maxSize int) []chunking.Chunk {
+func splitOversizedMarkdownTable(parentID, tableText string, tableStartRune, maxSize int) []FormattedChunk {
 	type tblLine struct {
 		text      string
 		runeStart int
@@ -453,25 +461,29 @@ func splitOversizedMarkdownTable(parentID, tableText string, tableStartRune, max
 		rOff += rc
 	}
 	if len(lines) < 3 {
-		return []chunking.Chunk{{
-			ParentID:    parentID,
-			Kind:        chunking.KindChunk,
-			Text:        tableText,
-			StartOffset: tableStartRune,
-			EndOffset:   rOff,
+		return []FormattedChunk{{
+			Chunk: chunking.Chunk{
+				ParentID:    parentID,
+				Kind:        chunking.KindChunk,
+				Text:        tableText,
+				StartOffset: tableStartRune,
+				EndOffset:   rOff,
+			},
 		}}
 	}
 	header := lines[0].text + lines[1].text
 	headerRunes := utf8.RuneCountInString(header)
 	dataLines := lines[2:]
 
-	var out []chunking.Chunk
+	var out []FormattedChunk
 	for i := 0; i < len(dataLines); {
+		isFirst := len(out) == 0
 		var sb strings.Builder
-		sb.WriteString(header)
-		curRunes := headerRunes
+		curRunes := 0
 		chunkStart := dataLines[i].runeStart
-		if i == 0 {
+		if isFirst {
+			sb.WriteString(header)
+			curRunes = headerRunes
 			chunkStart = tableStartRune
 		}
 		chunkEnd := dataLines[i].runeEnd
@@ -487,44 +499,54 @@ func splitOversizedMarkdownTable(parentID, tableText string, tableStartRune, max
 			rowsInChunk++
 			i++
 		}
-		out = append(out, chunking.Chunk{
-			ParentID:    parentID,
-			Kind:        chunking.KindChunk,
-			Text:        sb.String(),
-			StartOffset: chunkStart,
-			EndOffset:   chunkEnd,
+		tblHdr := ""
+		if !isFirst {
+			tblHdr = header
+		}
+		out = append(out, FormattedChunk{
+			Chunk: chunking.Chunk{
+				ParentID:    parentID,
+				Kind:        chunking.KindChunk,
+				Text:        sb.String(),
+				StartOffset: chunkStart,
+				EndOffset:   chunkEnd,
+			},
+			TableHeader: tblHdr,
 		})
 	}
 	return out
 }
 
-func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize int) []chunking.Chunk {
+func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize int) []FormattedChunk {
 	totalRunes := utf8.RuneCountInString(tableText)
 	openIdx := indexHTMLTagOpen(tableText, "<table")
 	closeIdx := lastIndexFoldASCII(tableText, "</table>")
 	if openIdx < 0 || closeIdx < 0 || closeIdx <= openIdx {
-		return []chunking.Chunk{{
-			ParentID:    parentID,
-			Kind:        chunking.KindChunk,
-			Text:        tableText,
-			StartOffset: tableStartRune,
-			EndOffset:   tableStartRune + totalRunes,
+		return []FormattedChunk{{
+			Chunk: chunking.Chunk{
+				ParentID:    parentID,
+				Kind:        chunking.KindChunk,
+				Text:        tableText,
+				StartOffset: tableStartRune,
+				EndOffset:   tableStartRune + totalRunes,
+			},
+			IsHTMLTable: true,
 		}}
 	}
 	openTagEnd := strings.IndexByte(tableText[openIdx:], '>')
 	if openTagEnd < 0 {
-		return []chunking.Chunk{{
-			ParentID:    parentID,
-			Kind:        chunking.KindChunk,
-			Text:        tableText,
-			StartOffset: tableStartRune,
-			EndOffset:   tableStartRune + totalRunes,
+		return []FormattedChunk{{
+			Chunk: chunking.Chunk{
+				ParentID:    parentID,
+				Kind:        chunking.KindChunk,
+				Text:        tableText,
+				StartOffset: tableStartRune,
+				EndOffset:   tableStartRune + totalRunes,
+			},
+			IsHTMLTable: true,
 		}}
 	}
 	openTagEnd += openIdx + 1
-	closeTagEnd := closeIdx + len("</table>")
-	openTag := tableText[openIdx:openTagEnd]
-	closeTag := tableText[closeIdx:closeTagEnd]
 
 	type byteSpan struct {
 		start int
@@ -543,18 +565,14 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 		return byteSpan{start: absStart, end: absStart + relEnd + len(closeTagName)}, true
 	}
 
-	// Preserve optional <caption>...</caption> and <tfoot>...</tfoot> sections.
+	// Capture optional <caption>...</caption> and <tfoot>...</tfoot> sections.
 	captionHTML := ""
 	captionSpan, hasCaption := findTagSection("<caption", "</caption>", openTagEnd, closeIdx)
 	if hasCaption {
 		captionHTML = tableText[captionSpan.start:captionSpan.end]
 	}
 
-	footerHTML := ""
 	footerSpan, hasFooter := findTagSection("<tfoot", "</tfoot>", openTagEnd, closeIdx)
-	if hasFooter {
-		footerHTML = tableText[footerSpan.start:footerSpan.end]
-	}
 
 	// Locate <thead>...</thead> or fall back to the first body <tr>...</tr> as header.
 	headerHTML := ""
@@ -570,7 +588,7 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 		return a.start < b.end && b.start < a.end
 	}
 
-	// Collect all <tr>...</tr> spans inside [openTagEnd, closeIdx), excluding
+	// Collect all body <tr>...</tr> spans inside [openTagEnd, closeIdx), excluding
 	// caption, thead, and tfoot sections.
 	var rows []byteSpan
 	pos := openTagEnd
@@ -605,79 +623,93 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 		rows = append(rows, rowSpan)
 	}
 	if len(rows) < 2 {
-		return []chunking.Chunk{{
-			ParentID:    parentID,
-			Kind:        chunking.KindChunk,
-			Text:        tableText,
-			StartOffset: tableStartRune,
-			EndOffset:   tableStartRune + totalRunes,
+		return []FormattedChunk{{
+			Chunk: chunking.Chunk{
+				ParentID:    parentID,
+				Kind:        chunking.KindChunk,
+				Text:        tableText,
+				StartOffset: tableStartRune,
+				EndOffset:   tableStartRune + totalRunes,
+			},
+			IsHTMLTable: true,
 		}}
 	}
 
-	hasTBody := indexHTMLTagOpen(tableText[openTagEnd:closeIdx], "<tbody") >= 0
-	prefix := openTag
+	var hdrParts []string
 	if captionHTML != "" {
-		prefix += "\n" + captionHTML
+		hdrParts = append(hdrParts, captionHTML)
 	}
 	if headerHTML != "" {
-		prefix += "\n" + headerHTML
+		hdrParts = append(hdrParts, headerHTML)
 	}
-	suffixBase := "\n" + closeTag
-	if hasTBody {
-		prefix += "\n<tbody>"
-		suffixBase = "\n</tbody>" + suffixBase
-	}
-	finalSuffix := suffixBase
-	if footerHTML != "" {
-		if hasTBody {
-			finalSuffix = "\n</tbody>\n" + footerHTML + "\n" + closeTag
-		} else {
-			finalSuffix = "\n" + footerHTML + "\n" + closeTag
+	contTableHeader := strings.Join(hdrParts, "\n")
+
+	// Snap each row's split boundary to the start of its source line when only
+	// horizontal whitespace precedes <tr> on that line, so contiguous slices
+	// partition tableText cleanly on exact line boundaries with zero gaps.
+	rowSplitBoundary := func(rowStart int) int {
+		b := rowStart
+		for b > 0 && (tableText[b-1] == ' ' || tableText[b-1] == '\t') {
+			b--
 		}
+		if b == 0 || tableText[b-1] == '\n' {
+			return b
+		}
+		return rowStart
 	}
-	overheadRunes := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(suffixBase)
 
 	byteToRune := func(byteOff int) int {
 		return tableStartRune + utf8.RuneCountInString(tableText[:byteOff])
 	}
 
-	var out []chunking.Chunk
+	var out []FormattedChunk
 	for i := 0; i < len(rows); {
-		var sb strings.Builder
-		sb.WriteString(prefix)
-		curRunes := overheadRunes
-		chunkStart := byteToRune(rows[i].start)
-		if i == 0 {
-			chunkStart = tableStartRune
+		isFirst := len(out) == 0
+		sliceStartByte := rowSplitBoundary(rows[i].start)
+		if isFirst {
+			sliceStartByte = 0
 		}
-		chunkEnd := byteToRune(rows[i].end)
-		rowsInChunk := 0
-		for i < len(rows) {
-			rowStr := tableText[rows[i].start:rows[i].end]
-			rowRunes := utf8.RuneCountInString(rowStr) + 1
-			if rowsInChunk > 0 && curRunes+rowRunes > maxSize {
+		sliceStartRune := byteToRune(sliceStartByte)
+
+		lastIdx := i
+		for j := i; j < len(rows); j++ {
+			var candEndByte int
+			if j+1 < len(rows) {
+				candEndByte = rowSplitBoundary(rows[j+1].start)
+			} else {
+				candEndByte = len(tableText)
+			}
+			candRunes := utf8.RuneCountInString(tableText[sliceStartByte:candEndByte])
+			if j > i && candRunes > maxSize {
 				break
 			}
-			sb.WriteByte('\n')
-			sb.WriteString(rowStr)
-			curRunes += rowRunes
-			chunkEnd = byteToRune(rows[i].end)
-			rowsInChunk++
-			i++
+			lastIdx = j
 		}
-		if i >= len(rows) {
-			chunkEnd = tableStartRune + totalRunes
-			sb.WriteString(finalSuffix)
+
+		var sliceEndByte int
+		if lastIdx+1 < len(rows) {
+			sliceEndByte = rowSplitBoundary(rows[lastIdx+1].start)
 		} else {
-			sb.WriteString(suffixBase)
+			sliceEndByte = len(tableText)
 		}
-		out = append(out, chunking.Chunk{
-			ParentID:    parentID,
-			Kind:        chunking.KindChunk,
-			Text:        sb.String(),
-			StartOffset: chunkStart,
-			EndOffset:   chunkEnd,
+		sliceEndRune := byteToRune(sliceEndByte)
+
+		tblHdr := ""
+		if !isFirst {
+			tblHdr = contTableHeader
+		}
+		out = append(out, FormattedChunk{
+			Chunk: chunking.Chunk{
+				ParentID:    parentID,
+				Kind:        chunking.KindChunk,
+				Text:        tableText[sliceStartByte:sliceEndByte],
+				StartOffset: sliceStartRune,
+				EndOffset:   sliceEndRune,
+			},
+			TableHeader: tblHdr,
+			IsHTMLTable: true,
 		})
+		i = lastIdx + 1
 	}
 	return out
 }
@@ -699,11 +731,37 @@ func enclosingProtectedBlock(blocks []runeSpan, pos int) (runeSpan, bool) {
 	return runeSpan{}, false
 }
 
+func wrapFormattedChunks(chunks []chunking.Chunk) []FormattedChunk {
+	if len(chunks) == 0 {
+		return nil
+	}
+	out := make([]FormattedChunk, len(chunks))
+	for i := range chunks {
+		out[i].Chunk = chunks[i]
+	}
+	return out
+}
+
 // splitFormattedChunks splits text using gomap's format-aware SplitChunks and
 // applies a deterministic boundary guard for Markdown fenced code blocks and
 // Markdown/LaTeX display-math blocks ($$...$$) when a split would land inside
 // a block that fits within chunkCfg.Size.
 func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config) ([]chunking.Chunk, error) {
+	detailed, err := splitFormattedChunksDetailed(parentID, text, lang, chunkCfg)
+	if err != nil || len(detailed) == 0 {
+		return nil, err
+	}
+	out := make([]chunking.Chunk, len(detailed))
+	for i := range detailed {
+		out[i] = detailed[i].Chunk
+	}
+	return out, nil
+}
+
+// splitFormattedChunksDetailed splits text into verbatim source-aligned chunks
+// while preserving optional continuation TableHeader context for split
+// oversized PDF tables (used strictly in embedding inputs).
+func splitFormattedChunksDetailed(parentID, text, lang string, chunkCfg chunking.Config) ([]FormattedChunk, error) {
 	if err := chunking.ValidateParentID(parentID); err != nil {
 		return nil, err
 	}
@@ -715,14 +773,16 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 		return nil, nil
 	}
 	if totalRunes <= chunkCfg.Size {
-		return []chunking.Chunk{{
-			ID:          chunking.ChildDocumentID(parentID, 0),
-			ParentID:    parentID,
-			Ordinal:     0,
-			Kind:        chunking.KindChunk,
-			Text:        text,
-			StartOffset: 0,
-			EndOffset:   totalRunes,
+		return []FormattedChunk{{
+			Chunk: chunking.Chunk{
+				ID:          chunking.ChildDocumentID(parentID, 0),
+				ParentID:    parentID,
+				Ordinal:     0,
+				Kind:        chunking.KindChunk,
+				Text:        text,
+				StartOffset: 0,
+				EndOffset:   totalRunes,
+			},
 		}}, nil
 	}
 
@@ -748,20 +808,20 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 			eb := cursor.byteOffset(endOff)
 			return text[sb:eb]
 		}
-		var combined []chunking.Chunk
+		var combined []FormattedChunk
 		pos := 0
 		for _, tbl := range oversizedTables {
 			if tbl.start > pos {
 				segText := sliceByRune(pos, tbl.start)
 				if strings.TrimSpace(segText) != "" {
-					sub, subErr := splitFormattedChunks(parentID, segText, lang, chunkCfg)
+					sub, subErr := splitFormattedChunksDetailed(parentID, segText, lang, chunkCfg)
 					if subErr != nil {
 						return nil, subErr
 					}
-					for _, ch := range sub {
-						ch.StartOffset += pos
-						ch.EndOffset += pos
-						combined = append(combined, ch)
+					for _, fc := range sub {
+						fc.Chunk.StartOffset += pos
+						fc.Chunk.EndOffset += pos
+						combined = append(combined, fc)
 					}
 				}
 			}
@@ -773,27 +833,27 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 		if pos < totalRunes {
 			segText := sliceByRune(pos, totalRunes)
 			if strings.TrimSpace(segText) != "" {
-				sub, subErr := splitFormattedChunks(parentID, segText, lang, chunkCfg)
+				sub, subErr := splitFormattedChunksDetailed(parentID, segText, lang, chunkCfg)
 				if subErr != nil {
 					return nil, subErr
 				}
-				for _, ch := range sub {
-					ch.StartOffset += pos
-					ch.EndOffset += pos
-					combined = append(combined, ch)
+				for _, fc := range sub {
+					fc.Chunk.StartOffset += pos
+					fc.Chunk.EndOffset += pos
+					combined = append(combined, fc)
 				}
 			}
 		}
 		for i := range combined {
-			combined[i].Ordinal = i
-			combined[i].ID = chunking.ChildDocumentID(parentID, i)
+			combined[i].Chunk.Ordinal = i
+			combined[i].Chunk.ID = chunking.ChildDocumentID(parentID, i)
 		}
 		return combined, nil
 	}
 
 	chunks, err := chunking.SplitChunks(parentID, text, chunkCfg)
 	if err != nil || len(chunks) <= 1 {
-		return chunks, err
+		return wrapFormattedChunks(chunks), err
 	}
 	// Collapse redundant trailing sliver chunks that recursiveSpans can emit when
 	// the final window (len <= chunkCfg.Size) still contains a separator after overlap.
@@ -823,10 +883,10 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 		chunks = chunks[:len(chunks)-1]
 	}
 	if len(chunks) <= 1 {
-		return chunks, nil
+		return wrapFormattedChunks(chunks), nil
 	}
 	if len(blocks) == 0 {
-		return chunks, nil
+		return wrapFormattedChunks(chunks), nil
 	}
 
 	needsAdjust := false
@@ -837,7 +897,7 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 		}
 	}
 	if !needsAdjust {
-		return chunks, nil
+		return wrapFormattedChunks(chunks), nil
 	}
 
 	if !ascii {
@@ -853,11 +913,11 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 		windowEnd := min(totalRunes, start+chunkCfg.Size*3)
 		sub, subErr := chunking.SplitChunks(parentID, sliceByRune(start, windowEnd), chunkCfg)
 		if subErr != nil || len(sub) == 0 {
-			return chunks, nil
+			return wrapFormattedChunks(chunks), nil
 		}
 		end := start + sub[0].EndOffset
 		if end <= start {
-			return chunks, nil
+			return wrapFormattedChunks(chunks), nil
 		}
 		if end > totalRunes {
 			end = totalRunes
@@ -901,16 +961,18 @@ func splitFormattedChunks(parentID, text, lang string, chunkCfg chunking.Config)
 	if !ascii {
 		cursor = runeByteCursor{text: text}
 	}
-	out := make([]chunking.Chunk, len(spans))
+	out := make([]FormattedChunk, len(spans))
 	for i, sp := range spans {
-		out[i] = chunking.Chunk{
-			ID:          chunking.ChildDocumentID(parentID, i),
-			ParentID:    parentID,
-			Ordinal:     i,
-			Kind:        chunking.KindChunk,
-			Text:        sliceByRune(sp.start, sp.end),
-			StartOffset: sp.start,
-			EndOffset:   sp.end,
+		out[i] = FormattedChunk{
+			Chunk: chunking.Chunk{
+				ID:          chunking.ChildDocumentID(parentID, i),
+				ParentID:    parentID,
+				Ordinal:     i,
+				Kind:        chunking.KindChunk,
+				Text:        sliceByRune(sp.start, sp.end),
+				StartOffset: sp.start,
+				EndOffset:   sp.end,
+			},
 		}
 	}
 	return out, nil

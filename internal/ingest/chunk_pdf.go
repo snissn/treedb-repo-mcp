@@ -250,28 +250,28 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 	}
 
 	sections := splitPDFSectionsByHeading(fullText)
-	var rawChunks []chunking.Chunk
+	var rawChunks []FormattedChunk
 	for _, sec := range sections {
 		secText := fullText[sec.startByte:sec.endByte]
 		if strings.TrimSpace(secText) == "" {
 			continue
 		}
-		sub, err := splitFormattedChunks(parentID, secText, "pdf", pdfChunkCfg)
+		sub, err := splitFormattedChunksDetailed(parentID, secText, "pdf", pdfChunkCfg)
 		if err != nil {
 			return nil, err
 		}
-		for _, ch := range sub {
-			ch.StartOffset += sec.startRune
-			ch.EndOffset += sec.startRune
-			rawChunks = append(rawChunks, ch)
+		for _, fc := range sub {
+			fc.Chunk.StartOffset += sec.startRune
+			fc.Chunk.EndOffset += sec.startRune
+			rawChunks = append(rawChunks, fc)
 		}
 	}
 	if len(rawChunks) == 0 {
 		return nil, nil
 	}
 	for i := range rawChunks {
-		rawChunks[i].Ordinal = i
-		rawChunks[i].ID = chunking.ChildDocumentID(parentID, i)
+		rawChunks[i].Chunk.Ordinal = i
+		rawChunks[i].Chunk.ID = chunking.ChildDocumentID(parentID, i)
 	}
 
 	mdHeadings := buildMarkdownHeadingIndex(fullText)
@@ -295,7 +295,8 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 	}
 
 	outChunks := make([]PDFChunk, 0, len(rawChunks))
-	for _, ch := range rawChunks {
+	for _, fc := range rawChunks {
+		ch := fc.Chunk
 		var startByte, endByte int
 		if ascii {
 			startByte = ch.StartOffset
@@ -344,7 +345,7 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 
 		bodySanitized := sanitizeUTF8(ch.Text)
 		ch.Text = bodySanitized
-		embedText := FormatPDFEmbedText(title, author, heading, startPage, endPage, bodySanitized)
+		embedText := formatPDFEmbedTextWithTableContext(title, author, heading, startPage, endPage, bodySanitized, fc.TableHeader, fc.IsHTMLTable)
 
 		outChunks = append(outChunks, PDFChunk{
 			Chunk:        ch,
@@ -831,6 +832,10 @@ func stripHTMLTagsCompact(s string) string {
 // FormatPDFEmbedText builds the contextualized embedding input for a PDF chunk:
 // "Title | Author | Section | Pages pX-pY\n\n<flattened body>".
 func FormatPDFEmbedText(title, author, section string, startPage, endPage int, body string) []byte {
+	return formatPDFEmbedTextWithTableContext(title, author, section, startPage, endPage, body, "", false)
+}
+
+func formatPDFEmbedTextWithTableContext(title, author, section string, startPage, endPage int, body, tableHeader string, isHTMLTable bool) []byte {
 	var headerParts []string
 	if t := strings.TrimSpace(sanitizeUTF8(title)); t != "" {
 		headerParts = append(headerParts, t)
@@ -848,7 +853,21 @@ func FormatPDFEmbedText(title, author, section string, startPage, endPage int, b
 			headerParts = append(headerParts, fmt.Sprintf("Pages p%d", startPage))
 		}
 	}
-	flatBody := strings.TrimSpace(FlattenHTMLTablesForEmbed(sanitizeUTF8(body)))
+	sanitizedBody := sanitizeUTF8(body)
+	sanitizedHdr := strings.TrimSpace(sanitizeUTF8(tableHeader))
+	var flatBody string
+	switch {
+	case isHTMLTable:
+		combined := sanitizedBody
+		if sanitizedHdr != "" {
+			combined = sanitizedHdr + "\n" + sanitizedBody
+		}
+		flatBody = strings.TrimSpace(flattenSingleHTMLTable(combined))
+	case sanitizedHdr != "":
+		flatBody = strings.TrimSpace(sanitizedHdr + "\n" + strings.TrimLeft(FlattenHTMLTablesForEmbed(sanitizedBody), "\n"))
+	default:
+		flatBody = strings.TrimSpace(FlattenHTMLTablesForEmbed(sanitizedBody))
+	}
 	header := strings.Join(headerParts, " | ")
 	if header == "" {
 		return []byte(flatBody)

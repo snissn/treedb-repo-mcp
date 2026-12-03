@@ -1561,7 +1561,7 @@ func (s *Store) NeedsEmbeddingBackfill() bool {
 			return true
 		}
 	}
-	if !s.cfg.DisableGitHub && strings.TrimSpace(s.cfg.GitHubRepo) != "" {
+	if !s.cfg.IsCorpus() && !s.cfg.DisableGitHub && strings.TrimSpace(s.cfg.GitHubRepo) != "" {
 		if _, ok, err := s.GetSyncState("github"); err == nil {
 			if !ok || s.EmbeddingPending("github") {
 				return true

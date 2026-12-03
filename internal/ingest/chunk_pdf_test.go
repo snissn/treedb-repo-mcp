@@ -55,71 +55,107 @@ func TestProtectedBlocksPDFMathCodeAndOversizedTables(t *testing.T) {
 		t.Fatalf("protected blocks were split: bracketMath=%v dollarMath=%v pipeTable=%v", foundBracketMath, foundDollarMath, foundPipeTable)
 	}
 
-	// 2. Oversized Markdown pipe table repeats header + separator row in every split chunk.
+	// 2. Oversized Markdown pipe table splits on row boundaries with verbatim source-aligned
+	// Body (zero duplicated headers) and carries the repeated header in TableHeader / EmbedText.
 	var mdTbl strings.Builder
 	mdTbl.WriteString("Before table.\n\n| Model | Latency | Score |\n| --- | --- | --- |\n")
 	for i := 1; i <= 16; i++ {
 		fmt.Fprintf(&mdTbl, "| model-%02d | %dms | 0.%02d |\n", i, i*10, 70+i)
 	}
 	mdTbl.WriteString("\nAfter table.")
-	mdChunks, err := splitFormattedChunks("md_tbl.pdf", mdTbl.String(), "pdf", chunking.Config{
-		Strategy:              chunking.StrategyRecursive,
-		SizeUnit:              chunking.SizeUnitRunes,
-		Size:                  260,
-		Overlap:               30,
-		Separators:            chunking.MarkdownSeparators(),
-		SeparatorPlacement:    chunking.SeparatorPlacementStart,
-		SnapOverlapToBoundary: true,
+	mdDoc := &extract.ExtractedDoc{
+		Title:            "MD Table Doc",
+		PageCount:        1,
+		ExtractorVersion: "mock-v1",
+		Pages:            []extract.ExtractedPage{{PageNum: 1, Text: mdTbl.String()}},
+	}
+	mdRes, err := ChunkExtractedPDF("md_tbl.pdf", "md_tbl.pdf", mdDoc, config.Config{
+		PDFChunkSizeRunes:    260,
+		PDFChunkOverlapRunes: 30,
 	})
 	if err != nil {
-		t.Fatalf("splitFormattedChunks oversized md table: %v", err)
+		t.Fatalf("ChunkExtractedPDF oversized md table: %v", err)
 	}
+	mdLines := strings.Split(mdRes.FullText, "\n")
 	tblChunks := 0
-	for _, ch := range mdChunks {
-		if strings.Contains(ch.Text, "| model-") {
+	var stitchedMDTbl strings.Builder
+	for _, ch := range mdRes.Chunks {
+		// Every chunk's Body must match exact source lines [StartLine..EndLine] (100% source-aligned).
+		gotLines := strings.Split(strings.TrimSuffix(ch.Chunk.Text, "\n"), "\n")
+		wantLines := mdLines[ch.StartLine-1 : ch.EndLine]
+		if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
+			t.Fatalf("md chunk %d Body misaligned with source lines [%d..%d]:\ngot:\n%q\nwant:\n%q",
+				ch.Chunk.Ordinal, ch.StartLine, ch.EndLine, strings.Join(gotLines, "\n"), strings.Join(wantLines, "\n"))
+		}
+		if strings.Contains(ch.Chunk.Text, "| model-") {
 			tblChunks++
-			if !strings.Contains(ch.Text, "| Model | Latency | Score |\n| --- | --- | --- |") {
-				t.Fatalf("split markdown table chunk missing repeated header:\n%s", ch.Text)
+			stitchedMDTbl.WriteString(ch.Chunk.Text)
+			if tblChunks > 1 && strings.Contains(ch.Chunk.Text, "| Model | Latency | Score |") {
+				t.Fatalf("continuation pipe table chunk must NOT duplicate header in stored Body:\n%s", ch.Chunk.Text)
+			}
+			if !strings.Contains(string(ch.EmbedText), "| Model | Latency | Score |\n| --- | --- | --- |") {
+				t.Fatalf("split pipe table chunk %d missing repeated header in EmbedText:\n%s", tblChunks, string(ch.EmbedText))
 			}
 		}
 	}
 	if tblChunks < 2 {
 		t.Fatalf("expected oversized markdown table split into >=2 chunks, got %d", tblChunks)
 	}
+	if strings.Count(stitchedMDTbl.String(), "| Model | Latency | Score |") != 1 {
+		t.Fatalf("stitched markdown table duplicated header:\n%s", stitchedMDTbl.String())
+	}
 
-	// 3. Oversized HTML <table> repeats <thead> in every split chunk.
+	// 3. Oversized HTML <table> splits on </tr> boundaries with verbatim source-aligned Body
+	// and flattened repeated <thead> in EmbedText on every continuation chunk.
 	var htmlTbl strings.Builder
 	htmlTbl.WriteString("Intro.\n\n<table>\n<thead><tr><th>System</th><th>Throughput</th></tr></thead>\n<tbody>\n")
 	for i := 1; i <= 14; i++ {
 		fmt.Fprintf(&htmlTbl, "<tr><td>engine-%02d</td><td>%d ops/s</td></tr>\n", i, i*1000)
 	}
 	htmlTbl.WriteString("</tbody>\n</table>\n\nOutro.")
-	htmlChunks, err := splitFormattedChunks("html_tbl.pdf", htmlTbl.String(), "pdf", chunking.Config{
-		Strategy:              chunking.StrategyRecursive,
-		SizeUnit:              chunking.SizeUnitRunes,
-		Size:                  320,
-		Overlap:               30,
-		Separators:            chunking.MarkdownSeparators(),
-		SeparatorPlacement:    chunking.SeparatorPlacementStart,
-		SnapOverlapToBoundary: true,
+	htmlDoc := &extract.ExtractedDoc{
+		Title:            "HTML Table Doc",
+		PageCount:        1,
+		ExtractorVersion: "mock-v1",
+		Pages:            []extract.ExtractedPage{{PageNum: 1, Text: htmlTbl.String()}},
+	}
+	htmlRes, err := ChunkExtractedPDF("html_tbl.pdf", "html_tbl.pdf", htmlDoc, config.Config{
+		PDFChunkSizeRunes:    320,
+		PDFChunkOverlapRunes: 30,
 	})
 	if err != nil {
-		t.Fatalf("splitFormattedChunks oversized html table: %v", err)
+		t.Fatalf("ChunkExtractedPDF oversized html table: %v", err)
 	}
+	htmlLines := strings.Split(htmlRes.FullText, "\n")
 	htmlTblChunks := 0
-	for _, ch := range htmlChunks {
-		if strings.Contains(ch.Text, "engine-") {
+	var stitchedHTMLTbl strings.Builder
+	for _, ch := range htmlRes.Chunks {
+		gotLines := strings.Split(strings.TrimSuffix(ch.Chunk.Text, "\n"), "\n")
+		wantLines := htmlLines[ch.StartLine-1 : ch.EndLine]
+		if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
+			t.Fatalf("html chunk %d Body misaligned with source lines [%d..%d]:\ngot:\n%q\nwant:\n%q",
+				ch.Chunk.Ordinal, ch.StartLine, ch.EndLine, strings.Join(gotLines, "\n"), strings.Join(wantLines, "\n"))
+		}
+		if strings.Contains(ch.Chunk.Text, "engine-") {
 			htmlTblChunks++
-			if !strings.Contains(ch.Text, "<thead><tr><th>System</th><th>Throughput</th></tr></thead>") {
-				t.Fatalf("split html table chunk missing repeated thead:\n%s", ch.Text)
+			stitchedHTMLTbl.WriteString(ch.Chunk.Text)
+			if htmlTblChunks > 1 && strings.Contains(ch.Chunk.Text, "<thead>") {
+				t.Fatalf("continuation HTML table chunk must NOT duplicate <thead> in stored Body:\n%s", ch.Chunk.Text)
 			}
-			if !strings.Contains(ch.Text, "</table>") {
-				t.Fatalf("split html table chunk missing closing </table>:\n%s", ch.Text)
+			emb := string(ch.EmbedText)
+			if strings.Contains(emb, "<tr>") || strings.Contains(emb, "<td>") {
+				t.Fatalf("HTML table EmbedText left raw tags:\n%s", emb)
+			}
+			if !strings.Contains(emb, "System | Throughput") {
+				t.Fatalf("split HTML table chunk %d missing repeated header in EmbedText:\n%s", htmlTblChunks, emb)
 			}
 		}
 	}
 	if htmlTblChunks < 2 {
 		t.Fatalf("expected oversized html table split into >=2 chunks, got %d", htmlTblChunks)
+	}
+	if strings.Count(stitchedHTMLTbl.String(), "<thead>") != 1 || strings.Count(stitchedHTMLTbl.String(), "</table>") != 1 {
+		t.Fatalf("stitched HTML table lost structure or duplicated header/footer:\n%s", stitchedHTMLTbl.String())
 	}
 }
 
@@ -280,39 +316,60 @@ func TestOversizedHTMLTableCaptionFooterUnicodeAndUnclosedGuard(t *testing.T) {
 	}
 	tbl.WriteString("</TBODY>\n<TFOOT><tr><td>Summary</td><td>Nominal</td></tr></TFOOT>\n</TABLE>\n\nAfter table.")
 
-	chunks, err := splitFormattedChunks("unicode_tbl.pdf", tbl.String(), "pdf", chunking.Config{
-		Strategy:              chunking.StrategyRecursive,
-		SizeUnit:              chunking.SizeUnitRunes,
-		Size:                  340,
-		Overlap:               30,
-		Separators:            chunking.MarkdownSeparators(),
-		SeparatorPlacement:    chunking.SeparatorPlacementStart,
-		SnapOverlapToBoundary: true,
+	unicodeDoc := &extract.ExtractedDoc{
+		Title:            "Thermal Readings",
+		PageCount:        1,
+		ExtractorVersion: "mock-v1",
+		Pages:            []extract.ExtractedPage{{PageNum: 1, Text: tbl.String()}},
+	}
+	uRes, err := ChunkExtractedPDF("unicode_tbl.pdf", "unicode_tbl.pdf", unicodeDoc, config.Config{
+		PDFChunkSizeRunes:    340,
+		PDFChunkOverlapRunes: 30,
 	})
 	if err != nil {
-		t.Fatalf("splitFormattedChunks unicode html table: %v", err)
+		t.Fatalf("ChunkExtractedPDF unicode html table: %v", err)
 	}
+	uLines := strings.Split(uRes.FullText, "\n")
 	tblChunks := 0
-	foundFooter := false
-	for _, ch := range chunks {
-		if strings.Contains(ch.Text, "\u0130-sensor-") {
+	foundCaptionBody := 0
+	foundFooterBody := 0
+	var stitchedTbl strings.Builder
+	for _, ch := range uRes.Chunks {
+		gotLines := strings.Split(strings.TrimSuffix(ch.Chunk.Text, "\n"), "\n")
+		wantLines := uLines[ch.StartLine-1 : ch.EndLine]
+		if strings.Join(gotLines, "\n") != strings.Join(wantLines, "\n") {
+			t.Fatalf("unicode chunk %d Body misaligned with source lines [%d..%d]:\ngot:\n%q\nwant:\n%q",
+				ch.Chunk.Ordinal, ch.StartLine, ch.EndLine, strings.Join(gotLines, "\n"), strings.Join(wantLines, "\n"))
+		}
+		if strings.Contains(ch.Chunk.Text, "\u0130-sensor-") {
 			tblChunks++
-			if !strings.Contains(ch.Text, "<caption>Table 1: \u0130stanbul Thermal Readings (300\u212A)</caption>") {
-				t.Fatalf("split HTML table chunk missing preserved <caption>:\n%s", ch.Text)
+			stitchedTbl.WriteString(ch.Chunk.Text)
+			if strings.Contains(ch.Chunk.Text, "<caption>Table 1: \u0130stanbul Thermal Readings (300\u212A)</caption>") {
+				foundCaptionBody++
 			}
-			if !strings.Contains(ch.Text, "<THEAD><tr><th>Sensor</th><th>Temp (\u212A)</th></tr></THEAD>") {
-				t.Fatalf("split HTML table chunk missing repeated <THEAD>:\n%s", ch.Text)
+			if strings.Contains(ch.Chunk.Text, "<TFOOT><tr><td>Summary</td><td>Nominal</td></tr></TFOOT>") {
+				foundFooterBody++
 			}
-			if strings.Contains(ch.Text, "<TFOOT><tr><td>Summary</td><td>Nominal</td></tr></TFOOT>") {
-				foundFooter = true
+			emb := string(ch.EmbedText)
+			if strings.Contains(strings.ToLower(emb), "<td") || strings.Contains(strings.ToLower(emb), "<tr") {
+				t.Fatalf("unicode chunk %d EmbedText left raw HTML tags:\n%s", tblChunks, emb)
+			}
+			if !strings.Contains(emb, "Table 1: \u0130stanbul Thermal Readings (300\u212A)") {
+				t.Fatalf("unicode chunk %d EmbedText missing repeated caption:\n%s", tblChunks, emb)
+			}
+			if !strings.Contains(emb, "Sensor | Temp (\u212A)") {
+				t.Fatalf("unicode chunk %d EmbedText missing repeated header:\n%s", tblChunks, emb)
 			}
 		}
 	}
 	if tblChunks < 2 {
 		t.Fatalf("expected >=2 split HTML table chunks, got %d", tblChunks)
 	}
-	if !foundFooter {
-		t.Fatalf("expected preserved <TFOOT> in split HTML table chunks")
+	if foundCaptionBody != 1 || foundFooterBody != 1 {
+		t.Fatalf("expected caption and tfoot preserved exactly once in verbatim Bodies, got caption=%d footer=%d", foundCaptionBody, foundFooterBody)
+	}
+	if !strings.Contains(stitchedTbl.String(), "<TABLE>") || !strings.Contains(stitchedTbl.String(), "</TABLE>") {
+		t.Fatalf("stitched unicode table missing outer tags:\n%s", stitchedTbl.String())
 	}
 
 	// FlattenHTMLTablesForEmbed must handle U+0130 'İ' and U+212A 'K' without byte-offset drift.
