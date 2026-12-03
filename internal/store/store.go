@@ -1666,8 +1666,12 @@ func ScanDBDirStorageUsageContext(ctx context.Context, dbDir string) (DBDirStora
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
-		if nestedMainDB && strings.HasPrefix(rel, "maindb/") {
-			rel = strings.TrimPrefix(rel, "maindb/")
+		if nestedMainDB {
+			if strings.HasPrefix(rel, "maindb/") {
+				rel = strings.TrimPrefix(rel, "maindb/")
+			} else if strings.HasPrefix(rel, "dictdb/") {
+				rel = strings.TrimPrefix(rel, "dictdb/")
+			}
 		}
 		if rel == "index.db" {
 			out.IndexDBBytes += sz

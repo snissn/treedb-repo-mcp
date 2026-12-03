@@ -491,7 +491,7 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 	}
 	deleted := 0
 	for low := range toDelete {
-		if ok, err := s.presenceCol.DeleteDocument([]byte(low)); err == nil && ok {
+		if ok, err := s.deleteDoc(s.presenceCol, []byte(low)); err == nil && ok {
 			deleted++
 			s.presenceCount.Add(-1)
 		}

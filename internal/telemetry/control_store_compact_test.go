@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -368,12 +369,12 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 				latMu.Lock()
 				latencies = append(latencies, d)
 				latMu.Unlock()
-				time.Sleep(1 * time.Millisecond)
+				time.Sleep(200 * time.Microsecond)
 			}
 		}()
 	}
 
-	// Continuous passive event writer during overlapping compaction attempts.
+	// Continuous passive event + coord writer during overlapping compaction attempts.
 	var writerWG sync.WaitGroup
 	writerWG.Add(1)
 	go func() {
@@ -393,6 +394,17 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 				Hits:      1,
 			}); err != nil {
 				recordErr("RecordEvent", err)
+			}
+			if i%2 == 0 && cs.Coord() != nil {
+				if _, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+					FromAgentID: "concurrent-writer",
+					ToAgentID:   "keep-agent",
+					Repo:        "snissn/treedb-repo-mcp",
+					Subject:     "compact-overlap",
+					Body:        fmt.Sprintf("msg %d", i),
+				}); err != nil {
+					recordErr("Coord.SendMessage", err)
+				}
 			}
 			time.Sleep(25 * time.Millisecond)
 		}

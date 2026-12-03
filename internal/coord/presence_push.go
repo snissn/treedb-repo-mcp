@@ -795,7 +795,7 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 			s.mu.Unlock()
 			return rec, errors.New("coord: service closed")
 		}
-		inserted, pErr := putDocTrack(s.presenceCol, []byte(low), raw)
+		inserted, pErr := s.putDocTrack(s.presenceCol, []byte(low), raw)
 		err = pErr
 		if err == nil && inserted {
 			s.presenceCount.Add(1)
@@ -1196,7 +1196,7 @@ func (s *Service) MarkDelivered(_ context.Context, agentID string, messageIDs []
 					}
 				}
 				if updated, err := jsoncodec.Marshal(rec); err == nil {
-					if putDoc(s.msgCol, []byte(id), updated) == nil {
+					if s.putDoc(s.msgCol, []byte(id), updated) == nil {
 						changed = true
 					}
 				}

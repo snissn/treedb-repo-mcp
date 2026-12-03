@@ -313,10 +313,11 @@ type Service struct {
 	broker   *pushBroker
 	presence *presenceState
 
-	closeMu       sync.RWMutex // RLock for flushes; Lock ONLY for Close()
-	flushMu       sync.Mutex   // serializes flushFn() / manager.FlushAll() outside s.mu
-	mu            sync.RWMutex // guards in-memory state & atomic RMW mutations; NEVER held across disk flush
-	closed        bool         // mutated only under closeMu.Lock() + mu.Lock()
+	closeMu       sync.RWMutex  // RLock for flushes; Lock ONLY for Close()
+	flushMu       sync.Mutex    // serializes flushFn() / manager.FlushAll() outside s.mu
+	mu            sync.RWMutex  // guards in-memory state & atomic RMW mutations; NEVER held across disk flush
+	writeFence    *sync.RWMutex // optional external writer-only fence (RLock around collection mutations / manager-only flush)
+	closed        bool          // mutated only under closeMu.Lock() + mu.Lock()
 	nowFn         func() time.Time
 	stats         indexStatsTracker
 	msgCount      atomic.Int64
@@ -342,6 +343,26 @@ func OpenOnManager(mgr *collections.CollectionManager, flushFn func() error, rea
 		return nil, err
 	}
 	return s, nil
+}
+
+// SetWriteFence attaches an optional external writer-only RWMutex (such as
+// ControlStore.writeMu) so coordination collection mutations acquire RLock
+// while storage compaction holds Lock, preventing concurrent buffered-root
+// mutations without blocking dashboard readers. Must be called during setup
+// before concurrent operations start.
+func (s *Service) SetWriteFence(mu *sync.RWMutex) {
+	if s == nil {
+		return
+	}
+	s.writeFence = mu
+}
+
+func (s *Service) lockWriteFence() func() {
+	if s == nil || s.writeFence == nil {
+		return func() {}
+	}
+	s.writeFence.RLock()
+	return s.writeFence.RUnlock
 }
 
 // SetNowFunc overrides the clock (intended for deterministic tests).
@@ -541,6 +562,8 @@ func (s *Service) flushManagerOnlyUnlocked() error {
 	}
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
+	unlockFence := s.lockWriteFence()
+	defer unlockFence()
 	return s.flushManagerAllWithRetry()
 }
 
@@ -701,13 +724,27 @@ func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) erro
 	return err
 }
 
-func putDoc(col *collections.Collection, key []byte, raw []byte) error {
-	_, err := putDocTrack(col, key, raw)
+func (s *Service) putDoc(col *collections.Collection, key []byte, raw []byte) error {
+	_, err := s.putDocTrack(col, key, raw)
 	return err
 }
 
-func putDocTrack(col *collections.Collection, key []byte, raw []byte) (inserted bool, err error) {
+func (s *Service) putDocTrack(col *collections.Collection, key []byte, raw []byte) (inserted bool, err error) {
+	unlock := s.lockWriteFence()
+	defer unlock()
 	return doccodec.UpsertJSON(col, key, raw)
+}
+
+func (s *Service) insertDoc(col *collections.Collection, key []byte, raw []byte) ([]byte, error) {
+	unlock := s.lockWriteFence()
+	defer unlock()
+	return doccodec.InsertJSON(col, key, raw)
+}
+
+func (s *Service) deleteDoc(col *collections.Collection, key []byte) (bool, error) {
+	unlock := s.lockWriteFence()
+	defer unlock()
+	return col.DeleteDocument(key)
 }
 
 func hydrateLease(rec LeaseRecord, now time.Time) LeaseRecord {
@@ -814,7 +851,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 	if err != nil {
 		return MessageRecord{}, err
 	}
-	if _, err := doccodec.InsertJSON(s.msgCol, []byte(rec.ID), raw); err != nil {
+	if _, err := s.insertDoc(s.msgCol, []byte(rec.ID), raw); err != nil {
 		return MessageRecord{}, fmt.Errorf("coord: insert message: %w", err)
 	}
 	s.msgCount.Add(1)
@@ -832,7 +869,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 			}
 			rec.DeliveredCount = len(rec.DeliveredBy)
 			if updated, mErr := jsoncodec.Marshal(rec); mErr == nil {
-				_ = putDoc(s.msgCol, []byte(rec.ID), updated)
+				_ = s.putDoc(s.msgCol, []byte(rec.ID), updated)
 			}
 		}
 	}
@@ -1198,7 +1235,7 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 					err = mErr
 					return
 				}
-				if pErr := putDoc(s.msgCol, []byte(id), updated); pErr != nil {
+				if pErr := s.putDoc(s.msgCol, []byte(id), updated); pErr != nil {
 					err = pErr
 					return
 				}
@@ -1386,7 +1423,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 					err = mErr
 					return
 				}
-				if pErr := putDoc(s.leaseCol, []byte(key), raw); pErr != nil {
+				if pErr := s.putDoc(s.leaseCol, []byte(key), raw); pErr != nil {
 					err = pErr
 					return
 				}
@@ -1487,7 +1524,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 			err = mErr
 			return
 		}
-		if inserted, pErr := putDocTrack(s.leaseCol, []byte(key), raw); pErr != nil {
+		if inserted, pErr := s.putDocTrack(s.leaseCol, []byte(key), raw); pErr != nil {
 			err = pErr
 			return
 		} else if inserted {
@@ -1657,7 +1694,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 			err = mErr
 			return
 		}
-		if pErr := putDoc(s.leaseCol, []byte(key), updated); pErr != nil {
+		if pErr := s.putDoc(s.leaseCol, []byte(key), updated); pErr != nil {
 			err = pErr
 			return
 		}
@@ -1764,7 +1801,7 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 			err = mErr
 			return
 		}
-		if pErr := putDoc(s.leaseCol, []byte(key), updated); pErr != nil {
+		if pErr := s.putDoc(s.leaseCol, []byte(key), updated); pErr != nil {
 			err = pErr
 			return
 		}
@@ -1949,7 +1986,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 			err = mErr
 			return
 		}
-		if inserted, pErr := putDocTrack(s.leaseCol, []byte(key), raw); pErr != nil {
+		if inserted, pErr := s.putDocTrack(s.leaseCol, []byte(key), raw); pErr != nil {
 			err = pErr
 			return
 		} else if inserted {
@@ -2223,7 +2260,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 			err = mErr
 			return
 		}
-		if _, iErr := doccodec.InsertJSON(s.turnCol, []byte(rec.ID), raw); iErr != nil {
+		if _, iErr := s.insertDoc(s.turnCol, []byte(rec.ID), raw); iErr != nil {
 			err = fmt.Errorf("coord: insert turn: %w", iErr)
 			return
 		}

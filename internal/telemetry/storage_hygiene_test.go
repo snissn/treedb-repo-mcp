@@ -202,8 +202,8 @@ func TestStorageHygiene_LiveNestedMainDBLayout(t *testing.T) {
 	}
 
 	nested := InspectDirStorageHygiene("org/legacy", rootDir, dbDir)
-	if nested.IndexDBBytes != 8192 || nested.LeafLogBytes != 16384 || nested.ValueLogBytes != 4096 {
-		t.Fatalf("expected live nested layout byte breakdown (idx=8192 leaf=16384 vlog=4096), got idx=%d leaf=%d vlog=%d",
+	if nested.IndexDBBytes != 8192+1024 || nested.LeafLogBytes != 16384 || nested.ValueLogBytes != 4096 {
+		t.Fatalf("expected live nested layout byte breakdown (idx=9216 leaf=16384 vlog=4096), got idx=%d leaf=%d vlog=%d",
 			nested.IndexDBBytes, nested.LeafLogBytes, nested.ValueLogBytes)
 	}
 	if len(nested.OrphanedDirs) != 1 || nested.OrphanedDirs[0].Path != bakDir {

@@ -272,6 +272,7 @@ func OpenControlStore(dir string) (*ControlStore, error) {
 		_ = cs.Close()
 		return nil, err
 	}
+	coordSvc.SetWriteFence(&cs.writeMu)
 	cs.coord = coordSvc
 	return cs, nil
 }
@@ -585,6 +586,16 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		return stats, err
 	}
 
+	// Acquire the writer-only fence BEFORE the preflight flush and retain it
+	// through planning and compaction so neither ControlStore nor coord writers
+	// can mutate buffered collection roots while FlushAll/CompactStorage runs.
+	// Dashboard readers never acquire writeMu, so reads remain unblocked.
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
 	if err := c.syncDurable(); err != nil {
 		return stats, err
 	}
@@ -627,20 +638,9 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		return stats, err
 	}
 
-	// Fence control-store collection writers (never dashboard readers) across
-	// FlushAll + CompactStorage so buffered collection roots cannot race with
-	// leaf-generation-pack or internal compaction checkpoints.
-	c.writeMu.Lock()
 	c.syncMu.Lock()
-	flushErr := c.flushAllWithRetry()
-	var compactRes collections.CompactStorageStats
-	if flushErr == nil {
-		compactRes, err = c.compactStorageWithRetry(ctx, opts)
-	} else {
-		err = flushErr
-	}
+	compactRes, err := c.compactStorageWithRetry(ctx, opts)
 	c.syncMu.Unlock()
-	c.writeMu.Unlock()
 	if err != nil {
 		if isTransientCompactConflict(err) {
 			// Concurrent coord writes can still transiently race with ordered root
