@@ -107,6 +107,7 @@ type Store struct {
 	syncStateCache      map[string]SyncStateRecord
 	syncStateLoaded     map[string]bool
 	codeGraphMu         sync.RWMutex
+	maintainMu          sync.Mutex
 	leafPackUnsupported atomic.Bool
 
 	RepoChunks    *collections.Collection
@@ -691,18 +692,42 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 	if s.readOnly {
 		return collections.TextIndexMaintenanceManagerStats{}, errors.New("store: cannot maintain read-only store")
 	}
-	if err := s.manager.FlushAll(); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return collections.TextIndexMaintenanceManagerStats{}, err
 	}
-	opts := collections.TextIndexMaintenanceOptions{
-		Force:                             force,
-		RunStorageCompaction:              compact,
-		RunStorageCompactionOnStorageDebt: compact,
-		StorageCompactionOptions:          defaultStorageCompactionOptions(),
+	s.maintainMu.Lock()
+	defer s.maintainMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return collections.TextIndexMaintenanceManagerStats{}, err
 	}
-	stats, err := s.manager.MaintainTextIndexes(ctx, opts)
-	if err != nil {
-		return stats, err
+	const maxMaintainAttempts = 4
+	var (
+		stats collections.TextIndexMaintenanceManagerStats
+		err   error
+	)
+	for attempt := 0; attempt < maxMaintainAttempts; attempt++ {
+		if err = ctx.Err(); err != nil {
+			return stats, err
+		}
+		if err = s.manager.FlushAll(); err != nil {
+			return collections.TextIndexMaintenanceManagerStats{}, err
+		}
+		opts := collections.TextIndexMaintenanceOptions{
+			Force:                             force,
+			RunStorageCompaction:              compact,
+			RunStorageCompactionOnStorageDebt: compact,
+			StorageCompactionOptions:          defaultStorageCompactionOptions(),
+		}
+		stats, err = s.manager.MaintainTextIndexes(ctx, opts)
+		if err == nil {
+			break
+		}
+		if !isRetryableVectorIndexRebuildError(err) || attempt+1 >= maxMaintainAttempts {
+			return stats, err
+		}
 	}
 	if stats.StorageCompacted && stats.StorageCompaction != nil {
 		if err := s.settleRetiringLeafGenerations(ctx, &stats.StorageCompaction.Storage); err != nil {
@@ -721,7 +746,7 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 			readyCols = append(readyCols, s.AgentMemories)
 		}
 		if len(readyCols) > 0 {
-			if err := s.rebuildVectorIndexesContext(ctx, force, compact, readyCols...); err != nil {
+			if err := s.rebuildVectorIndexesContextLocked(ctx, force, compact, readyCols...); err != nil {
 				return stats, err
 			}
 		}
@@ -1357,6 +1382,15 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.maintainMu.Lock()
+	defer s.maintainMu.Unlock()
+	return s.rebuildVectorIndexesContextLocked(ctx, force, gcAll, cols...)
+}
+
+func (s *Store) rebuildVectorIndexesContextLocked(ctx context.Context, force bool, gcAll bool, cols ...*collections.Collection) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.manager.FlushAll(); err != nil {
 		return err
 	}
@@ -1368,7 +1402,6 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 		if col == nil || len(col.Meta().VectorIndexes) == 0 {
 			continue
 		}
-		rebuilt := false
 		var liveDocs uint64
 		// Skip vector index rebuild on empty collections (0 live docs): SearchCode/SearchGitHub
 		// already short-circuit empty collections via TextIndexStatus, and gomap's
@@ -1390,12 +1423,9 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 				continue
 			}
 		}
-		status, statusErr := col.VectorIndexStatus(VectorIndexName)
-		if statusErr != nil || ShouldRebuildVectorIndex(status, liveDocs, force) {
-			if _, err := col.RebuildVectorIndex(VectorIndexName); err != nil {
-				return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
-			}
-			rebuilt = true
+		rebuilt, err := s.rebuildCollectionVectorIndexLocked(ctx, col, liveDocs, force)
+		if err != nil {
+			return fmt.Errorf("rebuild vector index on %s: %w", col.Meta().Name, err)
 		}
 		if col.Meta().Options.ColumnStore != nil && col.Meta().Options.ColumnStore.Enabled {
 			if rebuilt {
@@ -1436,6 +1466,79 @@ func (s *Store) rebuildVectorIndexesContext(ctx context.Context, force bool, gcA
 		}
 	}
 	return nil
+}
+
+// isRetryableVectorIndexRebuildError reports whether err is a strictly
+// pre-commit concurrent manifest-progress rejection (for example, when gomap's
+// online-delta background auto-compaction publishes a newer column-graph
+// generation during RebuildVectorIndex's preparePublication lock handoff).
+// Ambiguous commits, recovery-required/closed/read-only errors, context
+// cancellation, and actual schema modifications are never retried.
+func isRetryableVectorIndexRebuildError(err error) bool {
+	if err == nil ||
+		backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, backenddb.ErrReadOnly) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrClosed) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return false
+	}
+	if errors.Is(err, collections.ErrConcurrentMutation) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "concurrent schema modification detected") &&
+		strings.Contains(msg, "diff=manifest_progress")
+}
+
+func (s *Store) rebuildCollectionVectorIndexLocked(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, error) {
+	const maxAttempts = 6
+	sawConcurrentProgress := false
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if attempt > 0 {
+			if err := s.manager.FlushAll(); err != nil {
+				return false, err
+			}
+			if ts, tsErr := col.TextIndexStatus(TextIndexName); tsErr == nil && ts.Ready && !ts.FailClosed {
+				liveDocs = ts.LiveDocuments
+				if ts.LiveDocuments == 0 {
+					if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+						return false, err
+					}
+					return sawConcurrentProgress, nil
+				}
+			}
+		}
+		status, statusErr := col.VectorIndexStatus(VectorIndexName)
+		if statusErr == nil && !ShouldRebuildVectorIndex(status, liveDocs, force) {
+			return sawConcurrentProgress, nil
+		}
+		if _, err := col.RebuildVectorIndex(VectorIndexName); err == nil {
+			return true, nil
+		} else {
+			lastErr = err
+			if !isRetryableVectorIndexRebuildError(err) || attempt+1 >= maxAttempts {
+				return false, err
+			}
+			sawConcurrentProgress = true
+		}
+	}
+	return false, lastErr
 }
 
 func isRetryableColumnAssetGCError(err error) bool {
