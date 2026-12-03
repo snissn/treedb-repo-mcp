@@ -312,42 +312,49 @@ runs:
         fi
 
         if [ "$PACK_FORMAT" = "physical" ]; then
-          # Non-clobbering atomic publish order:
-          # 1. Upload SHA-versioned treedb-index-<shortsha>.tar.zst first (--clobber keeps same-SHA reruns idempotent without touching older SHA archives).
-          gh release upload "$TAG" "$ARCHIVE" --clobber
-          # 2. Upload treedb-index.sha256 before flipping the manifest pointer.
-          gh release upload "$TAG" "$CHECKSUM" --clobber
-          # 3. Flip treedb-index-manifest.json last so new readers never see a manifest ahead of its archive or checksum sidecar.
-          gh release upload "$TAG" "$MANIFEST" --clobber
+          ARCHIVE_NAME="$(basename "$ARCHIVE")"
+          ARCHIVE_CHECKSUM="$(dirname "$ARCHIVE")/${ARCHIVE_NAME}.sha256"
+          cp "$CHECKSUM" "$ARCHIVE_CHECKSUM"
 
-          # 3. Prune older superseded treedb-index-*.tar.zst assets, clamping retain >= 1 and explicitly exempting the just-uploaded archive.
+          # Non-clobbering publish order:
+          # 1. Upload SHA-versioned archive + generation-specific checksum sidecar first (--clobber keeps same-SHA reruns idempotent without touching older SHA generations).
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber
+          # 2. Flip treedb-index-manifest.json once both generation-versioned assets are live.
+          gh release upload "$TAG" "$MANIFEST" --clobber
+          # 3. Update the convenience treedb-index.sha256 sidecar after the manifest flip (in-flight readers resolve their generation-specific .tar.zst.sha256).
+          gh release upload "$TAG" "$CHECKSUM" --clobber
+
+          # 4. Prune older superseded treedb-index-*.tar.zst assets (and their paired .sha256 sidecars), clamping retain >= 1 and explicitly exempting the just-uploaded archive.
           RETAIN="${INPUT_RETAIN_ASSETS:-3}"
           if ! [[ "$RETAIN" =~ ^[0-9]+$ ]] || [ "$RETAIN" -lt 1 ]; then
             RETAIN=1
           fi
-          ARCHIVE_NAME="$(basename "$ARCHIVE")"
-          OLD_ASSETS="$(gh release view "$TAG" --json assets | python3 - "$ARCHIVE_NAME" "$RETAIN" <<'PY'
+          OLD_ASSETS="$(gh release view "$TAG" --json assets | python3 -c '
         import json, sys
 
         data = json.load(sys.stdin)
         current = sys.argv[1]
         retain = max(1, int(sys.argv[2]))
-        assets = [
-            a for a in (data.get("assets") or [])
-            if isinstance(a.get("name"), str)
-            and a["name"].startswith("treedb-index-")
+        raw_assets = [a for a in (data.get("assets") or []) if isinstance(a.get("name"), str)]
+        all_names = {a["name"] for a in raw_assets}
+        archives = [
+            a for a in raw_assets
+            if a["name"].startswith("treedb-index-")
             and a["name"].endswith(".tar.zst")
             and a["name"] != current
         ]
-        assets.sort(
+        archives.sort(
             key=lambda a: (a.get("updatedAt") or "", a.get("createdAt") or "", a.get("name") or ""),
             reverse=True,
         )
         keep_others = max(0, retain - 1)
-        for a in assets[keep_others:]:
-            print(a["name"])
-        PY
-        )"
+        for a in archives[keep_others:]:
+            name = a["name"]
+            print(name)
+            cs_name = name + ".sha256"
+            if cs_name in all_names:
+                print(cs_name)
+        ' "$ARCHIVE_NAME" "$RETAIN")"
           while IFS= read -r NAME; do
             [ -n "$NAME" ] || continue
             gh release delete-asset "$TAG" "$NAME" -y

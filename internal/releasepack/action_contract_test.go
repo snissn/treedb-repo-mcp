@@ -207,24 +207,24 @@ func TestActionYMLPhysicalPackContract(t *testing.T) {
 		t.Errorf("action.yml must run verify-pack (%d) BEFORE gh release upload (%d)", verifyIdx, firstUploadIdx)
 	}
 
-	// Ordering invariant 2: archive upload MUST precede checksum upload, which MUST precede manifest pointer flip.
-	archiveUploadCmd := `gh release upload "$TAG" "$ARCHIVE" --clobber`
-	checksumUploadCmd := `gh release upload "$TAG" "$CHECKSUM" --clobber`
+	// Ordering invariant 2: SHA-versioned archive + generation checksum MUST precede manifest pointer flip, which precedes convenience checksum update.
+	archiveUploadCmd := `gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber`
 	manifestUploadCmd := `gh release upload "$TAG" "$MANIFEST" --clobber`
+	checksumUploadCmd := `gh release upload "$TAG" "$CHECKSUM" --clobber`
 	archiveUploadIdx := strings.Index(content, archiveUploadCmd)
-	checksumUploadIdx := strings.Index(content, checksumUploadCmd)
 	manifestUploadIdx := strings.Index(content, manifestUploadCmd)
+	checksumUploadIdx := strings.Index(content, checksumUploadCmd)
 	if archiveUploadIdx < 0 {
-		t.Fatalf("action.yml missing archive-first upload command %q", archiveUploadCmd)
-	}
-	if checksumUploadIdx < 0 {
-		t.Fatalf("action.yml missing checksum upload command %q", checksumUploadCmd)
+		t.Fatalf("action.yml missing archive+checksum-first upload command %q", archiveUploadCmd)
 	}
 	if manifestUploadIdx < 0 {
-		t.Fatalf("action.yml missing manifest-last upload command %q", manifestUploadCmd)
+		t.Fatalf("action.yml missing manifest upload command %q", manifestUploadCmd)
 	}
-	if !(archiveUploadIdx < checksumUploadIdx && checksumUploadIdx < manifestUploadIdx) {
-		t.Errorf("action.yml must upload archive (%d) BEFORE checksum (%d) BEFORE manifest (%d)", archiveUploadIdx, checksumUploadIdx, manifestUploadIdx)
+	if checksumUploadIdx < 0 {
+		t.Fatalf("action.yml missing shared checksum upload command %q", checksumUploadCmd)
+	}
+	if !(archiveUploadIdx < manifestUploadIdx && manifestUploadIdx < checksumUploadIdx) {
+		t.Errorf("action.yml must upload archive+gen-checksum (%d) BEFORE manifest (%d) BEFORE shared checksum (%d)", archiveUploadIdx, manifestUploadIdx, checksumUploadIdx)
 	}
 	if !strings.Contains(content, `GH_REPO: ${{ github.repository }}`) {
 		t.Errorf("action.yml publish step must pass GH_REPO via env")
@@ -671,5 +671,161 @@ func BetaWidgetV2(x int) int {
 	}
 	if got := callTool(6, "status", `{}`); !strings.Contains(got, sha2) {
 		t.Fatalf("commit 2 status expected indexed SHA %q, got: %s", sha2, got)
+	}
+
+	// 8. Verify generation-specific <archive>.sha256 takes precedence over a stale shared treedb-index.sha256.
+	genCSBytes, err := os.ReadFile(pack2.ChecksumPath)
+	if err != nil {
+		t.Fatalf("read pack2 checksum: %v", err)
+	}
+	ghMock.mu.Lock()
+	ghMock.assets[pack2.Manifest.ArchiveName+".sha256"] = genCSBytes
+	ghMock.assets[releasepack.ChecksumFileName] = []byte(strings.Repeat("0", 64) + "  " + pack1.Manifest.ArchiveName + "\n")
+	ghMock.mu.Unlock()
+	freshCache := filepath.Join(t.TempDir(), "fresh-cache-gen-checksum")
+	fetchGenCS, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       repoSlug + "@" + tag,
+		CacheDir:   freshCache,
+		APIBaseURL: ghMock.srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Fetch with generation-specific .sha256 and stale shared treedb-index.sha256 failed: %v", err)
+	}
+	if fetchGenCS.IndexedSHA != sha2 {
+		t.Fatalf("fetchGenCS indexed_sha = %q, want %q", fetchGenCS.IndexedSHA, sha2)
+	}
+}
+
+func extractActionStepRunScript(t *testing.T, actionYML, stepName string) string {
+	t.Helper()
+	lines := strings.Split(actionYML, "\n")
+	foundStep := false
+	runStart := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "- name: "+stepName {
+			foundStep = true
+			continue
+		}
+		if foundStep {
+			if strings.HasPrefix(strings.TrimSpace(line), "- name: ") {
+				break
+			}
+			if strings.TrimSpace(line) == "run: |" {
+				runStart = i + 1
+				break
+			}
+		}
+	}
+	if runStart < 0 {
+		t.Fatalf("could not find run: | block for step %q in action.yml", stepName)
+	}
+	var body []string
+	for i := runStart; i < len(lines); i++ {
+		line := lines[i]
+		if strings.TrimSpace(line) == "" {
+			body = append(body, "")
+			continue
+		}
+		if !strings.HasPrefix(line, "        ") {
+			break
+		}
+		body = append(body, strings.TrimPrefix(line, "        "))
+	}
+	return strings.Join(body, "\n") + "\n"
+}
+
+func TestActionYMLPublishScriptExecutionWithMockGH(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	repoRoot := findRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "action.yml"))
+	if err != nil {
+		t.Fatalf("read action.yml: %v", err)
+	}
+	script := extractActionStepRunScript(t, string(raw), "Publish pack / snapshot to GitHub Release")
+
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir out: %v", err)
+	}
+	archivePath := filepath.Join(outDir, "treedb-index-cccccccccccc.tar.zst")
+	manifestPath := filepath.Join(outDir, "treedb-index-manifest.json")
+	checksumPath := filepath.Join(outDir, "treedb-index.sha256")
+	for _, p := range []string{archivePath, manifestPath, checksumPath} {
+		if err := os.WriteFile(p, []byte("test-data\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	logPath := filepath.Join(tmp, "gh.log")
+	mockBinDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(mockBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	mockGH := `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$MOCK_GH_LOG"
+if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+  if [ "${4:-}" = "--json" ]; then
+    cat <<'JSON'
+{"assets":[
+  {"name":"treedb-index-aaaaaaaaaaaa.tar.zst","updatedAt":"2026-04-01T00:00:00Z"},
+  {"name":"treedb-index-aaaaaaaaaaaa.tar.zst.sha256","updatedAt":"2026-04-01T00:00:00Z"},
+  {"name":"treedb-index-bbbbbbbbbbbb.tar.zst","updatedAt":"2026-04-02T00:00:00Z"},
+  {"name":"treedb-index-bbbbbbbbbbbb.tar.zst.sha256","updatedAt":"2026-04-02T00:00:00Z"},
+  {"name":"treedb-index-cccccccccccc.tar.zst","updatedAt":"2026-04-03T00:00:00Z"},
+  {"name":"treedb-index-cccccccccccc.tar.zst.sha256","updatedAt":"2026-04-03T00:00:00Z"},
+  {"name":"treedb-index-manifest.json","updatedAt":"2026-04-03T00:00:00Z"},
+  {"name":"treedb-index.sha256","updatedAt":"2026-04-03T00:00:00Z"}
+]}
+JSON
+  fi
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(mockBinDir, "gh"), []byte(mockGH), 0o755); err != nil {
+		t.Fatalf("write mock gh: %v", err)
+	}
+
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = append(os.Environ(),
+		"PATH="+mockBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"MOCK_GH_LOG="+logPath,
+		"GH_TOKEN=dummy",
+		"GH_REPO=snissn/treedb-repo-mcp",
+		"TAG=treedb-index-latest",
+		"PACK_FORMAT=physical",
+		"EMBED_PRESET=lexical",
+		"INPUT_RETAIN_ASSETS=2",
+		"MANIFEST="+manifestPath,
+		"ARCHIVE="+archivePath,
+		"CHECKSUM="+checksumPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("publish script failed: %v\noutput:\n%s", err, string(out))
+	}
+
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read mock gh log: %v", err)
+	}
+	logText := string(logBytes)
+	uploadArchIdx := strings.Index(logText, "release upload treedb-index-latest "+archivePath+" "+archivePath+".sha256 --clobber")
+	uploadManIdx := strings.Index(logText, "release upload treedb-index-latest "+manifestPath+" --clobber")
+	uploadCSIdx := strings.Index(logText, "release upload treedb-index-latest "+checksumPath+" --clobber")
+	delOldArchIdx := strings.Index(logText, "release delete-asset treedb-index-latest treedb-index-aaaaaaaaaaaa.tar.zst -y")
+	delOldCSIdx := strings.Index(logText, "release delete-asset treedb-index-latest treedb-index-aaaaaaaaaaaa.tar.zst.sha256 -y")
+	if !(uploadArchIdx >= 0 && uploadArchIdx < uploadManIdx && uploadManIdx < uploadCSIdx && uploadCSIdx < delOldArchIdx && delOldCSIdx > uploadCSIdx) {
+		t.Fatalf("unexpected gh publish/prune sequence:\n%s", logText)
+	}
+	if strings.Contains(logText, "delete-asset treedb-index-latest treedb-index-bbbbbbbbbbbb") ||
+		strings.Contains(logText, "delete-asset treedb-index-latest treedb-index-cccccccccccc") {
+		t.Fatalf("publish script unexpectedly deleted retained/current archive:\n%s", logText)
 	}
 }

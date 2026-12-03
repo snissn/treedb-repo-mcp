@@ -80,9 +80,9 @@ In multi-repo daemon mode, calling `register_repo(github_repo="owner/repo")` aut
 4. **Fail-closed verification gate:** Before uploading anything to GitHub Releases, the action runs `treedb-repo-mcp verify-pack --dir "$OUT_DIR"`, verifying archive checksums, bounded streaming extraction, embedded-vs-outer manifest equality, per-file digests, read-only TreeDB open, and a live smoke query.
 5. **Non-clobbering atomic release publish:**
    - Creates the rolling release `$TAG` with `--latest=false` if missing (so rolling index tags never hijack `/releases/latest` binary installers).
-   - Uploads the SHA-versioned `treedb-index-<shortsha>.tar.zst` **first** (`gh release upload "$TAG" "$ARCHIVE" --clobber` — never clobbers previous SHA archives while keeping same-SHA `workflow_dispatch` reruns idempotent).
-   - Flips `treedb-index-manifest.json` and `treedb-index.sha256` with `--clobber` only **after** the referenced archive is live.
-   - Clamps `retain-assets` to `>= 1`, keeps the just-uploaded archive (explicitly exempted) plus the newest remaining `treedb-index-*.tar.zst` assets up to `retain-assets` total so in-flight downloaders never see torn reads, and deletes older superseded archives via `gh release delete-asset`.
+   - Uploads the SHA-versioned `treedb-index-<shortsha>.tar.zst` and its generation-specific checksum sidecar `treedb-index-<shortsha>.tar.zst.sha256` **first** (`gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber` — never clobbers previous SHA generations while keeping same-SHA `workflow_dispatch` reruns idempotent).
+   - Flips `treedb-index-manifest.json` with `--clobber` only **after** both generation-versioned assets are live, then updates the convenience `treedb-index.sha256` sidecar (in-flight readers resolve their manifest's generation-specific `.tar.zst.sha256` sidecar first and fall back to `treedb-index.sha256`).
+   - Clamps `retain-assets` to `>= 1`, keeps the just-uploaded archive (explicitly exempted) plus the newest remaining `treedb-index-*.tar.zst` assets up to `retain-assets` total so in-flight downloaders never see torn reads, and deletes older superseded archives (along with their paired `.tar.zst.sha256` sidecars) via `gh release delete-asset`.
 
 ### Building & Verifying Packs Locally
 
