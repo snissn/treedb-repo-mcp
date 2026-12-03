@@ -690,3 +690,77 @@ func TestFetchConcurrentSameTargetRace(t *testing.T) {
 	}
 	assertPackSearchable(t, first, "snissn/conc", "v1", "ConcurrentSentinel")
 }
+
+func TestFetchIntoDirValidatesTargetIdentityAndExactMaxBytesAndSelfHealsCorruptGen(t *testing.T) {
+	ctx := context.Background()
+	gh := newMockGitHubReleaseServer(t)
+
+	packV1 := buildPhysicalPackFixture(t, "snissn/upgrade", "v1.0.0", "1111111111111111111111111111111111111111", "UpgradeSentinelV1", "")
+	packV2 := buildPhysicalPackFixture(t, "snissn/upgrade", "v2.0.0", "2222222222222222222222222222222222222222", "UpgradeSentinelV2", "")
+	gh.setRelease("snissn/upgrade", "v1.0.0", &mockReleaseAsset{pack: packV1, etag: `"u1"`})
+	gh.setRelease("snissn/upgrade", "v2.0.0", &mockReleaseAsset{pack: packV2, etag: `"u2"`})
+
+	// 1. FetchIntoDir v1, then verify offline v2 fails closed, then online v2 replaces v1 cleanly.
+	intoDir := filepath.Join(t.TempDir(), "into-target")
+	res1, err := releasepack.FetchIntoDir(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/upgrade@v1.0.0",
+		APIBaseURL: gh.srv.URL,
+	}, intoDir)
+	if err != nil || res1.CacheHit {
+		t.Fatalf("FetchIntoDir v1 = (%+v, %v), want fresh download", res1, err)
+	}
+	assertPackSearchable(t, intoDir, "snissn/upgrade", "v1.0.0", "UpgradeSentinelV1")
+
+	if _, err := releasepack.FetchIntoDir(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/upgrade@v2.0.0",
+		Offline:    true,
+		APIBaseURL: gh.srv.URL,
+	}, intoDir); !errors.Is(err, releasepack.ErrOfflineCacheMiss) {
+		t.Fatalf("FetchIntoDir offline v2 over v1 err = %v, want ErrOfflineCacheMiss", err)
+	}
+
+	res2, err := releasepack.FetchIntoDir(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/upgrade@v2.0.0",
+		APIBaseURL: gh.srv.URL,
+	}, intoDir)
+	if err != nil || res2.CacheHit {
+		t.Fatalf("FetchIntoDir v2 over v1 = (%+v, %v), want fresh v2 install (not stale v1 cache hit)", res2, err)
+	}
+	assertPackSearchable(t, intoDir, "snissn/upgrade", "v2.0.0", "UpgradeSentinelV2")
+
+	// 2. Exact MaxBytes == manifest.UnpackedBytes must succeed (embedded manifest headroom).
+	cacheDir := filepath.Join(t.TempDir(), "tight-cache")
+	exactLimit := packV1.Result.Manifest.UnpackedBytes
+	if packV1.Result.Manifest.ArchiveBytes > exactLimit {
+		exactLimit = packV1.Result.Manifest.ArchiveBytes
+	}
+	rExact, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/upgrade@v1.0.0",
+		CacheDir:   cacheDir,
+		MaxBytes:   exactLimit,
+		APIBaseURL: gh.srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Fetch with exact MaxBytes == UnpackedBytes (%d) failed: %v", exactLimit, err)
+	}
+	assertPackSearchable(t, rExact.PackDir, "snissn/upgrade", "v1.0.0", "UpgradeSentinelV1")
+
+	// 3. Corrupt existing gen-<sha16> directory (remove treedb/index.db leaving other files)
+	// and verify Fetch self-heals by replacing the invalid generation directory cleanly.
+	if err := os.Remove(filepath.Join(rExact.PackDir, "treedb", "index.db")); err != nil {
+		t.Fatalf("corrupt cached generation: %v", err)
+	}
+	rHealed, err := releasepack.Fetch(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/upgrade@v1.0.0",
+		CacheDir:   cacheDir,
+		Refresh:    true,
+		APIBaseURL: gh.srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Fetch failed to self-heal corrupt generation dir: %v", err)
+	}
+	if rHealed.CacheHit {
+		t.Fatalf("expected CacheHit=false when self-healing corrupt generation")
+	}
+	assertPackSearchable(t, rHealed.PackDir, "snissn/upgrade", "v1.0.0", "UpgradeSentinelV1")
+}

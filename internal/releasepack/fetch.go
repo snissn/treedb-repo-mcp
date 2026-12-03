@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -278,9 +279,19 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 
 	// Atomically promote staging extract dir into immutable gen-<sha16>/.
 	if err := os.Rename(extractDir, genDir); err != nil {
-		// Handle benign race if intact genDir was already materialized.
+		// If an intact genDir already exists, reuse it; if it is corrupt or
+		// incomplete, move it aside under the per-target lock and promote the
+		// verified replacement so the cache self-heals.
 		if _, valErr := ValidateGenerationDir(genDir, outerManifest.ArchiveSHA256); valErr != nil {
-			return FetchResult{}, fmt.Errorf("releasepack: promote generation %q: %w", genName, err)
+			brokenPath := filepath.Join(targetDir, fmt.Sprintf(".broken-%s-%d", genName, time.Now().UnixNano()))
+			if mvErr := os.Rename(genDir, brokenPath); mvErr == nil {
+				_ = os.RemoveAll(brokenPath)
+			} else {
+				_ = os.RemoveAll(genDir)
+			}
+			if retryErr := os.Rename(extractDir, genDir); retryErr != nil {
+				return FetchResult{}, fmt.Errorf("releasepack: promote generation %q: %w", genName, retryErr)
+			}
 		}
 	}
 
@@ -333,9 +344,10 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		existingM = m
 		hasExisting = true
 	}
+	existingMatchesTarget := hasExisting && manifestMatchesTarget(existingM, target)
 
 	if opts.Offline {
-		if !hasExisting {
+		if !existingMatchesTarget {
 			return FetchResult{}, fmt.Errorf("%w: %s@%s into %q", ErrOfflineCacheMiss, target.Repo, target.Tag, destClean)
 		}
 		if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
@@ -344,7 +356,7 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		return buildFetchResult(target, destClean, true, existingM), nil
 	}
 
-	if target.Tag != DefaultReleaseTag && !opts.Refresh && hasExisting {
+	if target.Tag != DefaultReleaseTag && !opts.Refresh && existingMatchesTarget {
 		if err := checkEmbedFingerprint(existingM, opts.ExpectedEmbedFingerprint, opts.AllowFingerprintMismatch); err != nil {
 			return FetchResult{}, err
 		}
@@ -374,7 +386,7 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		return FetchResult{}, err
 	}
 
-	if hasExisting && strings.EqualFold(existingM.ArchiveSHA256, outerManifest.ArchiveSHA256) {
+	if existingMatchesTarget && strings.EqualFold(existingM.ArchiveSHA256, outerManifest.ArchiveSHA256) {
 		return buildFetchResult(target, destClean, true, outerManifest), nil
 	}
 
@@ -736,13 +748,28 @@ func checkEmbedFingerprint(m Manifest, expectedFP string, allowMismatch bool) er
 	return nil
 }
 
+func manifestMatchesTarget(m Manifest, target PackTarget) bool {
+	return strings.EqualFold(strings.TrimSpace(m.Repo), strings.TrimSpace(target.Repo)) &&
+		strings.TrimSpace(m.Tag) == strings.TrimSpace(target.Tag)
+}
+
+func addManifestExtractHeadroom(base int64) int64 {
+	if base <= 0 {
+		return DefaultMaxUnpackedBytes
+	}
+	if base > math.MaxInt64-maxManifestReadBytes {
+		return math.MaxInt64
+	}
+	return base + maxManifestReadBytes
+}
+
 func checkFetchSizeGuardrail(m Manifest, maxBytes int64, bypass bool) (int64, error) {
 	if bypass {
 		unpackedCap := DefaultMaxUnpackedBytes
 		if m.UnpackedBytes > unpackedCap {
 			unpackedCap = m.UnpackedBytes
 		}
-		return unpackedCap, nil
+		return addManifestExtractHeadroom(unpackedCap), nil
 	}
 	limit := maxBytes
 	if limit <= 0 {
@@ -754,7 +781,7 @@ func checkFetchSizeGuardrail(m Manifest, maxBytes int64, bypass bool) (int64, er
 	if m.UnpackedBytes > limit {
 		return 0, fmt.Errorf("%w: unpacked_bytes %d exceeds max_bytes %d (pass --max-bytes or --yes to override)", ErrSizeLimitExceeded, m.UnpackedBytes, limit)
 	}
-	return limit, nil
+	return addManifestExtractHeadroom(limit), nil
 }
 
 func buildFetchResult(target PackTarget, packDir string, cacheHit bool, m Manifest) FetchResult {

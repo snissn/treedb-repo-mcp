@@ -2,6 +2,7 @@ package releasepack
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -226,8 +227,21 @@ func ResolveCacheDir(cacheDir string) string {
 }
 
 func targetLockPath(cacheRoot string, target PackTarget) string {
-	sum := sha256.Sum256([]byte(target.CacheKey + "\x00" + target.EscapedTag))
-	return filepath.Join(cacheRoot, ".locks", target.CacheKey+"-"+hex.EncodeToString(sum[:8])+".lock")
+	return targetLockPathForParts(cacheRoot, target.CacheKey, target.EscapedTag)
+}
+
+func targetLockPathForParts(cacheRoot, cacheKey, escapedTag string) string {
+	sum := sha256.Sum256([]byte(cacheKey + "\x00" + escapedTag))
+	return filepath.Join(cacheRoot, ".locks", cacheKey+"-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
+func targetLockPathFromTargetDir(targetDir string) string {
+	clean := filepath.Clean(targetDir)
+	escapedTag := filepath.Base(clean)
+	repoDir := filepath.Dir(clean)
+	cacheKey := filepath.Base(repoDir)
+	cacheRoot := filepath.Dir(repoDir)
+	return targetLockPathForParts(cacheRoot, cacheKey, escapedTag)
 }
 
 // ReadCurrentPointer reads and strictly decodes <targetDir>/.current.json using
@@ -352,20 +366,24 @@ func ValidateGenerationDir(genDir, expectedArchiveSHA string) (Manifest, error) 
 }
 
 // PruneTargetSuperseded removes all inactive gen-* directories inside targetDir
-// except keepGen and the active generation recorded in .current.json.
+// except keepGen and the active generation recorded in .current.json. It acquires
+// the same per-target lock used by Fetch so pruning never races with generation
+// promotion before .current.json is written.
 func PruneTargetSuperseded(targetDir, keepGen string) error {
 	targetClean := filepath.Clean(strings.TrimSpace(targetDir))
 	if targetClean == "" || targetClean == "." {
 		return nil
 	}
-	activeGen := strings.TrimSpace(keepGen)
+	unlock, err := acquireTargetLock(context.Background(), targetLockPathFromTargetDir(targetClean))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	keepClean := strings.TrimSpace(keepGen)
+	activeGen := keepClean
 	if ptr, err := ReadCurrentPointer(targetClean); err == nil && ptr.GenerationDir != "" {
-		if activeGen == "" {
-			activeGen = ptr.GenerationDir
-		} else if ptr.GenerationDir != activeGen {
-			// Preserve both keepGen and active .current.json generation.
-			activeGen = ptr.GenerationDir
-		}
+		activeGen = ptr.GenerationDir
 	}
 	entries, err := os.ReadDir(targetClean)
 	if err != nil {
@@ -379,7 +397,7 @@ func PruneTargetSuperseded(targetDir, keepGen string) error {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "gen-") {
 			continue
 		}
-		if e.Name() == keepGen || e.Name() == activeGen {
+		if e.Name() == keepClean || e.Name() == activeGen {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(targetClean, e.Name())); err != nil && firstErr == nil {
@@ -534,14 +552,28 @@ func CachePrune(cacheDir string, budgetBytes int64) (CachePruneResult, error) {
 	removed := make([]CacheEntry, 0)
 	kept := make([]CacheEntry, 0, len(entries))
 
-	// Phase 1: Always evict superseded (inactive) generations first.
+	// Phase 1: Always evict superseded (inactive) generations first, serialized
+	// per target with Fetch so concurrently promoted generations are never deleted.
 	for _, e := range inactive {
-		if err := os.RemoveAll(e.PackDir); err != nil {
-			return CachePruneResult{}, fmt.Errorf("releasepack: remove superseded generation %q: %w", e.PackDir, err)
+		unlock, err := acquireTargetLock(context.Background(), targetLockPathFromTargetDir(e.TargetDir))
+		if err != nil {
+			return CachePruneResult{}, err
+		}
+		if ptr, ptrErr := ReadCurrentPointer(e.TargetDir); ptrErr == nil && ptr.GenerationDir == e.GenerationDir {
+			unlock()
+			kept = append(kept, e)
+			continue
+		}
+		rmErr := os.RemoveAll(e.PackDir)
+		if rmErr == nil {
+			cleanupEmptyTargetDirs(root, e.TargetDir)
+		}
+		unlock()
+		if rmErr != nil {
+			return CachePruneResult{}, fmt.Errorf("releasepack: remove superseded generation %q: %w", e.PackDir, rmErr)
 		}
 		totalCur -= e.Bytes
 		removed = append(removed, e)
-		cleanupEmptyTargetDirs(root, e.TargetDir)
 	}
 
 	// Phase 2: Evict oldest-accessed active targets until totalCur <= budgetBytes.
@@ -550,11 +582,24 @@ func CachePrune(cacheDir string, budgetBytes int64) (CachePruneResult, error) {
 			kept = append(kept, e)
 			continue
 		}
-		if err := os.RemoveAll(e.PackDir); err != nil {
-			return CachePruneResult{}, fmt.Errorf("releasepack: remove active generation %q: %w", e.PackDir, err)
+		unlock, err := acquireTargetLock(context.Background(), targetLockPathFromTargetDir(e.TargetDir))
+		if err != nil {
+			return CachePruneResult{}, err
 		}
-		_ = os.Remove(filepath.Join(e.TargetDir, CurrentPointerFileName))
-		cleanupEmptyTargetDirs(root, e.TargetDir)
+		ptr, ptrErr := ReadCurrentPointer(e.TargetDir)
+		// Only remove .current.json when it still points to this exact generation
+		// (removing the pointer first avoids any dangling-pointer window).
+		if ptrErr == nil && ptr.GenerationDir == e.GenerationDir {
+			_ = os.Remove(filepath.Join(e.TargetDir, CurrentPointerFileName))
+		}
+		rmErr := os.RemoveAll(e.PackDir)
+		if rmErr == nil {
+			cleanupEmptyTargetDirs(root, e.TargetDir)
+		}
+		unlock()
+		if rmErr != nil {
+			return CachePruneResult{}, fmt.Errorf("releasepack: remove active generation %q: %w", e.PackDir, rmErr)
+		}
 		totalCur -= e.Bytes
 		removed = append(removed, e)
 	}

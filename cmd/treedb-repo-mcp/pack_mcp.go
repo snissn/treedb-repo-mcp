@@ -475,7 +475,9 @@ func runPackMCPWithIO(
 	case <-runCtx.Done():
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			_ = httpSrv.Close()
+		}
 		return nil
 	case err := <-errCh:
 		return err
