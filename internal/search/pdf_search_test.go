@@ -259,6 +259,65 @@ func TestPDFSearchFormattingFiltersOutlinesAndZeroClonePack(t *testing.T) {
 		}
 	}
 
+	// 3b. Query-less file-list searches honor Author, PageMin, and PageMax filters.
+	noAuthorList, err := eng.SearchCode(ctx, search.CodeOptions{
+		Ext:    "pdf",
+		Author: "nonexistent-author",
+		TopK:   10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode file-list nonexistent author: %v", err)
+	}
+	if len(noAuthorList.Hits) != 0 {
+		t.Fatalf("expected 0 hits for query-less ext=pdf author=nonexistent-author, got %+v", noAuthorList.Hits)
+	}
+
+	knuthList, err := eng.SearchCode(ctx, search.CodeOptions{
+		Ext:    "pdf",
+		Author: "knuth",
+		TopK:   10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode file-list author=knuth: %v", err)
+	}
+	if len(knuthList.Hits) != 1 || knuthList.Hits[0].Path != "alpha.pdf" {
+		t.Fatalf("expected only alpha.pdf for query-less ext=pdf author=knuth, got %+v", knuthList.Hits)
+	}
+
+	tooHighPageList, err := eng.SearchCode(ctx, search.CodeOptions{
+		Ext:     "pdf",
+		PageMin: 20,
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode file-list page_min=20: %v", err)
+	}
+	if len(tooHighPageList.Hits) != 0 {
+		t.Fatalf("expected 0 hits for query-less page_min=20 (>16), got %+v", tooHighPageList.Hits)
+	}
+
+	// Without ext filter, page_min/page_max still excludes non-PDF code files and shorter PDFs.
+	inRangeList, err := eng.SearchCode(ctx, search.CodeOptions{
+		PageMin: 10,
+		PageMax: 12,
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode file-list page_min=10 page_max=12: %v", err)
+	}
+	if len(inRangeList.Hits) != 1 || inRangeList.Hits[0].Path != "alpha.pdf" {
+		t.Fatalf("expected only alpha.pdf (16p) for query-less page_min=10..12 (excluding 6p beta.pdf and code.go), got %+v", inRangeList.Hits)
+	}
+
+	// Invalid page bounds fail cleanly on file-list path too.
+	if _, err := eng.SearchCode(ctx, search.CodeOptions{
+		Ext:     "pdf",
+		PageMin: 10,
+		PageMax: 5,
+	}); err == nil {
+		t.Fatalf("expected validation error for query-less page_max < page_min")
+	}
+
 	// 4. Outline-only read: O(1) doc_outlines lookup returns Outline, PageCount, ComplexPages, 0 chunks.
 	outResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
 		Path:    "alpha.pdf",
@@ -691,6 +750,14 @@ func TestCommitPinnedRefSearchWithPDFFiltersFailsClosedOnChangedPDF(t *testing.T
 		TopK:   10,
 	}); err == nil || !strings.Contains(err.Error(), "failed closed") || !strings.Contains(err.Error(), "alpha.pdf") {
 		t.Fatalf("expected fail-closed error in SearchCode when PDF changed at ref %s, got %v", sha1, err)
+	}
+	if _, err := eng.SearchCode(ctx, search.CodeOptions{
+		Ext:    "pdf",
+		Ref:    sha1,
+		Author: "knuth",
+		TopK:   10,
+	}); err == nil || !strings.Contains(err.Error(), "failed closed") || !strings.Contains(err.Error(), "alpha.pdf") {
+		t.Fatalf("expected fail-closed error in query-less SearchCode file-list when PDF changed at ref %s, got %v", sha1, err)
 	}
 	if _, err := eng.SearchUnified(ctx, search.UnifiedOptions{
 		Query:   "shared_pdf_term",
