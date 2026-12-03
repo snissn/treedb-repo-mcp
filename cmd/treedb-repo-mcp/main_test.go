@@ -677,4 +677,24 @@ func TestPDFOCRCLIFlagsAndDaemonAutoStartArgs(t *testing.T) {
 			t.Fatalf("expected %q in daemonAutoStartArgs, got: %s", want, joined)
 		}
 	}
+
+	// Invalid PDF OCR CLI flag combinations must fail closed in toConfig.
+	for name, badArgs := range map[string][]string{
+		"bogus_mode":      {"--repo", corpusDir, "--pdf-ocr", "bogus"},
+		"cmd_without_cmd": {"--repo", corpusDir, "--pdf-ocr", "cmd"},
+		"off_with_cmd":    {"--repo", corpusDir, "--pdf-ocr", "off", "--pdf-ocr-cmd", "my-ocr {image}"},
+		"neg_concurrency": {"--repo", corpusDir, "--pdf-ocr-concurrency", "-1"},
+		"neg_max_pages":   {"--repo", corpusDir, "--pdf-ocr-max-pages", "-10"},
+		"neg_timeout":     {"--repo", corpusDir, "--pdf-ocr-timeout", "-5s"},
+	} {
+		badFS := flag.NewFlagSet("mcp", flag.ContinueOnError)
+		var badCF commonFlags
+		bindCommonFlags(badFS, &badCF)
+		if err := badFS.Parse(badArgs); err != nil {
+			t.Fatalf("%s parse: %v", name, err)
+		}
+		if _, err := badCF.toConfig(); err == nil {
+			t.Fatalf("%s expected toConfig validation error, got nil", name)
+		}
+	}
 }

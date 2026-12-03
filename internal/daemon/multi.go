@@ -1428,26 +1428,24 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 		return RegisterRepoResult{}, fmt.Errorf("max_doc_bytes must be >= 0, got %d", req.MaxDocBytes)
 	}
 	normPDFOCR := strings.ToLower(strings.TrimSpace(req.PDFOCR))
-	switch normPDFOCR {
-	case "", "auto", "all", "off", "cmd":
-	default:
-		return RegisterRepoResult{}, fmt.Errorf("invalid pdf_ocr %q (want auto, all, off, or cmd)", req.PDFOCR)
-	}
-	if req.PDFOCRConcurrency < 0 {
-		return RegisterRepoResult{}, fmt.Errorf("pdf_ocr_concurrency must be >= 0, got %d", req.PDFOCRConcurrency)
-	}
-	if req.PDFOCRMaxPages < 0 {
-		return RegisterRepoResult{}, fmt.Errorf("pdf_ocr_max_pages must be >= 0, got %d", req.PDFOCRMaxPages)
-	}
+	normPDFOCRCmd := strings.TrimSpace(req.PDFOCRCmd)
 	normPDFOCRTimeout := strings.TrimSpace(req.PDFOCRTimeout)
+	var parsedOCRTimeout time.Duration
 	if normPDFOCRTimeout != "" {
 		d, err := time.ParseDuration(normPDFOCRTimeout)
 		if err != nil {
 			return RegisterRepoResult{}, fmt.Errorf("invalid pdf_ocr_timeout %q: %w", req.PDFOCRTimeout, err)
 		}
-		if d < 0 {
-			return RegisterRepoResult{}, fmt.Errorf("pdf_ocr_timeout must be >= 0, got %s", d)
-		}
+		parsedOCRTimeout = d
+	}
+	if err := (config.Config{
+		PDFOCR:            req.PDFOCR,
+		PDFOCRCmd:         normPDFOCRCmd,
+		PDFOCRConcurrency: req.PDFOCRConcurrency,
+		PDFOCRMaxPages:    req.PDFOCRMaxPages,
+		PDFOCRTimeout:     parsedOCRTimeout,
+	}).ValidatePDFOCR(); err != nil {
+		return RegisterRepoResult{}, err
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -1516,7 +1514,7 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				existing.Name, existingCfg.EffectivePDFOCR(), normPDFOCR,
 			)
 		}
-		if normPDFOCRCmd := strings.TrimSpace(req.PDFOCRCmd); normPDFOCRCmd != "" && normPDFOCRCmd != existingCfg.EffectivePDFOCRCmd() {
+		if normPDFOCRCmd != "" && normPDFOCRCmd != existingCfg.EffectivePDFOCRCmd() {
 			return RegisterRepoResult{}, fmt.Errorf(
 				"repository %q is already mounted with pdf_ocr_cmd=%q, which conflicts with requested %q; remove_repo first to change pdf_ocr_cmd",
 				existing.Name, existingCfg.EffectivePDFOCRCmd(), normPDFOCRCmd,
@@ -1663,6 +1661,9 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 
 	resolved, err := config.ResolveSingleRepoEntry(regSnap, entry)
 	if err != nil {
+		return RegisterRepoResult{}, fmt.Errorf("resolve repo config: %w", err)
+	}
+	if err := resolved.Config.ValidatePDFOCR(); err != nil {
 		return RegisterRepoResult{}, fmt.Errorf("resolve repo config: %w", err)
 	}
 

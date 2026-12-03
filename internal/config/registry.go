@@ -784,7 +784,13 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 		cfg.PDFExtractor = strings.TrimSpace(s.PDFExtractor)
 	}
 	if strings.TrimSpace(s.PDFOCR) != "" {
+		normOCR := strings.ToLower(strings.TrimSpace(s.PDFOCR))
 		cfg.PDFOCR = strings.TrimSpace(s.PDFOCR)
+		// If a repo explicitly switches away from "cmd" without setting a new
+		// pdf_ocr_cmd on the same entry, clear any inherited default pdf_ocr_cmd.
+		if (normOCR == "off" || normOCR == "auto" || normOCR == "all") && strings.TrimSpace(s.PDFOCRCmd) == "" {
+			cfg.PDFOCRCmd = ""
+		}
 	}
 	if strings.TrimSpace(s.PDFOCRCmd) != "" {
 		cfg.PDFOCRCmd = strings.TrimSpace(s.PDFOCRCmd)
@@ -812,6 +818,9 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 		if d > 0 {
 			cfg.PDFOCRTimeout = d
 		}
+	}
+	if err := cfg.ValidatePDFOCR(); err != nil {
+		return err
 	}
 	if s.PDFMaxPages < 0 {
 		return fmt.Errorf("pdf_max_pages must be >= 0, got %d", s.PDFMaxPages)

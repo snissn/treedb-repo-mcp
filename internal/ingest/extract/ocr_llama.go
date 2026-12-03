@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -108,9 +109,6 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		return "", fmt.Errorf("%w: page %d: %v", ErrOCRTransient, pageNum, err)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, o.effectiveTimeout())
-	defer cancel()
-
 	spec := o.effectiveSpec()
 	modelName := strings.TrimSpace(spec.Model)
 	if modelName == "" {
@@ -150,6 +148,12 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		if !strings.HasSuffix(endpoint, "/v1/chat/completions") {
 			endpoint += "/v1/chat/completions"
 		}
+		// Enforce per-page inference timeout strictly around the loopback HTTP
+		// request so one-time lazy model downloads and llama-server boot are
+		// governed by the parent context rather than a 60s per-page timeout.
+		reqCtx, cancel := context.WithTimeout(ctx, o.effectiveTimeout())
+		defer cancel()
+
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 		if err != nil {
 			return fmt.Errorf("%w: page %d: build request: %v", ErrOCRTransient, pageNum, err)
@@ -199,11 +203,11 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 	if mgr == nil {
 		mgr = localembed.DefaultManager()
 	}
-	if err := mgr.WithEndpoint(reqCtx, spec, callEndpoint); err != nil {
+	if err := mgr.WithEndpoint(ctx, spec, callEndpoint); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if strings.Contains(err.Error(), ErrOCRTransient.Error()) {
+		if errors.Is(err, ErrOCRTransient) {
 			return "", err
 		}
 		return "", fmt.Errorf("%w: page %d: %v", ErrOCRTransient, pageNum, err)

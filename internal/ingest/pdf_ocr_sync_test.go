@@ -156,3 +156,76 @@ func TestPDFSelectiveOCRUnchangedSyncSkipsAndRetentionGuardPreservesChunks(t *te
 		t.Fatalf("retention guard failed: prior indexed PDF chunks should stay searchable after transient OCR failure, err=%v hits=%+v", err, hitsAfterFail.Hits)
 	}
 }
+
+func TestPDFOfflineFallbackPdftotextSkipsUnchangedOnSecondSyncWithAutoOCR(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+	binDir := t.TempDir()
+	callsFile := filepath.Join(t.TempDir(), "pdftotext_calls.log")
+
+	// Force LiteParse offline and isolate tools cache & PATH so default extractor
+	// falls back to our fake pdftotext regardless of host-installed binaries.
+	emptyCache := filepath.Join(t.TempDir(), "empty-tools-cache")
+	t.Setenv("TREEDB_LIT_BIN", "")
+	t.Setenv("TREEDB_LIT_OFFLINE", "1")
+	t.Setenv("TREEDB_TOOLS_CACHE_DIR", emptyCache)
+	t.Setenv("TREEDB_LIT_CACHE_DIR", emptyCache)
+
+	fakePDFToText := filepath.Join(binDir, "pdftotext")
+	script := fmt.Sprintf("#!/bin/sh\necho call >> %q\nprintf 'Offline fallback digital text token_offline_4412\\f'\n", callsFile)
+	if err := os.WriteFile(fakePDFToText, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	pdfPath := filepath.Join(corpusDir, "offline_doc.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-offline")
+	cfg.DisableGitHub = true
+	// Default pdf_ocr="auto" (empty) with default pdf_extractor="auto".
+	cfg.PDFOCR = "auto"
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// First sync indexes via offline pdftotext fallback.
+	s1, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo offline 1: %v", err)
+	}
+	if s1.FilesIndexed != 1 {
+		t.Fatalf("offline sync 1 expected FilesIndexed=1, got %+v", s1)
+	}
+
+	// Second sync on unchanged PDF MUST skip extraction (0 new pdftotext calls).
+	s2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo offline 2: %v", err)
+	}
+	if s2.FilesUnchanged != 1 || s2.FilesIndexed != 0 {
+		t.Fatalf("offline sync 2 expected unchanged skip, got %+v", s2)
+	}
+	rawCalls, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatalf("read pdftotext call log: %v", err)
+	}
+	lines := 0
+	for _, b := range rawCalls {
+		if b == '\n' {
+			lines++
+		}
+	}
+	if lines != 1 {
+		t.Fatalf("expected exactly 1 pdftotext invocation across 2 syncs, got %d (%q)", lines, string(rawCalls))
+	}
+}

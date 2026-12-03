@@ -236,13 +236,13 @@ func (f commonFlags) toConfig() (config.Config, error) {
 	if strings.TrimSpace(f.pdfOCRCmd) != "" {
 		cfg.PDFOCRCmd = strings.TrimSpace(f.pdfOCRCmd)
 	}
-	if f.pdfOCRConcurrency > 0 {
+	if f.pdfOCRConcurrency != 0 {
 		cfg.PDFOCRConcurrency = f.pdfOCRConcurrency
 	}
-	if f.pdfOCRMaxPages > 0 {
+	if f.pdfOCRMaxPages != 0 {
 		cfg.PDFOCRMaxPages = f.pdfOCRMaxPages
 	}
-	if f.pdfOCRTimeout > 0 {
+	if f.pdfOCRTimeout != 0 {
 		cfg.PDFOCRTimeout = f.pdfOCRTimeout
 	}
 	if f.pdfMaxPages > 0 {
@@ -276,6 +276,9 @@ func (f commonFlags) toConfig() (config.Config, error) {
 		cfg.Embedding = embCfg
 	}
 	if err := cfg.ValidateDurabilityProfile(); err != nil {
+		return config.Config{}, err
+	}
+	if err := cfg.ValidatePDFOCR(); err != nil {
 		return config.Config{}, err
 	}
 	return cfg, nil

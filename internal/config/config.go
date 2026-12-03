@@ -507,6 +507,34 @@ func (c Config) EffectivePDFOCRTimeout() time.Duration {
 	return DefaultPDFOCRTimeout
 }
 
+// ValidatePDFOCR checks that PDF OCR mode, harness command, concurrency,
+// page cap, and timeout settings are valid and mutually consistent.
+func (c Config) ValidatePDFOCR() error {
+	rawMode := strings.ToLower(strings.TrimSpace(c.PDFOCR))
+	switch rawMode {
+	case "", "auto", "all", "off", "cmd":
+	default:
+		return fmt.Errorf("invalid pdf_ocr %q (want auto, all, off, or cmd)", c.PDFOCR)
+	}
+	hasCmd := strings.TrimSpace(c.PDFOCRCmd) != ""
+	if rawMode == "cmd" && !hasCmd {
+		return fmt.Errorf(`pdf_ocr="cmd" requires a non-empty pdf_ocr_cmd`)
+	}
+	if (rawMode == "off" || rawMode == "auto" || rawMode == "all") && hasCmd {
+		return fmt.Errorf("pdf_ocr_cmd cannot be combined with pdf_ocr=%q (use pdf_ocr=\"cmd\" or omit pdf_ocr)", rawMode)
+	}
+	if c.PDFOCRConcurrency < 0 {
+		return fmt.Errorf("pdf_ocr_concurrency must be >= 0, got %d", c.PDFOCRConcurrency)
+	}
+	if c.PDFOCRMaxPages < 0 {
+		return fmt.Errorf("pdf_ocr_max_pages must be >= 0, got %d", c.PDFOCRMaxPages)
+	}
+	if c.PDFOCRTimeout < 0 {
+		return fmt.Errorf("pdf_ocr_timeout must be >= 0, got %s", c.PDFOCRTimeout)
+	}
+	return nil
+}
+
 // PDFExtractConfigFingerprint returns a deterministic identifier of PDF
 // extraction settings (extractor mode, OCR mode/cmd/caps, max pages, max
 // extracted bytes) so changing extraction or OCR settings re-extracts PDFs

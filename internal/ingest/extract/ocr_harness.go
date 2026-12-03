@@ -109,6 +109,12 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 	// Pass isolatedPNG strictly as positional parameter $1 (never interpolated into shell syntax).
 	cmd := exec.CommandContext(runCtx, "sh", "-c", script, "treedb-pdf-ocr-harness", isolatedPNG)
 	cmd.Dir = tmpDir
+	configureHarnessProcAttr(cmd)
+	cmd.WaitDelay = 250 * time.Millisecond
+	cmd.Cancel = func() error {
+		killHarnessProcessTree(cmd)
+		return nil
+	}
 	cmd.Env = setEnvVars(os.Environ(), map[string]string{
 		OCRChildEnvVar: "1",
 		OCRImageEnvVar: isolatedPNG,
@@ -133,9 +139,7 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 		select {
 		case <-runCtx.Done():
 			_ = stdoutPipe.Close()
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
+			killHarnessProcessTree(cmd)
 		case <-readDone:
 		}
 	}()
@@ -145,8 +149,8 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 	<-cancelDone
 
 	overflowed := int64(len(rawOut)) > maxHarnessStdoutBytes
-	if overflowed && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if overflowed {
+		killHarnessProcessTree(cmd)
 	}
 	waitErr := cmd.Wait()
 

@@ -216,14 +216,18 @@ echo "Harness transcribed page $TREEDB_PDF_OCR_PAGE"
 	}
 	t.Setenv(extract.OCRChildEnvVar, "")
 
-	// 4. Timeout fails closed with ErrOCRTransient.
-	slowScript := writeExecutableScript(t, tmp, "slow-ocr.sh", "#!/bin/sh\nsleep 2\necho late\n")
+	// 4. Timeout fails closed with ErrOCRTransient even when a background descendant holds stdout/stderr open.
+	slowScript := writeExecutableScript(t, tmp, "slow-ocr.sh", "#!/bin/sh\n(sleep 2) &\nsleep 2\necho late\n")
 	hSlow := &extract.HarnessPageOCR{
 		Command: slowScript + " {image}",
 		Timeout: 100 * time.Millisecond,
 	}
+	start := time.Now()
 	if _, err := hSlow.OCRPage(context.Background(), pngPath, 1); !errors.Is(err, extract.ErrOCRTransient) {
 		t.Fatalf("expected ErrOCRTransient on harness timeout, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 800*time.Millisecond {
+		t.Fatalf("harness timeout with background descendant took %v, want < 800ms", elapsed)
 	}
 }
 

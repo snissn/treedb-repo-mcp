@@ -127,13 +127,19 @@ func (o ExtractOptions) EffectiveOCRTimeout() time.Duration {
 
 // FormatExtractorVersionWithOCR appends the active OCR mode and backend version
 // to baseVersion so toggling OCR modes or backends triggers incremental PDF
-// re-extraction while unchanged OCR-indexed PDFs skip re-extraction.
+// re-extraction while unchanged OCR-indexed PDFs skip re-extraction. Fallback
+// extractors (e.g. pdftotext / unavailable) do not run selective OCR and keep
+// baseVersion unchanged so offline incremental skips remain intact.
 func FormatExtractorVersionWithOCR(baseVersion, ocrMode string, ocr PageOCR) string {
 	mode := strings.ToLower(strings.TrimSpace(ocrMode))
 	if mode == "" {
 		mode = "auto"
 	}
 	if mode == "off" || ocr == nil {
+		return baseVersion
+	}
+	lowerBase := strings.ToLower(strings.TrimSpace(baseVersion))
+	if lowerBase == "" || strings.HasPrefix(lowerBase, "fallback-") {
 		return baseVersion
 	}
 	ver := strings.TrimSpace(ocr.Version())

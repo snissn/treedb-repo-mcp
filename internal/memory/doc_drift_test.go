@@ -282,3 +282,83 @@ func TestUntrackedPDFDocDriftInGitRepo(t *testing.T) {
 		t.Fatalf("expected [STALE_DOC_DRIFT] for modified untracked PDF in git repo, got %+v", rec.Memories)
 	}
 }
+
+func TestBarePathLexicalRecallNotTruncatedByHigherScoringMemories(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	corpusDir := filepath.Join(tmp, "corpus")
+	if err := os.MkdirAll(filepath.Join(corpusDir, "papers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pdfRel := "papers/attention.pdf"
+	if err := os.WriteFile(filepath.Join(corpusDir, pdfRel), []byte("%PDF-1.7\nAttention\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: corpusMockPDFExtractor{}}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	svc := memory.NewService(st)
+
+	// Insert 65 unrelated memories packed with repeated query tokens so they score
+	// higher lexically and would crowd out topK*3 (=48) if scalar path filtering
+	// were not applied BEFORE SearchHybrid top-K truncation.
+	for i := 0; i < 65; i++ {
+		if _, err := svc.Retain(ctx, memory.RetainInput{
+			Kind:       "fact",
+			Title:      "transformer attention scaling transformer attention scaling",
+			Body:       "transformer attention scaling transformer attention scaling unrelated note " + strings.Repeat("scaling ", i%5+1),
+			DedupeMode: "off",
+		}); err != nil {
+			t.Fatalf("Retain unrelated %d: %v", i, err)
+		}
+	}
+
+	// Retain 1 anchored memory with a single occurrence of the query terms and an
+	// explicit caller-provided LinkedFileHashes override to verify precedence.
+	customHash := strings.Repeat("a", 64)
+	target, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:             "fact",
+		Title:            "Page 4 note",
+		Body:             "Concise note mentioning transformer attention scaling.",
+		LinkedPaths:      []string{"papers/attention.pdf#p4"},
+		LinkedFileHashes: map[string]string{"papers/attention.pdf": customHash},
+		DedupeMode:       "off",
+	})
+	if err != nil {
+		t.Fatalf("Retain target anchored memory: %v", err)
+	}
+	if target.LinkedFileHashes[pdfRel] != customHash {
+		t.Fatalf("expected caller-supplied LinkedFileHashes to take precedence, got %+v", target.LinkedFileHashes)
+	}
+	if len(target.LinkedPaths) != 1 || target.LinkedPaths[0] != "papers/attention.pdf#p4" {
+		t.Fatalf("expected displayed LinkedPaths to preserve exact anchored path, got %+v", target.LinkedPaths)
+	}
+
+	// Bare-path lexical recall MUST find target despite 65 higher-scoring unrelated memories!
+	rec, err := svc.Recall(ctx, memory.RecallOptions{
+		Query:      "transformer attention scaling",
+		LinkedPath: "papers/attention.pdf",
+		TopK:       5,
+	})
+	if err != nil {
+		t.Fatalf("Recall bare linked_path lexical: %v", err)
+	}
+	if len(rec.Memories) != 1 || rec.Memories[0].ID != target.ID {
+		t.Fatalf("expected target memory %s via bare linked_path scalar filter, got %+v", target.ID, rec.Memories)
+	}
+}

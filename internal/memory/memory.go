@@ -71,6 +71,7 @@ type MemoryRecord struct {
 	Tags               []string          `json:"tags,omitempty"`
 	TagsText           string            `json:"tags_text,omitempty"`
 	LinkedPaths        []string          `json:"linked_paths,omitempty"`
+	LinkedPathAnchors  []string          `json:"linked_path_anchors,omitempty"`
 	LinkedSymbols      []string          `json:"linked_symbols,omitempty"`
 	Entities           []string          `json:"entities,omitempty"`
 	LinkedText         string            `json:"linked_text,omitempty"`
@@ -661,13 +662,10 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		return MemoryView{}, err
 	}
 
-	linkedTextParts := make([]string, 0, len(linkedPaths)*2+len(linkedSymbols)+len(entities))
-	for _, lp := range linkedPaths {
-		linkedTextParts = append(linkedTextParts, lp)
-		if base, anchor := SplitPathPageAnchor(lp); anchor != "" && base != "" {
-			linkedTextParts = append(linkedTextParts, base)
-		}
-	}
+	indexedLinkedPaths, anchoredLinkedPaths := buildIndexedLinkedPaths(linkedPaths)
+
+	linkedTextParts := make([]string, 0, len(indexedLinkedPaths)+len(linkedSymbols)+len(entities))
+	linkedTextParts = append(linkedTextParts, indexedLinkedPaths...)
 	linkedTextParts = append(linkedTextParts, linkedSymbols...)
 	linkedTextParts = append(linkedTextParts, entities...)
 
@@ -682,7 +680,8 @@ func (s *Service) Retain(ctx context.Context, in RetainInput) (MemoryView, error
 		Body:               body,
 		Tags:               tags,
 		TagsText:           strings.Join(tags, " "),
-		LinkedPaths:        linkedPaths,
+		LinkedPaths:        indexedLinkedPaths,
+		LinkedPathAnchors:  anchoredLinkedPaths,
 		LinkedSymbols:      linkedSymbols,
 		Entities:           entities,
 		LinkedText:         strings.TrimSpace(strings.Join(linkedTextParts, " ")),
@@ -1158,7 +1157,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		}
 		if linkedPathFilter != "" {
 			found := false
-			for _, lp := range rec.LinkedPaths {
+			for _, lp := range rec.displayLinkedPaths() {
 				if lp == linkedPathFilter {
 					found = true
 					break
@@ -1220,7 +1219,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		if tagFilter != "" {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "tags", Value: tagFilter})
 		}
-		if linkedPathFilter != "" && linkedPathFilterAnchor != "" {
+		if linkedPathFilter != "" {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "linked_paths", Value: linkedPathFilter})
 		}
 		var filter *collections.HybridScalarFilter
@@ -1385,7 +1384,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		var candIDs [][]byte
 		var idxErr error
 		switch {
-		case linkedPathFilter != "" && linkedPathFilterAnchor != "":
+		case linkedPathFilter != "":
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("linked_paths", linkedPathFilter)
 		case tagFilter != "":
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("tags", tagFilter)
@@ -1492,7 +1491,7 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				} else {
 					var changed []string
 					seenChanged := make(map[string]struct{})
-					for _, lp := range m.rec.LinkedPaths {
+					for _, lp := range m.rec.displayLinkedPaths() {
 						lpBase, _ := SplitPathPageAnchor(lp)
 						if _, hit := dc.changed[lpBase]; hit {
 							if _, dup := seenChanged[lp]; !dup {
@@ -1731,7 +1730,7 @@ func recordToView(rec MemoryRecord, score float64) MemoryView {
 		Title:              rec.Title,
 		Body:               rec.Body,
 		Tags:               rec.Tags,
-		LinkedPaths:        rec.LinkedPaths,
+		LinkedPaths:        rec.displayLinkedPaths(),
 		LinkedSymbols:      rec.LinkedSymbols,
 		Entities:           rec.Entities,
 		LinkedCommitSHA:    rec.LinkedCommitSHA,
@@ -1879,6 +1878,9 @@ func (s *Service) captureLinkedFileHashes(linkedPaths []string, provided map[str
 	if len(linkedPaths) > 0 && s != nil && s.store != nil && s.store.RepoFilesMeta != nil {
 		for _, lp := range linkedPaths {
 			base, _ := SplitPathPageAnchor(lp)
+			if _, exists := out[base]; exists {
+				continue
+			}
 			if sha := s.lookupRepoFileSHA256(base); sha != "" {
 				if out == nil {
 					out = make(map[string]string)
@@ -1891,6 +1893,50 @@ func (s *Service) captureLinkedFileHashes(linkedPaths []string, provided map[str
 		return nil, nil
 	}
 	return out, nil
+}
+
+func (rec MemoryRecord) displayLinkedPaths() []string {
+	if len(rec.LinkedPathAnchors) > 0 {
+		return rec.LinkedPathAnchors
+	}
+	return rec.LinkedPaths
+}
+
+// buildIndexedLinkedPaths builds the TreeDB-indexed linked_paths slice and the
+// optional display slice. When any path carries a page anchor (#pN / #page=N),
+// indexed includes both the anchored path and its stripped base path so TreeDB
+// scalar index filtering works for BOTH bare and anchored lookups before top-K
+// truncation, while anchored preserves the exact user-supplied paths for display.
+// When no path has a page anchor, anchored is nil (0 extra JSON bytes).
+func buildIndexedLinkedPaths(normalized []string) (indexed []string, anchored []string) {
+	if len(normalized) == 0 {
+		return nil, nil
+	}
+	hasAnchor := false
+	for _, lp := range normalized {
+		if _, anchor := SplitPathPageAnchor(lp); anchor != "" {
+			hasAnchor = true
+			break
+		}
+	}
+	if !hasAnchor {
+		return normalized, nil
+	}
+	seen := make(map[string]struct{}, len(normalized)*2)
+	indexed = make([]string, 0, len(normalized)*2)
+	for _, lp := range normalized {
+		if _, dup := seen[lp]; !dup {
+			seen[lp] = struct{}{}
+			indexed = append(indexed, lp)
+		}
+		if base, anchor := SplitPathPageAnchor(lp); anchor != "" && base != "" {
+			if _, dup := seen[base]; !dup {
+				seen[base] = struct{}{}
+				indexed = append(indexed, base)
+			}
+		}
+	}
+	return indexed, normalized
 }
 
 func (s *Service) detectDocHashDrift(stored map[string]string, cache map[string]string) []string {

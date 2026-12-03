@@ -347,4 +347,37 @@ func TestPDFOCRConfigAndRegistrySettings(t *testing.T) {
 		rc.EffectivePDFOCRTimeout() != 45*time.Second {
 		t.Fatalf("unexpected resolved PDF OCR config: %+v", rc)
 	}
+
+	// ValidatePDFOCR rejects invalid modes, cmd mismatches, and negative bounds.
+	badCases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"bogus_mode", Config{PDFOCR: "bogus"}},
+		{"cmd_without_cmd_string", Config{PDFOCR: "cmd"}},
+		{"off_with_cmd", Config{PDFOCR: "off", PDFOCRCmd: "my-ocr {image}"}},
+		{"auto_with_cmd", Config{PDFOCR: "auto", PDFOCRCmd: "my-ocr {image}"}},
+		{"all_with_cmd", Config{PDFOCR: "all", PDFOCRCmd: "my-ocr {image}"}},
+		{"neg_concurrency", Config{PDFOCRConcurrency: -1}},
+		{"neg_max_pages", Config{PDFOCRMaxPages: -5}},
+		{"neg_timeout", Config{PDFOCRTimeout: -1 * time.Second}},
+	}
+	for _, tc := range badCases {
+		if err := tc.cfg.ValidatePDFOCR(); err == nil {
+			t.Fatalf("ValidatePDFOCR(%s) expected error, got nil", tc.name)
+		}
+	}
+	// Valid combinations pass ValidatePDFOCR.
+	for _, okCfg := range []Config{
+		{},
+		{PDFOCR: "auto"},
+		{PDFOCR: "all"},
+		{PDFOCR: "off"},
+		{PDFOCR: "cmd", PDFOCRCmd: "my-ocr {image}"},
+		{PDFOCRCmd: "my-ocr {image}"},
+	} {
+		if err := okCfg.ValidatePDFOCR(); err != nil {
+			t.Fatalf("ValidatePDFOCR(%+v) unexpected error: %v", okCfg, err)
+		}
+	}
 }

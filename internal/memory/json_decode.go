@@ -37,6 +37,8 @@ func DecodeMemoryRecord(data []byte, rec *MemoryRecord) error {
 			rec.TagsText, err = jsoncodec.String(val, dt, &scratch)
 		case "linked_paths":
 			rec.LinkedPaths, err = jsoncodec.StringSlice(val, dt, &scratch)
+		case "linked_path_anchors":
+			rec.LinkedPathAnchors, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "linked_symbols":
 			rec.LinkedSymbols, err = jsoncodec.StringSlice(val, dt, &scratch)
 		case "entities":
