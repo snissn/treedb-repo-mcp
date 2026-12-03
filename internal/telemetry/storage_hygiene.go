@@ -394,8 +394,16 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 		if err != nil {
 			out.Errors = append(out.Errors, "compact_storage_plan: "+err.Error())
 		} else {
+			out.LeafPackUnsupported = c.leafPackUnsupported.Load()
 			out.CompactDebt = plan.Storage.RemainingDebt
-			out.CompactReclaimableBytes = store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+			reclaimable := store.CompactStorageDebtBytes(plan.Storage.RemainingDebt)
+			if out.LeafPackUnsupported && plan.Storage.RemainingDebt.LeafPackBytes > 0 {
+				reclaimable -= plan.Storage.RemainingDebt.LeafPackBytes
+				if reclaimable < 0 {
+					reclaimable = 0
+				}
+			}
+			out.CompactReclaimableBytes = reclaimable
 		}
 	}
 	c.mu.RUnlock()
