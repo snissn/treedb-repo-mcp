@@ -1541,38 +1541,86 @@ func (s *Store) rebuildCollectionVectorIndexLocked(ctx context.Context, col *col
 	return false, lastErr
 }
 
-func isRetryableColumnAssetGCError(err error) bool {
+func isAllowedColumnAssetGCStaleLeaf(err error) (isStaleSentinel bool, allowed bool) {
 	if err == nil {
-		return false
+		return false, true
 	}
-	if errors.Is(err, backenddb.ErrClosed) ||
+	if backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) ||
+		errors.Is(err, backenddb.ErrClosed) ||
 		errors.Is(err, backenddb.ErrReadOnly) ||
 		errors.Is(err, backenddb.ErrRecoveryRequired) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, os.ErrClosed) {
-		return false
+		return false, false
 	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) {
-		return false
+		return false, false
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
+		return false, false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		hasStale := false
+		for _, child := range joined.Unwrap() {
+			if child == nil {
+				continue
+			}
+			childStale, childAllowed := isAllowedColumnAssetGCStaleLeaf(child)
+			if !childAllowed {
+				return false, false
+			}
+			if childStale {
+				hasStale = true
+			}
+		}
+		return hasStale, true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := wrapped.Unwrap(); inner != nil {
+			return isAllowedColumnAssetGCStaleLeaf(inner)
+		}
+	}
+	if errors.Is(err, backenddb.ErrRecoverableRootSetStale) || errors.Is(err, collections.ErrColumnAssetGCPlanStale) {
+		return true, true
+	}
+	// RecoverableRootSet.Revalidate joins ErrRecoverableRootSetStale with
+	// internal rootpublication.ErrInvalidCandidate ("invalid root publication candidate").
+	// Permit it strictly as a companion to a stale sentinel (never standalone).
+	if err.Error() == "invalid root publication candidate" {
+		return false, true
+	}
+	return false, false
+}
+
+func isRetryableColumnAssetGCError(err error) bool {
+	if err == nil {
 		return false
 	}
-	return errors.Is(err, backenddb.ErrRecoverableRootSetStale) || errors.Is(err, collections.ErrColumnAssetGCPlanStale)
+	hasStale, allowed := isAllowedColumnAssetGCStaleLeaf(err)
+	return hasStale && allowed
 }
 
 func shouldRetryColumnAssetGC(stats collections.ColumnAssetGCStats, err error) bool {
-	return stats.SegmentsDeleted == 0 && isRetryableColumnAssetGCError(err)
+	// Any already-unlinked segments in stats.SegmentsDeleted were validated
+	// pre-unlink and durably directory-synced by ColumnAssetGC's deleter.finish
+	// (if Sync or Close failed, that OS/close error is joined into err and
+	// rejected fail-closed by isRetryableColumnAssetGCError). Untouched
+	// remaining segments can therefore be safely re-planned from fresh roots.
+	_ = stats
+	return isRetryableColumnAssetGCError(err)
 }
 
 // gcColumnAssets runs ColumnAssetGC with bounded retries on transient
-// recoverable-root churn, checkpointing before each retry and returning any
-// persistent, partial-deletion, or non-transient error without swallowing it.
+// recoverable-root or plan-identity churn, checkpointing before each retry and
+// returning any persistent, sync/I/O, ambiguous, or non-transient error without
+// swallowing it.
 func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection) error {
-	const maxAttempts = 4
+	const maxAttempts = 8
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {

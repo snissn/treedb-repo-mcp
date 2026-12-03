@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 	"testing"
@@ -12,6 +13,7 @@ import (
 )
 
 func TestShouldRetryColumnAssetGC(t *testing.T) {
+	invalidCandidateErr := errors.New("invalid root publication candidate")
 	cases := []struct {
 		name  string
 		stats collections.ColumnAssetGCStats
@@ -34,15 +36,56 @@ func TestShouldRetryColumnAssetGC(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "wrapped plan stale",
+			err:  fmt.Errorf("%w: committed root changed for collection=\"agent_memories\"", collections.ErrColumnAssetGCPlanStale),
+			want: true,
+		},
+		{
 			name: "joined plan stale and recoverable root set stale",
 			err:  errors.Join(collections.ErrColumnAssetGCPlanStale, backenddb.ErrRecoverableRootSetStale),
 			want: true,
 		},
 		{
-			name:  "partial deletion blocks retry",
+			name: "joined plan stale, recoverable root set stale, and invalid root publication candidate",
+			err:  errors.Join(collections.ErrColumnAssetGCPlanStale, errors.Join(backenddb.ErrRecoverableRootSetStale, invalidCandidateErr)),
+			want: true,
+		},
+		{
+			name:  "partial deletion with pure stale plan allows fresh-plan retry",
 			stats: collections.ColumnAssetGCStats{SegmentsDeleted: 1},
-			err:   collections.ErrColumnAssetGCPlanStale,
+			err:   errors.Join(collections.ErrColumnAssetGCPlanStale, errors.Join(backenddb.ErrRecoverableRootSetStale, invalidCandidateErr)),
+			want:  true,
+		},
+		{
+			name:  "partial deletion with joined sync OS error blocks retry",
+			stats: collections.ColumnAssetGCStats{SegmentsDeleted: 1},
+			err:   errors.Join(collections.ErrColumnAssetGCPlanStale, &os.PathError{Op: "sync", Path: "/tmp/segments", Err: syscall.EIO}),
 			want:  false,
+		},
+		{
+			name: "standalone invalid root publication candidate without stale sentinel blocks retry",
+			err:  invalidCandidateErr,
+			want: false,
+		},
+		{
+			name: "joined unknown error blocks retry",
+			err:  errors.Join(collections.ErrColumnAssetGCPlanStale, errors.New("unexpected gc failure")),
+			want: false,
+		},
+		{
+			name: "wrapped joined unknown error blocks retry",
+			err:  fmt.Errorf("gc: %w", errors.Join(collections.ErrColumnAssetGCPlanStale, errors.New("unexpected gc failure"))),
+			want: false,
+		},
+		{
+			name: "joined commit ambiguous blocks retry",
+			err:  errors.Join(collections.ErrColumnAssetGCPlanStale, collections.ErrCommitAmbiguous),
+			want: false,
+		},
+		{
+			name: "joined reachability incomplete blocks retry",
+			err:  errors.Join(collections.ErrColumnAssetGCPlanStale, collections.ErrColumnAssetReachabilityIncomplete),
+			want: false,
 		},
 		{
 			name: "joined closed blocks retry",
