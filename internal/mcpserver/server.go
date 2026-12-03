@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -22,8 +23,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/buger/jsonparser"
+
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
@@ -1709,32 +1713,50 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 					if !ok {
 						ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: local PDF file not present on disk (repo-less --pack mode or missing source); returning indexed text only")
 					} else {
-						tmpDir, tmpErr := os.MkdirTemp("", "treedb-pdf-img-*")
-						if tmpErr != nil {
-							ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+tmpErr.Error())
-						} else {
-							defer os.RemoveAll(tmpDir)
-							rendered, rErr := extract.RenderPagesPNG(ctx, "", localPDF, renderPages, includeImageDPI, tmpDir)
-							if rErr != nil {
-								ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+rErr.Error()+"; returning indexed text only")
+						var maxDocBytes int64
+						if target.Store != nil {
+							maxDocBytes = target.Store.Config().EffectiveMaxDocBytes()
+						}
+						indexedSHA := lookupIndexedFileSHA256(target.Store, ctxResp.Path)
+						rawPDF, gotSHA, readErr := readBoundedPDFWithSHA256(localPDF, maxDocBytes)
+						switch {
+						case readErr != nil:
+							ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+readErr.Error()+"; returning indexed text only")
+						case indexedSHA == "" || !strings.EqualFold(gotSHA, indexedSHA):
+							ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: local PDF modified since last sync; re-sync to render updated pages")
+						default:
+							tmpDir, tmpErr := os.MkdirTemp("", "treedb-pdf-img-*")
+							if tmpErr != nil {
+								ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+tmpErr.Error())
 							} else {
-								for _, pn := range renderPages {
-									pngPath, exists := rendered[pn]
-									if !exists {
-										continue
+								defer os.RemoveAll(tmpDir)
+								snapPath := filepath.Join(tmpDir, "snapshot.pdf")
+								if wErr := os.WriteFile(snapPath, rawPDF, 0o600); wErr != nil {
+									ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+wErr.Error()+"; returning indexed text only")
+								} else {
+									rendered, rErr := extract.RenderPagesPNG(ctx, "", snapPath, renderPages, includeImageDPI, tmpDir)
+									if rErr != nil {
+										ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+rErr.Error()+"; returning indexed text only")
+									} else {
+										for _, pn := range renderPages {
+											pngPath, exists := rendered[pn]
+											if !exists {
+												continue
+											}
+											rawPNG, readErr := os.ReadFile(pngPath)
+											if readErr != nil || len(rawPNG) == 0 {
+												continue
+											}
+											imgBlocks = append(imgBlocks, toolContent{
+												Type:     "image",
+												MimeType: "image/png",
+												Data:     base64.StdEncoding.EncodeToString(rawPNG),
+											})
+										}
+										if len(imgBlocks) == 0 {
+											ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: no PNG images generated; returning indexed text only")
+										}
 									}
-									rawPNG, readErr := os.ReadFile(pngPath)
-									if readErr != nil || len(rawPNG) == 0 {
-										continue
-									}
-									imgBlocks = append(imgBlocks, toolContent{
-										Type:     "image",
-										MimeType: "image/png",
-										Data:     base64.StdEncoding.EncodeToString(rawPNG),
-									})
-								}
-								if len(imgBlocks) == 0 {
-									ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: no PNG images generated; returning indexed text only")
 								}
 							}
 						}
@@ -2266,6 +2288,50 @@ func resolveLocalPDFPath(repoDir, relPath string) (string, bool) {
 		return "", false
 	}
 	return realCand, true
+}
+
+func lookupIndexedFileSHA256(st *store.Store, normPath string) string {
+	if st == nil || st.RepoFilesMeta == nil || strings.TrimSpace(normPath) == "" {
+		return ""
+	}
+	raw, err := doccodec.GetJSON(st.RepoFilesMeta, []byte(store.EncodeParentID(normPath)))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var sha string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "sha256" {
+			sha, _ = jsoncodec.String(val, dt, &scratch)
+		}
+		return nil
+	})
+	return strings.TrimSpace(sha)
+}
+
+func readBoundedPDFWithSHA256(path string, maxBytes int64) ([]byte, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = f.Close() }()
+	var raw []byte
+	if maxBytes > 0 {
+		raw, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, "", err
+		}
+		if int64(len(raw)) > maxBytes {
+			return nil, "", fmt.Errorf("local PDF exceeds max_doc_bytes (%d)", maxBytes)
+		}
+	} else {
+		raw, err = io.ReadAll(f)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:]), nil
 }
 
 // ServeHTTP implements Streamable HTTP MCP transport on POST /mcp and

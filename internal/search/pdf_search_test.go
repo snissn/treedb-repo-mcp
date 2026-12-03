@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
@@ -545,6 +546,83 @@ func TestPDFGetFileContextHonorsCommitRef(t *testing.T) {
 		EndPage:   2,
 	}); err == nil || !strings.Contains(err.Error(), "failed closed") {
 		t.Fatalf("expected fail-closed error for modified PDF at historical ref %s, got %v", sha1, err)
+	}
+}
+
+func TestSearchUnifiedPageFilterExcludesGitHubEvenWithExplicitSources(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(corpusDir, "paper.pdf"), []byte("%PDF-1.7\n%paper.pdf\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "unified-page-filter-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.PDFChunkSizeRunes = 350
+	cfg.PDFChunkOverlapRunes = 0
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"paper.pdf": buildTestMultiPagePDFDoc("Page Filter Paper", "Ada", 4, nil),
+		},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a GitHub issue containing the same search token ("shared_pdf_term").
+	issueDoc := []byte(`{"id":"issue:42#0","title":"Issue discussing shared_pdf_term","body":"GitHub issue body with shared_pdf_term","chunk_parent":"issue:42","chunk_ordinal":0,"chunk_kind":"chunk","meta":{"kind":"issue","number":42,"state":"open","author":"octocat","is_bot":false,"url":"https://github.com/demo/repo/issues/42","chunk_count":1,"updated_at":1700000000}}`)
+	if _, err := doccodec.UpsertJSON(st.GHItems, []byte("issue:42#0"), issueDoc); err != nil {
+		t.Fatalf("seed gh_items: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// Without page_min, explicit sources=["repo","issues"] returns the GitHub issue hit.
+	unfiltered, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "shared_pdf_term",
+		Sources: []string{"repo", "issues"},
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified unfiltered: %v", err)
+	}
+	sawIssue := false
+	for _, h := range unfiltered.Hits {
+		if h.Source == "issue" {
+			sawIssue = true
+		}
+	}
+	if !sawIssue {
+		t.Fatalf("expected unfiltered unified search to include seeded GitHub issue, got %+v", unfiltered.Hits)
+	}
+
+	// With PageMin=2 and explicit sources=["repo","issues"], GitHub issue hits MUST be excluded.
+	filtered, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "shared_pdf_term",
+		Sources: []string{"repo", "issues"},
+		PageMin: 2,
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified page_min with explicit sources: %v", err)
+	}
+	if len(filtered.Hits) == 0 {
+		t.Fatalf("expected matching PDF hits for PageMin=2")
+	}
+	for _, h := range filtered.Hits {
+		if h.Source != "repo" || h.Path != "paper.pdf" || max(h.EndPage, h.StartPage) < 2 {
+			t.Fatalf("non-PDF or out-of-range hit leaked into PageMin=2 unified search: %+v", h)
+		}
 	}
 }
 

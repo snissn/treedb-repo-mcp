@@ -2487,13 +2487,15 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	if _, err := normalizeFuzzyMode(opts.Fuzzy); err != nil {
 		return Response{}, err
 	}
+	if opts.PageMin < 0 || opts.PageMax < 0 {
+		return Response{}, errors.New("page_min and page_max must be >= 0")
+	}
+	if opts.PageMin > 0 && opts.PageMax > 0 && opts.PageMax < opts.PageMin {
+		return Response{}, fmt.Errorf("page_max (%d) must be >= page_min (%d)", opts.PageMax, opts.PageMin)
+	}
 	wantRepo, wantIssues, wantPRs, wantComments := false, false, false, false
 	if len(opts.Sources) == 0 {
-		if opts.PageMin > 0 || opts.PageMax > 0 {
-			wantRepo = true
-		} else {
-			wantRepo, wantIssues, wantPRs, wantComments = true, true, true, true
-		}
+		wantRepo, wantIssues, wantPRs, wantComments = true, true, true, true
 	} else {
 		for _, src := range opts.Sources {
 			switch strings.ToLower(strings.TrimSpace(src)) {
@@ -2509,6 +2511,11 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 				return Response{}, fmt.Errorf("unsupported source %q (want repo, issues, prs, or comments)", src)
 			}
 		}
+	}
+	if opts.PageMin > 0 || opts.PageMax > 0 {
+		// GitHub issues/PRs/comments do not carry PDF page numbers; exclude them
+		// whenever page_min or page_max is requested, even when explicitly listed in sources.
+		wantIssues, wantPRs, wantComments = false, false, false
 	}
 	maxPerParent := opts.MaxPerParent
 	if maxPerParent <= 0 {

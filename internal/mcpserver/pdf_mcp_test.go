@@ -261,6 +261,30 @@ exit 2
 		t.Fatalf("expected HTTP 400 for invalid ?profile=, got %d body=%s", badQRec.Code, badQRec.Body.String())
 	}
 
+	// 4e. Modifying a synced PDF on disk causes include_image=true to omit images with a stale-revision diagnostic note.
+	if err := os.WriteFile(pdfFull, []byte("%PDF-1.7\n%modified_after_sync\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleEnv := callMCPToolFull(t, srv, "get_file_context", map[string]any{
+		"path":          pdfRel,
+		"start_page":    3,
+		"end_page":      3,
+		"include_image": true,
+	})
+	if staleEnv.Result.IsError {
+		t.Fatalf("expected non-error text fallback when PDF modified on disk, got error: %+v", staleEnv)
+	}
+	if len(staleEnv.Result.Content) != 1 || staleEnv.Result.Content[0].Type != "text" {
+		t.Fatalf("expected images omitted when on-disk PDF SHA-256 differs from indexed SHA, got %d blocks: %+v", len(staleEnv.Result.Content), staleEnv.Result.Content)
+	}
+	var staleResp search.FileContextResponse
+	if err := json.Unmarshal([]byte(staleEnv.Result.Content[0].Text), &staleResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(staleResp.Chunks) == 0 || len(staleResp.Notes) == 0 || !strings.Contains(staleResp.Notes[0], "local PDF modified since last sync") {
+		t.Fatalf("expected indexed text + stale-revision diagnostic note, got chunks=%d notes=%v", len(staleResp.Chunks), staleResp.Notes)
+	}
+
 	// 5. Repo-less --pack mode with include_image=true fails closed with diagnostic note while still returning indexed text!
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
