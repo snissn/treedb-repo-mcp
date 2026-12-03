@@ -167,16 +167,25 @@ type DiskRangeBlockCache struct {
 
 // NewDiskRangeBlockCache creates a persistent disk block cache under dir
 // bounded by maxBytes. Passing an empty dir or maxBytes <= 0 disables the disk
-// cache and returns nil.
+// cache and returns nil. If dir already exists on disk, the configured byte
+// budget is enforced immediately under the directory lock so reopening a warm
+// cache with a smaller limit evicts excess blocks right away.
 func NewDiskRangeBlockCache(dir string, maxBytes int64) *DiskRangeBlockCache {
 	dir = strings.TrimSpace(dir)
 	if dir == "" || maxBytes <= 0 {
 		return nil
 	}
-	return &DiskRangeBlockCache{
+	c := &DiskRangeBlockCache{
 		dir:      filepath.Clean(dir),
 		maxBytes: maxBytes,
 	}
+	if _, err := os.Stat(c.dir); err == nil {
+		if unlock, lockErr := c.lockDir(); lockErr == nil {
+			c.evictLocked("")
+			unlock()
+		}
+	}
+	return c
 }
 
 func (c *DiskRangeBlockCache) lockDir() (func(), error) {

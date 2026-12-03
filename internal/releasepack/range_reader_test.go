@@ -621,6 +621,46 @@ func TestDiskRangeBlockCache_SharedDirMultiHandleAccounting(t *testing.T) {
 	}
 }
 
+func TestDiskRangeBlockCache_ReopenWithSmallerBudgetEnforcesCap(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	const blkSize = 8
+	dc1 := NewDiskRangeBlockCache(dir, 64)
+	segHash := diskCacheSegHash("seg-shrink", 64, blkSize)
+
+	for i := int64(0); i < 4; i++ {
+		blk := bytes.Repeat([]byte{byte(i + 1)}, blkSize)
+		if err := dc1.Put(segHash, i, blk); err != nil {
+			t.Fatalf("Put(%d): %v", i, err)
+		}
+		p := dc1.blockPath(segHash, i)
+		ts := time.Now().Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("Chtimes(%d): %v", i, err)
+		}
+	}
+	if got := dc1.Bytes(); got != 32 {
+		t.Fatalf("expected 32 bytes populated before shrink, got %d", got)
+	}
+
+	// Reopen the warm cache with a smaller 8-byte budget: must enforce cap immediately without any Put.
+	dc2 := NewDiskRangeBlockCache(dir, 8)
+	if got := dc2.Bytes(); got > 8 {
+		t.Fatalf("expected disk bytes <= 8 immediately after reopen with smaller budget, got %d", got)
+	}
+	for i := int64(0); i < 3; i++ {
+		if _, ok := dc2.Get(segHash, i, blkSize); ok {
+			t.Fatalf("expected older block %d to be evicted on reopen", i)
+		}
+	}
+	got, ok := dc2.Get(segHash, 3, blkSize)
+	if !ok || len(got) != blkSize || got[0] != 4 {
+		t.Fatalf("expected newest block 3 to remain after shrink, ok=%v len=%d", ok, len(got))
+	}
+	if gotBytes := dc2.Bytes(); gotBytes != 8 {
+		t.Fatalf("expected exact 8 bytes on disk after read, got %d", gotBytes)
+	}
+}
+
 func TestHTTPRangeReaderAt_DiskCacheCorruptedBlockSelfHeals(t *testing.T) {
 	const blockSize = 8 << 10
 	payload := make([]byte, 2*blockSize)
