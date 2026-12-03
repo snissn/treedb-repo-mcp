@@ -566,6 +566,61 @@ func TestDiskRangeBlockCache_EvictionAndDisable(t *testing.T) {
 	}
 }
 
+func TestDiskRangeBlockCache_SharedDirMultiHandleAccounting(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	const budget = 24
+	const blkSize = 8
+	dc1 := NewDiskRangeBlockCache(dir, budget)
+	dc2 := NewDiskRangeBlockCache(dir, budget)
+	segHash := diskCacheSegHash("seg-multi-handle", 64, blkSize)
+
+	// Four alternating 8-byte writes across two independent handles with a 24-byte budget
+	// must never leave > 24 bytes on disk.
+	handles := []*DiskRangeBlockCache{dc1, dc2, dc1, dc2}
+	for i, h := range handles {
+		blk := bytes.Repeat([]byte{byte(i + 1)}, blkSize)
+		if err := h.Put(segHash, int64(i), blk); err != nil {
+			t.Fatalf("handle %d Put(%d): %v", i%2, i, err)
+		}
+		p := h.blockPath(segHash, int64(i))
+		ts := time.Now().Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("Chtimes(%d): %v", i, err)
+		}
+		if got := dc1.Bytes(); got > budget {
+			t.Fatalf("after alternating write %d: disk bytes %d > budget %d", i, got, budget)
+		}
+	}
+	if got := dc2.Bytes(); got != budget {
+		t.Fatalf("expected exact final disk bytes %d across handles, got %d", budget, got)
+	}
+
+	// Also stress concurrent writes from two independent handles under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		h := dc1
+		if g == 1 {
+			h = dc2
+		}
+		go func(id int, cache *DiskRangeBlockCache) {
+			defer wg.Done()
+			for j := 0; j < 16; j++ {
+				blkIdx := int64(id*100 + j)
+				blk := bytes.Repeat([]byte{byte(j + 1)}, blkSize)
+				if err := cache.Put(segHash, blkIdx, blk); err != nil {
+					t.Errorf("concurrent Put(%d): %v", blkIdx, err)
+					return
+				}
+			}
+		}(g, h)
+	}
+	wg.Wait()
+	if got := dc1.Bytes(); got > budget {
+		t.Fatalf("after concurrent multi-handle writes: disk bytes %d > budget %d", got, budget)
+	}
+}
+
 func TestHTTPRangeReaderAt_DiskCacheCorruptedBlockSelfHeals(t *testing.T) {
 	const blockSize = 8 << 10
 	payload := make([]byte, 2*blockSize)

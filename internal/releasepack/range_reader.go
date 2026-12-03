@@ -153,17 +153,16 @@ func (c *SharedRangeBlockCache) evictReader(readerID uint64) {
 	}
 }
 
-// DiskRangeBlockCache is a thread-safe, strictly bounded persistent local disk
-// block cache layered beneath SharedRangeBlockCache. Immutable aligned blocks
-// are stored atomically at <dir>/<segIDHash>/<blockIdx>.blk and evicted by
-// oldest mtime when total cached bytes exceed maxBytes.
+const rangeDiskCacheLockFileName = ".cache.lock"
+
+// DiskRangeBlockCache is a thread-safe, cross-instance and cross-process
+// strictly bounded persistent local disk block cache layered beneath
+// SharedRangeBlockCache. Immutable aligned blocks are stored atomically at
+// <dir>/<segIDHash>/<blockIdx>.blk and evicted by oldest mtime under a shared
+// directory lock whenever total on-disk .blk bytes exceed maxBytes.
 type DiskRangeBlockCache struct {
 	dir      string
 	maxBytes int64
-
-	mu          sync.Mutex
-	initialized bool
-	knownBytes  int64
 }
 
 // NewDiskRangeBlockCache creates a persistent disk block cache under dir
@@ -175,9 +174,13 @@ func NewDiskRangeBlockCache(dir string, maxBytes int64) *DiskRangeBlockCache {
 		return nil
 	}
 	return &DiskRangeBlockCache{
-		dir:      dir,
+		dir:      filepath.Clean(dir),
 		maxBytes: maxBytes,
 	}
+}
+
+func (c *DiskRangeBlockCache) lockDir() (func(), error) {
+	return acquireTargetLock(context.Background(), filepath.Join(c.dir, rangeDiskCacheLockFileName))
 }
 
 // Dir returns the root directory of the disk block cache.
@@ -201,8 +204,14 @@ func (c *DiskRangeBlockCache) Bytes() int64 {
 	if c == nil {
 		return 0
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if _, err := os.Stat(c.dir); err != nil {
+		return 0
+	}
+	unlock, err := c.lockDir()
+	if err != nil {
+		return c.scanBytesLocked()
+	}
+	defer unlock()
 	return c.scanBytesLocked()
 }
 
@@ -222,18 +231,12 @@ func (c *DiskRangeBlockCache) Get(segHash string, blockIdx int64, expectedLen in
 		return nil, false
 	}
 	if len(data) != expectedLen {
-		c.mu.Lock()
-		if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().IsRegular() && fi.Size() != int64(expectedLen) {
-			if rmErr := os.Remove(p); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
-				if c.initialized {
-					c.knownBytes -= fi.Size()
-					if c.knownBytes < 0 {
-						c.knownBytes = 0
-					}
-				}
+		if unlock, lockErr := c.lockDir(); lockErr == nil {
+			if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().IsRegular() && fi.Size() != int64(expectedLen) {
+				_ = os.Remove(p)
 			}
+			unlock()
 		}
-		c.mu.Unlock()
 		return nil, false
 	}
 	now := time.Now()
@@ -242,28 +245,23 @@ func (c *DiskRangeBlockCache) Get(segHash string, blockIdx int64, expectedLen in
 }
 
 // Put atomically persists an aligned block to disk (temp file + rename) and
-// enforces the configured byte budget by evicting oldest-mtime .blk files.
+// enforces the configured byte budget across all handles and processes sharing
+// the cache directory by evicting oldest-mtime .blk files under a directory lock.
 func (c *DiskRangeBlockCache) Put(segHash string, blockIdx int64, data []byte) error {
 	if c == nil || segHash == "" || blockIdx < 0 || len(data) == 0 || int64(len(data)) > c.maxBytes {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if !c.initialized {
-		c.knownBytes = c.scanBytesLocked()
-		c.initialized = true
+	unlock, err := c.lockDir()
+	if err != nil {
+		return err
 	}
+	defer unlock()
 
 	segDir := filepath.Join(c.dir, segHash)
 	if err := os.MkdirAll(segDir, 0o755); err != nil {
 		return err
 	}
 	finalPath := c.blockPath(segHash, blockIdx)
-	var prevSize int64
-	if fi, err := os.Stat(finalPath); err == nil && fi.Mode().IsRegular() {
-		prevSize = fi.Size()
-	}
 
 	tmp, err := os.CreateTemp(segDir, ".blk-tmp-*")
 	if err != nil {
@@ -284,13 +282,7 @@ func (c *DiskRangeBlockCache) Put(segHash string, blockIdx int64, data []byte) e
 		return err
 	}
 
-	c.knownBytes += int64(len(data)) - prevSize
-	if c.knownBytes < 0 {
-		c.knownBytes = 0
-	}
-	if c.knownBytes > c.maxBytes {
-		c.evictLocked(finalPath)
-	}
+	c.evictLocked(finalPath)
 	return nil
 }
 
@@ -335,7 +327,6 @@ func (c *DiskRangeBlockCache) evictLocked(keepPath string) {
 		return nil
 	})
 	if total <= c.maxBytes {
-		c.knownBytes = total
 		return
 	}
 	sort.Slice(files, func(i, j int) bool {
@@ -355,10 +346,6 @@ func (c *DiskRangeBlockCache) evictLocked(keepPath string) {
 			total -= f.size
 		}
 	}
-	if total < 0 {
-		total = 0
-	}
-	c.knownBytes = total
 }
 
 func diskCacheSegHash(segKey string, size, blockSize int64) string {
