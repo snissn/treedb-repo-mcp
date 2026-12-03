@@ -22,8 +22,10 @@ func mcpSessionIDFromContext(ctx context.Context) string {
 
 // rebindSessionPushUnlocked dynamically rebinds any live GET /mcp SSE push
 // stream registered under mcpSessionID (and optionally sessionID) strictly
-// OUTSIDE both s.sessionMu and s.runtimeMu.
-func (s *Server) rebindSessionPushUnlocked(mcpSessionID, agentID, sessionID, host string) {
+// OUTSIDE both s.sessionMu and s.runtimeMu, passing the monotonic bindSeq
+// captured under s.sessionMu.Lock() so out-of-order concurrent rebinds cannot
+// overwrite a newer session binding.
+func (s *Server) rebindSessionPushUnlocked(mcpSessionID, agentID, sessionID, host string, bindSeq uint64) {
 	if s == nil || mcpSessionID == "" || agentID == "" {
 		return
 	}
@@ -33,9 +35,9 @@ func (s *Server) rebindSessionPushUnlocked(mcpSessionID, agentID, sessionID, hos
 	if err != nil || coordSvc == nil {
 		return
 	}
-	coordSvc.RebindSessionPush(context.Background(), mcpSessionID, agentID, sessionID, host, "")
+	coordSvc.RebindSessionPushVersioned(context.Background(), mcpSessionID, agentID, sessionID, host, "", bindSeq)
 	if sessionID != "" && !strings.EqualFold(sessionID, mcpSessionID) && coordSvc.HasSessionPush(sessionID) {
-		coordSvc.RebindSessionPush(context.Background(), sessionID, agentID, sessionID, host, "")
+		coordSvc.RebindSessionPushVersioned(context.Background(), sessionID, agentID, sessionID, host, "", bindSeq)
 	}
 }
 
@@ -116,17 +118,22 @@ func (s *Server) bindSessionAgent(mcpSessionID string, meta requestAgentMeta) {
 	if meta.Model != "" {
 		prev.Model = meta.Model
 	}
-	s.sessionAgents[mcpSessionID] = prev
 	rebindAgent := strings.TrimSpace(prev.AgentID)
 	rebindSession := strings.TrimSpace(prev.SessionID)
 	rebindHost := strings.TrimSpace(prev.Host)
 	shouldRebind := rebindAgent != "" && (oldAgentID == "" || !strings.EqualFold(oldAgentID, rebindAgent) || (rebindSession != "" && !strings.EqualFold(oldSessionID, rebindSession)))
+	if shouldRebind {
+		s.sessionBindSeq++
+		prev.BindSeq = s.sessionBindSeq
+	}
+	s.sessionAgents[mcpSessionID] = prev
+	rebindSeq := prev.BindSeq
 	// CRITICAL lock order: release s.sessionMu BEFORE acquiring runtimeMu/coordMu
 	// or executing TreeDB inbox catch-up inside RebindSessionPush.
 	s.sessionMu.Unlock()
 
 	if shouldRebind {
-		s.rebindSessionPushUnlocked(mcpSessionID, rebindAgent, rebindSession, rebindHost)
+		s.rebindSessionPushUnlocked(mcpSessionID, rebindAgent, rebindSession, rebindHost, rebindSeq)
 	}
 }
 
@@ -261,6 +268,7 @@ func (s *Server) resolveOrBindSessionAgent(mcpSessionID string, explicit request
 	}
 
 	var rebindAgent, rebindSession, rebindHost string
+	var rebindSeq uint64
 	shouldRebind := false
 	if resolved.AgentID != "" {
 		if len(s.sessionAgents) > 2048 {
@@ -289,17 +297,23 @@ func (s *Server) resolveOrBindSessionAgent(mcpSessionID string, explicit request
 		if next.TransportSessionID == "" {
 			next.TransportSessionID = mcpSessionID
 		}
-		s.sessionAgents[mcpSessionID] = next
 		rebindAgent = strings.TrimSpace(next.AgentID)
 		rebindSession = strings.TrimSpace(next.SessionID)
 		rebindHost = strings.TrimSpace(next.Host)
 		shouldRebind = rebindAgent != "" && (oldAgentID == "" || !strings.EqualFold(oldAgentID, rebindAgent) || (rebindSession != "" && !strings.EqualFold(oldSessionID, rebindSession)))
+		if shouldRebind {
+			s.sessionBindSeq++
+			next.BindSeq = s.sessionBindSeq
+		}
+		s.sessionAgents[mcpSessionID] = next
+		rebindSeq = next.BindSeq
+		resolved.BindSeq = next.BindSeq
 	}
 	// CRITICAL lock order: release s.sessionMu BEFORE rebinding push streams.
 	s.sessionMu.Unlock()
 
 	if shouldRebind {
-		s.rebindSessionPushUnlocked(mcpSessionID, rebindAgent, rebindSession, rebindHost)
+		s.rebindSessionPushUnlocked(mcpSessionID, rebindAgent, rebindSession, rebindHost, rebindSeq)
 	}
 	return resolved
 }
@@ -463,12 +477,18 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	mcpSess := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	var initialBound requestAgentMeta
+	if mcpSess != "" {
+		initialBound = s.lookupSessionAgent(mcpSess)
+	}
 	agentID := strings.TrimSpace(q.Get("agent_id"))
 	if agentID == "" {
 		agentID = strings.TrimSpace(r.Header.Get("X-Agent-Id"))
 	}
+	var initialBindSeq uint64
 	if agentID == "" && mcpSess != "" {
-		agentID = strings.TrimSpace(s.lookupSessionAgent(mcpSess).AgentID)
+		agentID = strings.TrimSpace(initialBound.AgentID)
+		initialBindSeq = initialBound.BindSeq
 	}
 	sessionID := strings.TrimSpace(q.Get("session_id"))
 	if sessionID == "" {
@@ -478,7 +498,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		sessionID = strings.TrimSpace(r.Header.Get("X-Conversation-Id"))
 	}
 	if sessionID == "" && mcpSess != "" {
-		sessionID = strings.TrimSpace(s.lookupSessionAgent(mcpSess).SessionID)
+		sessionID = strings.TrimSpace(initialBound.SessionID)
 	}
 	if sessionID == "" {
 		sessionID = mcpSess
@@ -492,7 +512,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		host = strings.TrimSpace(r.Header.Get("X-Agent-Host"))
 	}
 	if host == "" && mcpSess != "" {
-		host = strings.TrimSpace(s.lookupSessionAgent(mcpSess).Host)
+		host = strings.TrimSpace(initialBound.Host)
 	}
 	repo := s.canonicalRepoName(q.Get("repo"))
 
@@ -520,6 +540,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		Repo:          repo,
 		DeliverUnread: &deliverUnread,
 		AfterID:       lastEventID,
+		ServerBindSeq: initialBindSeq,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -597,9 +618,22 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if mcpSess != "" {
+			if latest := s.lookupSessionAgent(mcpSess); latest.BindSeq > initialBindSeq && strings.TrimSpace(latest.AgentID) != "" {
+				rebindSess := strings.TrimSpace(latest.SessionID)
+				if rebindSess == "" {
+					rebindSess = sessionID
+				}
+				rebindHost := host
+				if rebindHost == "" {
+					rebindHost = strings.TrimSpace(latest.Host)
+				}
+				coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(latest.AgentID), rebindSess, rebindHost, repo, latest.BindSeq)
+			}
+		}
 	} else if mcpSess != "" {
 		// Close the concurrent race where POST /mcp bound sessionAgents[mcpSess]
-		// between lookupSessionAgent above and SubscribeSessionMessages.
+		// between lookupSessionAgent above and SubscribeSessionWithOptions.
 		if bound := s.lookupSessionAgent(mcpSess); strings.TrimSpace(bound.AgentID) != "" {
 			rebindSess := strings.TrimSpace(bound.SessionID)
 			if rebindSess == "" {
@@ -609,7 +643,7 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if rebindHost == "" {
 				rebindHost = strings.TrimSpace(bound.Host)
 			}
-			coordSvc.RebindSessionPush(r.Context(), sessionKey, strings.TrimSpace(bound.AgentID), rebindSess, rebindHost, repo)
+			coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(bound.AgentID), rebindSess, rebindHost, repo, bound.BindSeq)
 		}
 	}
 

@@ -215,6 +215,7 @@ type PushSubscription struct {
 	Repo            string
 	ConnectedAt     int64
 	BindGen         uint64
+	ServerBindSeq   uint64
 	DeliverUnread   bool
 	AfterID         string
 	Ch              chan MessageRecord
@@ -231,6 +232,7 @@ type SubscribeSessionOptions struct {
 	Repo          string
 	DeliverUnread *bool  // nil defaults to true
 	AfterID       string // exclusive cursor (Last-Event-ID / after_id)
+	ServerBindSeq uint64 // optional monotonic binding sequence from server
 }
 
 type reboundSubInfo struct {
@@ -335,10 +337,10 @@ func (b *pushBroker) Subscribe(agentID, transport, sessionID, host, repo string,
 // under b.mu.Lock(), removes it from both indexes, closes sub.Ch once, and returns the
 // final (agentID, agentLower, sessionID).
 func (b *pushBroker) SubscribeSession(mcpSessionID, agentID, transport, sessionID, host, repo string, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
-	return b.SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo, true, "", nowUnix)
+	return b.SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo, true, "", 0, nowUnix)
 }
 
-func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID string, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
+func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID string, serverBindSeq uint64, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
 	trimmedAgent := trimRunes(agentID, 120)
 	agentLow := strings.ToLower(trimmedAgent)
 	trimmedMCPSess := trimRunes(mcpSessionID, 120)
@@ -360,6 +362,7 @@ func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport
 			MCPSessionLower: mcpSessLow,
 			Transport:       transport,
 			SessionID:       trimmedSess,
+			ServerBindSeq:   serverBindSeq,
 			DeliverUnread:   deliverUnread,
 			AfterID:         trimmedAfter,
 			Ch:              ch,
@@ -377,6 +380,7 @@ func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport
 		Host:            trimRunes(host, 120),
 		Repo:            trimRunes(repo, 160),
 		ConnectedAt:     nowUnix,
+		ServerBindSeq:   serverBindSeq,
 		DeliverUnread:   deliverUnread,
 		AfterID:         trimmedAfter,
 		Ch:              make(chan MessageRecord, 32),
@@ -443,6 +447,13 @@ func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport
 // RebindSession moves all live subscriptions registered under mcpSessionID into
 // byAgent[newAgentLower] and updates their metadata strictly under b.mu.Lock().
 func (b *pushBroker) RebindSession(mcpSessionID, newAgentID, newSessionID, host, repo string) []reboundSubInfo {
+	return b.RebindSessionVersioned(mcpSessionID, newAgentID, newSessionID, host, repo, 0)
+}
+
+// RebindSessionVersioned moves live subscriptions registered under mcpSessionID
+// into byAgent[newAgentLower] under b.mu.Lock(), rejecting stale out-of-order
+// calls whose non-zero bindSeq is older than sub.ServerBindSeq.
+func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSessionID, host, repo string, bindSeq uint64) []reboundSubInfo {
 	if b == nil {
 		return nil
 	}
@@ -467,6 +478,13 @@ func (b *pushBroker) RebindSession(mcpSessionID, newAgentID, newSessionID, host,
 	}
 	out := make([]reboundSubInfo, 0, len(subs))
 	for _, sub := range subs {
+		if bindSeq > 0 && bindSeq < sub.ServerBindSeq {
+			// Stale out-of-order rebind; a newer session binding already won.
+			continue
+		}
+		if bindSeq > sub.ServerBindSeq {
+			sub.ServerBindSeq = bindSeq
+		}
 		oldAgentID := sub.AgentID
 		oldAgentLow := sub.AgentLower
 		oldSess := sub.SessionID
@@ -1250,7 +1268,7 @@ func (s *Service) SubscribeSessionWithOptions(opts SubscribeSessionOptions) (*Pu
 	}
 	canonRepo := trimRunes(s.canonicalizeRepo(opts.Repo), 160)
 	now := s.now()
-	sub, rawUnsub := s.broker.SubscribeSessionWithReplay(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, now.Unix())
+	sub, rawUnsub := s.broker.SubscribeSessionWithReplay(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, opts.ServerBindSeq, now.Unix())
 	if aid != "" {
 		if s.presence != nil && isCanonicalSessionID(sid) {
 			s.presence.msgSeq.Add(1)
@@ -1306,6 +1324,13 @@ func (s *Service) HasSessionPush(sessionID string) bool {
 // mcpSessionID to agentID, records "online" presence, and performs non-blocking
 // unread catch-up replay onto the rebound streams.
 func (s *Service) RebindSessionPush(ctx context.Context, mcpSessionID, agentID, sessionID, host, repo string) {
+	s.RebindSessionPushVersioned(ctx, mcpSessionID, agentID, sessionID, host, repo, 0)
+}
+
+// RebindSessionPushVersioned dynamically binds live push streams registered
+// under mcpSessionID to agentID using a monotonic server bindSeq so out-of-order
+// concurrent rebinds can never overwrite a newer binding.
+func (s *Service) RebindSessionPushVersioned(ctx context.Context, mcpSessionID, agentID, sessionID, host, repo string, bindSeq uint64) {
 	if s == nil || s.broker == nil {
 		return
 	}
@@ -1315,7 +1340,7 @@ func (s *Service) RebindSessionPush(ctx context.Context, mcpSessionID, agentID, 
 		return
 	}
 	canonRepo := trimRunes(s.canonicalizeRepo(repo), 160)
-	rebound := s.broker.RebindSession(mcpSess, aid, sessionID, host, canonRepo)
+	rebound := s.broker.RebindSessionVersioned(mcpSess, aid, sessionID, host, canonRepo, bindSeq)
 	if len(rebound) == 0 {
 		return
 	}

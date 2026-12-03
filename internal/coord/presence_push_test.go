@@ -648,3 +648,76 @@ func TestTryDeliverToSubscriptionRejectsStaleBindGen(t *testing.T) {
 		t.Fatal("timed out reading msg_fresh_b from sub.Ch")
 	}
 }
+
+func TestRebindSessionPushVersionedRejectsOutOfOrderBindSeq(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	const mcpSess = "mcp_order_001"
+
+	// Seed an unread message for agent-older before rebind.
+	olderMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-older",
+		Body:        "stale mail for agent-older",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage older: %v", err)
+	}
+
+	sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host1", "")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages: %v", err)
+	}
+	defer unsub()
+
+	// Newer binding (bindSeq=2 -> agent-newer) arrives at broker first.
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-newer", mcpSess, "host1", "", 2)
+	if svc.broker.StreamCount("agent-newer") != 1 || svc.broker.StreamCount("agent-older") != 0 {
+		t.Fatalf("expected stream bound to agent-newer at bindSeq=2, got newer=%d older=%d",
+			svc.broker.StreamCount("agent-newer"), svc.broker.StreamCount("agent-older"))
+	}
+
+	// Out-of-order older binding (bindSeq=1 -> agent-older) arrives late -> MUST be rejected!
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-older", mcpSess, "host1", "", 1)
+	if svc.broker.StreamCount("agent-newer") != 1 || svc.broker.StreamCount("agent-older") != 0 {
+		t.Fatalf("stale bindSeq=1 clobbered bindSeq=2: newer=%d older=%d",
+			svc.broker.StreamCount("agent-newer"), svc.broker.StreamCount("agent-older"))
+	}
+	select {
+	case leaked := <-sub.Ch:
+		t.Fatalf("stale bindSeq=1 replayed agent-older mail onto agent-newer stream: %+v", leaked)
+	case <-time.After(50 * time.Millisecond):
+	}
+	olderInbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agent-older"})
+	if err != nil || len(olderInbox.Messages) != 1 || olderInbox.Messages[0].ID != olderMsg.ID || olderInbox.Messages[0].DeliveredCount != 0 {
+		t.Fatalf("stale bindSeq=1 should leave olderMsg undelivered, got err=%v inbox=%+v", err, olderInbox)
+	}
+
+	// Live message to agent-newer still pushes onto sub.Ch.
+	newerLive, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "agent-newer",
+		Body:        "live for agent-newer",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage newer: %v", err)
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != newerLive.ID {
+			t.Fatalf("expected %s, got %+v", newerLive.ID, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live message to agent-newer")
+	}
+
+	// Strictly newer bindSeq=3 -> agent-newest IS accepted.
+	svc.RebindSessionPushVersioned(ctx, mcpSess, "agent-newest", mcpSess, "host1", "", 3)
+	if svc.broker.StreamCount("agent-newest") != 1 || svc.broker.StreamCount("agent-newer") != 0 {
+		t.Fatalf("expected bindSeq=3 to rebind to agent-newest, got newest=%d newer=%d",
+			svc.broker.StreamCount("agent-newest"), svc.broker.StreamCount("agent-newer"))
+	}
+}

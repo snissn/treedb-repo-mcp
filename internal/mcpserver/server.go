@@ -65,6 +65,7 @@ type Server struct {
 	dynCtrl           DynamicMultiController
 	sessionMu         sync.RWMutex
 	sessionAgents     map[string]requestAgentMeta
+	sessionBindSeq    uint64
 	ghRefreshMu       sync.Mutex
 	ghRefreshInflight map[string]*ghRefreshCall
 	ghRefreshLastOK   map[string]time.Time
@@ -128,6 +129,7 @@ type requestAgentMeta struct {
 	Harness            string
 	UserAgent          string
 	Model              string
+	BindSeq            uint64
 }
 
 // ToolDescriptions returns a map of MCP tool name -> concise description for
