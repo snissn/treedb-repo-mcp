@@ -14,6 +14,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 )
@@ -366,7 +367,7 @@ func (s *Service) ensureCollections() error {
 		{
 			Name: ColAgentMessages,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -387,7 +388,7 @@ func (s *Service) ensureCollections() error {
 		{
 			Name: ColAgentLeases,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -403,7 +404,7 @@ func (s *Service) ensureCollections() error {
 		{
 			Name: ColCoordTurns,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -417,7 +418,7 @@ func (s *Service) ensureCollections() error {
 		{
 			Name: ColAgentPresence,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -626,28 +627,7 @@ func pathSlicesOverlap(a, b []string) bool {
 }
 
 func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) error {
-	if col == nil {
-		return nil
-	}
-	const pageSize = 4096
-	var afterID []byte
-	for {
-		var lastID []byte
-		more, err := col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
-			lastID = append(lastID[:0], rec.ID...)
-			if err := fn(rec.ID, rec.Document); err != nil {
-				return false, err
-			}
-			return true, nil
-		})
-		if err != nil {
-			return err
-		}
-		if !more || len(lastID) == 0 {
-			return nil
-		}
-		afterID = append(afterID[:0], lastID...)
-	}
+	return doccodec.ForEachJSON(col, 4096, fn)
 }
 
 func putDoc(col *collections.Collection, key []byte, raw []byte) error {
@@ -656,15 +636,7 @@ func putDoc(col *collections.Collection, key []byte, raw []byte) error {
 }
 
 func putDocTrack(col *collections.Collection, key []byte, raw []byte) (inserted bool, err error) {
-	existing, err := col.Get(key)
-	if err != nil || len(existing) == 0 {
-		_, err = col.Insert(key, raw)
-		return err == nil, err
-	}
-	_, _, err = col.Update(key, func([]byte) ([]byte, bool, error) {
-		return raw, true, nil
-	})
-	return false, err
+	return doccodec.UpsertJSON(col, key, raw)
 }
 
 func hydrateLease(rec LeaseRecord, now time.Time) LeaseRecord {
@@ -754,7 +726,7 @@ func (s *Service) sendMessageLocked(in SendMessageInput, flush bool) (MessageRec
 	if err != nil {
 		return MessageRecord{}, err
 	}
-	if _, err := s.msgCol.Insert([]byte(rec.ID), raw); err != nil {
+	if _, err := doccodec.InsertJSON(s.msgCol, []byte(rec.ID), raw); err != nil {
 		return MessageRecord{}, fmt.Errorf("coord: insert message: %w", err)
 	}
 	s.msgCount.Add(1)
@@ -1100,7 +1072,7 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	res := AckResult{AgentID: agentID}
 	changed := false
 	for _, id := range ids {
-		raw, err := s.msgCol.Get([]byte(id))
+		raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
 		if err != nil || len(raw) == 0 {
 			res.Missing = append(res.Missing, id)
 			continue
@@ -1225,7 +1197,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 
 	var existing LeaseRecord
 	hasExisting := false
-	if raw, err := s.leaseCol.Get([]byte(key)); err == nil && len(raw) > 0 {
+	if raw, err := doccodec.GetJSON(s.leaseCol, []byte(key)); err == nil && len(raw) > 0 {
 		if err := DecodeLeaseRecord(raw, &existing); err == nil {
 			existing = hydrateLease(existing, now)
 			hasExisting = true
@@ -1442,7 +1414,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 	now := s.now()
 	nowUnix := now.Unix()
 
-	raw, err := s.leaseCol.Get([]byte(key))
+	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
 	if err != nil || len(raw) == 0 {
 		return LeaseResult{
 			OK:       false,
@@ -1566,7 +1538,7 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 	now := s.now()
 	nowUnix := now.Unix()
 
-	raw, err := s.leaseCol.Get([]byte(key))
+	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
 	if err != nil || len(raw) == 0 {
 		return LeaseResult{
 			OK:       false,
@@ -1656,7 +1628,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 
 	var existing LeaseRecord
 	hasExisting := false
-	if raw, err := s.leaseCol.Get([]byte(key)); err == nil && len(raw) > 0 {
+	if raw, err := doccodec.GetJSON(s.leaseCol, []byte(key)); err == nil && len(raw) > 0 {
 		if err := DecodeLeaseRecord(raw, &existing); err == nil {
 			existing = hydrateLease(existing, now)
 			hasExisting = true
@@ -1804,7 +1776,7 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 		return nil, errors.New("resource is required")
 	}
 	s.mu.RLock()
-	raw, err := s.leaseCol.Get([]byte(key))
+	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
 	now := s.now()
 	s.mu.RUnlock()
 	if err != nil || len(raw) == 0 {
@@ -2003,7 +1975,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 		s.mu.Unlock()
 		return TurnRecord{}, err
 	}
-	if _, err := s.turnCol.Insert([]byte(rec.ID), raw); err != nil {
+	if _, err := doccodec.InsertJSON(s.turnCol, []byte(rec.ID), raw); err != nil {
 		s.mu.Unlock()
 		return TurnRecord{}, fmt.Errorf("coord: insert turn: %w", err)
 	}

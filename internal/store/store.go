@@ -19,6 +19,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	_ "github.com/snissn/treedb-repo-mcp/internal/localembed"
 )
@@ -483,7 +484,7 @@ func (s *Store) InsertBatchWithVectors(col *collections.Collection, ids, retaine
 		return fmt.Errorf("store: InsertBatchWithVectors id/doc count mismatch (%d vs %d)", len(ids), len(retainedDocs))
 	}
 	if !s.HasEmbedder() {
-		_, err := col.InsertBatch(ids, retainedDocs)
+		_, err := doccodec.InsertBatchJSON(col, ids, retainedDocs)
 		return err
 	}
 	if len(vecs) == 0 {
@@ -781,12 +782,23 @@ func upgradeRepoEdgesToV2(col *collections.Collection) error {
 	return nil
 }
 
+// vectorCollectionDocumentFormat returns DocumentFormatJSON when embeddings
+// (ColumnStore) are enabled because InsertBatchWithStatsValidatedFloat32Projection
+// requires DocumentFormatJSON, and DocumentFormatTemplateV1 in lexical-only mode.
+func (s *Store) vectorCollectionDocumentFormat() collections.DocumentFormat {
+	if s.optionalColumnStore() != nil {
+		return collections.DocumentFormatJSON
+	}
+	return collections.DocumentFormatTemplateV1
+}
+
 func (s *Store) ensureCollections() error {
+	vecDocFormat := s.vectorCollectionDocumentFormat()
 	metas := []*collections.CollectionMeta{
 		{
 			Name: ColRepoChunks,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          vecDocFormat,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore(),
@@ -818,7 +830,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoSymbols,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -843,7 +855,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoEdges,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
@@ -853,7 +865,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColRepoFilesMeta,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -861,7 +873,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColGHItems,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          vecDocFormat,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
@@ -896,7 +908,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColGHComments,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          vecDocFormat,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore(),
@@ -928,7 +940,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColAgentMemories,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          vecDocFormat,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
@@ -964,7 +976,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColMemoryEdges,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -980,7 +992,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColSyncState,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          collections.DocumentFormatJSON,
+				DocumentFormat:          collections.DocumentFormatTemplateV1,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 			},
@@ -1358,7 +1370,7 @@ func (s *Store) GetSyncState(key string) (SyncStateRecord, bool, error) {
 	observedGen := s.syncStateGen
 	s.syncStateMu.RUnlock()
 
-	raw, err := s.SyncState.Get([]byte(key))
+	raw, err := doccodec.GetJSON(s.SyncState, []byte(key))
 	if err != nil {
 		return SyncStateRecord{}, false, err
 	}
@@ -1454,17 +1466,7 @@ func (s *Store) PutSyncState(key string, rec SyncStateRecord) error {
 	defer s.syncStateMu.Unlock()
 	s.syncStateGen++
 
-	existing, err := s.SyncState.Get(id)
-	if err != nil {
-		return err
-	}
-	if len(existing) == 0 {
-		_, err = s.SyncState.Insert(id, raw)
-	} else {
-		_, _, err = s.SyncState.Update(id, func([]byte) ([]byte, bool, error) {
-			return raw, true, nil
-		})
-	}
+	_, err = doccodec.UpsertJSON(s.SyncState, id, raw)
 	if err != nil {
 		if s.syncStateLoaded != nil {
 			delete(s.syncStateCache, key)
