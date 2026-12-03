@@ -59,7 +59,7 @@ make cli-shim && cp bin/treedb-cli ~/.local/bin/treedb-cli
 
 ### Zero-Clone Physical Release Packs (CI Publish → Instant MCP)
 
-1. **Publish verified physical packs in CI:** Drop [`.github/workflows/treedb-index.yml`](.github/workflows/treedb-index.yml) into any repository to incrementally sync, run fail-closed `verify-pack`, and non-clobberingly publish SHA-versioned `treedb-index-<shortsha>.tar.zst` + `treedb-index-manifest.json` + `treedb-index.sha256` to a rolling GitHub Release (with automatic cache-miss release bootstrap and `pack-format: legacy` opt-in fallback). See **[`docs/ci-indexing.md`](docs/ci-indexing.md)**.
+1. **Publish verified physical packs in CI:** Add the workflow from **[`docs/ci-indexing.md`](docs/ci-indexing.md)** (`uses: snissn/treedb-repo-mcp@main`; see this repo's dogfood example in [`.github/workflows/treedb-index.yml`](.github/workflows/treedb-index.yml), which uses local `uses: ./`) to incrementally sync, run fail-closed `verify-pack`, and non-clobberingly publish generation-versioned `treedb-index-<shortsha>-r<run>-<attempt>.tar.zst` + `treedb-index-manifest.json` + checksum sidecars to a rolling GitHub Release (with automatic cache-miss release bootstrap and `pack-format: legacy` opt-in fallback).
 2. **Query with zero `git clone`:**
 
 ```bash

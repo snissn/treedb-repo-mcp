@@ -190,6 +190,7 @@ func TestActionYMLPhysicalPackContract(t *testing.T) {
 		`--git-ref "${GITHUB_REF}"`,
 		`--tag "$TAG"`,
 		`--embed-preset`,
+		`--archive-suffix "r${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}"`,
 		`verify-pack --dir "$OUT_DIR"`,
 	} {
 		if !strings.Contains(content, token) {
@@ -827,5 +828,29 @@ exit 0
 	if strings.Contains(logText, "delete-asset treedb-index-latest treedb-index-bbbbbbbbbbbb") ||
 		strings.Contains(logText, "delete-asset treedb-index-latest treedb-index-cccccccccccc") {
 		t.Fatalf("publish script unexpectedly deleted retained/current archive:\n%s", logText)
+	}
+}
+
+func TestArchiveNameForSHAWithSuffix(t *testing.T) {
+	sha := "abcdef0123456789abcdef0123456789abcdef01"
+	plain, err := releasepack.ArchiveNameForSHAWithSuffix(sha, "")
+	if err != nil || plain != "treedb-index-abcdef012345.tar.zst" {
+		t.Fatalf("empty suffix = (%q, %v), want treedb-index-abcdef012345.tar.zst", plain, err)
+	}
+	r1, err := releasepack.ArchiveNameForSHAWithSuffix(sha, "r1001-1")
+	if err != nil || r1 != "treedb-index-abcdef012345-r1001-1.tar.zst" {
+		t.Fatalf("r1001-1 = (%q, %v)", r1, err)
+	}
+	r2, err := releasepack.ArchiveNameForSHAWithSuffix(sha, "r1002-1")
+	if err != nil || r2 != "treedb-index-abcdef012345-r1002-1.tar.zst" {
+		t.Fatalf("r1002-1 = (%q, %v)", r2, err)
+	}
+	if r1 == r2 {
+		t.Fatalf("expected distinct generation archive names for same-SHA reruns: %q", r1)
+	}
+	for _, bad := range []string{"../evil", "a/b", ".hidden", "has space", strings.Repeat("a", 65)} {
+		if _, err := releasepack.ArchiveNameForSHAWithSuffix(sha, bad); err == nil {
+			t.Fatalf("expected ArchiveNameForSHAWithSuffix(%q) to fail", bad)
+		}
 	}
 }

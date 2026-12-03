@@ -58,12 +58,13 @@ treedb-repo-mcp status --pack owner/repo
 
 # Pre-fetch / pin a specific tag or inspect/prune the local pack cache (~/.cache/treedb-repo-mcp/packs)
 treedb-repo-mcp fetch owner/repo@treedb-index-latest
+treedb-repo-mcp fetch owner/repo@v1.0.0
 treedb-repo-mcp fetch owner/repo@v1.0.0 --offline
 treedb-repo-mcp cache ls
 treedb-repo-mcp cache prune --budget-bytes 4294967296
 ```
 
-In multi-repo daemon mode, calling `register_repo(github_repo="owner/repo")` automatically checks for a verified physical release pack on `treedb-index-latest` first (falling back to legacy snapshots or local indexing when absent) and hydrates the repository's TreeDB store in seconds.
+In multi-repo daemon mode, calling `register_repo(github_repo="owner/repo")` on first registration (when the repository's local TreeDB `DBDir` does not yet exist) automatically checks for a verified physical release pack on `treedb-index-latest` first (falling back to legacy snapshots or local indexing when absent) and hydrates the store in seconds; existing local stores are preserved and updated incrementally instead.
 
 ## How Physical Release-Pack CI Works
 
@@ -80,9 +81,9 @@ In multi-repo daemon mode, calling `register_repo(github_repo="owner/repo")` aut
 4. **Fail-closed verification gate:** Before uploading anything to GitHub Releases, the action runs `treedb-repo-mcp verify-pack --dir "$OUT_DIR"`, verifying archive checksums, bounded streaming extraction, embedded-vs-outer manifest equality, per-file digests, read-only TreeDB open, and a live smoke query.
 5. **Non-clobbering atomic release publish:**
    - Creates the rolling release `$TAG` with `--latest=false` if missing (so rolling index tags never hijack `/releases/latest` binary installers).
-   - Uploads the SHA-versioned `treedb-index-<shortsha>.tar.zst` and its generation-specific checksum sidecar `treedb-index-<shortsha>.tar.zst.sha256` **first** (`gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber` — never clobbers previous SHA generations while keeping same-SHA `workflow_dispatch` reruns idempotent).
+   - Uploads the unique generation-versioned `treedb-index-<shortsha>-r<run_id>-<attempt>.tar.zst` and its paired checksum sidecar `treedb-index-<shortsha>-r<run_id>-<attempt>.tar.zst.sha256` **first** (`gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE_CHECKSUM" --clobber` — every run/rerun gets a distinct filename so previously published manifest generations are never overwritten).
    - Flips `treedb-index-manifest.json` with `--clobber` only **after** both generation-versioned assets are live, then updates the convenience `treedb-index.sha256` sidecar (in-flight readers resolve their manifest's generation-specific `.tar.zst.sha256` sidecar first and fall back to `treedb-index.sha256`).
-   - Clamps `retain-assets` to `>= 1`, keeps the just-uploaded archive (explicitly exempted) plus the newest remaining `treedb-index-*.tar.zst` assets up to `retain-assets` total so in-flight downloaders never see torn reads, and deletes older superseded archives (along with their paired `.tar.zst.sha256` sidecars) via `gh release delete-asset`.
+   - Clamps `retain-assets` to `>= 1`, keeps the just-uploaded archive (explicitly exempted) plus the newest remaining `treedb-index-*.tar.zst` assets up to `retain-assets` total (reducing torn-read risk for in-flight downloaders when `retain-assets >= 2`), and deletes older superseded archives (along with their paired `.tar.zst.sha256` sidecars) via `gh release delete-asset`.
 
 ### Building & Verifying Packs Locally
 

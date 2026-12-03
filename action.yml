@@ -207,6 +207,9 @@ runs:
               --tag "$TAG"
               --embed-preset "$EMBED_PRESET"
             )
+            if [ -n "${GITHUB_RUN_ID:-}" ]; then
+              ARGS+=(--archive-suffix "r${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}")
+            fi
             if [ -n "$EMBED_DIMS" ]; then
               ARGS+=(--embed-dims "$EMBED_DIMS")
             fi
