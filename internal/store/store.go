@@ -1940,26 +1940,26 @@ func CompactStorageDebtBytes(d backenddb.CompactStorageDebt) int64 {
 // StorageHygieneSnapshot captures live on-disk size breakdown, column-asset
 // segment health, and TreeDB CompactStoragePlan debt for one Store.
 type StorageHygieneSnapshot struct {
-	DataDir                   string                                             `json:"data_dir,omitempty"`
-	DBDir                     string                                             `json:"db_dir"`
-	TotalBytes                int64                                              `json:"total_bytes"`
-	IndexDBBytes              int64                                              `json:"index_db_bytes"`
-	LeafLogBytes              int64                                              `json:"leaf_vlog_bytes"`
-	ValueLogBytes             int64                                              `json:"value_vlog_bytes"`
-	ColumnAssetsBytes         int64                                              `json:"column_assets_bytes"`
-	ColumnAssetSegmentFiles   int                                                `json:"column_asset_segment_files"`
+	DataDir                      string                                             `json:"data_dir,omitempty"`
+	DBDir                        string                                             `json:"db_dir"`
+	TotalBytes                   int64                                              `json:"total_bytes"`
+	IndexDBBytes                 int64                                              `json:"index_db_bytes"`
+	LeafLogBytes                 int64                                              `json:"leaf_vlog_bytes"`
+	ValueLogBytes                int64                                              `json:"value_vlog_bytes"`
+	ColumnAssetsBytes            int64                                              `json:"column_assets_bytes"`
+	ColumnAssetSegmentFiles      int                                                `json:"column_asset_segment_files"`
 	ReclaimableColumnSegments    int                                                `json:"reclaimable_column_segments"`
 	ReclaimableColumnBytes       int64                                              `json:"reclaimable_column_bytes"`
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan"`
-	HasCompactDebt            bool                                               `json:"has_compact_debt,omitempty"`
-	LeafPackUnsupported       bool                                               `json:"leaf_pack_unsupported,omitempty"`
-	CompactDebt               backenddb.CompactStorageDebt                       `json:"compact_debt"`
-	TypedStorageDebt          map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
-	CompactReclaimableBytes   int64                                              `json:"compact_reclaimable_bytes"`
-	CompactPlanError          string                                             `json:"compact_plan_error,omitempty"`
-	ColumnAssetGCError        string                                             `json:"column_asset_gc_error,omitempty"`
+	HasCompactDebt               bool                                               `json:"has_compact_debt,omitempty"`
+	LeafPackUnsupported          bool                                               `json:"leaf_pack_unsupported,omitempty"`
+	CompactDebt                  backenddb.CompactStorageDebt                       `json:"compact_debt"`
+	TypedStorageDebt             map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
+	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
+	CompactPlanError             string                                             `json:"compact_plan_error,omitempty"`
+	ColumnAssetGCError           string                                             `json:"column_asset_gc_error,omitempty"`
 }
 
 // InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC

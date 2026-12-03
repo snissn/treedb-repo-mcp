@@ -34,30 +34,31 @@ import (
 
 // RepoFileMeta is persisted in repo_files_meta to drive incremental SHA-256 sync.
 type RepoFileMeta struct {
-	Path              string    `json:"path"`
-	SHA256            string    `json:"sha256"`
-	SizeBytes         int64     `json:"size_bytes"`
-	ChunkCount        int       `json:"chunk_count"`
-	Ext               string    `json:"ext"`
-	Lang              string    `json:"lang"`
-	TopDir            string    `json:"top_dir"`
-	SubDir            string    `json:"sub_dir"`
-	UpdatedAt         int64     `json:"updated_at"`
-	IndexedAt         time.Time `json:"indexed_at"`
-	SkippedReason     string    `json:"skipped_reason,omitempty"`
-	EmbedFingerprint  string    `json:"embed_fingerprint,omitempty"`
-	ChunkConfig       string    `json:"chunk_config,omitempty"`
-	SymbolsVersion    string    `json:"symbols_version,omitempty"`
-	SymbolCount       int       `json:"symbol_count,omitempty"`
-	EdgesVersion      string    `json:"edges_version,omitempty"`
-	EdgeCount         int       `json:"edge_count,omitempty"`
-	DocTitle          string    `json:"doc_title,omitempty"`
-	DocAuthor         string    `json:"doc_author,omitempty"`
-	PageCount         int       `json:"page_count,omitempty"`
-	ExtractorVersion  string    `json:"extractor_version,omitempty"`
-	ExtractionQuality string    `json:"extraction_quality,omitempty"`
-	ComplexPageCount  int       `json:"complex_page_count,omitempty"`
-	OutlineCount      int       `json:"outline_count,omitempty"`
+	Path                     string    `json:"path"`
+	SHA256                   string    `json:"sha256"`
+	SizeBytes                int64     `json:"size_bytes"`
+	ChunkCount               int       `json:"chunk_count"`
+	Ext                      string    `json:"ext"`
+	Lang                     string    `json:"lang"`
+	TopDir                   string    `json:"top_dir"`
+	SubDir                   string    `json:"sub_dir"`
+	UpdatedAt                int64     `json:"updated_at"`
+	IndexedAt                time.Time `json:"indexed_at"`
+	SkippedReason            string    `json:"skipped_reason,omitempty"`
+	EmbedFingerprint         string    `json:"embed_fingerprint,omitempty"`
+	ChunkConfig              string    `json:"chunk_config,omitempty"`
+	SymbolsVersion           string    `json:"symbols_version,omitempty"`
+	SymbolCount              int       `json:"symbol_count,omitempty"`
+	EdgesVersion             string    `json:"edges_version,omitempty"`
+	EdgeCount                int       `json:"edge_count,omitempty"`
+	DocTitle                 string    `json:"doc_title,omitempty"`
+	DocAuthor                string    `json:"doc_author,omitempty"`
+	PageCount                int       `json:"page_count,omitempty"`
+	ExtractorVersion         string    `json:"extractor_version,omitempty"`
+	ExtractConfigFingerprint string    `json:"extract_config_fingerprint,omitempty"`
+	ExtractionQuality        string    `json:"extraction_quality,omitempty"`
+	ComplexPageCount         int       `json:"complex_page_count,omitempty"`
+	OutlineCount             int       `json:"outline_count,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -1146,12 +1147,18 @@ func syncFileList(
 		if pdfExtractor != nil {
 			wantExtractorVersion = pdfExtractor.Version()
 		}
+		wantExtractCfg := cfg.PDFExtractConfigFingerprint()
 		prev, hadPrev := prevMetaSnap[norm]
-		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		isSkippedQuality := prev.ChunkCount == 0 &&
+			(prev.ExtractionQuality == "scanned_no_text" ||
+				prev.ExtractionQuality == "extractor_unavailable" ||
+				prev.ExtractionQuality == "corrupt_pdf")
+		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
-		if hadPrev && prev.SHA256 == shaHex && extractorMatches && embedMatches && chunkMatches &&
-			(prev.ChunkCount > 0 || prev.ExtractionQuality == "scanned_no_text" || prev.ExtractionQuality == "extractor_unavailable" || prev.ExtractionQuality == "corrupt_pdf") {
+		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
+		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
+			(prev.ChunkCount > 0 || isSkippedQuality) {
 			return processedRepoFile{norm: norm, unchanged: true}
 		}
 
@@ -1184,21 +1191,22 @@ func syncFileList(
 
 		buildSkippedPDFMeta := func(quality string, pageCount int) processedRepoFile {
 			meta := RepoFileMeta{
-				Path:              norm,
-				SHA256:            shaHex,
-				SizeBytes:         info.Size(),
-				ChunkCount:        0,
-				Ext:               ext,
-				Lang:              lang,
-				TopDir:            topDir,
-				SubDir:            subDir,
-				UpdatedAt:         updatedAt,
-				IndexedAt:         time.Now().UTC(),
-				SkippedReason:     quality,
-				ChunkConfig:       wantChunkCfg,
-				PageCount:         pageCount,
-				ExtractorVersion:  wantExtractorVersion,
-				ExtractionQuality: quality,
+				Path:                     norm,
+				SHA256:                   shaHex,
+				SizeBytes:                info.Size(),
+				ChunkCount:               0,
+				Ext:                      ext,
+				Lang:                     lang,
+				TopDir:                   topDir,
+				SubDir:                   subDir,
+				UpdatedAt:                updatedAt,
+				IndexedAt:                time.Now().UTC(),
+				SkippedReason:            quality,
+				ChunkConfig:              wantChunkCfg,
+				PageCount:                pageCount,
+				ExtractorVersion:         wantExtractorVersion,
+				ExtractConfigFingerprint: wantExtractCfg,
+				ExtractionQuality:        quality,
 			}
 			if hasSymbols {
 				meta.SymbolsVersion = symbols.SymbolsVersion
@@ -1223,13 +1231,18 @@ func syncFileList(
 			}
 			switch {
 			case errors.Is(extErr, extract.ErrExtractorUnavailable):
+				// Preserve previously indexed chunks/outlines if the extractor becomes temporarily unavailable.
+				if hadPrev && prev.ChunkCount > 0 {
+					return processedRepoFile{norm: norm, skipped: true}
+				}
 				return buildSkippedPDFMeta("extractor_unavailable", pageCount)
 			case errors.Is(extErr, extract.ErrScannedNoText):
 				return buildSkippedPDFMeta("scanned_no_text", pageCount)
 			case errors.Is(extErr, extract.ErrCorruptPDF):
 				return buildSkippedPDFMeta("corrupt_pdf", pageCount)
 			default:
-				return buildSkippedPDFMeta("extract_error", pageCount)
+				// Transient/I/O/timeout extraction failures must NOT wipe existing chunks/outlines.
+				return processedRepoFile{norm: norm, err: fmt.Errorf("extract pdf %s: %w", norm, extErr)}
 			}
 		}
 		if doc == nil {
@@ -1309,25 +1322,26 @@ func syncFileList(
 			}
 		}
 		meta := RepoFileMeta{
-			Path:              norm,
-			SHA256:            shaHex,
-			SizeBytes:         info.Size(),
-			ChunkCount:        len(fileChunks),
-			Ext:               ext,
-			Lang:              lang,
-			TopDir:            topDir,
-			SubDir:            subDir,
-			UpdatedAt:         updatedAt,
-			IndexedAt:         time.Now().UTC(),
-			EmbedFingerprint:  wantEmbedFP,
-			ChunkConfig:       wantChunkCfg,
-			DocTitle:          pdfRes.Title,
-			DocAuthor:         pdfRes.Author,
-			PageCount:         pdfRes.Outline.PageCount,
-			ExtractorVersion:  doc.ExtractorVersion,
-			ExtractionQuality: quality,
-			ComplexPageCount:  complexPages,
-			OutlineCount:      len(pdfRes.Outline.Outline),
+			Path:                     norm,
+			SHA256:                   shaHex,
+			SizeBytes:                info.Size(),
+			ChunkCount:               len(fileChunks),
+			Ext:                      ext,
+			Lang:                     lang,
+			TopDir:                   topDir,
+			SubDir:                   subDir,
+			UpdatedAt:                updatedAt,
+			IndexedAt:                time.Now().UTC(),
+			EmbedFingerprint:         wantEmbedFP,
+			ChunkConfig:              wantChunkCfg,
+			DocTitle:                 pdfRes.Title,
+			DocAuthor:                pdfRes.Author,
+			PageCount:                pdfRes.Outline.PageCount,
+			ExtractorVersion:         doc.ExtractorVersion,
+			ExtractConfigFingerprint: wantExtractCfg,
+			ExtractionQuality:        quality,
+			ComplexPageCount:         complexPages,
+			OutlineCount:             len(pdfRes.Outline.Outline),
 		}
 		if hasSymbols {
 			meta.SymbolsVersion = symbols.SymbolsVersion

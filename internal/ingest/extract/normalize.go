@@ -83,7 +83,8 @@ func dehyphenateLines(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
 	inFence := false
-	inMath := false
+	inDollarMath := false
+	inBracketMath := false
 
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], " \t")
@@ -93,14 +94,30 @@ func dehyphenateLines(s string) string {
 			out = append(out, line)
 			continue
 		}
-		if !inFence && strings.HasPrefix(trimmed, "$$") {
+		if !inFence && !inBracketMath && strings.HasPrefix(trimmed, "$$") {
 			if !strings.Contains(trimmed[2:], "$$") {
-				inMath = !inMath
+				inDollarMath = !inDollarMath
 			}
 			out = append(out, line)
 			continue
 		}
-		if !inFence && !inMath && len(out) > 0 {
+		if !inFence && !inDollarMath {
+			if inBracketMath {
+				if strings.Contains(trimmed, `\]`) {
+					inBracketMath = false
+				}
+				out = append(out, line)
+				continue
+			}
+			if strings.HasPrefix(trimmed, `\[`) {
+				if !strings.Contains(trimmed[2:], `\]`) {
+					inBracketMath = true
+				}
+				out = append(out, line)
+				continue
+			}
+		}
+		if !inFence && !inDollarMath && !inBracketMath && len(out) > 0 {
 			prev := out[len(out)-1]
 			if shouldJoinHyphenated(prev, trimmed) {
 				out[len(out)-1] = prev[:len(prev)-1] + trimmed

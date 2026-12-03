@@ -214,10 +214,7 @@ type Options struct {
 }
 
 func githubSyncAllowedForConfig(cfg config.Config) bool {
-	if cfg.DisableGitHub || strings.TrimSpace(cfg.GitHubRepo) == "" {
-		return false
-	}
-	if norm, err := config.NormalizeSourceKind(cfg.SourceKind); err == nil && norm == config.SourceKindCorpus {
+	if cfg.IsCorpus() || cfg.DisableGitHub || strings.TrimSpace(cfg.GitHubRepo) == "" {
 		return false
 	}
 	return true

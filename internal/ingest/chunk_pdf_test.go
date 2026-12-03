@@ -267,3 +267,130 @@ func TestChunkExtractedPDFSmallToBigBreadcrumbsEmbedAndReferences(t *testing.T) 
 		t.Fatalf("DocOutlineRecord decode mismatch: %+v", decoded)
 	}
 }
+
+func TestOversizedHTMLTableCaptionFooterUnicodeAndUnclosedGuard(t *testing.T) {
+	// 1. Oversized HTML table with <caption>, <tfoot>, and Unicode runes whose
+	// strings.ToLower changes byte length ('İ' U+0130 expands, 'K' U+212A shrinks).
+	var tbl strings.Builder
+	tbl.WriteString("Lead text with \u0130stanbul and 300\u212A.\n\n")
+	tbl.WriteString("<TABLE>\n<caption>Table 1: \u0130stanbul Thermal Readings (300\u212A)</caption>\n")
+	tbl.WriteString("<THEAD><tr><th>Sensor</th><th>Temp (\u212A)</th></tr></THEAD>\n<TBODY>\n")
+	for i := 1; i <= 12; i++ {
+		fmt.Fprintf(&tbl, "<TR><TD>\u0130-sensor-%02d</TD><TD>%d\u212A</TD></TR>\n", i, 290+i)
+	}
+	tbl.WriteString("</TBODY>\n<TFOOT><tr><td>Summary</td><td>Nominal</td></tr></TFOOT>\n</TABLE>\n\nAfter table.")
+
+	chunks, err := splitFormattedChunks("unicode_tbl.pdf", tbl.String(), "pdf", chunking.Config{
+		Strategy:              chunking.StrategyRecursive,
+		SizeUnit:              chunking.SizeUnitRunes,
+		Size:                  340,
+		Overlap:               30,
+		Separators:            chunking.MarkdownSeparators(),
+		SeparatorPlacement:    chunking.SeparatorPlacementStart,
+		SnapOverlapToBoundary: true,
+	})
+	if err != nil {
+		t.Fatalf("splitFormattedChunks unicode html table: %v", err)
+	}
+	tblChunks := 0
+	foundFooter := false
+	for _, ch := range chunks {
+		if strings.Contains(ch.Text, "\u0130-sensor-") {
+			tblChunks++
+			if !strings.Contains(ch.Text, "<caption>Table 1: \u0130stanbul Thermal Readings (300\u212A)</caption>") {
+				t.Fatalf("split HTML table chunk missing preserved <caption>:\n%s", ch.Text)
+			}
+			if !strings.Contains(ch.Text, "<THEAD><tr><th>Sensor</th><th>Temp (\u212A)</th></tr></THEAD>") {
+				t.Fatalf("split HTML table chunk missing repeated <THEAD>:\n%s", ch.Text)
+			}
+			if strings.Contains(ch.Text, "<TFOOT><tr><td>Summary</td><td>Nominal</td></tr></TFOOT>") {
+				foundFooter = true
+			}
+		}
+	}
+	if tblChunks < 2 {
+		t.Fatalf("expected >=2 split HTML table chunks, got %d", tblChunks)
+	}
+	if !foundFooter {
+		t.Fatalf("expected preserved <TFOOT> in split HTML table chunks")
+	}
+
+	// FlattenHTMLTablesForEmbed must handle U+0130 'İ' and U+212A 'K' without byte-offset drift.
+	flat := FlattenHTMLTablesForEmbed(tbl.String())
+	if strings.Contains(strings.ToLower(flat), "<table") || strings.Contains(strings.ToLower(flat), "<td") {
+		t.Fatalf("FlattenHTMLTablesForEmbed left raw table markup:\n%s", flat)
+	}
+	for _, want := range []string{
+		"Lead text with \u0130stanbul and 300\u212A.",
+		"Table 1: \u0130stanbul Thermal Readings (300\u212A)",
+		"Sensor | Temp (\u212A)",
+		"\u0130-sensor-01 | 291\u212A",
+		"\u0130-sensor-12 | 302\u212A",
+		"Summary | Nominal",
+		"After table.",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Fatalf("FlattenHTMLTablesForEmbed missing %q\ngot:\n%s", want, flat)
+		}
+	}
+
+	// 2. Markdown (.md) parity: HTML tables and pipe tables are NOT protected/split for lang="markdown".
+	if blks := findProtectedBlocks(tbl.String(), "markdown"); len(blks) != 0 {
+		t.Fatalf("expected 0 protected blocks for HTML table in markdown, got %+v", blks)
+	}
+	pipeDoc := "| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+	if blks := findProtectedBlocks(pipeDoc, "markdown"); len(blks) != 0 {
+		t.Fatalf("expected 0 protected blocks for pipe table in markdown, got %+v", blks)
+	}
+	if blks := findProtectedBlocks(pipeDoc, "pdf"); len(blks) != 1 {
+		t.Fatalf("expected 1 protected block for pipe table in pdf, got %+v", blks)
+	}
+
+	// 3. Unclosed <table> must NOT swallow subsequent headings or content to EOF.
+	unclosed := "# First Section\n\n<table>\n<tr><td>orphan cell</td></tr>\n\n# Second Section\n\nImportant trailing text."
+	if blks := findProtectedBlocks(unclosed, "pdf"); len(blks) != 0 {
+		t.Fatalf("unclosed <table> must not create a protected block, got %+v", blks)
+	}
+	secs := splitPDFSectionsByHeading(unclosed)
+	if len(secs) != 2 {
+		t.Fatalf("unclosed <table> must not suppress heading splits, got %d sections", len(secs))
+	}
+}
+
+func TestChunkExtractedPDFSkipsEmptyIntermediatePage(t *testing.T) {
+	doc := &extract.ExtractedDoc{
+		Title:            "Sparse Pages Doc",
+		PageCount:        3,
+		ExtractorVersion: "mock-v1",
+		Pages: []extract.ExtractedPage{
+			{PageNum: 1, PageLabel: "1", Text: "# Chapter One\n\n" + strings.Repeat("alpha content on page one. ", 10)},
+			{PageNum: 2, PageLabel: "2", Text: ""},
+			{PageNum: 3, PageLabel: "3", Text: "# Chapter Two\n\n" + strings.Repeat("omega content on page three. ", 10)},
+		},
+	}
+	res, err := ChunkExtractedPDF("sparse.pdf", "sparse.pdf", doc, config.Config{
+		PDFChunkSizeRunes:    400,
+		PDFChunkOverlapRunes: 50,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF sparse: %v", err)
+	}
+	if len(res.Chunks) != 2 {
+		t.Fatalf("expected 2 chunks (page 1 and page 3), got %d", len(res.Chunks))
+	}
+	if res.Chunks[0].StartPage != 1 || res.Chunks[0].EndPage != 1 {
+		t.Fatalf("chunk 0 pages = [%d,%d], want [1,1]", res.Chunks[0].StartPage, res.Chunks[0].EndPage)
+	}
+	if res.Chunks[1].StartPage != 3 || res.Chunks[1].EndPage != 3 {
+		t.Fatalf("chunk 1 pages = [%d,%d], want [3,3]", res.Chunks[1].StartPage, res.Chunks[1].EndPage)
+	}
+	if len(res.Outline.Pages) != 3 {
+		t.Fatalf("expected 3 PageChunkMap entries, got %d", len(res.Outline.Pages))
+	}
+	if len(res.Outline.Pages[1].ChunkIDs) != 0 {
+		t.Fatalf("empty page 2 must have 0 ChunkIDs, got %v", res.Outline.Pages[1].ChunkIDs)
+	}
+	if len(res.Outline.Pages[0].ChunkIDs) != 1 || len(res.Outline.Pages[2].ChunkIDs) != 1 {
+		t.Fatalf("unexpected non-empty page chunk maps: p1=%v p3=%v", res.Outline.Pages[0].ChunkIDs, res.Outline.Pages[2].ChunkIDs)
+	}
+}

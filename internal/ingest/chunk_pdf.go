@@ -321,8 +321,8 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 		startLine := byteOffsetToLine(lineStarts, startByte)
 		endLine := byteOffsetToLine(lineStarts, max(startByte, endByte-1))
 
-		startIdx := pageIndexForByteOffset(pageSpans, startByte)
-		endIdx := pageIndexForByteOffset(pageSpans, max(startByte, endByte-1))
+		startIdx := pageIndexForStartByte(pageSpans, startByte)
+		endIdx := pageIndexForEndByte(pageSpans, max(startByte, endByte-1))
 		if endIdx < startIdx {
 			endIdx = startIdx
 		}
@@ -332,7 +332,9 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 		bbox := pageSpans[startIdx].firstBBox
 
 		for pi := startIdx; pi <= endIdx; pi++ {
-			pageMaps[pi].ChunkIDs = append(pageMaps[pi].ChunkIDs, ch.ID)
+			if pageSpans[pi].endByte > pageSpans[pi].startByte {
+				pageMaps[pi].ChunkIDs = append(pageMaps[pi].ChunkIDs, ch.ID)
+			}
 		}
 
 		tocCrumb := outlineBreadcrumbForPage(doc.Outline, startPage)
@@ -470,7 +472,7 @@ func splitPDFSectionsByHeading(text string) []pdfSectionSpan {
 			fenceLen = n
 			secHasBody = true
 		} else if containsHTMLTableOpen(line) {
-			if !containsHTMLTableClose(line) {
+			if !containsHTMLTableClose(line) && indexFoldASCII(text[nextByte:], "</table>") >= 0 {
 				inHTMLTable = true
 			}
 			secHasBody = true
@@ -515,25 +517,52 @@ func splitPDFSectionsByHeading(text string) []pdfSectionSpan {
 	return sections
 }
 
-// pageIndexForByteOffset uses binary search over monotonically non-decreasing
-// page startByte offsets to return the page index containing byteOff.
-func pageIndexForByteOffset(spans []pdfPageSpan, byteOff int) int {
+// pageIndexForStartByte uses binary search to locate the first non-empty page
+// containing or following startByte (advancing past empty pages and inter-page
+// "\n\n" separators).
+func pageIndexForStartByte(spans []pdfPageSpan, startByte int) int {
+	if len(spans) <= 1 {
+		return 0
+	}
+	lo, hi := 0, len(spans)-1
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if spans[mid].endByte <= startByte {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for lo < len(spans)-1 && spans[lo].startByte == spans[lo].endByte {
+		lo++
+	}
+	for lo > 0 && spans[lo].startByte == spans[lo].endByte {
+		lo--
+	}
+	return lo
+}
+
+// pageIndexForEndByte uses binary search to locate the last non-empty page at
+// or before endByte (walking back past empty pages and inter-page "\n\n"
+// separators).
+func pageIndexForEndByte(spans []pdfPageSpan, endByte int) int {
 	if len(spans) <= 1 {
 		return 0
 	}
 	lo, hi := 0, len(spans)-1
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if spans[mid].startByte <= byteOff {
+		if spans[mid].startByte <= endByte {
 			lo = mid
 		} else {
 			hi = mid - 1
 		}
 	}
-	// If byteOff landed on empty trailing pages that share the same startByte,
-	// prefer the last non-empty page at or before lo whose range covers byteOff.
-	for lo > 0 && spans[lo].startByte == spans[lo].endByte && byteOff < spans[lo].startByte {
+	for lo > 0 && spans[lo].startByte == spans[lo].endByte {
 		lo--
+	}
+	for lo < len(spans)-1 && spans[lo].startByte == spans[lo].endByte {
+		lo++
 	}
 	return lo
 }
@@ -667,30 +696,20 @@ func chunkStartsWithReferencesHeading(chunkText string) bool {
 // into compact pipe-delimited row text strictly for embedding inputs while
 // leaving surrounding prose and Markdown tables intact.
 func FlattenHTMLTablesForEmbed(text string) string {
-	if text == "" || !strings.Contains(strings.ToLower(text), "<table") {
+	if text == "" || indexHTMLTagOpen(text, "<table") < 0 {
 		return text
 	}
 	var out strings.Builder
 	out.Grow(len(text))
-	lower := strings.ToLower(text)
 	pos := 0
 	for pos < len(text) {
-		relOpen := strings.Index(lower[pos:], "<table")
+		relOpen := indexHTMLTagOpen(text[pos:], "<table")
 		if relOpen < 0 {
 			out.WriteString(text[pos:])
 			break
 		}
 		absOpen := pos + relOpen
-		after := absOpen + len("<table")
-		if after < len(lower) {
-			c := lower[after]
-			if c != '>' && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-				out.WriteString(text[pos:after])
-				pos = after
-				continue
-			}
-		}
-		relClose := strings.Index(lower[absOpen:], "</table>")
+		relClose := indexFoldASCII(text[absOpen:], "</table>")
 		if relClose < 0 {
 			out.WriteString(text[pos:])
 			break
@@ -704,11 +723,20 @@ func FlattenHTMLTablesForEmbed(text string) string {
 }
 
 func flattenSingleHTMLTable(tableHTML string) string {
-	lower := strings.ToLower(tableHTML)
 	var rowLines []string
+	if relCap := indexHTMLTagOpen(tableHTML, "<caption"); relCap >= 0 {
+		if capTagEnd := strings.IndexByte(tableHTML[relCap:], '>'); capTagEnd >= 0 {
+			capStart := relCap + capTagEnd + 1
+			if relCapEnd := indexFoldASCII(tableHTML[capStart:], "</caption>"); relCapEnd >= 0 {
+				if capText := stripHTMLTagsCompact(tableHTML[capStart : capStart+relCapEnd]); capText != "" {
+					rowLines = append(rowLines, capText)
+				}
+			}
+		}
+	}
 	pos := 0
 	for pos < len(tableHTML) {
-		relTR := strings.Index(lower[pos:], "<tr")
+		relTR := indexHTMLTagOpen(tableHTML[pos:], "<tr")
 		if relTR < 0 {
 			break
 		}
@@ -718,7 +746,7 @@ func flattenSingleHTMLTable(tableHTML string) string {
 			break
 		}
 		rowBodyStart := absTR + tagEnd + 1
-		relEndTR := strings.Index(lower[rowBodyStart:], "</tr>")
+		relEndTR := indexFoldASCII(tableHTML[rowBodyStart:], "</tr>")
 		var rowBody string
 		if relEndTR < 0 {
 			rowBody = tableHTML[rowBodyStart:]
@@ -739,12 +767,11 @@ func flattenSingleHTMLTable(tableHTML string) string {
 }
 
 func extractHTMLTableCells(rowHTML string) []string {
-	lower := strings.ToLower(rowHTML)
 	var cells []string
 	pos := 0
 	for pos < len(rowHTML) {
-		idxTH := strings.Index(lower[pos:], "<th")
-		idxTD := strings.Index(lower[pos:], "<td")
+		idxTH := indexHTMLTagOpen(rowHTML[pos:], "<th")
+		idxTD := indexHTMLTagOpen(rowHTML[pos:], "<td")
 		rel := -1
 		closeTag := ""
 		switch {
@@ -758,20 +785,12 @@ func extractHTMLTableCells(rowHTML string) []string {
 			return cells
 		}
 		absStart := pos + rel
-		afterName := absStart + 3
-		if afterName < len(lower) {
-			c := lower[afterName]
-			if c != '>' && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
-				pos = afterName
-				continue
-			}
-		}
 		tagEnd := strings.IndexByte(rowHTML[absStart:], '>')
 		if tagEnd < 0 {
 			break
 		}
 		cellStart := absStart + tagEnd + 1
-		relEnd := strings.Index(lower[cellStart:], closeTag)
+		relEnd := indexFoldASCII(rowHTML[cellStart:], closeTag)
 		var cellRaw string
 		if relEnd < 0 {
 			cellRaw = rowHTML[cellStart:]

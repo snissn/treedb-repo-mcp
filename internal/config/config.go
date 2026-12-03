@@ -465,6 +465,19 @@ func (c Config) EffectivePDFOCR() string {
 	return v
 }
 
+// PDFExtractConfigFingerprint returns a deterministic identifier of PDF
+// extraction settings (extractor mode, OCR mode, max pages, max extracted
+// bytes) so changing extraction caps or OCR mode re-extracts PDFs without
+// invalidating code files.
+func (c Config) PDFExtractConfigFingerprint() string {
+	return fmt.Sprintf("v1|%s|%s|%d|%d",
+		c.EffectivePDFExtractor(),
+		c.EffectivePDFOCR(),
+		c.EffectivePDFMaxPages(),
+		c.EffectivePDFMaxExtractedBytes(),
+	)
+}
+
 // ValidateGitPoll checks that optional remote git polling settings are safe.
 func (c Config) ValidateGitPoll() error {
 	if c.GitPollInterval < 0 {

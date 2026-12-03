@@ -809,6 +809,8 @@ func decodeRepoFileMeta(data []byte, m *RepoFileMeta) error {
 			m.PageCount, err = jsoncodec.Int(val, dt)
 		case "extractor_version":
 			m.ExtractorVersion, err = jsoncodec.String(val, dt, &scratch)
+		case "extract_config_fingerprint":
+			m.ExtractConfigFingerprint, err = jsoncodec.String(val, dt, &scratch)
 		case "extraction_quality":
 			m.ExtractionQuality, err = jsoncodec.String(val, dt, &scratch)
 		case "complex_page_count":

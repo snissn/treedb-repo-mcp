@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -29,6 +30,9 @@ type FallbackExtractor struct {
 	Mode             string // "auto", "pdftotext", "off"
 	PDFToTextPath    string // optional explicit binary path for testing or overrides
 	DisablePDFToText bool   // if true, skip PATH lookup and fail transparently with ErrExtractorUnavailable
+
+	resolveOnce sync.Once
+	resolvedBin string
 }
 
 // NewDefaultExtractor creates the default Phase 1 backend-agnostic extractor.
@@ -41,24 +45,29 @@ func NewDefaultExtractor(mode string) PDFExtractor {
 }
 
 func (e *FallbackExtractor) resolvePDFToText() string {
-	if e == nil || e.DisablePDFToText {
+	if e == nil {
 		return ""
 	}
-	mode := strings.ToLower(strings.TrimSpace(e.Mode))
-	if mode == "off" {
-		return ""
-	}
-	if strings.TrimSpace(e.PDFToTextPath) != "" {
-		return strings.TrimSpace(e.PDFToTextPath)
-	}
-	if mode != "" && mode != "auto" && mode != "pdftotext" {
-		return ""
-	}
-	p, err := exec.LookPath("pdftotext")
-	if err != nil {
-		return ""
-	}
-	return p
+	e.resolveOnce.Do(func() {
+		if e.DisablePDFToText {
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(e.Mode))
+		if mode == "off" {
+			return
+		}
+		if strings.TrimSpace(e.PDFToTextPath) != "" {
+			e.resolvedBin = strings.TrimSpace(e.PDFToTextPath)
+			return
+		}
+		if mode != "" && mode != "auto" && mode != "pdftotext" {
+			return
+		}
+		if p, err := exec.LookPath("pdftotext"); err == nil {
+			e.resolvedBin = p
+		}
+	})
+	return e.resolvedBin
 }
 
 func (e *FallbackExtractor) Name() string {
@@ -295,9 +304,18 @@ func validatePDFFileHeader(pdfPath string) error {
 	return nil
 }
 
+// truncateValidUTF8 trims an incomplete trailing UTF-8 sequence (at most 3
+// bytes) in O(1) time after slicing a UTF-8 buffer at an arbitrary byte cap.
 func truncateValidUTF8(b []byte) []byte {
-	for len(b) > 0 && !utf8.Valid(b) {
-		b = b[:len(b)-1]
+	if len(b) == 0 {
+		return b
+	}
+	i := len(b) - 1
+	for steps := 0; i > 0 && steps < 3 && (b[i]&0xC0) == 0x80; steps++ {
+		i--
+	}
+	if !utf8.FullRune(b[i:]) {
+		return b[:i]
 	}
 	return b
 }

@@ -154,37 +154,112 @@ func isMarkdownTableRow(line string) bool {
 	return s != "" && strings.ContainsRune(s, '|')
 }
 
-func indexCaseInsensitive(s, sub string) int {
-	if len(sub) == 0 {
+// indexFoldASCII searches s for an ASCII needle using ASCII-only case folding
+// on raw bytes, guaranteeing exact 1:1 byte offsets into s regardless of
+// Unicode characters whose strings.ToLower mapping changes byte length
+// (such as U+0130 'İ' or U+212A 'K').
+func indexFoldASCII(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
 		return 0
 	}
-	if len(sub) > len(s) {
+	if n > len(s) {
 		return -1
 	}
-	return strings.Index(strings.ToLower(s), strings.ToLower(sub))
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			a := s[i+j]
+			b := needle[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// lastIndexFoldASCII searches s from the right for an ASCII needle using
+// ASCII-only case folding on raw bytes, guaranteeing exact 1:1 byte offsets.
+func lastIndexFoldASCII(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return len(s)
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := len(s) - n; i >= 0; i-- {
+		matched := true
+		for j := 0; j < n; j++ {
+			a := s[i+j]
+			b := needle[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// indexHTMLTagOpen finds the first ASCII case-insensitive occurrence of an
+// HTML opening tag prefix (such as "<table", "<tr", "<thead", "<caption",
+// "<tfoot", "<th", "<td") followed by a valid tag delimiter ('>', whitespace, or '/').
+func indexHTMLTagOpen(s, tagPrefix string) int {
+	pos := 0
+	for pos < len(s) {
+		rel := indexFoldASCII(s[pos:], tagPrefix)
+		if rel < 0 {
+			return -1
+		}
+		abs := pos + rel
+		after := abs + len(tagPrefix)
+		if after >= len(s) {
+			return abs
+		}
+		c := s[after]
+		if c == '>' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' {
+			return abs
+		}
+		pos = after
+	}
+	return -1
 }
 
 func containsHTMLTableOpen(line string) bool {
-	lower := strings.ToLower(line)
-	idx := strings.Index(lower, "<table")
-	if idx < 0 {
-		return false
-	}
-	after := idx + len("<table")
-	if after >= len(lower) {
-		return true
-	}
-	c := lower[after]
-	return c == '>' || c == ' ' || c == '\t' || c == '\r' || c == '\n'
+	return indexHTMLTagOpen(line, "<table") >= 0
 }
 
 func containsHTMLTableClose(line string) bool {
-	return strings.Contains(strings.ToLower(line), "</table>")
+	return indexFoldASCII(line, "</table>") >= 0
 }
 
-// findProtectedBlocks locates Markdown/PDF fenced code blocks (``` / ~~~),
-// display-math blocks ($$...$$ and \[...\]), HTML <table>...</table> blocks,
-// and Markdown pipe tables as half-open rune spans [start, end).
+// findProtectedBlocks locates protected blocks as half-open rune spans [start, end):
+//   - markdown: fenced code blocks (``` / ~~~) and display-math ($$...$$)
+//   - latex/tex: display-math ($$...$$ and \[...\])
+//   - pdf: fenced code blocks, display-math ($$...$$ and \[...\]), HTML <table>...</table>,
+//     and Markdown pipe tables
 func findProtectedBlocks(text, lang string) []runeSpan {
 	l := strings.ToLower(strings.TrimSpace(lang))
 	isMarkdown := l == "markdown"
@@ -238,6 +313,15 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 	inHTMLTable := false
 	htmlTableStart := 0
 
+	hasClosingHTMLTable := func(fromLine int) bool {
+		for j := fromLine; j < len(lines); j++ {
+			if containsHTMLTableClose(lines[j].noNL) {
+				return true
+			}
+		}
+		return false
+	}
+
 	for li := 0; li < len(lines); li++ {
 		cur := lines[li]
 		line := cur.noNL
@@ -252,7 +336,7 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 				}
 				continue
 			}
-			if inHTMLTable {
+			if isPDF && inHTMLTable {
 				if containsHTMLTableClose(line) {
 					blocks = append(blocks, runeSpan{start: htmlTableStart, end: lineEnd, kind: protectedBlockHTMLTable})
 					inHTMLTable = false
@@ -278,7 +362,7 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 			}
 			continue
 		}
-		if inBracketMath {
+		if (isPDF || isLaTeX) && inBracketMath {
 			if strings.Contains(trimmed, `\]`) {
 				blocks = append(blocks, runeSpan{start: mathStart, end: lineEnd, kind: protectedBlockGeneric})
 				inBracketMath = false
@@ -296,7 +380,7 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 			}
 			continue
 		}
-		if strings.HasPrefix(trimmed, `\[`) {
+		if (isPDF || isLaTeX) && strings.HasPrefix(trimmed, `\[`) {
 			rest := trimmed[2:]
 			if strings.Contains(rest, `\]`) {
 				blocks = append(blocks, runeSpan{start: lineStart, end: lineEnd, kind: protectedBlockGeneric})
@@ -307,11 +391,11 @@ func findProtectedBlocks(text, lang string) []runeSpan {
 			continue
 		}
 
-		if isMarkdownLike {
+		if isPDF {
 			if containsHTMLTableOpen(line) {
 				if containsHTMLTableClose(line) {
 					blocks = append(blocks, runeSpan{start: lineStart, end: lineEnd, kind: protectedBlockHTMLTable})
-				} else {
+				} else if hasClosingHTMLTable(li + 1) {
 					inHTMLTable = true
 					htmlTableStart = lineStart
 				}
@@ -416,9 +500,8 @@ func splitOversizedMarkdownTable(parentID, tableText string, tableStartRune, max
 
 func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize int) []chunking.Chunk {
 	totalRunes := utf8.RuneCountInString(tableText)
-	lower := strings.ToLower(tableText)
-	openIdx := strings.Index(lower, "<table")
-	closeIdx := strings.LastIndex(lower, "</table>")
+	openIdx := indexHTMLTagOpen(tableText, "<table")
+	closeIdx := lastIndexFoldASCII(tableText, "</table>")
 	if openIdx < 0 || closeIdx < 0 || closeIdx <= openIdx {
 		return []chunking.Chunk{{
 			ParentID:    parentID,
@@ -443,48 +526,83 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 	openTag := tableText[openIdx:openTagEnd]
 	closeTag := tableText[closeIdx:closeTagEnd]
 
-	// Locate <thead>...</thead> or fall back to the first <tr>...</tr> as header.
-	headerHTML := ""
-	bodySearchStart := openTagEnd
-	if theadStart := strings.Index(lower[openTagEnd:closeIdx], "<thead"); theadStart >= 0 {
-		absStart := openTagEnd + theadStart
-		if theadEnd := strings.Index(lower[absStart:closeIdx], "</thead>"); theadEnd >= 0 {
-			absEnd := absStart + theadEnd + len("</thead>")
-			headerHTML = tableText[absStart:absEnd]
-			bodySearchStart = absEnd
-		}
-	}
-	if headerHTML == "" {
-		if trStart := strings.Index(lower[openTagEnd:closeIdx], "<tr"); trStart >= 0 {
-			absStart := openTagEnd + trStart
-			if trEnd := strings.Index(lower[absStart:closeIdx], "</tr>"); trEnd >= 0 {
-				absEnd := absStart + trEnd + len("</tr>")
-				headerHTML = tableText[absStart:absEnd]
-				bodySearchStart = absEnd
-			}
-		}
-	}
-
-	// Collect all remaining <tr>...</tr> row byte spans inside [bodySearchStart, closeIdx).
 	type byteSpan struct {
 		start int
 		end   int
 	}
+	findTagSection := func(openPrefix, closeTagName string, from, to int) (byteSpan, bool) {
+		rel := indexHTMLTagOpen(tableText[from:to], openPrefix)
+		if rel < 0 {
+			return byteSpan{}, false
+		}
+		absStart := from + rel
+		relEnd := indexFoldASCII(tableText[absStart:to], closeTagName)
+		if relEnd < 0 {
+			return byteSpan{}, false
+		}
+		return byteSpan{start: absStart, end: absStart + relEnd + len(closeTagName)}, true
+	}
+
+	// Preserve optional <caption>...</caption> and <tfoot>...</tfoot> sections.
+	captionHTML := ""
+	captionSpan, hasCaption := findTagSection("<caption", "</caption>", openTagEnd, closeIdx)
+	if hasCaption {
+		captionHTML = tableText[captionSpan.start:captionSpan.end]
+	}
+
+	footerHTML := ""
+	footerSpan, hasFooter := findTagSection("<tfoot", "</tfoot>", openTagEnd, closeIdx)
+	if hasFooter {
+		footerHTML = tableText[footerSpan.start:footerSpan.end]
+	}
+
+	// Locate <thead>...</thead> or fall back to the first body <tr>...</tr> as header.
+	headerHTML := ""
+	var headerSpan byteSpan
+	hasHeaderSpan := false
+	if theadSpan, ok := findTagSection("<thead", "</thead>", openTagEnd, closeIdx); ok {
+		headerHTML = tableText[theadSpan.start:theadSpan.end]
+		headerSpan = theadSpan
+		hasHeaderSpan = true
+	}
+
+	overlapsSpan := func(a, b byteSpan) bool {
+		return a.start < b.end && b.start < a.end
+	}
+
+	// Collect all <tr>...</tr> spans inside [openTagEnd, closeIdx), excluding
+	// caption, thead, and tfoot sections.
 	var rows []byteSpan
-	pos := bodySearchStart
+	pos := openTagEnd
 	for pos < closeIdx {
-		relStart := strings.Index(lower[pos:closeIdx], "<tr")
+		relStart := indexHTMLTagOpen(tableText[pos:closeIdx], "<tr")
 		if relStart < 0 {
 			break
 		}
 		absStart := pos + relStart
-		relEnd := strings.Index(lower[absStart:closeIdx], "</tr>")
+		relEnd := indexFoldASCII(tableText[absStart:closeIdx], "</tr>")
 		if relEnd < 0 {
 			break
 		}
 		absEnd := absStart + relEnd + len("</tr>")
-		rows = append(rows, byteSpan{start: absStart, end: absEnd})
+		rowSpan := byteSpan{start: absStart, end: absEnd}
 		pos = absEnd
+		if hasCaption && overlapsSpan(rowSpan, captionSpan) {
+			continue
+		}
+		if hasHeaderSpan && overlapsSpan(rowSpan, headerSpan) {
+			continue
+		}
+		if hasFooter && overlapsSpan(rowSpan, footerSpan) {
+			continue
+		}
+		if !hasHeaderSpan {
+			headerHTML = tableText[rowSpan.start:rowSpan.end]
+			headerSpan = rowSpan
+			hasHeaderSpan = true
+			continue
+		}
+		rows = append(rows, rowSpan)
 	}
 	if len(rows) < 2 {
 		return []chunking.Chunk{{
@@ -496,19 +614,29 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 		}}
 	}
 
-	hasTBody := strings.Contains(lower[bodySearchStart:closeIdx], "<tbody")
+	hasTBody := indexHTMLTagOpen(tableText[openTagEnd:closeIdx], "<tbody") >= 0
 	prefix := openTag
+	if captionHTML != "" {
+		prefix += "\n" + captionHTML
+	}
 	if headerHTML != "" {
 		prefix += "\n" + headerHTML
 	}
-	suffix := "\n" + closeTag
+	suffixBase := "\n" + closeTag
 	if hasTBody {
 		prefix += "\n<tbody>"
-		suffix = "\n</tbody>" + suffix
+		suffixBase = "\n</tbody>" + suffixBase
 	}
-	overheadRunes := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(suffix)
+	finalSuffix := suffixBase
+	if footerHTML != "" {
+		if hasTBody {
+			finalSuffix = "\n</tbody>\n" + footerHTML + "\n" + closeTag
+		} else {
+			finalSuffix = "\n" + footerHTML + "\n" + closeTag
+		}
+	}
+	overheadRunes := utf8.RuneCountInString(prefix) + utf8.RuneCountInString(suffixBase)
 
-	// Map byte offsets to rune offsets relative to tableStartRune.
 	byteToRune := func(byteOff int) int {
 		return tableStartRune + utf8.RuneCountInString(tableText[:byteOff])
 	}
@@ -539,8 +667,10 @@ func splitOversizedHTMLTable(parentID, tableText string, tableStartRune, maxSize
 		}
 		if i >= len(rows) {
 			chunkEnd = tableStartRune + totalRunes
+			sb.WriteString(finalSuffix)
+		} else {
+			sb.WriteString(suffixBase)
 		}
-		sb.WriteString(suffix)
 		out = append(out, chunking.Chunk{
 			ParentID:    parentID,
 			Kind:        chunking.KindChunk,

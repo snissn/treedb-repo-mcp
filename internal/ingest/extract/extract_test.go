@@ -13,7 +13,7 @@ import (
 )
 
 func TestNormalizePageTextLigaturesAndDehyphenation(t *testing.T) {
-	raw := "E\uFB03cient \uFB01ltering and \uFB02ow control for o\uFB00line\u00A0pro-\r\ncessing with a\uFB04uent multi-\nthreaded algo-\nrithms.\n\n\n\nKeep --\ndash and self-\n-contained intact.\n```\ncode-\nwrap\n```\n"
+	raw := "E\uFB03cient \uFB01ltering and \uFB02ow control for o\uFB00line\u00A0pro-\r\ncessing with a\uFB04uent multi-\nthreaded algo-\nrithms.\n\n\n\nKeep --\ndash and self-\n-contained intact.\n```\ncode-\nwrap\n```\n\\[\nmath-\nwrap\n\\]\n"
 	got := extract.NormalizePageText(raw)
 
 	for _, want := range []string{
@@ -22,6 +22,7 @@ func TestNormalizePageTextLigaturesAndDehyphenation(t *testing.T) {
 		"Keep --\ndash",
 		"self-\n-contained",
 		"code-\nwrap",
+		"math-\nwrap",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("NormalizePageText missing %q\ngot:\n%s", want, got)

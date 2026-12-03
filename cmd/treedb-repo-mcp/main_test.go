@@ -582,4 +582,9 @@ func TestCorpusAndPDFFlagsAndDaemonAutoStartArgs(t *testing.T) {
 	if _, err := cf4.toConfig(); err == nil {
 		t.Fatalf("expected toConfig error for invalid --source-kind")
 	}
+
+	// 5. --pack cannot be combined with --dir (alias for --repo).
+	if err := validatePackFlagExclusion(map[string]bool{"dir": true}); err == nil {
+		t.Fatalf("expected validatePackFlagExclusion to reject --dir with --pack")
+	}
 }

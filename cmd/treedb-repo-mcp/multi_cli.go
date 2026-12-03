@@ -406,7 +406,7 @@ func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheO
 				item.Name, rStats.TotalSeen, rStats.FilesIndexed, rStats.FilesUnchanged,
 				rStats.FilesDeleted, rStats.ChunksWritten, rStats.HeadSHA)
 		}
-		if !item.Config.DisableGitHub && item.Config.GitHubRepo != "" {
+		if !item.Config.IsCorpus() && !item.Config.DisableGitHub && item.Config.GitHubRepo != "" {
 			var client *ingest.GitHubClient
 			if !fromCacheOnly {
 				client, err = ingest.NewGitHubClient("")

@@ -2,6 +2,7 @@ package ingest_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -259,5 +260,193 @@ func TestPDFIngestScannedNoTextRecordsMetaAndSkipsReextract(t *testing.T) {
 	}
 	if s2.FilesUnchanged != 1 || ext.calls.Load() != 1 {
 		t.Fatalf("expected unchanged skip on scanned.pdf, got stats=%+v calls=%d", s2, ext.calls.Load())
+	}
+}
+
+func TestPDFIngestExtractLimitChangeInvalidatesOnlyPDFs(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n\nfunc KeepUnchanged() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "paper.pdf"), []byte("%PDF-1.7\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "db-limits")
+	cfg1, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg1.DataDir = dataDir
+	cfg1.DisableGitHub = true
+	cfg1.SetIndexPDFs(true)
+	cfg1.PDFMaxPages = 10
+	cfg1.PDFMaxExtractedBytes = 4096
+
+	st1, err := store.Open(cfg1, false)
+	if err != nil {
+		t.Fatalf("open st1: %v", err)
+	}
+	ext := &mockPDFExtractor{version: "lit-v1"}
+	s1, err := ingest.SyncRepo(context.Background(), st1, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	if s1.FilesIndexed != 2 || ext.calls.Load() != 1 {
+		t.Fatalf("sync 1 unexpected: stats=%+v calls=%d", s1, ext.calls.Load())
+	}
+	_ = st1.Close()
+
+	// Reopen with increased PDFMaxPages -> ONLY paper.pdf re-extracts; main.go stays unchanged!
+	cfg2 := cfg1
+	cfg2.PDFMaxPages = 100
+	st2, err := store.Open(cfg2, false)
+	if err != nil {
+		t.Fatalf("open st2: %v", err)
+	}
+	s2, err := ingest.SyncRepo(context.Background(), st2, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if s2.FilesIndexed != 1 || s2.FilesUnchanged != 1 || ext.calls.Load() != 2 {
+		t.Fatalf("PDFMaxPages bump expected 1 PDF indexed + 1 code unchanged + 2 calls, got stats=%+v calls=%d", s2, ext.calls.Load())
+	}
+	_ = st2.Close()
+
+	// Reopen with increased PDFMaxExtractedBytes -> ONLY paper.pdf re-extracts; main.go stays unchanged!
+	cfg3 := cfg2
+	cfg3.PDFMaxExtractedBytes = 65536
+	st3, err := store.Open(cfg3, false)
+	if err != nil {
+		t.Fatalf("open st3: %v", err)
+	}
+	defer st3.Close()
+	s3, err := ingest.SyncRepo(context.Background(), st3, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("sync 3: %v", err)
+	}
+	if s3.FilesIndexed != 1 || s3.FilesUnchanged != 1 || ext.calls.Load() != 3 {
+		t.Fatalf("PDFMaxExtractedBytes bump expected 1 PDF indexed + 1 code unchanged + 3 calls, got stats=%+v calls=%d", s3, ext.calls.Load())
+	}
+}
+
+func TestPDFIngestRetainsIndexedContentOnTransientAndUnavailableFailure(t *testing.T) {
+	corpusDir := t.TempDir()
+	pdfPath := filepath.Join(corpusDir, "durable.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-transient")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Initial sync indexes durable.pdf cleanly.
+	extOK := &mockPDFExtractor{version: "lit-v1"}
+	if s1, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extOK}); err != nil || s1.FilesIndexed != 1 {
+		t.Fatalf("initial sync failed: stats=%+v err=%v", s1, err)
+	}
+
+	// 2. Transient timeout/error on version bump must return error and NOT wipe existing chunks or doc_outlines.
+	extTransient := &mockPDFExtractor{
+		version: "lit-v2",
+		byBase: map[string]func() (*extract.ExtractedDoc, error){
+			"durable.pdf": func() (*extract.ExtractedDoc, error) {
+				return nil, context.DeadlineExceeded
+			},
+		},
+	}
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extTransient}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected transient DeadlineExceeded error, got %v", err)
+	}
+	eng := search.NewEngine(st)
+	if resp, err := eng.SearchCode(context.Background(), search.CodeOptions{Query: "theorem_alpha_9912", TopK: 5}); err != nil || len(resp.Hits) == 0 {
+		t.Fatalf("previously indexed PDF chunk was wiped on transient error: hits=%d err=%v", len(resp.Hits), err)
+	}
+	if rawOutline, err := doccodec.GetJSON(st.DocOutlines, []byte(store.EncodeParentID("durable.pdf"))); err != nil || len(rawOutline) == 0 {
+		t.Fatalf("previously indexed doc_outline was wiped on transient error: err=%v", err)
+	}
+
+	// 3. ErrExtractorUnavailable on an already-indexed PDF must ALSO preserve existing chunks/outlines.
+	extUnavail := &mockPDFExtractor{
+		version: "fallback-unavailable-v1",
+		byBase: map[string]func() (*extract.ExtractedDoc, error){
+			"durable.pdf": func() (*extract.ExtractedDoc, error) {
+				return nil, extract.ErrExtractorUnavailable
+			},
+		},
+	}
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extUnavail}); err != nil {
+		t.Fatalf("sync with ErrExtractorUnavailable on already-indexed PDF returned error: %v", err)
+	}
+	if resp, err := eng.SearchCode(context.Background(), search.CodeOptions{Query: "theorem_alpha_9912", TopK: 5}); err != nil || len(resp.Hits) == 0 {
+		t.Fatalf("previously indexed PDF chunk was wiped on ErrExtractorUnavailable: hits=%d err=%v", len(resp.Hits), err)
+	}
+	if rawOutline, err := doccodec.GetJSON(st.DocOutlines, []byte(store.EncodeParentID("durable.pdf"))); err != nil || len(rawOutline) == 0 {
+		t.Fatalf("previously indexed doc_outline was wiped on ErrExtractorUnavailable: err=%v", err)
+	}
+}
+
+func TestPDFIngestSkippedPDFSkipsReextractWhenEmbeddingsEnabled(t *testing.T) {
+	corpusDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(corpusDir, "scanned.pdf"), []byte("%PDF-1.7\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-scanned-embed")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "hashing",
+		Dimensions: 32,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open embed store: %v", err)
+	}
+	defer st.Close()
+
+	ext := &mockPDFExtractor{
+		version: "lit-v1",
+		byBase: map[string]func() (*extract.ExtractedDoc, error){
+			"scanned.pdf": func() (*extract.ExtractedDoc, error) {
+				return &extract.ExtractedDoc{
+					PageCount:         2,
+					ExtractorVersion:  "lit-v1",
+					ExtractionQuality: "scanned_no_text",
+					Pages:             []extract.ExtractedPage{{PageNum: 1, Text: ""}},
+				}, extract.ErrScannedNoText
+			},
+		},
+	}
+
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	if ext.calls.Load() != 1 {
+		t.Fatalf("sync 1 expected 1 extract call, got %d", ext.calls.Load())
+	}
+
+	// Second sync with embeddings enabled must still skip re-extraction for zero-chunk scanned_no_text PDF!
+	s2, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if s2.FilesUnchanged != 1 || ext.calls.Load() != 1 {
+		t.Fatalf("expected unchanged skip with embeddings enabled, got stats=%+v calls=%d", s2, ext.calls.Load())
 	}
 }
