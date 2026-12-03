@@ -867,18 +867,22 @@ func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
 		seen[k] = struct{}{}
 		out = append(out, v)
 	}
-	addIfUnique(mr.Name)
+	addWithSuffix := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		addIfUnique(v)
+		if idx := strings.LastIndex(v, "/"); idx >= 0 && idx+1 < len(v) {
+			addIfUnique(v[idx+1:])
+		}
+	}
+	addWithSuffix(mr.Name)
 	for _, a := range mr.Aliases {
-		addIfUnique(a)
+		addWithSuffix(a)
 	}
 	if gh := strings.TrimSpace(mr.ActiveConfig().GitHubRepo); gh != "" {
-		addIfUnique(gh)
-	}
-	if idx := strings.LastIndex(mr.Name, "/"); idx >= 0 && idx+1 < len(mr.Name) {
-		short := strings.TrimSpace(mr.Name[idx+1:])
-		if short != "" {
-			addIfUnique(short)
-		}
+		addWithSuffix(gh)
 	}
 	addIfUnique(trimmed)
 	return out

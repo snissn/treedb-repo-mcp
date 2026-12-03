@@ -189,7 +189,7 @@ func TestRepoAliasesForExcludesCollidingAndAmbiguousAliases(t *testing.T) {
 		Repos: []config.RepoEntry{
 			{
 				Name:    "org/repo-a",
-				Aliases: []string{"org/repo-b", "shared-alias", "unique-a"},
+				Aliases: []string{"org/repo-b", "org/legacy-a", "shared-alias", "unique-a"},
 				Path:    makeRepo("repo-a"),
 				DataDir: filepath.Join(tmp, "data", "repo-a"),
 				Pinned:  true,
@@ -217,17 +217,23 @@ func TestRepoAliasesForExcludesCollidingAndAmbiguousAliases(t *testing.T) {
 	}
 	defer md.Close()
 
-	// 1. RepoAliasesFor("org/repo-a") must include unique aliases of A, and MUST NOT
-	//    include "org/repo-b" (collides with B's primary name) or "shared-alias" (ambiguous).
+	// 1. RepoAliasesFor("org/repo-a") must include unique aliases AND unambiguous alias
+	//    suffixes ("legacy-a" from "org/legacy-a"), and MUST NOT include "org/repo-b"
+	//    (collides with B's primary name), "repo-b" (ambiguous suffix), or "shared-alias" (ambiguous).
 	aliasesA := md.RepoAliasesFor("org/repo-a")
-	if !slices.Contains(aliasesA, "org/repo-a") || !slices.Contains(aliasesA, "unique-a") || !slices.Contains(aliasesA, "repo-a") {
-		t.Fatalf("RepoAliasesFor(org/repo-a) = %v, missing expected unique aliases", aliasesA)
+	for _, want := range []string{"org/repo-a", "unique-a", "repo-a", "org/legacy-a", "legacy-a"} {
+		if !slices.Contains(aliasesA, want) {
+			t.Fatalf("RepoAliasesFor(org/repo-a) = %v, missing expected unique alias/suffix %q", aliasesA, want)
+		}
 	}
-	if slices.Contains(aliasesA, "org/repo-b") {
-		t.Fatalf("RepoAliasesFor(org/repo-a) = %v, must NOT contain colliding primary name org/repo-b", aliasesA)
+	if slices.Contains(aliasesA, "org/repo-b") || slices.Contains(aliasesA, "repo-b") {
+		t.Fatalf("RepoAliasesFor(org/repo-a) = %v, must NOT contain colliding primary name/suffix org/repo-b or repo-b", aliasesA)
 	}
 	if slices.Contains(aliasesA, "shared-alias") {
 		t.Fatalf("RepoAliasesFor(org/repo-a) = %v, must NOT contain ambiguous shared-alias", aliasesA)
+	}
+	if got := md.CanonicalRepoName("legacy-a"); got != "org/repo-a" {
+		t.Fatalf("CanonicalRepoName(legacy-a) = %q, want org/repo-a", got)
 	}
 
 	aliasesB := md.RepoAliasesFor("org/repo-b")

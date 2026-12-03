@@ -532,10 +532,11 @@ func TestNewMultiWithoutDynCtrlExcludesCollidingRepoAliases(t *testing.T) {
 	stB := openDB("db-b")
 	defer stB.Close()
 
-	// Repo A declares an alias colliding with repo B's primary name ("org/repo-b")
-	// and an ambiguous alias shared with B ("shared-alias").
+	// Repo A declares an alias colliding with repo B's primary name ("org/repo-b"),
+	// an ambiguous alias shared with B ("shared-alias"), and a full-name alias
+	// ("org/legacy-a") whose unambiguous short suffix ("legacy-a") should match repo A.
 	srv, err := mcpserver.NewMulti([]mcpserver.RepoTarget{
-		{Name: "org/repo-a", Aliases: []string{"org/repo-b", "shared-alias", "unique-a"}, Store: stA},
+		{Name: "org/repo-a", Aliases: []string{"org/repo-b", "org/legacy-a", "shared-alias", "unique-a"}, Store: stA},
 		{Name: "org/repo-b", Aliases: []string{"shared-alias", "unique-b"}, Store: stB},
 	}, nil)
 	if err != nil {
@@ -623,5 +624,26 @@ func TestNewMultiWithoutDynCtrlExcludesCollidingRepoAliases(t *testing.T) {
 	}
 	if !acqA.OK {
 		t.Fatalf("expected org/repo-a acquire to succeed without conflicting with org/repo-b, got %+v", acqA)
+	}
+
+	// Verify unambiguous alias suffix "legacy-a" (derived from "org/legacy-a")
+	// resolves to org/repo-a and sees org/repo-a's active lease without leaking org/repo-b.
+	listLegacy, isErr := callTool("agent_lease", map[string]any{
+		"action": "list",
+		"repo":   "legacy-a",
+		"status": "active",
+	})
+	if isErr {
+		t.Fatalf("list legacy-a failed: %s", listLegacy)
+	}
+	var listLegacyResp struct {
+		Count  int                 `json:"count"`
+		Leases []coord.LeaseRecord `json:"leases"`
+	}
+	if err := json.Unmarshal([]byte(listLegacy), &listLegacyResp); err != nil {
+		t.Fatalf("decode list legacy-a: %v", err)
+	}
+	if listLegacyResp.Count != 1 || len(listLegacyResp.Leases) != 1 || listLegacyResp.Leases[0].Repo != "org/repo-a" {
+		t.Fatalf("expected 1 org/repo-a lease via unambiguous alias suffix legacy-a, got %s", listLegacy)
 	}
 }

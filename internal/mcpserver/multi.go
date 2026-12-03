@@ -368,17 +368,21 @@ func repoAliasesFromEntries(entries []repoCanonicalEntry, raw string) []string {
 		seen[k] = struct{}{}
 		out = append(out, v)
 	}
-	addIfUnique(matched.Name)
-	for _, a := range matched.Aliases {
-		addIfUnique(a)
-	}
-	addIfUnique(matched.GitHubRepo)
-	if idx := strings.LastIndex(matched.Name, "/"); idx >= 0 && idx+1 < len(matched.Name) {
-		short := strings.TrimSpace(matched.Name[idx+1:])
-		if short != "" {
-			addIfUnique(short)
+	addWithSuffix := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		addIfUnique(v)
+		if idx := strings.LastIndex(v, "/"); idx >= 0 && idx+1 < len(v) {
+			addIfUnique(v[idx+1:])
 		}
 	}
+	addWithSuffix(matched.Name)
+	for _, a := range matched.Aliases {
+		addWithSuffix(a)
+	}
+	addWithSuffix(matched.GitHubRepo)
 	addIfUnique(trimmed)
 	return out
 }

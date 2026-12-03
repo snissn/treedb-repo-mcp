@@ -696,3 +696,36 @@ func TestMultiRepoMCPRegisterAliasesIncludeExtBatchContextAndRace(t *testing.T) 
 		t.Fatal(msg)
 	}
 }
+
+func TestRepoAliasesFromEntriesIncludesUnambiguousAliasAndGitHubSuffixes(t *testing.T) {
+	entries := []repoCanonicalEntry{
+		{
+			Name:       "org/new",
+			Aliases:    []string{"org/old", "org/other", "shared-alias"},
+			GitHubRepo: "org/gh-alias",
+		},
+		{
+			Name:    "org/other",
+			Aliases: []string{"shared-alias"},
+		},
+	}
+	got := repoAliasesFromEntries(entries, "org/new")
+	has := func(want string) bool {
+		for _, v := range got {
+			if v == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"org/new", "new", "org/old", "old", "org/gh-alias", "gh-alias"} {
+		if !has(want) {
+			t.Fatalf("repoAliasesFromEntries(org/new) = %v, missing %q", got, want)
+		}
+	}
+	for _, forbid := range []string{"org/other", "other", "shared-alias"} {
+		if has(forbid) {
+			t.Fatalf("repoAliasesFromEntries(org/new) = %v, must NOT contain colliding/ambiguous %q", got, forbid)
+		}
+	}
+}
