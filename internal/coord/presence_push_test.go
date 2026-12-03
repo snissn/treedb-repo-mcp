@@ -2,6 +2,8 @@ package coord
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -394,4 +396,185 @@ func TestTurnStartEndAndSSEDisconnectTransitions(t *testing.T) {
 	}
 }
 
+func TestSessionBoundSubscribeZeroGhostRowsAndDynamicRebind(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
 
+	ctx := context.Background()
+	const mcpSess = "mcp_sess_unbound_001"
+
+	// 1. Subscribe unbound GET /mcp stream (agentID == "") -> zero ghost rows.
+	sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host185", "snissn/gomap")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages: %v", err)
+	}
+	if svc.broker.SessionStreamCount(mcpSess) != 1 {
+		t.Fatalf("expected SessionStreamCount=1, got %d", svc.broker.SessionStreamCount(mcpSess))
+	}
+	if snaps := svc.broker.Snapshot(); len(snaps) != 0 {
+		t.Fatalf("expected zero broker snapshots for unbound session stream, got %+v", snaps)
+	}
+	agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if len(agents) != 0 || sum.TotalCount != 0 {
+		t.Fatalf("expected zero ghost rows in ListActiveAgents while unbound, got sum=%+v agents=%+v", sum, agents)
+	}
+
+	// 2. Pre-send message to codex-stream BEFORE rebind -> queued.
+	pendingMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "codex-stream",
+		Repo:        "snissn/gomap",
+		Priority:    "high",
+		Body:        "Pending before rebind",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage pending: %v", err)
+	}
+	if pendingMsg.DeliveryMode != "queued" || pendingMsg.PushedLiveCount != 0 {
+		t.Fatalf("expected queued before rebind, got mode=%q count=%d", pendingMsg.DeliveryMode, pendingMsg.PushedLiveCount)
+	}
+
+	// 3. Dynamically rebind mcpSess -> codex-stream -> presence online + catch-up replay onto sub.Ch.
+	svc.RebindSessionPush(ctx, mcpSess, "codex-stream", mcpSess, "host185", "")
+	if svc.broker.StreamCount("codex-stream") != 1 {
+		t.Fatalf("expected StreamCount(codex-stream)=1 after rebind, got %d", svc.broker.StreamCount("codex-stream"))
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != pendingMsg.ID || got.Body != pendingMsg.Body {
+			t.Fatalf("unexpected catch-up message after rebind: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for catch-up replay after RebindSessionPush")
+	}
+
+	// Calling RebindSessionPush again with the same identity is idempotent (no duplicate catch-up).
+	svc.RebindSessionPush(ctx, mcpSess, "codex-stream", mcpSess, "host185", "")
+	select {
+	case dup := <-sub.Ch:
+		t.Fatalf("unexpected duplicate message on idempotent RebindSessionPush: %+v", dup)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	agents, _ = svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	if len(agents) != 1 || agents[0].AgentID != "codex-stream" || !agents[0].PushConnected || !agents[0].IsActive {
+		t.Fatalf("expected codex-stream push_connected & active after rebind, got %+v", agents)
+	}
+
+	// 4. Send a second live message -> arrives live_push on the same stream.
+	liveMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "codex-stream",
+		Repo:        "snissn/gomap",
+		Body:        "Live after rebind",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage live: %v", err)
+	}
+	if liveMsg.DeliveryMode != "live_push" || liveMsg.PushedLiveCount != 1 {
+		t.Fatalf("expected live_push after rebind, got mode=%q count=%d", liveMsg.DeliveryMode, liveMsg.PushedLiveCount)
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != liveMsg.ID {
+			t.Fatalf("expected live message %s, got %+v", liveMsg.ID, got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live message after rebind")
+	}
+
+	// 5. Rebinding to a new agent moves the stream cleanly from old byAgent bucket to new bucket.
+	svc.RebindSessionPush(ctx, mcpSess, "codex-stream-v2", mcpSess, "host185", "")
+	if svc.broker.StreamCount("codex-stream") != 0 || svc.broker.StreamCount("codex-stream-v2") != 1 {
+		t.Fatalf("expected stream moved to codex-stream-v2, got old=%d new=%d",
+			svc.broker.StreamCount("codex-stream"), svc.broker.StreamCount("codex-stream-v2"))
+	}
+
+	// 6. Unsubscribe cleans BOTH byAgent (using final rebound agent) AND bySession, and marks offline.
+	unsub()
+	if svc.broker.StreamCount("codex-stream-v2") != 0 || svc.broker.SessionStreamCount(mcpSess) != 0 {
+		t.Fatalf("expected both byAgent and bySession empty after unsub, got agent=%d session=%d",
+			svc.broker.StreamCount("codex-stream-v2"), svc.broker.SessionStreamCount(mcpSess))
+	}
+	agents, _ = svc.ListActiveAgents(ctx, ActiveAgentsOptions{})
+	var foundV2 *AgentSummary
+	for i := range agents {
+		if agents[i].AgentID == "codex-stream-v2" {
+			foundV2 = &agents[i]
+			break
+		}
+		for _, al := range agents[i].AliasIDs {
+			if al == "codex-stream-v2" {
+				foundV2 = &agents[i]
+				break
+			}
+		}
+	}
+	if foundV2 == nil || foundV2.PushConnected || foundV2.IsActive || foundV2.Status != "offline" {
+		t.Fatalf("expected codex-stream-v2 offline and inactive after unsub, got %+v (all=%+v)", foundV2, agents)
+	}
+}
+
+func TestSessionRebindAndUnsubscribeConcurrentRace(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	ctx := context.Background()
+	const workers = 16
+	for i := 0; i < workers; i++ {
+		_, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   fmt.Sprintf("race-agent-%d", i),
+			Body:        "queued catch-up payload",
+		})
+		if err != nil {
+			t.Fatalf("seed message %d: %v", i, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		i := i
+		mcpSess := fmt.Sprintf("mcp_race_%02d", i)
+		aid := fmt.Sprintf("race-agent-%d", i)
+		sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host1", "")
+		if err != nil {
+			t.Fatalf("SubscribeSessionMessages %d: %v", i, err)
+		}
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for range sub.Ch {
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			svc.RebindSessionPush(ctx, mcpSess, aid, mcpSess, "host1", "")
+			_, _ = svc.SendMessage(ctx, SendMessageInput{
+				FromAgentID: "owner",
+				ToAgentID:   aid,
+				Body:        "live race msg",
+			})
+			_ = svc.broker.Snapshot()
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(i%5) * time.Millisecond)
+			unsub()
+		}()
+	}
+	wg.Wait()
+
+	for i := 0; i < workers; i++ {
+		mcpSess := fmt.Sprintf("mcp_race_%02d", i)
+		aid := fmt.Sprintf("race-agent-%d", i)
+		if got := svc.broker.StreamCount(aid); got != 0 {
+			t.Fatalf("leaked byAgent subscription for %s: %d", aid, got)
+		}
+		if got := svc.broker.SessionStreamCount(mcpSess); got != 0 {
+			t.Fatalf("leaked bySession subscription for %s: %d", mcpSess, got)
+		}
+	}
+}
