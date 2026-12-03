@@ -446,8 +446,12 @@ func (b *pushBroker) LiveTargetsForIdentity(
 				_, isAlias = targetAliases[low]
 			}
 			for _, sub := range subs {
-				sessionMatch := effTargetSess != "" && isCanonicalSessionID(sub.SessionID) &&
-					strings.ToLower(strings.TrimSpace(sub.SessionID)) == effTargetSess
+				subSess := strings.ToLower(strings.TrimSpace(sub.SessionID))
+				subCanon := isCanonicalSessionID(subSess)
+				if effTargetSess != "" && subCanon && subSess != effTargetSess {
+					continue
+				}
+				sessionMatch := effTargetSess != "" && subCanon && subSess == effTargetSess
 				if !isAlias && !sessionMatch {
 					continue
 				}
@@ -595,8 +599,12 @@ func (b *pushBroker) PublishWithIdentity(
 				_, isAlias = targetAliases[low]
 			}
 			for _, sub := range subs {
-				sessionMatch := effTargetSess != "" && isCanonicalSessionID(sub.SessionID) &&
-					strings.ToLower(strings.TrimSpace(sub.SessionID)) == effTargetSess
+				subSess := strings.ToLower(strings.TrimSpace(sub.SessionID))
+				subCanon := isCanonicalSessionID(subSess)
+				if effTargetSess != "" && subCanon && subSess != effTargetSess {
+					continue
+				}
+				sessionMatch := effTargetSess != "" && subCanon && subSess == effTargetSess
 				if !isAlias && !sessionMatch {
 					continue
 				}

@@ -838,6 +838,99 @@ func TestLeaseOwnershipDoesNotLeakAcrossReboundPresenceSession(t *testing.T) {
 	}
 }
 
+func TestPushBrokerTargetSessionIsolationAcrossSameAgentSubscriptions(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const sess1 = "11111111-aaaa-4bbb-8ccc-111111111111"
+	const sess2 = "22222222-dddd-4eee-8fff-222222222222"
+
+	// Agent A has two live subscriptions bound to two distinct canonical sessions S1 and S2.
+	sub1, unsub1, err := svc.SubscribeMessages("agent-a", "sse", sess1, "mac", "snissn/astra-work")
+	if err != nil {
+		t.Fatalf("SubscribeMessages S1: %v", err)
+	}
+	defer unsub1()
+
+	// When ONLY S1 is connected, LiveTargetsForIdentity targeting S2 must NOT match S1,
+	// and sending to S2 must stay queued (not delivered to S1).
+	if targets := svc.broker.LiveTargetsForIdentity(
+		sess2, sess2, map[string]struct{}{"agent-a": {}},
+		"owner", "", nil,
+		"snissn/astra-work", false,
+	); len(targets) != 0 {
+		t.Fatalf("LiveTargetsForIdentity(S2) erroneously matched S1 subscription: %v", targets)
+	}
+	queuedMsg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   sess2,
+		Repo:        "snissn/astra-work",
+		Body:        "queued for S2 only",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage S2 (before S2 sub): %v", err)
+	}
+	if queuedMsg.DeliveryMode != "queued" || queuedMsg.PushedLiveCount != 0 || len(queuedMsg.DeliveredBy) != 0 {
+		t.Fatalf("expected S2 message to stay queued while only S1 is subscribed, got %+v", queuedMsg)
+	}
+	select {
+	case leaked := <-sub1.Ch:
+		t.Fatalf("message addressed to S2 leaked to S1 subscription: %+v", leaked)
+	default:
+	}
+
+	// Now subscribe agent-a on S2 as well.
+	sub2, unsub2, err := svc.SubscribeMessages("agent-a", "sse", sess2, "mac", "snissn/astra-work")
+	if err != nil {
+		t.Fatalf("SubscribeMessages S2: %v", err)
+	}
+	defer unsub2()
+
+	if targets := svc.broker.LiveTargetsForIdentity(
+		sess2, sess2, map[string]struct{}{"agent-a": {}},
+		"owner", "", nil,
+		"snissn/astra-work", false,
+	); len(targets) != 1 || targets[0] != "agent-a" {
+		t.Fatalf("expected LiveTargetsForIdentity(S2) to match agent-a on S2, got %v", targets)
+	}
+
+	// Send a message explicitly addressed to S2 -> MUST deliver ONLY to sub2 (S2),
+	// MUST NOT deliver to sub1 (S1), and MUST NOT mark S1 delivered!
+	sent, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   sess2,
+		Repo:        "snissn/astra-work",
+		Body:        "live for S2 only",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage S2: %v", err)
+	}
+
+	select {
+	case got := <-sub2.Ch:
+		if got.ID != sent.ID {
+			t.Fatalf("sub2 got %s, want %s", got.ID, sent.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for S2 message on sub2")
+	}
+	select {
+	case leaked := <-sub1.Ch:
+		t.Fatalf("message addressed to S2 leaked to S1 subscription: %+v", leaked)
+	case <-time.After(60 * time.Millisecond):
+	}
+	if _, s1Marked := sent.DeliveredBy[sessionMarkerKey(sess1)]; s1Marked {
+		t.Fatalf("S1 must NOT be marked delivered in DeliveredBy: %+v", sent.DeliveredBy)
+	}
+	if _, s2Marked := sent.DeliveredBy[sessionMarkerKey(sess2)]; !s2Marked {
+		t.Fatalf("expected S2 marked delivered in DeliveredBy: %+v", sent.DeliveredBy)
+	}
+}
+
 func BenchmarkPopPiggybackMessagesForSession(b *testing.B) {
 	ctx := context.Background()
 	st, err := store.Open(config.Config{
