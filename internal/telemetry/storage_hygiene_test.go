@@ -223,3 +223,36 @@ func TestStorageHygiene_LiveNestedMainDBLayout(t *testing.T) {
 		t.Fatalf("expected 3 orphaned dirs (treedb.bak.1, maindb, dictdb) once flat index.db exists, got %+v", flat.OrphanedDirs)
 	}
 }
+
+func TestStorageHygiene_ContextCancellationAbortsWalk(t *testing.T) {
+	tmp := t.TempDir()
+	rootDir := filepath.Join(tmp, "cancel-repo")
+	dbDir := filepath.Join(rootDir, "treedb")
+	if err := os.MkdirAll(filepath.Join(dbDir, "leaf_vlog"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "index.db"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bakDir := filepath.Join(rootDir, "treedb.bak.1")
+	if err := os.MkdirAll(bakDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bakDir, "stale.bin"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := store.ScanDBDirStorageUsageContext(canceledCtx, dbDir); err == nil {
+		t.Fatalf("expected ScanDBDirStorageUsageContext to return context error on canceled ctx")
+	}
+	if _, err := scanOrphanedDirsForDB(canceledCtx, rootDir, dbDir); err == nil {
+		t.Fatalf("expected scanOrphanedDirsForDB to return context error on canceled ctx")
+	}
+	rep := InspectDirStorageHygieneContext(canceledCtx, "org/cancel", rootDir, dbDir)
+	if len(rep.Errors) == 0 {
+		t.Fatalf("expected InspectDirStorageHygieneContext to record cancellation error, got %+v", rep)
+	}
+}

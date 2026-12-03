@@ -108,9 +108,18 @@ func matchOrphanedDirName(name string) (string, bool) {
 	}
 }
 
-func dirSizeBytes(dir string) int64 {
+func dirSizeBytesContext(ctx context.Context, dir string) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	var total int64
-	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -119,10 +128,19 @@ func dirSizeBytes(dir string) int64 {
 		}
 		return nil
 	})
-	return total
+	if walkErr != nil && ctx.Err() != nil {
+		return total, ctx.Err()
+	}
+	return total, nil
 }
 
-func scanOrphanedDirsForDB(rootDir, dbDir string) []OrphanedDirInfo {
+func scanOrphanedDirsForDB(ctx context.Context, rootDir, dbDir string) ([]OrphanedDirInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	nestedMainDB := store.IsLiveNestedMainDBLayout(dbDir)
 	cleanDBDir := filepath.Clean(strings.TrimSpace(dbDir))
 	liveProtected := make(map[string]struct{}, 2)
@@ -141,6 +159,9 @@ func scanOrphanedDirsForDB(rootDir, dbDir string) []OrphanedDirInfo {
 	var out []OrphanedDirInfo
 
 	for _, rawDir := range scanDirs {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		cleanDir := filepath.Clean(strings.TrimSpace(rawDir))
 		if cleanDir == "" || cleanDir == "." {
 			continue
@@ -155,6 +176,9 @@ func scanOrphanedDirsForDB(rootDir, dbDir string) []OrphanedDirInfo {
 			continue
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
 			if !entry.IsDir() {
 				continue
 			}
@@ -170,11 +194,15 @@ func scanOrphanedDirsForDB(rootDir, dbDir string) []OrphanedDirInfo {
 				continue
 			}
 			seenPaths[fullPath] = struct{}{}
+			sz, szErr := dirSizeBytesContext(ctx, fullPath)
+			if szErr != nil {
+				return out, szErr
+			}
 			out = append(out, OrphanedDirInfo{
 				Path:      fullPath,
 				Name:      entry.Name(),
 				Reason:    reason,
-				SizeBytes: dirSizeBytes(fullPath),
+				SizeBytes: sz,
 			})
 		}
 	}
@@ -182,7 +210,7 @@ func scanOrphanedDirsForDB(rootDir, dbDir string) []OrphanedDirInfo {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Path < out[j].Path
 	})
-	return out
+	return out, nil
 }
 
 func pathWithinDir(path, dir string) bool {
@@ -292,8 +320,14 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 	}
 	rootDir := filepath.Clean(c.dir)
 	dbDir := filepath.Join(rootDir, "db")
-	usage := store.ScanDBDirStorageUsage(dbDir)
-	orphans := scanOrphanedDirsForDB(rootDir, dbDir)
+	usage, usageErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
+	if usageErr != nil {
+		return DBStorageHygiene{Target: "control-db", RootDir: rootDir, DBDir: dbDir, Errors: []string{usageErr.Error()}}
+	}
+	orphans, orphErr := scanOrphanedDirsForDB(ctx, rootDir, dbDir)
+	if orphErr != nil {
+		return DBStorageHygiene{Target: "control-db", RootDir: rootDir, DBDir: dbDir, Errors: []string{orphErr.Error()}}
+	}
 
 	totalBytes := usage.TotalBytes
 	for _, o := range orphans {
@@ -340,8 +374,27 @@ func InspectStoreStorageHygiene(ctx context.Context, target string, st *store.St
 	if st == nil {
 		return DBStorageHygiene{Target: target}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	snap := st.InspectStorageHygiene(ctx)
-	orphans := scanOrphanedDirsForDB(snap.DataDir, snap.DBDir)
+	if ctx.Err() != nil {
+		return DBStorageHygiene{
+			Target:  target,
+			RootDir: filepath.Clean(snap.DataDir),
+			DBDir:   filepath.Clean(snap.DBDir),
+			Errors:  []string{ctx.Err().Error()},
+		}
+	}
+	orphans, orphErr := scanOrphanedDirsForDB(ctx, snap.DataDir, snap.DBDir)
+	if orphErr != nil {
+		return DBStorageHygiene{
+			Target:  target,
+			RootDir: filepath.Clean(snap.DataDir),
+			DBDir:   filepath.Clean(snap.DBDir),
+			Errors:  []string{orphErr.Error()},
+		}
+	}
 
 	totalBytes := snap.TotalBytes
 	for _, o := range orphans {
@@ -379,8 +432,33 @@ func InspectStoreStorageHygiene(ctx context.Context, target string, st *store.St
 // InspectDirStorageHygiene performs a filesystem-only hygiene inspection when a
 // repository's Store handle is temporarily unavailable (e.g., during startup).
 func InspectDirStorageHygiene(target, rootDir, dbDir string) DBStorageHygiene {
-	usage := store.ScanDBDirStorageUsage(dbDir)
-	orphans := scanOrphanedDirsForDB(rootDir, dbDir)
+	return InspectDirStorageHygieneContext(context.Background(), target, rootDir, dbDir)
+}
+
+// InspectDirStorageHygieneContext performs a context-aware filesystem-only
+// hygiene inspection when a repository's Store handle is temporarily unavailable.
+func InspectDirStorageHygieneContext(ctx context.Context, target, rootDir, dbDir string) DBStorageHygiene {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	usage, usageErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
+	if usageErr != nil {
+		return DBStorageHygiene{
+			Target:  target,
+			RootDir: filepath.Clean(rootDir),
+			DBDir:   filepath.Clean(dbDir),
+			Errors:  []string{usageErr.Error()},
+		}
+	}
+	orphans, orphErr := scanOrphanedDirsForDB(ctx, rootDir, dbDir)
+	if orphErr != nil {
+		return DBStorageHygiene{
+			Target:  target,
+			RootDir: filepath.Clean(rootDir),
+			DBDir:   filepath.Clean(dbDir),
+			Errors:  []string{orphErr.Error()},
+		}
+	}
 	totalBytes := usage.TotalBytes
 	for _, o := range orphans {
 		if !pathWithinDir(o.Path, dbDir) {

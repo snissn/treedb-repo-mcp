@@ -1624,13 +1624,30 @@ func IsLiveNestedMainDBLayout(dbDir string) bool {
 // It supports both the flat layout (dbDir/{index.db,leaf_vlog,value_vlog}) and
 // the legacy live nested layout (dbDir/maindb/{index.db,leaf_vlog,value_vlog}).
 func ScanDBDirStorageUsage(dbDir string) DBDirStorageUsage {
+	out, _ := ScanDBDirStorageUsageContext(context.Background(), dbDir)
+	return out
+}
+
+// ScanDBDirStorageUsageContext walks dbDir once while honoring ctx cancellation
+// and deadlines, aggregating total bytes, index.db, leaf_vlog, value_vlog,
+// column_assets bytes, and column-asset segment file count.
+func ScanDBDirStorageUsageContext(ctx context.Context, dbDir string) (DBDirStorageUsage, error) {
 	var out DBDirStorageUsage
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	cleanDir := filepath.Clean(strings.TrimSpace(dbDir))
 	if cleanDir == "" || cleanDir == "." {
-		return out
+		return out, nil
 	}
 	nestedMainDB := IsLiveNestedMainDBLayout(cleanDir)
-	_ = filepath.WalkDir(cleanDir, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(cleanDir, func(path string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			return nil
 		}
@@ -1674,7 +1691,10 @@ func ScanDBDirStorageUsage(dbDir string) DBDirStorageUsage {
 		}
 		return nil
 	})
-	return out
+	if walkErr != nil && ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	return out, nil
 }
 
 // CompactStorageDebtBytes returns total estimated reclaimable bytes reported in
@@ -1717,7 +1737,7 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 		ctx = context.Background()
 	}
 	dbDir := s.cfg.DBDir()
-	usage := ScanDBDirStorageUsage(dbDir)
+	usage, walkErr := ScanDBDirStorageUsageContext(ctx, dbDir)
 	snap := StorageHygieneSnapshot{
 		DataDir:                 s.cfg.DataDir,
 		DBDir:                   dbDir,
@@ -1727,6 +1747,9 @@ func (s *Store) InspectStorageHygiene(ctx context.Context) StorageHygieneSnapsho
 		ValueLogBytes:           usage.ValueLogBytes,
 		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
+	}
+	if walkErr != nil {
+		return snap
 	}
 
 	s.closeMu.RLock()

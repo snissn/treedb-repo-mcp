@@ -464,10 +464,11 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 		t.Fatalf("dashboard p99 read latency during CompactIfNeeded = %s, want < %s", p99, maxP99)
 	}
 
-	// Deterministic non-blocking verification: even while both compactMu and
-	// syncMu are held (simulating an in-flight CompactStorage I/O), dashboard
-	// reads must not stall behind mu.Lock().
+	// Deterministic non-blocking verification: even while compactMu, writeMu, and
+	// syncMu are ALL held (simulating an in-flight CompactStorage I/O), dashboard
+	// reads must not stall behind any lock.
 	cs.compactMu.Lock()
+	cs.writeMu.Lock()
 	cs.syncMu.Lock()
 	readDone := make(chan time.Duration, 1)
 	go func() {
@@ -478,14 +479,16 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 	select {
 	case d := <-readDone:
 		cs.syncMu.Unlock()
+		cs.writeMu.Unlock()
 		cs.compactMu.Unlock()
 		if d >= maxP99 {
-			t.Fatalf("DashboardSnapshotFiltered latency while compactMu+syncMu held = %s, want < %s", d, maxP99)
+			t.Fatalf("DashboardSnapshotFiltered latency while compactMu+writeMu+syncMu held = %s, want < %s", d, maxP99)
 		}
 	case <-time.After(250 * time.Millisecond):
 		cs.syncMu.Unlock()
+		cs.writeMu.Unlock()
 		cs.compactMu.Unlock()
-		t.Fatal("DashboardSnapshotFiltered stalled while compactMu+syncMu were held")
+		t.Fatal("DashboardSnapshotFiltered stalled while compactMu+writeMu+syncMu were held")
 	}
 }
 

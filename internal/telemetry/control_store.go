@@ -221,10 +221,11 @@ type ControlStore struct {
 	coord     *coord.Service
 
 	mu                  sync.RWMutex // RLock for all active operations; Lock ONLY for Close()
+	writeMu             sync.RWMutex // writer-only gate (NEVER taken by dashboard readers): RLock for mutations, Lock for CompactStorage
 	eventsMu            sync.RWMutex // narrow per-collection lock for mcp_events reads vs mutations
 	turnsMu             sync.RWMutex // narrow per-collection lock for agent_turns reads vs mutations
 	usageMu             sync.RWMutex // narrow per-collection lock for repo_usage reads vs mutations
-	compactMu           sync.Mutex   // serializes CompactIfNeeded (lock order: compactMu -> mu.RLock -> syncMu)
+	compactMu           sync.Mutex   // serializes CompactIfNeeded (lock order: compactMu -> mu -> writeMu -> collectionMu -> syncMu)
 	syncMu              sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
 	closed              bool
 	idxStats            telemetryIndexStats
@@ -514,6 +515,18 @@ func compactStorageHasUnsupportedLeafPack(phases []backenddb.CompactStoragePhase
 	return false
 }
 
+func isTransientCompactConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isRetriableRootPublishErr(err) || errors.Is(err, collections.ErrConcurrentMutation) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "buffered root base mismatch") ||
+		strings.Contains(msg, "concurrent mutation")
+}
+
 func (c *ControlStore) compactStorageWithRetry(ctx context.Context, opts collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
 	var res collections.CompactStorageStats
 	var err error
@@ -522,7 +535,7 @@ func (c *ControlStore) compactStorageWithRetry(ctx context.Context, opts collect
 			return res, err
 		}
 		res, err = c.manager.CompactStorage(ctx, opts)
-		if err == nil || !isRetriableRootPublishErr(err) {
+		if err == nil || !isTransientCompactConflict(err) {
 			return res, err
 		}
 		backoff := time.Duration(1<<min(attempt, 4)) * time.Millisecond
@@ -535,11 +548,12 @@ func (c *ControlStore) compactStorageWithRetry(ctx context.Context, opts collect
 	return res, err
 }
 
-// CompactIfNeeded inspects control-db compaction debt and runs exhaustive
-// TreeDB storage compaction when debt is non-empty, reclaiming dead leaf_vlog,
-// value_vlog, and index.db slack. It never holds c.mu.Lock() across I/O so
-// concurrent dashboard readers and event writers stay unblocked while Close()
-// remains deadlock- and race-free.
+// CompactIfNeeded inspects control-db compaction debt and runs full TreeDB
+// storage compaction when policy debt is non-empty, reclaiming dead leaf_vlog,
+// value_vlog, and index.db slack. It never holds c.mu.Lock() or per-collection
+// read locks across I/O so concurrent dashboard readers stay unblocked while
+// writer mutations are fenced via c.writeMu and Close() remains deadlock- and
+// race-free.
 func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompactStats, error) {
 	var stats ControlStoreCompactStats
 	if c == nil {
@@ -553,8 +567,9 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	}
 	start := time.Now()
 
-	// Strict lock order: compactMu -> mu.RLock -> syncMu.
-	// Close() acquires mu.Lock -> syncMu (never compactMu), preventing AB-BA deadlocks.
+	// Strict lock order: coord -> compactMu -> mu -> writeMu -> {eventsMu,turnsMu,usageMu} -> syncMu.
+	// Dashboard readers only acquire mu.RLock -> {eventsMu,turnsMu,usageMu}.RLock (never writeMu/compactMu/syncMu).
+	// Close() acquires coord.Close -> mu.Lock -> syncMu (never compactMu/writeMu).
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -578,12 +593,21 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	}
 
 	dbDir := filepath.Join(c.dir, "db")
-	stats.BeforeBytes = store.ScanDBDirStorageUsage(dbDir).TotalBytes
+	beforeUsage, walkErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
+	if walkErr != nil {
+		return stats, walkErr
+	}
+	stats.BeforeBytes = beforeUsage.TotalBytes
 	stats.AfterBytes = stats.BeforeBytes
 
+	// Use policy-gated leaf-pack (LeafPackForce=false with a 256 KiB / 25% dead
+	// floor) so multi-MB churn compacts deterministically while tiny post-compact
+	// checkpoint leaf slack (4-28 KiB) does not cause repeat compactions.
 	opts := collections.CompactStorageOptions{
 		Mode:                                backenddb.CompactStorageFull,
-		LeafPackForce:                       true,
+		LeafPackForce:                       false,
+		LeafPackMinExpectedReclaimBytes:     256 << 10,
+		LeafPackMinExpectedReclaimRatioPPM:  250_000,
 		ValueLogRewriteMinSegmentStaleRatio: 0.15,
 		ValueLogRewriteMinSegmentStaleBytes: 1,
 	}
@@ -603,16 +627,28 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		return stats, err
 	}
 
+	// Fence control-store collection writers (never dashboard readers) across
+	// FlushAll + CompactStorage so buffered collection roots cannot race with
+	// leaf-generation-pack or internal compaction checkpoints.
+	c.writeMu.Lock()
 	c.syncMu.Lock()
-	compactRes, err := c.compactStorageWithRetry(ctx, opts)
+	flushErr := c.flushAllWithRetry()
+	var compactRes collections.CompactStorageStats
+	if flushErr == nil {
+		compactRes, err = c.compactStorageWithRetry(ctx, opts)
+	} else {
+		err = flushErr
+	}
 	c.syncMu.Unlock()
+	c.writeMu.Unlock()
 	if err != nil {
-		if isRetriableRootPublishErr(err) {
-			// Under sustained concurrent telemetry writes, ordered root group
-			// publications can conflict with compaction checkpoints. Defer
-			// cleanly so the next maintenance tick retries without failing.
+		if isTransientCompactConflict(err) {
+			// Concurrent coord writes can still transiently race with ordered root
+			// publication during compaction; defer cleanly for the next cycle.
 			stats.Deferred = true
-			stats.AfterBytes = store.ScanDBDirStorageUsage(dbDir).TotalBytes
+			if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
+				stats.AfterBytes = afterUsage.TotalBytes
+			}
 			if stats.BeforeBytes > stats.AfterBytes {
 				stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
 			}
@@ -628,7 +664,9 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	}
 	stats.Compacted = true
 	stats.RemainingDebt = compactRes.Storage.RemainingDebt
-	stats.AfterBytes = store.ScanDBDirStorageUsage(dbDir).TotalBytes
+	if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
+		stats.AfterBytes = afterUsage.TotalBytes
+	}
 	if stats.BeforeBytes > stats.AfterBytes {
 		stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
 	}
@@ -712,10 +750,12 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 		c.mu.RUnlock()
 		return TurnRecord{}, errors.New("telemetry: control store closed")
 	}
+	c.writeMu.RLock()
 	c.turnsMu.Lock()
 	_, insertErr := doccodec.InsertJSON(c.turnsCol, []byte(rec.ID), raw)
 	c.turnsMu.Unlock()
 	if insertErr != nil {
+		c.writeMu.RUnlock()
 		c.mu.RUnlock()
 		return TurnRecord{}, fmt.Errorf("telemetry: insert turn: %w", insertErr)
 	}
@@ -723,6 +763,7 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 	if rec.Repo != "" {
 		_ = c.touchRepoLocked(rec.Repo, rec.AgentID, "register_turn", now, false)
 	}
+	c.writeMu.RUnlock()
 	if err := c.syncDurable(); err != nil {
 		c.mu.RUnlock()
 		return rec, err
@@ -812,6 +853,8 @@ func (c *ControlStore) RecordEvent(ev EventInput) error {
 	if c.closed {
 		return nil
 	}
+	c.writeMu.RLock()
+	defer c.writeMu.RUnlock()
 	c.eventsMu.Lock()
 	_, insertErr := doccodec.InsertJSON(c.eventsCol, []byte(rec.ID), raw)
 	c.eventsMu.Unlock()
@@ -848,6 +891,8 @@ func (c *ControlStore) TouchRepo(repo, agentID, tool string) {
 	if c.closed {
 		return
 	}
+	c.writeMu.RLock()
+	defer c.writeMu.RUnlock()
 	_ = c.touchRepoLocked(repo, agentID, tool, time.Now().UTC(), false)
 }
 
@@ -2157,6 +2202,7 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 	if c.closed {
 		return 0, 0, nil
 	}
+	c.writeMu.RLock()
 	if eventRetention > 0 {
 		cut := now.Add(-eventRetention).Unix()
 		c.eventsMu.Lock()
@@ -2213,6 +2259,7 @@ func (c *ControlStore) Prune(now time.Time, eventRetention, turnRetention time.D
 		}
 		c.turnsMu.Unlock()
 	}
+	c.writeMu.RUnlock()
 	if deletedEvents > 0 || deletedTurns > 0 {
 		err = c.syncDurable()
 	}
