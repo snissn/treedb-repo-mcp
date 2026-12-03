@@ -1210,9 +1210,12 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				hOpts.ScalarFilter = filter
 				hOpts.ScalarFilterStrategy = doccodec.HybridScalarFilterStrategy(s.store.AgentMemories)
 			}
-			hResp, err := doccodec.SearchHybrid(s.store.AgentMemories, hOpts)
+			hResp, err := s.store.AgentMemories.SearchHybrid(hOpts)
 			if err != nil {
 				return RecallResponse{}, fmt.Errorf("search agent_memories: %w", err)
+			}
+			if err := doccodec.MaterializeHybridResults(s.store.AgentMemories, hResp.Results); err != nil {
+				return RecallResponse{}, fmt.Errorf("materialize agent_memories: %w", err)
 			}
 			for i, r := range hResp.Results {
 				if !r.DocumentFound || len(r.Document) == 0 {

@@ -18,7 +18,36 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
+
+// hybridSearchJSONCollections lists the 4 hybrid-searchable collections that
+// stay on DocumentFormatJSON when targeting template-v1 (unless explicitly
+// overridden via --format-override), preserving TreeDB's native
+// HybridScalarFilterStrategyIndexStatePostfilter (which requires persisted
+// scalar index state) and ColumnStore float32 vector projection.
+var hybridSearchJSONCollections = []string{
+	store.ColRepoChunks,
+	store.ColGHItems,
+	store.ColGHComments,
+	store.ColAgentMemories,
+}
+
+func effectiveFormatOverrides(targetFormat collections.DocumentFormat, userOverrides map[string]collections.DocumentFormat) map[string]collections.DocumentFormat {
+	if targetFormat != collections.DocumentFormatTemplateV1 && len(userOverrides) == 0 {
+		return nil
+	}
+	out := make(map[string]collections.DocumentFormat, len(userOverrides)+len(hybridSearchJSONCollections))
+	if targetFormat == collections.DocumentFormatTemplateV1 {
+		for _, name := range hybridSearchJSONCollections {
+			out[name] = collections.DocumentFormatJSON
+		}
+	}
+	for k, v := range userOverrides {
+		out[k] = v
+	}
+	return out
+}
 
 type optionalBoolFlag struct {
 	set bool
@@ -186,36 +215,114 @@ func looksLikeTreeDBDir(dir string) bool {
 	return false
 }
 
+// resolvePathWithSymlinks resolves symlinks for path, walking up to the nearest
+// existing ancestor when path itself does not yet exist.
+func resolvePathWithSymlinks(path string) (string, error) {
+	cleaned := filepath.Clean(config.ExpandHomePath(path))
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real, nil
+	}
+	// Walk up to nearest existing ancestor so symlinked parent directories
+	// resolve to the real filesystem before staging/cutover calculations.
+	var suffix []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				real = filepath.Join(real, suffix[i])
+			}
+			return real, nil
+		}
+	}
+}
+
+func isPathWithinDir(baseDir, candidate string) bool {
+	rel, err := filepath.Rel(baseDir, candidate)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func resolveTreeDBDir(raw string, mustExist bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("--db directory is required")
 	}
-	cleaned := filepath.Clean(config.ExpandHomePath(trimmed))
-	abs, err := filepath.Abs(cleaned)
-	if err == nil {
-		cleaned = abs
+	resolved, err := resolvePathWithSymlinks(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve db dir %q: %w", trimmed, err)
 	}
-	info, statErr := os.Stat(cleaned)
+	info, statErr := os.Stat(resolved)
 	if statErr != nil {
 		if mustExist {
-			return "", fmt.Errorf("stat db dir %q: %w", cleaned, statErr)
+			return "", fmt.Errorf("stat db dir %q: %w", resolved, statErr)
 		}
-		return cleaned, nil
+		return resolved, nil
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("db path %q is not a directory", cleaned)
+		return "", fmt.Errorf("db path %q is not a directory", resolved)
 	}
-	if looksLikeTreeDBDir(cleaned) {
-		return cleaned, nil
+	if looksLikeTreeDBDir(resolved) {
+		return resolved, nil
 	}
 	for _, sub := range []string{"treedb", "db"} {
-		nested := filepath.Join(cleaned, sub)
-		if nestedInfo, err := os.Stat(nested); err == nil && nestedInfo.IsDir() && looksLikeTreeDBDir(nested) {
-			return nested, nil
+		nested := filepath.Join(resolved, sub)
+		if nestedInfo, err := os.Stat(nested); err == nil && nestedInfo.IsDir() {
+			realNested, rErr := resolvePathWithSymlinks(nested)
+			if rErr == nil {
+				nested = realNested
+			}
+			if looksLikeTreeDBDir(nested) {
+				return nested, nil
+			}
 		}
 	}
-	return cleaned, nil
+	return resolved, nil
+}
+
+func createOwnerOnlyFile(path string, exclusive bool) (*os.File, error) {
+	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if exclusive {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_EXCL
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if !exclusive {
+		// Enforce 0600 even when truncating a pre-existing file with wider mode.
+		if chErr := f.Chmod(0o600); chErr != nil {
+			_ = f.Close()
+			return nil, chErr
+		}
+	}
+	return f, nil
+}
+
+func syncDirBestEffort(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 func buildMigrationRWOptions(profile treedb.Profile, dbDir string) treedb.Options {
@@ -285,7 +392,7 @@ func execDBExportJSONL(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("db export-jsonl", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	dbPath := fs.String("db", "", "TreeDB directory (or parent store/control dir containing db/)")
+	dbPath := fs.String("db", "", "TreeDB directory (or parent store/control dir containing treedb/ or db/)")
 	var outPath string
 	fs.StringVar(&outPath, "out", "-", "Output JSONL path ('-' for stdout)")
 	fs.StringVar(&outPath, "output", "-", "Alias for --out")
@@ -337,7 +444,7 @@ func execDBExportJSONL(args []string, stdout, stderr io.Writer) error {
 				return fmt.Errorf("create output dir %q: %w", parent, mkErr)
 			}
 		}
-		f, err := os.Create(cleanOut)
+		f, err := createOwnerOnlyFile(cleanOut, false)
 		if err != nil {
 			return fmt.Errorf("create output %q: %w", cleanOut, err)
 		}
@@ -416,7 +523,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	fs.StringVar(&inPath, "in", "-", "Input JSONL path ('-' for stdin)")
 	fs.StringVar(&inPath, "input", "-", "Alias for --in")
 	compression := fs.String("compression", "", "Input compression override: auto(empty)|zstd|gzip|none")
-	targetFormat := fs.String("target-format", "", "Target document format: template-v1|json|bson (empty = preserve source)")
+	targetFormatRaw := fs.String("target-format", "", "Target document format: template-v1|json|bson (empty = preserve source)")
 	var formatOverrides formatOverrideFlag
 	fs.Var(&formatOverrides, "format-override", "Per-collection format override col=fmt (repeatable or comma-separated)")
 	var preserveBSON optionalBoolFlag
@@ -444,7 +551,18 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		return err
 	}
 
-	wasFresh := isDirEmptyOrMissing(dstDir)
+	targetFormat := collections.DocumentFormat(strings.TrimSpace(*targetFormatRaw))
+	overrides := effectiveFormatOverrides(targetFormat, formatOverrides.overrides)
+
+	_, statErr := os.Stat(dstDir)
+	dstMissing := os.IsNotExist(statErr)
+	dstEmpty := dstMissing || isDirEmptyOrMissing(dstDir)
+	// When restoring into a fresh/empty destination (!allowOverwrite), stage into
+	// a private sibling directory created by this invocation so failed/truncated
+	// streams never leave a partial DB at dstDir and profile auto-retries never
+	// touch or remove any user-supplied path.
+	useStaging := !*allowOverwrite && dstEmpty
+
 	profile := treedb.ProfileNoWALFast
 	switch durMode {
 	case config.DurabilityProfileCommandWALDurable:
@@ -456,8 +574,8 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	}
 
 	importOpts := collections.ImportJSONLOptions{
-		TargetDocumentFormat:      collections.DocumentFormat(strings.TrimSpace(*targetFormat)),
-		CollectionFormatOverrides: formatOverrides.overrides,
+		TargetDocumentFormat:      targetFormat,
+		CollectionFormatOverrides: overrides,
 		PreserveBSON:              preserveBSON.ptr(),
 		PreserveTypedStorage:      preserveTypedStorage.ptr(),
 		Compression:               collections.JSONLCompression(strings.ToLower(strings.TrimSpace(*compression))),
@@ -467,7 +585,7 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		FlushAndCheckpoint:        flushAndCheckpoint.ptr(),
 	}
 
-	runOnce := func(p treedb.Profile) (collections.ImportJSONLStats, error) {
+	runOnce := func(targetDir string, p treedb.Profile) (collections.ImportJSONLStats, error) {
 		var reader io.Reader = stdin
 		var inFile *os.File
 		if inPath != "-" {
@@ -479,9 +597,9 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			reader = f
 			defer func() { _ = inFile.Close() }()
 		}
-		backend, cleanup, err := openTreeDBRW(dstDir, p)
+		backend, cleanup, err := openTreeDBRW(targetDir, p)
 		if err != nil {
-			return collections.ImportJSONLStats{}, fmt.Errorf("open target db %q: %w", dstDir, err)
+			return collections.ImportJSONLStats{}, fmt.Errorf("open target db %q: %w", targetDir, err)
 		}
 		mgr := collections.NewCollectionManager(backend)
 		stats, impErr := collections.ImportManagerJSONL(mgr, reader, importOpts)
@@ -495,18 +613,53 @@ func execDBImportJSONL(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		return stats, nil
 	}
 
-	stats, err := runOnce(profile)
-	// When importing a file into a fresh directory with --durability-profile=auto,
-	// automatically promote to ProfileCommandWALDurable if the stream contains a
-	// typed-storage (ColumnStore) collection that requires CommandWAL.
-	if err != nil && durMode == config.DurabilityProfileAuto && wasFresh && inPath != "-" && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
-		if rmErr := os.RemoveAll(dstDir); rmErr == nil {
-			profile = treedb.ProfileCommandWALDurable
-			stats, err = runOnce(profile)
+	var stats collections.ImportJSONLStats
+	if useStaging {
+		parentDir := filepath.Dir(dstDir)
+		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+			return fmt.Errorf("create target parent dir %q: %w", parentDir, err)
 		}
-	}
-	if err != nil {
-		return err
+		makeStage := func() (string, error) {
+			return os.MkdirTemp(parentDir, ".treedb-import-*")
+		}
+		stagingDir, mkErr := makeStage()
+		if mkErr != nil {
+			return fmt.Errorf("create import staging dir: %w", mkErr)
+		}
+		keepStaging := false
+		defer func() {
+			if !keepStaging && stagingDir != "" {
+				_ = os.RemoveAll(stagingDir)
+			}
+		}()
+
+		stats, err = runOnce(stagingDir, profile)
+		if err != nil && durMode == config.DurabilityProfileAuto && inPath != "-" && profile != treedb.ProfileCommandWALDurable && isCommandWALRequiredErr(err) {
+			_ = os.RemoveAll(stagingDir)
+			stagingDir = ""
+			nextStage, mkErr2 := makeStage()
+			if mkErr2 != nil {
+				return fmt.Errorf("create retry import staging dir: %w", mkErr2)
+			}
+			stagingDir = nextStage
+			profile = treedb.ProfileCommandWALDurable
+			stats, err = runOnce(stagingDir, profile)
+		}
+		if err != nil {
+			return err
+		}
+		// Atomically publish verified staging DB to dstDir. os.Rename fails if
+		// another process concurrently populated dstDir with non-empty data.
+		if err := os.Rename(stagingDir, dstDir); err != nil {
+			return fmt.Errorf("publish staged import %q -> %q: %w", stagingDir, dstDir, err)
+		}
+		keepStaging = true
+		syncDirBestEffort(parentDir)
+	} else {
+		stats, err = runOnce(dstDir, profile)
+		if err != nil {
+			return err
+		}
 	}
 
 	formats := make(map[string]string, len(stats.CollectionFormats))
@@ -539,7 +692,7 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("db migrate-format", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	dbPath := fs.String("db", "", "TreeDB directory (or parent store/control dir containing db/)")
+	dbPath := fs.String("db", "", "TreeDB directory (or parent store/control dir containing treedb/ or db/)")
 	targetFormatRaw := fs.String("target-format", string(collections.DocumentFormatTemplateV1), "Target document format: template-v1|json")
 	compressionRaw := fs.String("compression", string(collections.JSONLCompressionZstd), "Intermediate JSONL stream compression: zstd|gzip|none")
 	var formatOverrides formatOverrideFlag
@@ -583,13 +736,26 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	baseName := filepath.Base(srcDir)
 	ts := time.Now().UTC().Format("20060102T150405.000000000Z")
 
+	// Validate --backup-dir is not located inside srcDir before touching disk.
+	var resolvedBackupRoot string
+	if bd := strings.TrimSpace(*backupDirFlag); bd != "" {
+		resolvedBackupRoot, err = resolvePathWithSymlinks(bd)
+		if err != nil {
+			return fmt.Errorf("resolve --backup-dir %q: %w", bd, err)
+		}
+		if isPathWithinDir(srcDir, resolvedBackupRoot) {
+			return fmt.Errorf("--backup-dir %q must not be inside source db directory %q", resolvedBackupRoot, srcDir)
+		}
+	}
+
 	beforeBytes := dirSizeBytes(srcDir)
 	srcProfile := detectPersistedProfile(srcDir)
 
 	// Step 1: Open source DB cleanly, inspect source collection schemas, export
-	// to JSONL, and close source DB before staging.
+	// to owner-only JSONL, and close source DB before staging.
 	jsonlPath := strings.TrimSpace(*keepJSONLFlag)
 	deleteJSONLOnReturn := false
+	exclusiveJSONL := false
 	if jsonlPath == "" {
 		ext := ".jsonl"
 		switch comp {
@@ -600,8 +766,16 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 		}
 		jsonlPath = filepath.Join(parentDir, fmt.Sprintf(".%s.migrate.%s%s", baseName, ts, ext))
 		deleteJSONLOnReturn = true
+		exclusiveJSONL = true
 	} else {
-		jsonlPath = config.ExpandHomePath(jsonlPath)
+		resolvedKeep, rErr := resolvePathWithSymlinks(jsonlPath)
+		if rErr != nil {
+			return fmt.Errorf("resolve --keep-jsonl %q: %w", jsonlPath, rErr)
+		}
+		if isPathWithinDir(srcDir, resolvedKeep) {
+			return fmt.Errorf("--keep-jsonl path %q must not be inside source db directory %q", resolvedKeep, srcDir)
+		}
+		jsonlPath = resolvedKeep
 		if dir := filepath.Dir(jsonlPath); dir != "" && dir != "." {
 			if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
 				return fmt.Errorf("create --keep-jsonl dir %q: %w", dir, mkErr)
@@ -652,9 +826,9 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 
-		outFile, cErr := os.Create(jsonlPath)
+		outFile, cErr := createOwnerOnlyFile(jsonlPath, exclusiveJSONL)
 		if cErr != nil {
-			return fmt.Errorf("create temp jsonl %q: %w", jsonlPath, cErr)
+			return fmt.Errorf("create migration jsonl %q: %w", jsonlPath, cErr)
 		}
 		var exportErr error
 		expStats, exportErr = collections.ExportManagerJSONL(mgr, outFile, collections.ExportJSONLOptions{
@@ -698,20 +872,23 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	}()
 
 	trueVal := true
-	preserveBSONPtr := preserveBSON.ptr()
-	if preserveBSONPtr == nil {
-		preserveBSONPtr = &trueVal
+	preserveBSONVal := true
+	if p := preserveBSON.ptr(); p != nil {
+		preserveBSONVal = *p
 	}
-	preserveTypedPtr := preserveTypedStorage.ptr()
-	if preserveTypedPtr == nil {
-		preserveTypedPtr = &trueVal
+	// Match gomap's ImportManagerJSONL default: PreserveTypedStorage defaults to
+	// targetFormat == DocumentFormatTemplateV1 when not explicitly set.
+	preserveTypedVal := targetFormat == collections.DocumentFormatTemplateV1
+	if p := preserveTypedStorage.ptr(); p != nil {
+		preserveTypedVal = *p
 	}
+	overrides := effectiveFormatOverrides(targetFormat, formatOverrides.overrides)
 
 	var impStats collections.ImportJSONLStats
 	if err := func() error {
 		inFile, oErr := os.Open(jsonlPath)
 		if oErr != nil {
-			return fmt.Errorf("open temp jsonl %q: %w", jsonlPath, oErr)
+			return fmt.Errorf("open migration jsonl %q: %w", jsonlPath, oErr)
 		}
 		defer func() { _ = inFile.Close() }()
 
@@ -723,9 +900,9 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 		var impErr error
 		impStats, impErr = collections.ImportManagerJSONL(mgr, inFile, collections.ImportJSONLOptions{
 			TargetDocumentFormat:      targetFormat,
-			CollectionFormatOverrides: formatOverrides.overrides,
-			PreserveBSON:              preserveBSONPtr,
-			PreserveTypedStorage:      preserveTypedPtr,
+			CollectionFormatOverrides: overrides,
+			PreserveBSON:              &preserveBSONVal,
+			PreserveTypedStorage:      &preserveTypedVal,
 			Compression:               comp,
 			BatchSize:                 *batchSize,
 			AllowOverwrite:            false,
@@ -766,12 +943,12 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 			_ = cleanup()
 		}()
 
-		reopenedNames, lErr := mgr.ListCollections()
+		reopenedMetas, lErr := mgr.ListCollections()
 		if lErr != nil {
 			return fmt.Errorf("list staging collections: %w", lErr)
 		}
-		if len(reopenedNames) != len(srcFormats) {
-			return fmt.Errorf("staging collection count %d != source collection count %d", len(reopenedNames), len(srcFormats))
+		if len(reopenedMetas) != len(srcFormats) {
+			return fmt.Errorf("staging collection count %d != source collection count %d", len(reopenedMetas), len(srcFormats))
 		}
 		for name, srcFmt := range srcFormats {
 			col, oErr := mgr.OpenCollection(name)
@@ -791,7 +968,7 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 			if gotFmt == "" {
 				gotFmt = collections.DocumentFormatJSON
 			}
-			wantFmt := expectedMigratedFormat(name, srcFmt, srcHasTypedStorage[name], targetFormat, formatOverrides.overrides, *preserveBSONPtr, *preserveTypedPtr)
+			wantFmt := expectedMigratedFormat(name, srcFmt, srcHasTypedStorage[name], targetFormat, overrides, preserveBSONVal, preserveTypedVal)
 			if gotFmt != wantFmt {
 				return fmt.Errorf("collection %q format mismatch after reopen: got %q, want %q", name, gotFmt, wantFmt)
 			}
@@ -805,27 +982,36 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	afterBytes := dirSizeBytes(stagingDir)
 
 	// Step 4: Move original <db> -> timestamped backup and atomically rename
-	// staging dir -> <db>. Roll back immediately if the second rename fails.
+	// staging dir -> <db>, fsyncing parent directories and restoring backup if
+	// the second rename fails.
 	backupPath := filepath.Join(parentDir, fmt.Sprintf("%s.bak.%s", baseName, ts))
-	if bd := strings.TrimSpace(*backupDirFlag); bd != "" {
-		cleanBackupRoot := config.ExpandHomePath(bd)
-		if mkErr := os.MkdirAll(cleanBackupRoot, 0o755); mkErr != nil {
-			return fmt.Errorf("create --backup-dir %q: %w", cleanBackupRoot, mkErr)
+	if resolvedBackupRoot != "" {
+		if mkErr := os.MkdirAll(resolvedBackupRoot, 0o755); mkErr != nil {
+			return fmt.Errorf("create --backup-dir %q: %w", resolvedBackupRoot, mkErr)
 		}
-		backupPath = filepath.Join(cleanBackupRoot, fmt.Sprintf("%s.bak.%s", baseName, ts))
+		backupPath = filepath.Join(resolvedBackupRoot, fmt.Sprintf("%s.bak.%s", baseName, ts))
 	}
 
 	if err := os.Rename(srcDir, backupPath); err != nil {
 		return fmt.Errorf("move original db %q to backup %q: %w", srcDir, backupPath, err)
 	}
+	syncDirBestEffort(parentDir)
+	if backupParent := filepath.Dir(backupPath); backupParent != parentDir {
+		syncDirBestEffort(backupParent)
+	}
 	if err := os.Rename(stagingDir, srcDir); err != nil {
 		rollbackErr := os.Rename(backupPath, srcDir)
+		syncDirBestEffort(parentDir)
 		if rollbackErr != nil {
-			return fmt.Errorf("swap staging db %q -> %q failed (%v) AND rollback %q -> %q failed (%v)", stagingDir, srcDir, err, backupPath, srcDir, rollbackErr)
+			// Preserve both backup and staging directories for manual recovery.
+			keepStaging = true
+			return fmt.Errorf("swap staging db %q -> %q failed (%v) AND rollback %q -> %q failed (%v); both backup (%q) and verified staging (%q) preserved for manual recovery",
+				stagingDir, srcDir, err, backupPath, srcDir, rollbackErr, backupPath, stagingDir)
 		}
-		return fmt.Errorf("swap staging db %q -> %q failed (original db restored): %w", stagingDir, srcDir, err)
+		return fmt.Errorf("swap staging db %q -> %q failed (original db restored from %q): %w", stagingDir, srcDir, backupPath, err)
 	}
 	keepStaging = true
+	syncDirBestEffort(parentDir)
 
 	beforeFormats := make(map[string]string, len(srcFormats))
 	for k, v := range srcFormats {
@@ -867,6 +1053,8 @@ func execDBMigrateFormat(args []string, stdout, stderr io.Writer) error {
 	return err
 }
 
+// expectedMigratedFormat mirrors gomap's collections.resolveTargetDocumentFormat
+// exactly for all target formats.
 func expectedMigratedFormat(
 	name string,
 	srcFmt collections.DocumentFormat,
@@ -879,16 +1067,16 @@ func expectedMigratedFormat(
 	if ov, ok := overrides[name]; ok && ov != "" {
 		return ov
 	}
-	if srcFmt == collections.DocumentFormatBSON && preserveBSON {
-		return collections.DocumentFormatBSON
-	}
-	if hasTypedStorage && targetFmt == collections.DocumentFormatTemplateV1 && preserveTypedStorage {
+	if targetFmt == "" {
 		return srcFmt
 	}
-	if targetFmt != "" {
-		return targetFmt
+	if preserveBSON && srcFmt == collections.DocumentFormatBSON {
+		return collections.DocumentFormatBSON
 	}
-	return srcFmt
+	if preserveTypedStorage && hasTypedStorage {
+		return srcFmt
+	}
+	return targetFmt
 }
 
 func countCollectionDocsExact(col *collections.Collection) (int64, error) {

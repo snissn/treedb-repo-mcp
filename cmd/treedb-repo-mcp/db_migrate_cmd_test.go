@@ -176,7 +176,7 @@ func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
 
 	// Verify exact 10-collection format policy for vector-enabled repo store.
 	wantFormats := map[string]string{
-		store.ColRepoChunks:    "json", // ColumnStore float32 vectors preserved!
+		store.ColRepoChunks:    "json", // Hybrid IndexStatePostfilter + ColumnStore float32 vectors
 		store.ColGHItems:       "json",
 		store.ColGHComments:    "json",
 		store.ColAgentMemories: "json",
@@ -186,6 +186,9 @@ func TestDBMigrateFormat_RepoStoreWithVectorsAndBSON(t *testing.T) {
 		store.ColRepoFilesMeta: "template-v1",
 		store.ColMemoryEdges:   "template-v1",
 		store.ColSyncState:     "template-v1",
+	}
+	if len(summary.CollectionFormatsAfter) != len(wantFormats) {
+		t.Fatalf("migrated collection count=%d, want %d (all=%+v)", len(summary.CollectionFormatsAfter), len(wantFormats), summary.CollectionFormatsAfter)
 	}
 	for colName, wantFmt := range wantFormats {
 		if got := summary.CollectionFormatsAfter[colName]; got != wantFmt {
@@ -247,14 +250,26 @@ func TestDBMigrateFormat_LexicalRepoStoreAllEligibleUpgraded(t *testing.T) {
 		t.Fatalf("parse summary: %v", err)
 	}
 
-	// All 9 non-BSON collections MUST be template-v1; code_graph_adj MUST stay bson.
-	for colName, gotFmt := range summary.CollectionFormatsAfter {
-		want := "template-v1"
-		if colName == store.ColCodeGraphAdj {
-			want = "bson"
-		}
-		if gotFmt != want {
-			t.Fatalf("lexical migrated %s format=%q, want %q", colName, gotFmt, want)
+	// Verify exact 10-collection format policy for lexical repo store:
+	// 5 eligible collections -> template-v1, 4 hybrid-searchable collections -> json, code_graph_adj -> bson.
+	wantFormats := map[string]string{
+		store.ColRepoChunks:    "json",
+		store.ColGHItems:       "json",
+		store.ColGHComments:    "json",
+		store.ColAgentMemories: "json",
+		store.ColCodeGraphAdj:  "bson",
+		store.ColRepoSymbols:   "template-v1",
+		store.ColRepoEdges:     "template-v1",
+		store.ColRepoFilesMeta: "template-v1",
+		store.ColMemoryEdges:   "template-v1",
+		store.ColSyncState:     "template-v1",
+	}
+	if len(summary.CollectionFormatsAfter) != len(wantFormats) {
+		t.Fatalf("lexical migrated collection count=%d, want %d (all=%+v)", len(summary.CollectionFormatsAfter), len(wantFormats), summary.CollectionFormatsAfter)
+	}
+	for colName, wantFmt := range wantFormats {
+		if gotFmt := summary.CollectionFormatsAfter[colName]; gotFmt != wantFmt {
+			t.Fatalf("lexical migrated %s format=%q, want %q (all=%+v)", colName, gotFmt, wantFmt, summary.CollectionFormatsAfter)
 		}
 	}
 
@@ -265,8 +280,8 @@ func TestDBMigrateFormat_LexicalRepoStoreAllEligibleUpgraded(t *testing.T) {
 	defer stAfter.Close()
 
 	eng := search.NewEngine(stAfter)
-	if res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "WaveguideSolver", TopK: 5}); err != nil || len(res.Hits) == 0 {
-		t.Fatalf("lexical post-migration SearchCode failed: hits=%d err=%v", len(res.Hits), err)
+	if res, err := eng.SearchCode(ctx, search.CodeOptions{Query: "WaveguideSolver", Ext: "go", TopK: 5}); err != nil || len(res.Hits) == 0 {
+		t.Fatalf("lexical post-migration filtered SearchCode failed: hits=%d err=%v", len(res.Hits), err)
 	}
 	if res, err := eng.PhraseSearch(ctx, search.PhraseOptions{Phrase: "slotted binary storage", TopK: 5}); err != nil || len(res.Hits) == 0 {
 		t.Fatalf("lexical post-migration PhraseSearch failed: hits=%d err=%v", len(res.Hits), err)
@@ -528,6 +543,13 @@ func TestDBExportImportJSONL_RoundTripAndFormatOverride(t *testing.T) {
 			if err := json.Unmarshal(expOut.Bytes(), &expSum); err != nil {
 				t.Fatalf("parse export summary: %v", err)
 			}
+			fi, err := os.Stat(jsonlFile)
+			if err != nil {
+				t.Fatalf("stat exported file: %v", err)
+			}
+			if perm := fi.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("exported file %s mode=%04o, want 0600", jsonlFile, perm)
+			}
 
 			dstDir := filepath.Join(tmpDir, "imported-"+tc.name)
 			var impOut, impErr bytes.Buffer
@@ -572,12 +594,14 @@ func TestDBMigrateFormat_BackupPreservationAndRollbackSafety(t *testing.T) {
 		t.Fatalf("original DB modified on invalid format error: before=%d after=%d", beforeSize, after)
 	}
 
-	// 2. Corrupt JSONL import must fail cleanly and not corrupt target DB.
+	// 2. Corrupt JSONL import into a fresh non-existent target must fail cleanly
+	// without creating a partial target directory or leaving stray staging dirs.
 	corruptFile := filepath.Join(t.TempDir(), "corrupt.jsonl")
 	if err := os.WriteFile(corruptFile, []byte("{\"type\":\"header\",\"version\":1}\n{not valid json\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	corruptTarget := filepath.Join(t.TempDir(), "corrupt-target")
+	corruptParent := t.TempDir()
+	corruptTarget := filepath.Join(corruptParent, "corrupt-target")
 	out.Reset()
 	errBuf.Reset()
 	if err := execDBImportJSONL([]string{
@@ -587,8 +611,46 @@ func TestDBMigrateFormat_BackupPreservationAndRollbackSafety(t *testing.T) {
 	}, strings.NewReader(""), &out, &errBuf); err == nil {
 		t.Fatalf("expected corrupt JSONL import to fail")
 	}
+	if _, err := os.Stat(corruptTarget); !os.IsNotExist(err) {
+		t.Fatalf("expected failed fresh import not to leave partial target dir %q (stat err=%v)", corruptTarget, err)
+	}
+	if leftovers, err := os.ReadDir(corruptParent); err != nil || len(leftovers) != 0 {
+		t.Fatalf("expected no stray staging dirs in %q, got %v (err=%v)", corruptParent, leftovers, err)
+	}
 
-	// 3. No stray .migrating. directories left next to dbDir and original DB still opens cleanly.
+	// 3. --keep-jsonl inside source DB directory must be rejected.
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBMigrateFormat([]string{
+		"--db", dbDir,
+		"--target-format", "template-v1",
+		"--keep-jsonl", filepath.Join(dbDir, "export.jsonl.zst"),
+	}, &out, &errBuf); err == nil {
+		t.Fatalf("expected --keep-jsonl inside source DB dir to be rejected")
+	}
+
+	// 4. Symlinked --db path must resolve cleanly for migrate-format.
+	symlinkPath := filepath.Join(t.TempDir(), "db-link")
+	if err := os.Symlink(dbDir, symlinkPath); err != nil {
+		t.Fatalf("symlink dbDir: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBMigrateFormat([]string{
+		"--db", symlinkPath,
+		"--target-format", "template-v1",
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("migrate-format via symlink %q failed: %v (stderr=%s)", symlinkPath, err, errBuf.String())
+	}
+	var symSum dbMigrateSummary
+	if err := json.Unmarshal(out.Bytes(), &symSum); err != nil {
+		t.Fatalf("parse symlink migration summary: %v", err)
+	}
+	if symSum.CollectionFormatsAfter[store.ColRepoSymbols] != "template-v1" || symSum.CollectionFormatsAfter[store.ColCodeGraphAdj] != "bson" {
+		t.Fatalf("unexpected formats after symlink migration: %+v", symSum.CollectionFormatsAfter)
+	}
+
+	// 5. No stray .migrating. directories left next to dbDir and original DB still opens cleanly.
 	entries, err := os.ReadDir(filepath.Dir(dbDir))
 	if err != nil {
 		t.Fatal(err)
@@ -605,14 +667,17 @@ func TestDBMigrateFormat_BackupPreservationAndRollbackSafety(t *testing.T) {
 	_ = st.Close()
 }
 
-func BenchmarkDBMigrateFormat_DiskSize(b *testing.B) {
+func TestDBMigrateFormat_DiskSize(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping disk-size measurement in -short mode")
+	}
 	ctx := context.Background()
 
 	// 1. Realistic control.db (800 MCP events + 120 turns + 60 messages + 40 leases + 30 presence).
-	ctrlDir := filepath.Join(b.TempDir(), "control")
+	ctrlDir := filepath.Join(t.TempDir(), "control")
 	cs, err := telemetry.OpenControlStore(ctrlDir)
 	if err != nil {
-		b.Fatalf("OpenControlStore: %v", err)
+		t.Fatalf("OpenControlStore: %v", err)
 	}
 	tools := []string{"search_code", "find_symbol", "get_file_context", "memory_pack", "register_turn", "phrase_search"}
 	for i := 0; i < 800; i++ {
@@ -634,7 +699,7 @@ func BenchmarkDBMigrateFormat_DiskSize(b *testing.B) {
 			LatencyMs:       int64(3 + i%12),
 			Hits:            5,
 		}); err != nil {
-			b.Fatalf("RecordEvent %d: %v", i, err)
+			t.Fatalf("RecordEvent %d: %v", i, err)
 		}
 	}
 	for i := 0; i < 120; i++ {
@@ -649,7 +714,7 @@ func BenchmarkDBMigrateFormat_DiskSize(b *testing.B) {
 			Summary:    fmt.Sprintf("Completed turn %d verifying TemplateV1 storage layout and query parity", i),
 			NextAction: "Run verification suite",
 		}); err != nil {
-			b.Fatalf("RecordTurn %d: %v", i, err)
+			t.Fatalf("RecordTurn %d: %v", i, err)
 		}
 	}
 	for i := 0; i < 60; i++ {
@@ -662,7 +727,7 @@ func BenchmarkDBMigrateFormat_DiskSize(b *testing.B) {
 			Priority:    "normal",
 		})
 		if err != nil {
-			b.Fatalf("SendMessage %d: %v", i, err)
+			t.Fatalf("SendMessage %d: %v", i, err)
 		}
 		_, _ = cs.Coord().AckMessages(ctx, coord.AckInput{AgentID: "codex-5.4", MessageIDs: []string{m.ID}})
 	}
@@ -685,23 +750,23 @@ func BenchmarkDBMigrateFormat_DiskSize(b *testing.B) {
 		})
 	}
 	if err := cs.Close(); err != nil {
-		b.Fatalf("close control store: %v", err)
+		t.Fatalf("close control store: %v", err)
 	}
 
 	var out, errBuf bytes.Buffer
 	if err := execDBMigrateFormat([]string{"--db", ctrlDir, "--target-format", "json"}, &out, &errBuf); err != nil {
-		b.Fatalf("control -> json: %v (%s)", err, errBuf.String())
+		t.Fatalf("control -> json: %v (%s)", err, errBuf.String())
 	}
 	out.Reset()
 	errBuf.Reset()
 	if err := execDBMigrateFormat([]string{"--db", ctrlDir, "--target-format", "template-v1"}, &out, &errBuf); err != nil {
-		b.Fatalf("control json -> template-v1: %v (%s)", err, errBuf.String())
+		t.Fatalf("control json -> template-v1: %v (%s)", err, errBuf.String())
 	}
 	var ctrlSum dbMigrateSummary
 	if err := json.Unmarshal(out.Bytes(), &ctrlSum); err != nil {
-		b.Fatalf("unmarshal control summary: %v", err)
+		t.Fatalf("unmarshal control summary: %v", err)
 	}
-	b.Logf("DISK_CONTROL_DB docs=%d json_bytes=%d (%.3f MiB) template_v1_bytes=%d (%.3f MiB) saved_bytes=%d (%.2f%%)",
+	t.Logf("DISK_CONTROL_DB docs=%d json_bytes=%d (%.3f MiB) template_v1_bytes=%d (%.3f MiB) saved_bytes=%d (%.2f%%)",
 		ctrlSum.Documents, ctrlSum.BeforeBytes, float64(ctrlSum.BeforeBytes)/(1024*1024),
 		ctrlSum.AfterBytes, float64(ctrlSum.AfterBytes)/(1024*1024),
 		ctrlSum.SavedBytes, ctrlSum.SavedPct)
@@ -709,47 +774,47 @@ func BenchmarkDBMigrateFormat_DiskSize(b *testing.B) {
 	// 2. Realistic lexical repo store (indexing this repository checkout!).
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
-		b.Fatalf("abs repo root: %v", err)
+		t.Fatalf("abs repo root: %v", err)
 	}
 	repoCfg, err := config.DefaultConfig(repoRoot)
 	if err != nil {
-		b.Fatalf("DefaultConfig: %v", err)
+		t.Fatalf("DefaultConfig: %v", err)
 	}
-	repoCfg.DataDir = filepath.Join(b.TempDir(), "repo-data")
+	repoCfg.DataDir = filepath.Join(t.TempDir(), "repo-data")
 	repoCfg.GitHubRepo = "snissn/treedb-repo-mcp"
 	repoCfg.DisableGitHub = true
 
 	st, err := store.Open(repoCfg, false)
 	if err != nil {
-		b.Fatalf("store.Open: %v", err)
+		t.Fatalf("store.Open: %v", err)
 	}
 	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
 		_ = st.Close()
-		b.Fatalf("SyncRepo: %v", err)
+		t.Fatalf("SyncRepo: %v", err)
 	}
 	if _, err := st.Maintain(ctx, true, true); err != nil {
 		_ = st.Close()
-		b.Fatalf("Maintain: %v", err)
+		t.Fatalf("Maintain: %v", err)
 	}
 	if err := st.Close(); err != nil {
-		b.Fatalf("Close repo store: %v", err)
+		t.Fatalf("Close repo store: %v", err)
 	}
 
 	out.Reset()
 	errBuf.Reset()
 	if err := execDBMigrateFormat([]string{"--db", repoCfg.DataDir, "--target-format", "json"}, &out, &errBuf); err != nil {
-		b.Fatalf("repo -> json: %v (%s)", err, errBuf.String())
+		t.Fatalf("repo -> json: %v (%s)", err, errBuf.String())
 	}
 	out.Reset()
 	errBuf.Reset()
 	if err := execDBMigrateFormat([]string{"--db", repoCfg.DataDir, "--target-format", "template-v1"}, &out, &errBuf); err != nil {
-		b.Fatalf("repo json -> template-v1: %v (%s)", err, errBuf.String())
+		t.Fatalf("repo json -> template-v1: %v (%s)", err, errBuf.String())
 	}
 	var repoSum dbMigrateSummary
 	if err := json.Unmarshal(out.Bytes(), &repoSum); err != nil {
-		b.Fatalf("unmarshal repo summary: %v", err)
+		t.Fatalf("unmarshal repo summary: %v", err)
 	}
-	b.Logf("DISK_REPO_LEXICAL docs=%d json_bytes=%d (%.3f MiB) template_v1_bytes=%d (%.3f MiB) saved_bytes=%d (%.2f%%)",
+	t.Logf("DISK_REPO_LEXICAL docs=%d json_bytes=%d (%.3f MiB) template_v1_bytes=%d (%.3f MiB) saved_bytes=%d (%.2f%%)",
 		repoSum.Documents, repoSum.BeforeBytes, float64(repoSum.BeforeBytes)/(1024*1024),
 		repoSum.AfterBytes, float64(repoSum.AfterBytes)/(1024*1024),
 		repoSum.SavedBytes, repoSum.SavedPct)

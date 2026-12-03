@@ -225,3 +225,81 @@ func TestDocCodecRoundTripBothFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestScanChunkChildIDsByPrefix_SkipsKeysBeforeHash(t *testing.T) {
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+
+	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	defer closeDB()
+
+	mgr := collections.NewCollectionManager(backend)
+	defer mgr.Close()
+
+	// Create a TemplateV1 collection WITHOUT a chunk_parent index so ChunkChildren
+	// and DeleteChunkedDocuments exercise scanChunkChildIDsByPrefix.
+	meta := &collections.CollectionMeta{
+		Name: "no_parent_idx",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("no_parent_idx")
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+
+	// ASCII order: '"' (0x22) < '#' (0x23) < '$' (0x24).
+	// Key `p1"sibling` sorts strictly after `p1"` (the start cursor) and strictly
+	// before `p1#0` (the first true child). Prefix scanning MUST skip it instead
+	// of stopping early.
+	ids := [][]byte{
+		[]byte(`p1"sibling`),
+		[]byte("p1#0"),
+		[]byte("p1#1"),
+		[]byte("p1$after"),
+	}
+	docs := [][]byte{
+		[]byte(`{"id":"p1\"sibling","kind":"unrelated"}`),
+		[]byte(`{"id":"p1#0","kind":"chunk"}`),
+		[]byte(`{"id":"p1#1","kind":"chunk"}`),
+		[]byte(`{"id":"p1$after","kind":"unrelated"}`),
+	}
+	if _, err := doccodec.InsertBatchJSON(col, ids, docs); err != nil {
+		t.Fatalf("InsertBatchJSON: %v", err)
+	}
+
+	children, err := doccodec.ChunkChildren(col, []byte("p1"))
+	if err != nil {
+		t.Fatalf("ChunkChildren: %v", err)
+	}
+	if len(children) != 2 || string(children[0]) != "p1#0" || string(children[1]) != "p1#1" {
+		t.Fatalf("ChunkChildren got %q, want [p1#0 p1#1]", children)
+	}
+
+	deleted, err := doccodec.DeleteChunkedDocuments(col, [][]byte{[]byte("p1")})
+	if err != nil || deleted != 2 {
+		t.Fatalf("DeleteChunkedDocuments: deleted=%d err=%v, want deleted=2 err=nil", deleted, err)
+	}
+
+	// Verify unrelated keys before and after '#' were NOT touched.
+	for _, keepID := range [][]byte{[]byte(`p1"sibling`), []byte("p1$after")} {
+		raw, err := doccodec.GetJSON(col, keepID)
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("expected unrelated key %q to remain intact: len=%d err=%v", string(keepID), len(raw), err)
+		}
+	}
+	afterChildren, err := doccodec.ChunkChildren(col, []byte("p1"))
+	if err != nil || len(afterChildren) != 0 {
+		t.Fatalf("ChunkChildren after delete: len=%d err=%v", len(afterChildren), err)
+	}
+}

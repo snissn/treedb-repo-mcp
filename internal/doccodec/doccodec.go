@@ -3,12 +3,9 @@ package doccodec
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"sort"
-	"strings"
 
-	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 )
@@ -56,11 +53,23 @@ func HybridScalarFilterStrategy(col *collections.Collection) collections.HybridS
 	return collections.HybridScalarFilterStrategyPrefilter
 }
 
+func hasScalarIndex(col *collections.Collection, name string) bool {
+	if col == nil || name == "" {
+		return false
+	}
+	for _, idx := range col.MetaView().Indexes {
+		if idx.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // ChunkChildren returns ordered child chunk IDs for parentID.
 // For DocumentFormatJSON collections, delegates to col.ChunkChildren.
 // For DocumentFormatTemplateV1 collections, uses the chunk_parent secondary
-// index (with prefix-scan fallback) and sorts by chunk ordinal, because
-// gomap's ChunkChildren parses raw stored bytes as JSON.
+// index (with prefix-scan fallback when the index is not defined) and sorts by
+// chunk ordinal, because gomap's ChunkChildren parses raw stored bytes as JSON.
 func ChunkChildren(col *collections.Collection, parentID []byte) ([][]byte, error) {
 	if col == nil || len(parentID) == 0 {
 		return nil, nil
@@ -72,12 +81,17 @@ func ChunkChildren(col *collections.Collection, parentID []byte) ([][]byte, erro
 	if err := chunking.ValidateParentID(parentStr); err != nil {
 		return nil, err
 	}
-	ids, err := col.FindByIndexValue("chunk_parent", parentStr)
-	if err != nil {
+	var (
+		ids [][]byte
+		err error
+	)
+	if hasScalarIndex(col, "chunk_parent") {
+		ids, err = col.FindByIndexValue("chunk_parent", parentStr)
+	} else {
 		ids, err = scanChunkChildIDsByPrefix(col, parentID)
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	type childOrd struct {
 		id  []byte
@@ -104,8 +118,8 @@ func ChunkChildren(col *collections.Collection, parentID []byte) ([][]byte, erro
 // DeleteChunkedDocuments deletes all child chunk documents belonging to
 // parentIDs. For DocumentFormatJSON collections, delegates to
 // col.DeleteChunkedDocuments. For DocumentFormatTemplateV1 collections, resolves
-// child IDs via the chunk_parent secondary index (with prefix-scan fallback)
-// and deletes them via DeleteBatch.
+// child IDs via the chunk_parent secondary index (with prefix-scan fallback
+// when the index is not defined) and deletes them via DeleteBatch.
 func DeleteChunkedDocuments(col *collections.Collection, parentIDs [][]byte) (int, error) {
 	if col == nil || len(parentIDs) == 0 {
 		return 0, nil
@@ -113,19 +127,24 @@ func DeleteChunkedDocuments(col *collections.Collection, parentIDs [][]byte) (in
 	if !IsTemplateV1(col) {
 		return col.DeleteChunkedDocuments(parentIDs)
 	}
+	useIndex := hasScalarIndex(col, "chunk_parent")
 	seen := make(map[string]struct{}, len(parentIDs)*2)
 	idsToDelete := make([][]byte, 0, len(parentIDs)*2)
 	for _, parentID := range parentIDs {
 		if len(parentID) == 0 {
 			continue
 		}
-		parentStr := string(parentID)
-		childIDs, err := col.FindByIndexValue("chunk_parent", parentStr)
-		if err != nil {
+		var (
+			childIDs [][]byte
+			err      error
+		)
+		if useIndex {
+			childIDs, err = col.FindByIndexValue("chunk_parent", string(parentID))
+		} else {
 			childIDs, err = scanChunkChildIDsByPrefix(col, parentID)
-			if err != nil {
-				return 0, err
-			}
+		}
+		if err != nil {
+			return 0, err
 		}
 		for _, cid := range childIDs {
 			key := string(cid)
@@ -158,6 +177,9 @@ func scanChunkChildIDsByPrefix(col *collections.Collection, parentID []byte) ([]
 		stop := false
 		more, err := col.ScanDocumentsAfterFunc(afterID, pageSize, func(rec collections.DocumentRecord) (bool, error) {
 			lastID = append(lastID[:0], rec.ID...)
+			if bytes.Compare(rec.ID, prefix) < 0 {
+				return true, nil
+			}
 			if !bytes.HasPrefix(rec.ID, prefix) {
 				stop = true
 				return false, nil
@@ -217,7 +239,10 @@ func UpsertJSON(col *collections.Collection, id, rawJSON []byte) (inserted bool,
 		return false, err
 	}
 	existing, err := col.Get(id)
-	if err != nil || len(existing) == 0 {
+	if err != nil {
+		return false, err
+	}
+	if len(existing) == 0 {
 		_, err = col.Insert(id, doc)
 		return err == nil, err
 	}
@@ -533,278 +558,4 @@ func MaterializeHybridResults(col *collections.Collection, results []collections
 		results[i].Document = arena[start:len(arena):len(arena)]
 	}
 	return nil
-}
-
-// SearchHybrid executes col.SearchHybrid(opts), materializing returned
-// documents to JSON when col uses DocumentFormatTemplateV1. On TemplateV1
-// collections (where gomap does not persist scalar index state for
-// IndexStatePostfilter), if a broad scalar prefilter exceeds gomap's bounded
-// lookup limit, it retries the bounded lexical/phrase search unfiltered and
-// post-filters the materialized candidate documents against opts.ScalarFilter
-// without full primary collection scans.
-func SearchHybrid(col *collections.Collection, opts collections.HybridSearchOptions) (collections.HybridSearchResponse, error) {
-	resp, err := col.SearchHybrid(opts)
-	if err == nil {
-		if opts.IncludeDocuments {
-			if mErr := MaterializeHybridResults(col, resp.Results); mErr != nil {
-				return resp, mErr
-			}
-		}
-		return resp, nil
-	}
-	if opts.ScalarFilter == nil || !IsTemplateV1(col) ||
-		!errors.Is(err, collections.ErrHybridSearchIndexUnavailable) ||
-		!strings.Contains(err.Error(), "exceeded bounded lookup limit") {
-		return resp, err
-	}
-
-	unfiltered := opts
-	unfiltered.ScalarFilter = nil
-	unfiltered.ScalarFilterStrategy = ""
-	unfiltered.IncludeDocuments = true
-	unfiltered.MaxChunksPerParent = 0
-	targetTopK := opts.TopK
-	if targetTopK <= 0 {
-		targetTopK = 10
-	}
-	overfetch := targetTopK * 16
-	if overfetch < 256 {
-		overfetch = 256
-	}
-	if overfetch > 1024 {
-		overfetch = 1024
-	}
-	if overfetch < targetTopK {
-		overfetch = targetTopK
-	}
-	unfiltered.TopK = overfetch
-
-	resp, err = col.SearchHybrid(unfiltered)
-	if err != nil {
-		return resp, err
-	}
-	if mErr := MaterializeHybridResults(col, resp.Results); mErr != nil {
-		return resp, mErr
-	}
-
-	meta := col.MetaView()
-	idxByName := make(map[string]collections.IndexDefinition, len(meta.Indexes))
-	for _, idx := range meta.Indexes {
-		idxByName[idx.Name] = idx
-	}
-	leaves := flattenScalarFilterLeaves(*opts.ScalarFilter)
-
-	filtered := make([]collections.HybridSearchResult, 0, min(len(resp.Results), targetTopK))
-	var parentCounts map[string]int
-	if opts.MaxChunksPerParent > 0 {
-		parentCounts = make(map[string]int, targetTopK)
-	}
-	for _, r := range resp.Results {
-		if !r.DocumentFound || len(r.Document) == 0 {
-			continue
-		}
-		if !docMatchesScalarLeaves(r.Document, leaves, idxByName) {
-			continue
-		}
-		if opts.MaxChunksPerParent > 0 {
-			parent := string(r.ID)
-			if p, _, ok := chunking.ParseChildID(parent); ok {
-				parent = p
-			}
-			if parentCounts[parent] >= opts.MaxChunksPerParent {
-				continue
-			}
-			parentCounts[parent]++
-		}
-		r.Rank = len(filtered) + 1
-		if !opts.IncludeDocuments {
-			r.Document = nil
-			r.DocumentFound = false
-		}
-		filtered = append(filtered, r)
-		if len(filtered) >= targetTopK {
-			break
-		}
-	}
-	resp.Results = filtered
-	return resp, nil
-}
-
-func flattenScalarFilterLeaves(f collections.HybridScalarFilter) []collections.HybridScalarFilter {
-	if len(f.And) == 0 {
-		if f.IndexName == "" {
-			return nil
-		}
-		return []collections.HybridScalarFilter{f}
-	}
-	var out []collections.HybridScalarFilter
-	for _, child := range f.And {
-		out = append(out, flattenScalarFilterLeaves(child)...)
-	}
-	return out
-}
-
-func docMatchesScalarLeaves(doc []byte, leaves []collections.HybridScalarFilter, idxByName map[string]collections.IndexDefinition) bool {
-	for _, leaf := range leaves {
-		idx, ok := idxByName[leaf.IndexName]
-		if !ok {
-			return false
-		}
-		path := strings.Split(idx.Field, ".")
-		val, dt, _, err := jsonparser.Get(doc, path...)
-		if err != nil {
-			return false
-		}
-		if !jsonFieldMatchesScalarLeaf(val, dt, leaf, idx.ValueType) {
-			return false
-		}
-	}
-	return true
-}
-
-func jsonFieldMatchesScalarLeaf(val []byte, dt jsonparser.ValueType, leaf collections.HybridScalarFilter, valType collections.IndexValueType) bool {
-	if dt == jsonparser.Array {
-		matched := false
-		_, _ = jsonparser.ArrayEach(val, func(elem []byte, elemType jsonparser.ValueType, _ int, elemErr error) {
-			if matched || elemErr != nil {
-				return
-			}
-			if jsonScalarMatchesLeaf(elem, elemType, leaf, valType) {
-				matched = true
-			}
-		})
-		return matched
-	}
-	return jsonScalarMatchesLeaf(val, dt, leaf, valType)
-}
-
-func jsonScalarMatchesLeaf(val []byte, dt jsonparser.ValueType, leaf collections.HybridScalarFilter, valType collections.IndexValueType) bool {
-	if leaf.Range != nil {
-		switch valType {
-		case collections.IndexValueInt64:
-			if dt != jsonparser.Number {
-				return false
-			}
-			n, err := jsonparser.ParseInt(val)
-			if err != nil {
-				return false
-			}
-			if !leaf.Range.Lower.Unbounded && leaf.Range.Lower.Value != nil {
-				lo, ok := asInt64(leaf.Range.Lower.Value)
-				if !ok {
-					return false
-				}
-				if leaf.Range.Lower.Inclusive {
-					if n < lo {
-						return false
-					}
-				} else if n <= lo {
-					return false
-				}
-			}
-			if !leaf.Range.Upper.Unbounded && leaf.Range.Upper.Value != nil {
-				hi, ok := asInt64(leaf.Range.Upper.Value)
-				if !ok {
-					return false
-				}
-				if leaf.Range.Upper.Inclusive {
-					if n > hi {
-						return false
-					}
-				} else if n >= hi {
-					return false
-				}
-			}
-			return true
-		case collections.IndexValueString:
-			if dt != jsonparser.String {
-				return false
-			}
-			s, err := jsonparser.ParseString(val)
-			if err != nil {
-				return false
-			}
-			if !leaf.Range.Lower.Unbounded && leaf.Range.Lower.Value != nil {
-				lo, ok := leaf.Range.Lower.Value.(string)
-				if !ok {
-					return false
-				}
-				if leaf.Range.Lower.Inclusive {
-					if s < lo {
-						return false
-					}
-				} else if s <= lo {
-					return false
-				}
-			}
-			if !leaf.Range.Upper.Unbounded && leaf.Range.Upper.Value != nil {
-				hi, ok := leaf.Range.Upper.Value.(string)
-				if !ok {
-					return false
-				}
-				if leaf.Range.Upper.Inclusive {
-					if s > hi {
-						return false
-					}
-				} else if s >= hi {
-					return false
-				}
-			}
-			return true
-		default:
-			return false
-		}
-	}
-
-	switch valType {
-	case collections.IndexValueString:
-		if dt != jsonparser.String {
-			return false
-		}
-		want, ok := leaf.Value.(string)
-		if !ok {
-			return false
-		}
-		got, err := jsonparser.ParseString(val)
-		return err == nil && got == want
-	case collections.IndexValueBool:
-		if dt != jsonparser.Boolean {
-			return false
-		}
-		want, ok := leaf.Value.(bool)
-		if !ok {
-			return false
-		}
-		got, err := jsonparser.ParseBoolean(val)
-		return err == nil && got == want
-	case collections.IndexValueInt64:
-		if dt != jsonparser.Number {
-			return false
-		}
-		want, ok := asInt64(leaf.Value)
-		if !ok {
-			return false
-		}
-		got, err := jsonparser.ParseInt(val)
-		return err == nil && got == want
-	default:
-		return false
-	}
-}
-
-func asInt64(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int64:
-		return x, true
-	case int:
-		return int64(x), true
-	case int32:
-		return int64(x), true
-	case uint64:
-		return int64(x), true
-	case uint32:
-		return int64(x), true
-	default:
-		return 0, false
-	}
 }

@@ -537,8 +537,13 @@ func searchHybridWithRetry(col *collections.Collection, opts collections.HybridS
 				return collections.HybridSearchResponse{}, ctxErr
 			}
 		}
-		resp, err = doccodec.SearchHybrid(col, opts)
+		resp, err = col.SearchHybrid(opts)
 		if err == nil || !errors.Is(err, collections.ErrHybridSearchStaleIndex) {
+			if err == nil && opts.IncludeDocuments {
+				if mErr := doccodec.MaterializeHybridResults(col, resp.Results); mErr != nil {
+					return resp, mErr
+				}
+			}
 			return resp, err
 		}
 	}

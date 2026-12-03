@@ -1073,7 +1073,10 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	changed := false
 	for _, id := range ids {
 		raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
-		if err != nil || len(raw) == 0 {
+		if err != nil {
+			return AckResult{}, fmt.Errorf("coord: read message %q: %w", id, err)
+		}
+		if len(raw) == 0 {
 			res.Missing = append(res.Missing, id)
 			continue
 		}
@@ -1197,11 +1200,16 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 
 	var existing LeaseRecord
 	hasExisting := false
-	if raw, err := doccodec.GetJSON(s.leaseCol, []byte(key)); err == nil && len(raw) > 0 {
-		if err := DecodeLeaseRecord(raw, &existing); err == nil {
-			existing = hydrateLease(existing, now)
-			hasExisting = true
+	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
+	if err != nil {
+		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
+	}
+	if len(raw) > 0 {
+		if err := DecodeLeaseRecord(raw, &existing); err != nil {
+			return LeaseResult{}, fmt.Errorf("coord: decode lease %q: %w", resource, err)
 		}
+		existing = hydrateLease(existing, now)
+		hasExisting = true
 	}
 
 	// 1. Check exact resource collision or idempotent same-holder renewal.
@@ -1350,7 +1358,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		OverrideHistory:  history,
 	}
 	populateLeaseLowerFields(&rec)
-	raw, err := jsoncodec.Marshal(rec)
+	raw, err = jsoncodec.Marshal(rec)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -1415,7 +1423,10 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 	nowUnix := now.Unix()
 
 	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
-	if err != nil || len(raw) == 0 {
+	if err != nil {
+		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
+	}
+	if len(raw) == 0 {
 		return LeaseResult{
 			OK:       false,
 			Conflict: "LEASE_NOT_FOUND",
@@ -1539,7 +1550,10 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 	nowUnix := now.Unix()
 
 	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
-	if err != nil || len(raw) == 0 {
+	if err != nil {
+		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
+	}
+	if len(raw) == 0 {
 		return LeaseResult{
 			OK:       false,
 			Conflict: "LEASE_NOT_FOUND",
@@ -1628,11 +1642,16 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 
 	var existing LeaseRecord
 	hasExisting := false
-	if raw, err := doccodec.GetJSON(s.leaseCol, []byte(key)); err == nil && len(raw) > 0 {
-		if err := DecodeLeaseRecord(raw, &existing); err == nil {
-			existing = hydrateLease(existing, now)
-			hasExisting = true
+	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
+	if err != nil {
+		return LeaseResult{}, fmt.Errorf("coord: read lease %q: %w", resource, err)
+	}
+	if len(raw) > 0 {
+		if err := DecodeLeaseRecord(raw, &existing); err != nil {
+			return LeaseResult{}, fmt.Errorf("coord: decode lease %q: %w", resource, err)
 		}
+		existing = hydrateLease(existing, now)
+		hasExisting = true
 	}
 
 	if hasExisting && existing.State == "active" && !in.Force {
@@ -1727,7 +1746,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 	}
 	populateLeaseLowerFields(&rec)
 
-	raw, err := jsoncodec.Marshal(rec)
+	raw, err = jsoncodec.Marshal(rec)
 	if err != nil {
 		return LeaseResult{}, err
 	}
@@ -1779,7 +1798,10 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 	raw, err := doccodec.GetJSON(s.leaseCol, []byte(key))
 	now := s.now()
 	s.mu.RUnlock()
-	if err != nil || len(raw) == 0 {
+	if err != nil {
+		return nil, fmt.Errorf("coord: read lease %q: %w", resource, err)
+	}
+	if len(raw) == 0 {
 		return nil, nil
 	}
 	var rec LeaseRecord

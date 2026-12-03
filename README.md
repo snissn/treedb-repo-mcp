@@ -239,7 +239,7 @@ treedb-repo-mcp query --repo /path/to/repo --data-dir /path/to/data --target phr
 
 ## Storage Format & JSONL Migration CLI
 
-Newly created stores use TreeDB's slotted binary `template-v1` document format (`DocumentFormatTemplateV1`) for all eligible collections—eliminating repeated JSON field keys on disk while preserving `bson` for `code_graph_adj` and `json` for embedding-enabled `ColumnStore` vector collections (`repo_chunks`, `gh_items`, `gh_comments`, `agent_memories`). Existing legacy `json` databases remain fully backward-compatible on open, read, write, and search.
+Newly created stores use TreeDB's slotted binary `template-v1` document format (`DocumentFormatTemplateV1`) for all 12 eligible collections (`repo_symbols`, `repo_edges`, `repo_files_meta`, `sync_state`, `memory_edges`, `agent_turns`, `mcp_events`, `repo_usage`, `agent_messages`, `agent_leases`, `coord_turns`, `agent_presence`)—eliminating repeated JSON field keys on disk while preserving `bson` for `code_graph_adj` and `json` for the 4 hybrid-searchable / vector-capable collections (`repo_chunks`, `gh_items`, `gh_comments`, `agent_memories`, which rely on `IndexStatePostfilter` and optional `ColumnStore` float32 vector projection). Existing legacy `json` databases remain fully backward-compatible on open, read, write, and search.
 
 Stop the daemon before running offline JSONL exports or in-place format migrations (built on TreeDB's first-class JSONL migration API; see [`snissn/gomap/TreeDB/docs/guides/jsonl-migration.md`](https://github.com/snissn/gomap/blob/main/TreeDB/docs/guides/jsonl-migration.md)):
 
@@ -253,7 +253,7 @@ treedb-repo-mcp db export-jsonl --db ~/.local/share/treedb-repo-mcp/control.db -
 treedb-repo-mcp db import-jsonl --db /tmp/control-migrated.db --in /tmp/control.jsonl.zst --target-format template-v1
 ```
 
-`db migrate-format` automatically preserves `bson` collections (`--preserve-bson=true`), preserves typed-storage/`ColumnStore` vector collections (`--preserve-typed-storage=true`) and rebuilds their vector indexes without re-embedding, verifies exact per-collection document counts and formats on a fresh reopen before swapping, and keeps a timestamped `.bak.<timestamp>` backup of the original database.
+`db migrate-format` automatically preserves `bson` collections (`--preserve-bson=true`), preserves the 4 hybrid-searchable collections (`repo_chunks`, `gh_items`, `gh_comments`, `agent_memories`) and typed-storage/`ColumnStore` vector collections (`--preserve-typed-storage=true`) on `json` (rebuilding vector indexes without re-embedding), verifies exact per-collection document counts and formats on a fresh reopen before swapping, and keeps a timestamped `.bak.<timestamp>` backup of the original database.
 
 ## Bundled Agent Skills (Installed Automatically by `treedb-repo-mcp setup`)
 

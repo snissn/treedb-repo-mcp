@@ -782,23 +782,18 @@ func upgradeRepoEdgesToV2(col *collections.Collection) error {
 	return nil
 }
 
-// vectorCollectionDocumentFormat returns DocumentFormatJSON when embeddings
-// (ColumnStore) are enabled because InsertBatchWithStatsValidatedFloat32Projection
-// requires DocumentFormatJSON, and DocumentFormatTemplateV1 in lexical-only mode.
-func (s *Store) vectorCollectionDocumentFormat() collections.DocumentFormat {
-	if s.optionalColumnStore() != nil {
-		return collections.DocumentFormatJSON
-	}
-	return collections.DocumentFormatTemplateV1
-}
-
 func (s *Store) ensureCollections() error {
-	vecDocFormat := s.vectorCollectionDocumentFormat()
+	// Keep the 4 hybrid-searchable collections (repo_chunks, gh_items, gh_comments,
+	// agent_memories) on DocumentFormatJSON consistently both with and without
+	// embeddings so TreeDB's native HybridScalarFilterStrategyIndexStatePostfilter
+	// (which requires persisted scalar index state) and ColumnStore float32 vector
+	// projection both remain active. All other 5 JSON repo collections use
+	// DocumentFormatTemplateV1; code_graph_adj stays DocumentFormatBSON.
 	metas := []*collections.CollectionMeta{
 		{
 			Name: ColRepoChunks,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          vecDocFormat,
+				DocumentFormat:          collections.DocumentFormatJSON,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore(),
@@ -873,7 +868,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColGHItems,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          vecDocFormat,
+				DocumentFormat:          collections.DocumentFormatJSON,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
@@ -908,7 +903,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColGHComments,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          vecDocFormat,
+				DocumentFormat:          collections.DocumentFormatJSON,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
 				ColumnStore:             s.optionalColumnStore(),
@@ -940,7 +935,7 @@ func (s *Store) ensureCollections() error {
 		{
 			Name: ColAgentMemories,
 			Options: collections.CollectionOptions{
-				DocumentFormat:          vecDocFormat,
+				DocumentFormat:          collections.DocumentFormatJSON,
 				AllowArrayValuesInIndex: true,
 				DataRootStoragePolicy:   collections.RootStorageDefault,
 				IndexStateStoragePolicy: collections.RootStorageDefault,
