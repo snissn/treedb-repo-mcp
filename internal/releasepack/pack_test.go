@@ -1,0 +1,763 @@
+package releasepack_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/compress/zstd"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func seedCommandWALDurableStore(t *testing.T, headSHA string) (config.Config, string) {
+	t.Helper()
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	cfg := config.Config{
+		DataDir:           dataDir,
+		GitHubRepo:        "snissn/releasepack-fixture",
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileCommandWALDurable,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open RW: %v", err)
+	}
+
+	docs := []struct {
+		id  string
+		raw string
+	}{
+		{
+			id:  "pkg/solver.go#0",
+			raw: `{"path":"pkg/solver.go","title":"solver.go","heading":"Solver","body":"package pkg\n\nfunc QuantumPhotonicSolver(n int) int {\n\treturn n * 7\n}\n","chunk_parent":"pkg/solver.go","meta":{"top_dir":"pkg","sub_dir":"pkg","ext":".go","lang":"go","updated_at":1700000001}}`,
+		},
+		{
+			id:  "README.md#0",
+			raw: `{"path":"README.md","title":"README.md","heading":"Overview","body":"# ReleasePack Fixture\n\nZero-rebuild physical TreeDB index packs stream with zstd.\n","chunk_parent":"README.md","meta":{"top_dir":".","sub_dir":".","ext":".md","lang":"markdown","updated_at":1700000002}}`,
+		},
+	}
+	ids := make([][]byte, 0, len(docs))
+	raws := make([][]byte, 0, len(docs))
+	for _, d := range docs {
+		ids = append(ids, []byte(d.id))
+		raws = append(raws, []byte(d.raw))
+	}
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, ids, raws); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertBatchJSON: %v", err)
+	}
+	if err := st.PutSyncState("repo", store.SyncStateRecord{
+		SchemaVersion:  store.SchemaVersion,
+		GitHubRepo:     cfg.GitHubRepo,
+		HeadSHA:        headSHA,
+		FilesIndexed:   2,
+		ChunksIndexed:  2,
+		SymbolsIndexed: 1,
+		SyncedAt:       time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC),
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("PutSyncState: %v", err)
+	}
+
+	if err := st.PreparePortableSnapshot(ctx); err != nil {
+		_ = st.Close()
+		t.Fatalf("PreparePortableSnapshot: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close RW: %v", err)
+	}
+
+	// Plant extra ephemeral artifacts and a symlink to verify exclusion.
+	dbDir := cfg.DBDir()
+	if err := os.MkdirAll(filepath.Join(dbDir, "wal"), 0o755); err != nil {
+		t.Fatalf("mkdir wal: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "wal", "000001.wal"), []byte("ephemeral-wal"), 0o644); err != nil {
+		t.Fatalf("write dummy wal: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "LOCK"), []byte("lock"), 0o644); err != nil {
+		t.Fatalf("write dummy LOCK: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "INIT.LOCK"), []byte("init-lock"), 0o644); err != nil {
+		t.Fatalf("write dummy INIT.LOCK: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "stale.tmp"), []byte("tmp"), 0o644); err != nil {
+		t.Fatalf("write stale.tmp: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dbDir, "other.lock"), []byte("lock"), 0o644); err != nil {
+		t.Fatalf("write other.lock: %v", err)
+	}
+	_ = os.Symlink(filepath.Join(dbDir, "index.db"), filepath.Join(dbDir, "index-link.db"))
+
+	return cfg, dataDir
+}
+
+func listTarEntries(t *testing.T, archivePath string) []string {
+	t.Helper()
+	f, err := os.Open(archivePath)
+	if err != nil {
+		t.Fatalf("open archive: %v", err)
+	}
+	defer f.Close()
+	zr, err := zstd.NewReader(f)
+	if err != nil {
+		t.Fatalf("zstd.NewReader: %v", err)
+	}
+	defer zr.Close()
+	tr := tar.NewReader(zr)
+	var names []string
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar.Next: %v", err)
+		}
+		names = append(names, hdr.Name)
+	}
+	return names
+}
+
+func TestPackPhysicalStoreExcludesWALAndLocks(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "0123456789abcdef0123456789abcdef01234567"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	outDir := filepath.Join(t.TempDir(), "out")
+	fixedTime := time.Date(2026, 4, 2, 10, 30, 0, 0, time.UTC)
+
+	res, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:              dataDir,
+		OutDir:               outDir,
+		SchemaVersion:        store.SchemaVersion,
+		TreeDBRepoMCPVersion: "0.9.0-test",
+		Repo:                 "snissn/releasepack-fixture",
+		GitRef:               "refs/heads/main",
+		Tag:                  "treedb-index-latest",
+		IndexedSHA:           headSHA,
+		BuiltAt:              fixedTime,
+		FilesIndexed:         2,
+		ChunksIndexed:        2,
+		SymbolsIndexed:       1,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+
+	wantArchive := "treedb-index-0123456789ab.tar.zst"
+	if res.Manifest.ArchiveName != wantArchive {
+		t.Fatalf("ArchiveName = %q, want %q", res.Manifest.ArchiveName, wantArchive)
+	}
+	if res.Manifest.FormatVersion != releasepack.FormatVersion {
+		t.Fatalf("FormatVersion = %d, want %d", res.Manifest.FormatVersion, releasepack.FormatVersion)
+	}
+	if res.Manifest.PackKind != releasepack.PackKindPhysical {
+		t.Fatalf("PackKind = %q, want %q", res.Manifest.PackKind, releasepack.PackKindPhysical)
+	}
+	if !res.Manifest.WALExcluded {
+		t.Fatalf("WALExcluded = false, want true")
+	}
+	if res.Manifest.DurabilityProfile != config.DurabilityProfileCommandWALDurable {
+		t.Fatalf("DurabilityProfile = %q, want %q", res.Manifest.DurabilityProfile, config.DurabilityProfileCommandWALDurable)
+	}
+	if !res.Manifest.IndexOuterLeavesInVLog {
+		t.Fatalf("IndexOuterLeavesInVLog = false, want true")
+	}
+	if res.Manifest.ArchiveBytes <= 0 || res.Manifest.UnpackedBytes <= 0 {
+		t.Fatalf("expected positive archive/unpacked bytes, got archive=%d unpacked=%d", res.Manifest.ArchiveBytes, res.Manifest.UnpackedBytes)
+	}
+	if len(res.Manifest.Files) == 0 {
+		t.Fatalf("expected non-empty manifest files inventory")
+	}
+
+	entries := listTarEntries(t, res.ArchivePath)
+	foundManifest := false
+	foundIndexDB := false
+	for _, name := range entries {
+		if name == releasepack.ManifestFileName {
+			foundManifest = true
+		}
+		if name == "treedb/index.db" {
+			foundIndexDB = true
+		}
+		lower := strings.ToLower(name)
+		if strings.Contains(name, "/wal/") || name == "treedb/wal" || name == "treedb/wal/" ||
+			strings.HasSuffix(name, "/LOCK") || strings.HasSuffix(name, "/INIT.LOCK") ||
+			strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".lock") ||
+			strings.Contains(name, "index-link.db") {
+			t.Fatalf("forbidden ephemeral/symlink entry found in archive: %q", name)
+		}
+	}
+	if !foundManifest || !foundIndexDB {
+		t.Fatalf("missing required archive entries: manifest=%v index.db=%v entries=%v", foundManifest, foundIndexDB, entries)
+	}
+
+	// Verify sidecar checksum file matches archive.
+	if err := releasepack.VerifyChecksumFile(res.ChecksumPath, res.Manifest.ArchiveName, res.Manifest.ArchiveSHA256); err != nil {
+		t.Fatalf("VerifyChecksumFile: %v", err)
+	}
+
+	// VerifyPack succeeds and executes a real read-only lexical search.
+	vres, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{
+		Dir:        outDir,
+		SmokeQuery: "QuantumPhotonicSolver",
+	})
+	if err != nil {
+		t.Fatalf("VerifyPack: %v", err)
+	}
+	if !vres.OK {
+		t.Fatalf("VerifyPack OK=false")
+	}
+	if !vres.ChecksumVerified {
+		t.Fatalf("expected ChecksumVerified=true")
+	}
+	if !vres.SyncStateFound || vres.SyncStateHeadSHA != headSHA {
+		t.Fatalf("SyncStateFound=%v HeadSHA=%q, want true / %q", vres.SyncStateFound, vres.SyncStateHeadSHA, headSHA)
+	}
+	if vres.SmokeHits == 0 {
+		t.Fatalf("expected smoke lexical search hits > 0, got 0")
+	}
+}
+
+func TestPackDeterministicArchiveBytes(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "fedcba9876543210fedcba9876543210fedcba98"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	fixedTime := time.Date(2026, 4, 2, 12, 0, 0, 0, time.UTC)
+
+	out1 := filepath.Join(t.TempDir(), "out1")
+	out2 := filepath.Join(t.TempDir(), "out2")
+
+	opts := releasepack.PackOptions{
+		DataDir:              dataDir,
+		SchemaVersion:        store.SchemaVersion,
+		TreeDBRepoMCPVersion: "0.9.0-test",
+		Repo:                 "snissn/releasepack-fixture",
+		IndexedSHA:           headSHA,
+		BuiltAt:              fixedTime,
+	}
+
+	opts1 := opts
+	opts1.OutDir = out1
+	res1, err := releasepack.PackPhysicalStore(ctx, opts1)
+	if err != nil {
+		t.Fatalf("PackPhysicalStore 1: %v", err)
+	}
+
+	opts2 := opts
+	opts2.OutDir = out2
+	res2, err := releasepack.PackPhysicalStore(ctx, opts2)
+	if err != nil {
+		t.Fatalf("PackPhysicalStore 2: %v", err)
+	}
+
+	b1, err := os.ReadFile(res1.ArchivePath)
+	if err != nil {
+		t.Fatalf("read archive 1: %v", err)
+	}
+	b2, err := os.ReadFile(res2.ArchivePath)
+	if err != nil {
+		t.Fatalf("read archive 2: %v", err)
+	}
+	if !bytes.Equal(b1, b2) {
+		t.Fatalf("expected deterministic byte-for-byte archive output: sha1=%s (%d B) vs sha2=%s (%d B)",
+			res1.Manifest.ArchiveSHA256, len(b1), res2.Manifest.ArchiveSHA256, len(b2))
+	}
+	if res1.Manifest.ArchiveSHA256 != res2.Manifest.ArchiveSHA256 {
+		t.Fatalf("ArchiveSHA256 mismatch: %s vs %s", res1.Manifest.ArchiveSHA256, res2.Manifest.ArchiveSHA256)
+	}
+}
+
+func TestExtractedCommandWALDurablePackReopensReadWrite(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "11223344556677889900aabbccddeeff00112233"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	outDir := filepath.Join(t.TempDir(), "out")
+
+	packRes, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:    dataDir,
+		OutDir:     outDir,
+		Repo:       "snissn/releasepack-fixture",
+		IndexedSHA: headSHA,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+
+	extractDir := filepath.Join(t.TempDir(), "hydrated")
+	_, err = releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		ArchivePath:      packRes.ArchivePath,
+		DestDir:          extractDir,
+		ExpectedManifest: &packRes.Manifest,
+		ChecksumPath:     packRes.ChecksumPath,
+	})
+	if err != nil {
+		t.Fatalf("ExtractVerified: %v", err)
+	}
+
+	// Reopen the WAL-excluded command_wal_durable pack READ-WRITE, write an
+	// incremental document, re-checkpoint via PreparePortableSnapshot, and close.
+	rwCfg := config.Config{
+		DataDir:       extractDir,
+		GitHubRepo:    "snissn/releasepack-fixture",
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}
+	rw, err := store.Open(rwCfg, false)
+	if err != nil {
+		t.Fatalf("store.Open RW on extracted WAL-excluded pack: %v", err)
+	}
+	incDoc := `{"path":"pkg/incremental.go","title":"incremental.go","heading":"Incremental","body":"package pkg\n\nfunc IncrementalHydrationProofToken() string { return \"ok\" }\n","chunk_parent":"pkg/incremental.go","meta":{"top_dir":"pkg","sub_dir":"pkg","ext":".go","lang":"go","updated_at":1700000100}}`
+	if _, err := doccodec.InsertBatchJSON(rw.RepoChunks, [][]byte{[]byte("pkg/incremental.go#0")}, [][]byte{[]byte(incDoc)}); err != nil {
+		_ = rw.Close()
+		t.Fatalf("InsertBatchJSON incremental: %v", err)
+	}
+	if err := rw.PreparePortableSnapshot(ctx); err != nil {
+		_ = rw.Close()
+		t.Fatalf("PreparePortableSnapshot incremental: %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close RW: %v", err)
+	}
+
+	// Reopen read-only and verify BOTH the original packed document and the
+	// newly written incremental document are searchable.
+	ro, err := store.Open(rwCfg, true)
+	if err != nil {
+		t.Fatalf("store.Open RO after incremental RW update: %v", err)
+	}
+	defer ro.Close()
+
+	eng := search.NewEngine(ro)
+	for _, query := range []string{"QuantumPhotonicSolver", "IncrementalHydrationProofToken"} {
+		resp, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query: query,
+			Mode:  "lexical",
+			TopK:  5,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode(%q): %v", query, err)
+		}
+		if len(resp.Hits) == 0 {
+			t.Fatalf("expected hit for %q after RW reopen + incremental write, got 0", query)
+		}
+	}
+}
+
+func TestManifestRoundTripAndStrictDecode(t *testing.T) {
+	orig := releasepack.Manifest{
+		FormatVersion:          releasepack.FormatVersion,
+		PackKind:               releasepack.PackKindPhysical,
+		SchemaVersion:          store.SchemaVersion,
+		TreeDBRepoMCPVersion:   "0.9.1",
+		GoMapModuleVersion:     "v0.6.2-test",
+		Repo:                   "snissn/treedb-repo-mcp",
+		GitRef:                 "refs/heads/main",
+		Tag:                    "treedb-index-latest",
+		IndexedSHA:             "0123456789abcdef0123456789abcdef01234567",
+		BuiltAt:                "2026-04-02T12:00:00Z",
+		DurabilityProfile:      config.DurabilityProfileCommandWALDurable,
+		WALExcluded:            true,
+		IndexOuterLeavesInVLog: true,
+		FilesIndexed:           42,
+		ChunksIndexed:          120,
+		SymbolsIndexed:         310,
+		EmbedPreset:            "lexical",
+		EmbedProvider:          "",
+		EmbedModel:             "",
+		EmbedDims:              0,
+		EmbedFingerprint:       "",
+		ArchiveName:            "treedb-index-0123456789ab.tar.zst",
+		ArchiveSHA256:          strings.Repeat("a", 64),
+		ArchiveBytes:           12345,
+		UnpackedBytes:          67890,
+		Files: []releasepack.FileEntry{
+			{Path: "treedb/format.json", Bytes: 120, SHA256: strings.Repeat("b", 64)},
+			{Path: "treedb/index.db", Bytes: 67770, SHA256: strings.Repeat("c", 64)},
+		},
+	}
+
+	raw, err := releasepack.EncodeManifestJSON(orig)
+	if err != nil {
+		t.Fatalf("EncodeManifestJSON: %v", err)
+	}
+
+	// Verify stdlib encoding/json test oracle agrees with our encoded output.
+	var oracle releasepack.Manifest
+	if err := json.Unmarshal(raw, &oracle); err != nil {
+		t.Fatalf("stdlib json.Unmarshal oracle: %v", err)
+	}
+
+	parsed, err := releasepack.ParseManifestJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseManifestJSON: %v", err)
+	}
+	if parsed.FormatVersion != orig.FormatVersion ||
+		parsed.PackKind != orig.PackKind ||
+		parsed.Repo != orig.Repo ||
+		parsed.IndexedSHA != orig.IndexedSHA ||
+		parsed.WALExcluded != orig.WALExcluded ||
+		parsed.IndexOuterLeavesInVLog != orig.IndexOuterLeavesInVLog ||
+		parsed.ArchiveName != orig.ArchiveName ||
+		parsed.ArchiveSHA256 != orig.ArchiveSHA256 ||
+		parsed.ArchiveBytes != orig.ArchiveBytes ||
+		parsed.UnpackedBytes != orig.UnpackedBytes ||
+		len(parsed.Files) != len(orig.Files) ||
+		parsed.Files[1] != orig.Files[1] {
+		t.Fatalf("manifest round-trip mismatch:\ngot:  %+v\nwant: %+v", parsed, orig)
+	}
+
+	// Strict decode rejects malformed JSON and wrong types.
+	badInputs := []string{
+		``,
+		`null`,
+		`[]`,
+		`{"format_version": 1,}`,
+		`{"format_version": "one"}`,
+		`{"files": "not-an-array"}`,
+		`{"files": [123]}`,
+		`{"format_version": 1} trailing`,
+		`not json at all`,
+	}
+	for _, bad := range badInputs {
+		if _, err := releasepack.ParseManifestJSON([]byte(bad)); err == nil {
+			t.Fatalf("ParseManifestJSON(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func writeCustomZstdTar(t *testing.T, archivePath string, writeFn func(tw *tar.Writer) error) (string, int64) {
+	t.Helper()
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatalf("create custom archive: %v", err)
+	}
+	h := sha256.New()
+	var nBytes int64
+	cw := &struct {
+		io.Writer
+	}{Writer: io.MultiWriter(f, h)}
+	zw, err := zstd.NewWriter(cw, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	tw := tar.NewWriter(zw)
+	if err := writeFn(tw); err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		_ = f.Close()
+		t.Fatalf("write custom tar: %v", err)
+	}
+	if err := tw.Close(); err != nil {
+		_ = zw.Close()
+		_ = f.Close()
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatalf("close zstd: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close file: %v", err)
+	}
+	fi, err := os.Stat(archivePath)
+	if err != nil {
+		t.Fatalf("stat custom archive: %v", err)
+	}
+	nBytes = fi.Size()
+	return hex.EncodeToString(h.Sum(nil)), nBytes
+}
+
+func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "aabbccddeeff00112233445566778899aabbccdd"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	baseOut := filepath.Join(t.TempDir(), "valid-out")
+
+	packRes, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:    dataDir,
+		OutDir:     baseOut,
+		Repo:       "snissn/releasepack-fixture",
+		IndexedSHA: headSHA,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+
+	copyPackDir := func(t *testing.T) string {
+		t.Helper()
+		dst := t.TempDir()
+		entries, err := os.ReadDir(baseOut)
+		if err != nil {
+			t.Fatalf("readdir baseOut: %v", err)
+		}
+		for _, e := range entries {
+			b, err := os.ReadFile(filepath.Join(baseOut, e.Name()))
+			if err != nil {
+				t.Fatalf("read %s: %v", e.Name(), err)
+			}
+			if err := os.WriteFile(filepath.Join(dst, e.Name()), b, 0o644); err != nil {
+				t.Fatalf("write %s: %v", e.Name(), err)
+			}
+		}
+		return dst
+	}
+
+	t.Run("tampered_archive_byte", func(t *testing.T) {
+		dir := copyPackDir(t)
+		archPath := filepath.Join(dir, packRes.Manifest.ArchiveName)
+		b, err := os.ReadFile(archPath)
+		if err != nil {
+			t.Fatalf("read archive: %v", err)
+		}
+		b[len(b)/2] ^= 0xff
+		if err := os.WriteFile(archPath, b, 0o644); err != nil {
+			t.Fatalf("write tampered archive: %v", err)
+		}
+		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
+			t.Fatalf("VerifyPack accepted tampered archive byte")
+		}
+	})
+
+	t.Run("mismatched_sha256_file", func(t *testing.T) {
+		dir := copyPackDir(t)
+		badLine := strings.Repeat("0", 64) + "  " + packRes.Manifest.ArchiveName + "\n"
+		if err := os.WriteFile(filepath.Join(dir, releasepack.ChecksumFileName), []byte(badLine), 0o644); err != nil {
+			t.Fatalf("write bad checksum: %v", err)
+		}
+		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
+			t.Fatalf("VerifyPack accepted mismatched .sha256 file")
+		}
+	})
+
+	t.Run("malicious_archive_name", func(t *testing.T) {
+		for _, badName := range []string{"", "../evil.tar.zst", "sub/evil.tar.zst", `a\b.tar.zst`, "evil\x00.tar.zst", ".."} {
+			if err := releasepack.ValidateArchiveBaseName(badName); err == nil {
+				t.Fatalf("ValidateArchiveBaseName(%q) succeeded, want error", badName)
+			}
+		}
+		dir := copyPackDir(t)
+		m := packRes.Manifest
+		m.ArchiveName = "../evil.tar.zst"
+		raw, err := releasepack.EncodeManifestJSON(m)
+		if err != nil {
+			t.Fatalf("encode manifest: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, releasepack.ManifestFileName), raw, 0o644); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
+			t.Fatalf("VerifyPack accepted malicious archive_name ../evil.tar.zst")
+		}
+	})
+
+	t.Run("zip_slip_tar_entry", func(t *testing.T) {
+		archPath := filepath.Join(t.TempDir(), "zipslip.tar.zst")
+		sum, size := writeCustomZstdTar(t, archPath, func(tw *tar.Writer) error {
+			payload := []byte("escape")
+			if err := tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeReg,
+				Name:     "../escape.txt",
+				Size:     int64(len(payload)),
+				Mode:     0o644,
+			}); err != nil {
+				return err
+			}
+			_, err := tw.Write(payload)
+			return err
+		})
+		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:    archPath,
+			DestDir:        t.TempDir(),
+			ExpectedSHA256: sum,
+			ExpectedBytes:  size,
+		}); err == nil {
+			t.Fatalf("ExtractVerified accepted zip-slip ../escape.txt tar entry")
+		}
+	})
+
+	t.Run("symlink_tar_entry", func(t *testing.T) {
+		archPath := filepath.Join(t.TempDir(), "symlink.tar.zst")
+		sum, size := writeCustomZstdTar(t, archPath, func(tw *tar.Writer) error {
+			return tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeSymlink,
+				Name:     "treedb/evil-link",
+				Linkname: "/etc/passwd",
+				Mode:     0o777,
+			})
+		})
+		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:    archPath,
+			DestDir:        t.TempDir(),
+			ExpectedSHA256: sum,
+			ExpectedBytes:  size,
+		}); err == nil {
+			t.Fatalf("ExtractVerified accepted symlink tar entry")
+		}
+	})
+
+	t.Run("zip_bomb_exceeds_max_unpacked_bytes", func(t *testing.T) {
+		archPath := filepath.Join(t.TempDir(), "bomb.tar.zst")
+		payload := bytes.Repeat([]byte("A"), 256<<10) // 256 KiB of zeros/As compresses tiny
+		sum, size := writeCustomZstdTar(t, archPath, func(tw *tar.Writer) error {
+			if err := tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeReg,
+				Name:     "treedb/index.db",
+				Size:     int64(len(payload)),
+				Mode:     0o644,
+			}); err != nil {
+				return err
+			}
+			_, err := tw.Write(payload)
+			return err
+		})
+		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:      archPath,
+			DestDir:          t.TempDir(),
+			ExpectedSHA256:   sum,
+			ExpectedBytes:    size,
+			MaxUnpackedBytes: 16 << 10, // 16 KiB limit
+		}); err == nil {
+			t.Fatalf("ExtractVerified accepted archive exceeding MaxUnpackedBytes")
+		}
+	})
+
+	t.Run("outer_manifest_parity_mismatch", func(t *testing.T) {
+		dir := copyPackDir(t)
+		m := packRes.Manifest
+		m.Repo = "evil/spoofed-repo"
+		raw, err := releasepack.EncodeManifestJSON(m)
+		if err != nil {
+			t.Fatalf("encode manifest: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, releasepack.ManifestFileName), raw, 0o644); err != nil {
+			t.Fatalf("write spoofed outer manifest: %v", err)
+		}
+		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
+			t.Fatalf("VerifyPack accepted outer manifest with spoofed repo field")
+		}
+	})
+
+	t.Run("forbidden_wal_entry_in_archive", func(t *testing.T) {
+		archPath := filepath.Join(t.TempDir(), "wal-sneak.tar.zst")
+		payload := []byte("wal-bytes")
+		sum, size := writeCustomZstdTar(t, archPath, func(tw *tar.Writer) error {
+			if err := tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeReg,
+				Name:     "treedb/wal/000001.wal",
+				Size:     int64(len(payload)),
+				Mode:     0o644,
+			}); err != nil {
+				return err
+			}
+			_, err := tw.Write(payload)
+			return err
+		})
+		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:    archPath,
+			DestDir:        t.TempDir(),
+			ExpectedSHA256: sum,
+			ExpectedBytes:  size,
+		}); err == nil {
+			t.Fatalf("ExtractVerified accepted forbidden treedb/wal/ entry")
+		}
+	})
+}
+
+func TestArchiveNameForSHA(t *testing.T) {
+	got, err := releasepack.ArchiveNameForSHA("ABCDEF0123456789ABCDEF0123456789ABCDEF01")
+	if err != nil || got != "treedb-index-abcdef012345.tar.zst" {
+		t.Fatalf("ArchiveNameForSHA uppercase = (%q, %v), want treedb-index-abcdef012345.tar.zst", got, err)
+	}
+	got, err = releasepack.ArchiveNameForSHA("")
+	if err != nil || got != "treedb-index-snapshot.tar.zst" {
+		t.Fatalf("ArchiveNameForSHA empty = (%q, %v), want treedb-index-snapshot.tar.zst", got, err)
+	}
+	for _, bad := range []string{"../evil", "not-a-hex-sha", "refs/heads/main"} {
+		if _, err := releasepack.ArchiveNameForSHA(bad); err == nil {
+			t.Fatalf("ArchiveNameForSHA(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestPackNoWALFastStoreRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "nowal-data")
+	cfg := config.Config{
+		DataDir:           dataDir,
+		GitHubRepo:        "snissn/nowal-fixture",
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileNoWALFast,
+	}
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	doc := `{"path":"pkg/fast.go","title":"fast.go","heading":"Fast","body":"func NoWALFastPackSentinel() {}","chunk_parent":"pkg/fast.go","meta":{"top_dir":"pkg","sub_dir":"pkg","ext":".go","lang":"go","updated_at":1700000000}}`
+	if _, err := doccodec.InsertBatchJSON(st.RepoChunks, [][]byte{[]byte("pkg/fast.go#0")}, [][]byte{[]byte(doc)}); err != nil {
+		_ = st.Close()
+		t.Fatalf("InsertBatchJSON: %v", err)
+	}
+	if err := st.PutSyncState("repo", store.SyncStateRecord{
+		SchemaVersion: store.SchemaVersion,
+		GitHubRepo:    cfg.GitHubRepo,
+		HeadSHA:       "deadbeef00112233445566778899aabbccddeeff",
+		FilesIndexed:  1,
+		ChunksIndexed: 1,
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("PutSyncState: %v", err)
+	}
+	if err := st.PreparePortableSnapshot(ctx); err != nil {
+		_ = st.Close()
+		t.Fatalf("PreparePortableSnapshot: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	outDir := filepath.Join(t.TempDir(), "out")
+	res, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:    dataDir,
+		OutDir:     outDir,
+		Repo:       cfg.GitHubRepo,
+		IndexedSHA: "deadbeef00112233445566778899aabbccddeeff",
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+	if res.Manifest.DurabilityProfile != config.DurabilityProfileNoWALFast {
+		t.Fatalf("DurabilityProfile = %q, want %q", res.Manifest.DurabilityProfile, config.DurabilityProfileNoWALFast)
+	}
+
+	vres, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{
+		Dir:        outDir,
+		SmokeQuery: "NoWALFastPackSentinel",
+	})
+	if err != nil {
+		t.Fatalf("VerifyPack: %v", err)
+	}
+	if !vres.OK || vres.SmokeHits == 0 {
+		t.Fatalf("unexpected verify result: %+v", vres)
+	}
+}
