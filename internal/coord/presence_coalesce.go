@@ -484,9 +484,9 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		return 0, nil
 	}
 
-	s.mu.Lock()
+	unlock := s.lockWrite()
 	if s.closed {
-		s.mu.Unlock()
+		unlock()
 		return 0, nil
 	}
 	deleted := 0
@@ -496,7 +496,7 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			s.presenceCount.Add(-1)
 		}
 	}
-	s.mu.Unlock()
+	unlock()
 	if deleted > 0 {
 		_ = s.flushUnlocked()
 	}

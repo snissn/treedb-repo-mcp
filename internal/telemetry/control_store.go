@@ -508,8 +508,17 @@ func hasActionableCompactDebt(d backenddb.CompactStorageDebt, ignoreLeafPack boo
 
 func compactStorageHasUnsupportedLeafPack(phases []backenddb.CompactStoragePhaseStats) bool {
 	for _, p := range phases {
-		if strings.HasPrefix(p.Name, "leaf-generation-pack") &&
+		if strings.Contains(p.Name, "leaf-generation-pack") &&
 			p.Status == backenddb.CompactStoragePhaseStatusUnsupported {
+			return true
+		}
+	}
+	return false
+}
+
+func compactStorageHasDeferredPhase(phases []backenddb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if p.Status == backenddb.CompactStoragePhaseStatusDeferred {
 			return true
 		}
 	}
@@ -520,7 +529,9 @@ func isTransientCompactConflict(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isRetriableRootPublishErr(err) || errors.Is(err, collections.ErrConcurrentMutation) {
+	if isRetriableRootPublishErr(err) ||
+		errors.Is(err, collections.ErrConcurrentMutation) ||
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale) {
 		return true
 	}
 	msg := err.Error()
@@ -528,33 +539,12 @@ func isTransientCompactConflict(err error) bool {
 		strings.Contains(msg, "concurrent mutation")
 }
 
-func (c *ControlStore) compactStorageWithRetry(ctx context.Context, opts collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
-	var res collections.CompactStorageStats
-	var err error
-	for attempt := 0; attempt < 8; attempt++ {
-		if err = ctx.Err(); err != nil {
-			return res, err
-		}
-		res, err = c.manager.CompactStorage(ctx, opts)
-		if err == nil || !isTransientCompactConflict(err) {
-			return res, err
-		}
-		backoff := time.Duration(1<<min(attempt, 4)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return res, ctx.Err()
-		case <-time.After(backoff):
-		}
-	}
-	return res, err
-}
-
 // CompactIfNeeded inspects control-db compaction debt and runs full TreeDB
 // storage compaction when policy debt is non-empty, reclaiming dead leaf_vlog,
 // value_vlog, and index.db slack. It never holds c.mu.Lock() or per-collection
-// read locks across I/O so concurrent dashboard readers stay unblocked while
-// writer mutations are fenced via c.writeMu and Close() remains deadlock- and
-// race-free.
+// read locks across I/O so concurrent dashboard and coordination readers stay
+// unblocked while writer mutations are fenced via c.writeMu and Close() remains
+// deadlock- and race-free.
 func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompactStats, error) {
 	var stats ControlStoreCompactStats
 	if c == nil {
@@ -568,8 +558,8 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 	}
 	start := time.Now()
 
-	// Strict lock order: coord -> compactMu -> mu -> writeMu -> {eventsMu,turnsMu,usageMu} -> syncMu.
-	// Dashboard readers only acquire mu.RLock -> {eventsMu,turnsMu,usageMu}.RLock (never writeMu/compactMu/syncMu).
+	// Strict lock order: compactMu -> coord.closeMu -> coord.flushMu -> mu -> writeMu -> coord.mu / collectionMu -> syncMu.
+	// Dashboard and coord readers never acquire writeMu/compactMu/syncMu.
 	// Close() acquires coord.Close -> mu.Lock -> syncMu (never compactMu/writeMu).
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
@@ -586,24 +576,9 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		return stats, err
 	}
 
-	// Acquire the writer-only fence BEFORE the preflight flush and retain it
-	// through planning and compaction so neither ControlStore nor coord writers
-	// can mutate buffered collection roots while FlushAll/CompactStorage runs.
-	// Dashboard readers never acquire writeMu, so reads remain unblocked.
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return stats, err
-	}
-
-	if err := c.syncDurable(); err != nil {
-		return stats, err
-	}
-	if err := ctx.Err(); err != nil {
-		return stats, err
-	}
-
 	dbDir := filepath.Join(c.dir, "db")
+	// Perform filesystem size inspection outside writeMu.Lock() so writers are
+	// never held behind directory walks.
 	beforeUsage, walkErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
 	if walkErr != nil {
 		return stats, walkErr
@@ -622,48 +597,100 @@ func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompact
 		ValueLogRewriteMinSegmentStaleRatio: 0.15,
 		ValueLogRewriteMinSegmentStaleBytes: 1,
 	}
-	plan, err := c.manager.CompactStoragePlan(ctx, opts)
-	if err != nil {
-		return stats, fmt.Errorf("telemetry: compact storage plan: %w", err)
-	}
-	stats.BeforeDebt = plan.Storage.RemainingDebt
-	stats.RemainingDebt = plan.Storage.RemainingDebt
-	ignoreLeafPack := c.leafPackUnsupported.Load()
-	stats.LeafPackUnsupported = ignoreLeafPack
-	if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) {
-		stats.DurationMs = time.Since(start).Milliseconds()
-		return stats, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return stats, err
-	}
 
-	c.syncMu.Lock()
-	compactRes, err := c.compactStorageWithRetry(ctx, opts)
-	c.syncMu.Unlock()
-	if err != nil {
-		if isTransientCompactConflict(err) {
-			// Concurrent coord writes can still transiently race with ordered root
-			// publication during compaction; defer cleanly for the next cycle.
-			stats.Deferred = true
-			if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
-				stats.AfterBytes = afterUsage.TotalBytes
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+
+		// Acquire the writer-only fence before preflight flush and retain it
+		// through planning and compaction; always release before any retry sleep.
+		c.writeMu.Lock()
+		syncErr := c.syncDurable()
+		var plan collections.CompactStorageStats
+		var planErr error
+		if syncErr == nil {
+			plan, planErr = c.manager.CompactStoragePlan(ctx, opts)
+		} else {
+			planErr = syncErr
+		}
+		if planErr != nil {
+			c.writeMu.Unlock()
+			if !isTransientCompactConflict(planErr) {
+				return stats, fmt.Errorf("telemetry: compact storage plan: %w", planErr)
 			}
-			if stats.BeforeBytes > stats.AfterBytes {
-				stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
+			if attempt+1 == maxAttempts {
+				stats.Deferred = true
+				stats.DurationMs = time.Since(start).Milliseconds()
+				return stats, nil
 			}
+			backoff := time.Duration(1<<min(attempt, 4)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return stats, ctx.Err()
+			case <-time.After(backoff):
+			}
+			continue
+		}
+
+		stats.BeforeDebt = plan.Storage.RemainingDebt
+		stats.RemainingDebt = plan.Storage.RemainingDebt
+		ignoreLeafPack := c.leafPackUnsupported.Load()
+		stats.LeafPackUnsupported = ignoreLeafPack
+		if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) {
+			c.writeMu.Unlock()
 			stats.DurationMs = time.Since(start).Milliseconds()
 			return stats, nil
 		}
-		return stats, fmt.Errorf("telemetry: compact storage: %w", err)
+		if err := ctx.Err(); err != nil {
+			c.writeMu.Unlock()
+			return stats, err
+		}
+
+		c.syncMu.Lock()
+		compactRes, compactErr := c.manager.CompactStorage(ctx, opts)
+		c.syncMu.Unlock()
+		c.writeMu.Unlock()
+
+		if compactErr != nil {
+			if !isTransientCompactConflict(compactErr) {
+				return stats, fmt.Errorf("telemetry: compact storage: %w", compactErr)
+			}
+			if attempt+1 == maxAttempts {
+				stats.Deferred = true
+				if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
+					stats.AfterBytes = afterUsage.TotalBytes
+				}
+				if stats.BeforeBytes > stats.AfterBytes {
+					stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
+				}
+				stats.DurationMs = time.Since(start).Milliseconds()
+				return stats, nil
+			}
+			backoff := time.Duration(1<<min(attempt, 4)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return stats, ctx.Err()
+			case <-time.After(backoff):
+			}
+			continue
+		}
+
+		if compactStorageHasUnsupportedLeafPack(compactRes.Storage.Phases) {
+			c.leafPackUnsupported.Store(true)
+			stats.LeafPackUnsupported = true
+		}
+		stats.Compacted = true
+		stats.RemainingDebt = compactRes.Storage.RemainingDebt
+		if compactStorageHasDeferredPhase(compactRes.Storage.Phases) &&
+			hasActionableCompactDebt(compactRes.Storage.RemainingDebt, stats.LeafPackUnsupported) {
+			stats.Deferred = true
+		}
+		break
 	}
 
-	if compactStorageHasUnsupportedLeafPack(compactRes.Storage.Phases) {
-		c.leafPackUnsupported.Store(true)
-		stats.LeafPackUnsupported = true
-	}
-	stats.Compacted = true
-	stats.RemainingDebt = compactRes.Storage.RemainingDebt
+	// Measure post-compaction disk bytes outside writeMu.Lock().
 	if afterUsage, uErr := store.ScanDBDirStorageUsageContext(ctx, dbDir); uErr == nil {
 		stats.AfterBytes = afterUsage.TotalBytes
 	}

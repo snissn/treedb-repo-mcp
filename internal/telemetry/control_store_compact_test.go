@@ -219,13 +219,13 @@ func TestControlStore_CompactIfNeeded_5000WriteChurn(t *testing.T) {
 		}
 	}
 
-	// Second call must be a fast idempotent no-op.
+	// Second call must be a fast idempotent no-op (neither compacted nor deferred).
 	stats2, err := cs.CompactIfNeeded(ctx)
 	if err != nil {
 		t.Fatalf("CompactIfNeeded(2): %v", err)
 	}
-	if stats2.Compacted {
-		t.Fatalf("expected second CompactIfNeeded to be a no-op (Compacted=false), got %+v", stats2)
+	if stats2.Compacted || stats2.Deferred {
+		t.Fatalf("expected second CompactIfNeeded to be a no-op (Compacted=false, Deferred=false), got %+v", stats2)
 	}
 	if !stats2.LeafPackUnsupported && !stats2.RemainingDebt.Empty() {
 		t.Fatalf("expected RemainingDebt.Empty() on second call, got %+v", stats2.RemainingDebt)
@@ -336,8 +336,11 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 
 	stopReaders := make(chan struct{})
 	stopWriter := make(chan struct{})
+	var compactionActive atomic.Bool
 	var latMu sync.Mutex
 	latencies := make([]time.Duration, 0, 512)
+	overlapLatencies := make([]time.Duration, 0, 512)
+	var coordReadOps atomic.Int64
 	var errCount atomic.Int64
 	var errMu sync.Mutex
 	var firstErrs []string
@@ -363,13 +366,39 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 					return
 				default:
 				}
+				wasActive := compactionActive.Load()
 				start := time.Now()
 				_, _, _, _, _ = cs.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 20, 20)
 				d := time.Since(start)
+				isActive := compactionActive.Load()
 				latMu.Lock()
 				latencies = append(latencies, d)
+				if wasActive || isActive {
+					overlapLatencies = append(overlapLatencies, d)
+				}
 				latMu.Unlock()
 				time.Sleep(200 * time.Microsecond)
+			}
+		}()
+	}
+
+	// Continuous coordination reader verifying ListLeases/ListMessages/InspectCollections
+	// stay unblocked even while coord writers wait on writeFence.
+	if cs.Coord() != nil {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				_ = cs.Coord().ListLeases(ctx, coord.LeaseFilter{Limit: 20})
+				_ = cs.Coord().ListMessages(ctx, coord.MessageListOptions{Limit: 20})
+				_ = cs.Coord().InspectCollections()
+				coordReadOps.Add(1)
+				time.Sleep(500 * time.Microsecond)
 			}
 		}()
 	}
@@ -411,11 +440,12 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 	}()
 
 	// Phase 1: Two overlapping CompactIfNeeded goroutines under continuous
-	// RecordEvent writes must serialize cleanly and either compact or defer
+	// RecordEvent + coord writes must serialize cleanly and either compact or defer
 	// without surfacing transient root-publish errors.
 	var compactWG sync.WaitGroup
 	var compactedAny atomic.Bool
 	var deferredAny atomic.Bool
+	compactionActive.Store(true)
 	for c := 0; c < 2; c++ {
 		compactWG.Add(1)
 		go func() {
@@ -434,14 +464,17 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 		}()
 	}
 	compactWG.Wait()
+	compactionActive.Store(false)
 
-	// Stop the write burst while keeping dashboard readers active so a deferred
-	// pass completes compaction with concurrent readers still hammering the DB.
+	// Stop the write burst while keeping dashboard + coord readers active so a
+	// deferred pass completes compaction with concurrent readers still active.
 	close(stopWriter)
 	writerWG.Wait()
 
 	if !compactedAny.Load() {
+		compactionActive.Store(true)
 		st, err := cs.CompactIfNeeded(ctx)
+		compactionActive.Store(false)
 		if err != nil {
 			recordErr("CompactIfNeeded(post-burst)", err)
 		} else if st.Compacted {
@@ -458,34 +491,60 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 	if !compactedAny.Load() {
 		t.Fatalf("expected CompactIfNeeded to compact control-db (deferredAny=%v)", deferredAny.Load())
 	}
-	if len(latencies) < 10 {
-		t.Fatalf("expected >= 10 dashboard read samples during compaction, got %d", len(latencies))
+	if cs.Coord() != nil && coordReadOps.Load() == 0 {
+		t.Fatalf("expected concurrent coord read samples during compaction")
 	}
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	p99Idx := int(float64(len(latencies)-1) * 0.99)
-	p99 := latencies[p99Idx]
+	if len(overlapLatencies) < 10 {
+		t.Fatalf("expected >= 10 overlapping dashboard read samples during active compaction, got %d (total=%d)", len(overlapLatencies), len(latencies))
+	}
+	sort.Slice(overlapLatencies, func(i, j int) bool { return overlapLatencies[i] < overlapLatencies[j] })
+	p99Idx := int(float64(len(overlapLatencies)-1) * 0.99)
+	p99 := overlapLatencies[p99Idx]
 	maxP99 := 15 * time.Millisecond
 	if testRaceEnabled {
 		// Go's race detector adds 5-10x instrumentation and GC overhead;
 		// keep a strict non-blocking bound while enforcing < 15ms on non-race builds.
 		maxP99 = 100 * time.Millisecond
 	}
-	t.Logf("concurrent dashboard reads during CompactIfNeeded: samples=%d p50=%s p99=%s max=%s deferredDuringBurst=%v (race=%v, limit=%s)",
-		len(latencies), latencies[len(latencies)/2], p99, latencies[len(latencies)-1], deferredAny.Load(), testRaceEnabled, maxP99)
+	t.Logf("concurrent dashboard reads overlapping CompactIfNeeded: overlap_samples=%d total_samples=%d coord_reads=%d p50=%s p99=%s max=%s deferredDuringBurst=%v (race=%v, limit=%s)",
+		len(overlapLatencies), len(latencies), coordReadOps.Load(), overlapLatencies[len(overlapLatencies)/2], p99, overlapLatencies[len(overlapLatencies)-1], deferredAny.Load(), testRaceEnabled, maxP99)
 	if p99 >= maxP99 {
-		t.Fatalf("dashboard p99 read latency during CompactIfNeeded = %s, want < %s", p99, maxP99)
+		t.Fatalf("overlapping dashboard p99 read latency during CompactIfNeeded = %s, want < %s", p99, maxP99)
 	}
 
-	// Deterministic non-blocking verification: even while compactMu, writeMu, and
-	// syncMu are ALL held (simulating an in-flight CompactStorage I/O), dashboard
-	// reads must not stall behind any lock.
+	// Deterministic non-blocking verification: hold compactMu + writeMu + syncMu
+	// AND start a blocked coord.SendMessage writer waiting on writeMu.RLock().
+	// Verify BOTH DashboardSnapshotFiltered AND coord readers (ListLeases,
+	// ListMessages, InspectCollections) complete promptly without stalling!
 	cs.compactMu.Lock()
 	cs.writeMu.Lock()
 	cs.syncMu.Lock()
+
+	blockedCoordWriteDone := make(chan error, 1)
+	if cs.Coord() != nil {
+		go func() {
+			_, err := cs.Coord().SendMessage(ctx, coord.SendMessageInput{
+				FromAgentID: "fenced-writer",
+				ToAgentID:   "keep-agent",
+				Repo:        "snissn/treedb-repo-mcp",
+				Subject:     "fence-order-test",
+				Body:        "must wait on writeFence before acquiring coord.mu.Lock()",
+			})
+			blockedCoordWriteDone <- err
+		}()
+		// Give SendMessage time to block on writeMu.RLock() before coord readers run.
+		time.Sleep(15 * time.Millisecond)
+	}
+
 	readDone := make(chan time.Duration, 1)
 	go func() {
 		start := time.Now()
 		_, _, _, _, _ = cs.DashboardSnapshotFiltered(time.Now().UTC(), 24*time.Hour, "", 20, 20)
+		if cs.Coord() != nil {
+			_ = cs.Coord().ListLeases(ctx, coord.LeaseFilter{Limit: 20})
+			_ = cs.Coord().ListMessages(ctx, coord.MessageListOptions{Limit: 20})
+			_ = cs.Coord().InspectCollections()
+		}
 		readDone <- time.Since(start)
 	}()
 	select {
@@ -494,13 +553,23 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 		cs.writeMu.Unlock()
 		cs.compactMu.Unlock()
 		if d >= maxP99 {
-			t.Fatalf("DashboardSnapshotFiltered latency while compactMu+writeMu+syncMu held = %s, want < %s", d, maxP99)
+			t.Fatalf("dashboard+coord read latency while compactMu+writeMu+syncMu held & coord writer blocked = %s, want < %s", d, maxP99)
 		}
 	case <-time.After(250 * time.Millisecond):
 		cs.syncMu.Unlock()
 		cs.writeMu.Unlock()
 		cs.compactMu.Unlock()
-		t.Fatal("DashboardSnapshotFiltered stalled while compactMu+writeMu+syncMu were held")
+		t.Fatal("dashboard or coord readers stalled while compactMu+writeMu+syncMu were held and a coord writer was queued")
+	}
+	if cs.Coord() != nil {
+		select {
+		case err := <-blockedCoordWriteDone:
+			if err != nil {
+				t.Fatalf("blocked coord.SendMessage failed after releasing fence: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked coord.SendMessage did not complete after releasing writeMu")
+		}
 	}
 }
 

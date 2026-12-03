@@ -967,17 +967,22 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 		}
 		return
 	}
-	if st.Deferred {
-		m.logf("[telemetry] deferred control-db compaction due to concurrent writes (%dms); will retry on next maintenance cycle", st.DurationMs)
-		return
-	}
 	if st.Compacted {
 		trigger := "periodic"
 		if pruned {
 			trigger = "post-prune"
 		}
-		m.logf("[telemetry] %s compacted control-db: %d -> %d bytes (reclaimed %d bytes, %dms)",
-			trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+		if st.Deferred {
+			m.logf("[telemetry] %s compacted control-db: %d -> %d bytes (reclaimed %d bytes, %dms; remaining debt deferred)",
+				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+		} else {
+			m.logf("[telemetry] %s compacted control-db: %d -> %d bytes (reclaimed %d bytes, %dms)",
+				trigger, st.BeforeBytes, st.AfterBytes, st.ReclaimedBytes, st.DurationMs)
+		}
+		return
+	}
+	if st.Deferred {
+		m.logf("[telemetry] deferred control-db compaction due to concurrent writes (%dms); will retry on next maintenance cycle", st.DurationMs)
 	}
 }
 
@@ -993,6 +998,9 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 		if doPrune {
 			lastPrune = now
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		ttl, err := m.RegistryConfigSnapshot().EffectiveRepoIdleTTL()
 		if err != nil || ttl <= 0 {
 			return
@@ -1002,6 +1010,9 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 			usageMap = m.control.RepoUsageMap()
 		}
 		for _, mr := range m.Repos() {
+			if ctx.Err() != nil {
+				return
+			}
 			if mr.IsPinned() || !mr.AutoManaged {
 				continue
 			}
@@ -1013,6 +1024,9 @@ func (m *MultiDaemon) runIdleReaper(ctx context.Context) {
 				}
 			}
 			if !lastActivity.IsZero() && now.Sub(lastActivity) > ttl {
+				if ctx.Err() != nil {
+					return
+				}
 				m.logf("[reaper] evicting idle auto-managed repo %s (idle %.1fd > ttl %s)", mr.Name, now.Sub(lastActivity).Hours()/24.0, ttl)
 				if err := m.RemoveRepo(ctx, mr.Name, false, true); err != nil {
 					m.logf("[reaper] evict %s failed: %v", mr.Name, err)

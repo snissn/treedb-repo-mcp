@@ -49,6 +49,7 @@ type Handler struct {
 
 	hygieneRefreshMu    sync.Mutex
 	hygieneCache        atomic.Pointer[storageHygieneCacheEntry]
+	hygieneGen          atomic.Uint64
 	hygieneTTL          time.Duration
 	hygieneScanTimeout  time.Duration
 	hygieneRetryBackoff time.Duration
@@ -78,6 +79,7 @@ func NewStandalone(memSvc *memory.Service, coordSvc *coord.Service) *Handler {
 }
 
 func (h *Handler) invalidateStorageHygieneCache() {
+	h.hygieneGen.Add(1)
 	h.hygieneCache.Store(nil)
 }
 
@@ -117,6 +119,7 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 	}
 
 	h.hygieneRefreshCount.Add(1)
+	scanGen := h.hygieneGen.Load()
 
 	// Use an independent bounded context for the shared cache refresh so one
 	// canceled HTTP request cannot populate the fleet cache with a partial scan,
@@ -157,18 +160,22 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		if prev != nil && prev.report != nil {
 			fallback = prev.report
 		}
-		h.hygieneCache.Store(&storageHygieneCacheEntry{
-			report:    fallback,
-			expiresAt: time.Now().Add(retryBackoff),
-		})
+		if h.hygieneGen.Load() == scanGen {
+			h.hygieneCache.Store(&storageHygieneCacheEntry{
+				report:    fallback,
+				expiresAt: time.Now().Add(retryBackoff),
+			})
+		}
 		return fallback
 	}
 
 	rep := telemetry.AggregateStorageHygiene(dbs...)
-	h.hygieneCache.Store(&storageHygieneCacheEntry{
-		report:    rep,
-		expiresAt: time.Now().Add(ttl),
-	})
+	if h.hygieneGen.Load() == scanGen {
+		h.hygieneCache.Store(&storageHygieneCacheEntry{
+			report:    rep,
+			expiresAt: time.Now().Add(ttl),
+		})
+	}
 	return rep
 }
 

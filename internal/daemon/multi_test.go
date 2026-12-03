@@ -392,7 +392,7 @@ func TestMultiDaemon_MaintainControlStorePostPruneAndPeriodic(t *testing.T) {
 	logMu.Lock()
 	periodicLogs := strings.Join(logs, "\n")
 	logMu.Unlock()
-	if strings.Contains(periodicLogs, "compacted control-db") || strings.Contains(periodicLogs, "failed") {
+	if strings.Contains(periodicLogs, "compacted control-db") || strings.Contains(periodicLogs, "deferred control-db") || strings.Contains(periodicLogs, "failed") {
 		t.Fatalf("expected idempotent periodic no-op after post-prune compact, got:\n%s", periodicLogs)
 	}
 }

@@ -357,6 +357,27 @@ func (s *Service) SetWriteFence(mu *sync.RWMutex) {
 	s.writeFence = mu
 }
 
+func (s *Service) lockWrite() func() {
+	if s == nil {
+		return func() {}
+	}
+	// Acquire closeMu.RLock -> writeFence.RLock -> mu.Lock in strict order so
+	// a coord writer waiting behind storage compaction never holds s.mu.Lock()
+	// and never stalls coord readers (ListLeases, ListMessages, InspectCollections).
+	s.closeMu.RLock()
+	if s.writeFence != nil {
+		s.writeFence.RLock()
+	}
+	s.mu.Lock()
+	return func() {
+		s.mu.Unlock()
+		if s.writeFence != nil {
+			s.writeFence.RUnlock()
+		}
+		s.closeMu.RUnlock()
+	}
+}
+
 func (s *Service) lockWriteFence() func() {
 	if s == nil || s.writeFence == nil {
 		return func() {}
@@ -730,20 +751,14 @@ func (s *Service) putDoc(col *collections.Collection, key []byte, raw []byte) er
 }
 
 func (s *Service) putDocTrack(col *collections.Collection, key []byte, raw []byte) (inserted bool, err error) {
-	unlock := s.lockWriteFence()
-	defer unlock()
 	return doccodec.UpsertJSON(col, key, raw)
 }
 
 func (s *Service) insertDoc(col *collections.Collection, key []byte, raw []byte) ([]byte, error) {
-	unlock := s.lockWriteFence()
-	defer unlock()
 	return doccodec.InsertJSON(col, key, raw)
 }
 
 func (s *Service) deleteDoc(col *collections.Collection, key []byte) (bool, error) {
-	unlock := s.lockWriteFence()
-	defer unlock()
 	return col.DeleteDocument(key)
 }
 
@@ -797,8 +812,8 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 		err error
 	)
 	func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		unlock := s.lockWrite()
+		defer unlock()
 		if s.closed {
 			err = errors.New("coord: service closed")
 			return
@@ -1199,8 +1214,8 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 		err     error
 	)
 	func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		unlock := s.lockWrite()
+		defer unlock()
 		if s.closed {
 			err = errors.New("coord: service closed")
 			return
@@ -1344,8 +1359,8 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 		err       error
 	)
 	func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		unlock := s.lockWrite()
+		defer unlock()
 		if s.closed {
 			err = errors.New("coord: service closed")
 			return
@@ -1594,8 +1609,8 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 		err       error
 	)
 	func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		unlock := s.lockWrite()
+		defer unlock()
 		if s.closed {
 			err = errors.New("coord: service closed")
 			return
@@ -1747,8 +1762,8 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 		err       error
 	)
 	func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		unlock := s.lockWrite()
+		defer unlock()
 		if s.closed {
 			err = errors.New("coord: service closed")
 			return
@@ -1863,8 +1878,8 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 		err       error
 	)
 	func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		unlock := s.lockWrite()
+		defer unlock()
 		if s.closed {
 			err = errors.New("coord: service closed")
 			return
@@ -2231,8 +2246,8 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 		err error
 	)
 	func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		unlock := s.lockWrite()
+		defer unlock()
 		if s.closed {
 			err = errors.New("coord: service closed")
 			return

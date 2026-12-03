@@ -549,10 +549,24 @@ func TestStorageHygiene_DashboardAndSchemaHealthEndpoints(t *testing.T) {
 	if err := json.Unmarshal(recFresh.Body.Bytes(), &shFresh); err != nil {
 		t.Fatalf("decode refreshed /api/schema-health: %v", err)
 	}
+	if shFresh.StorageHygiene == nil {
+		t.Fatalf("expected non-nil storage_hygiene after ?refresh=1")
+	}
+	var stillHasRepoBak, stillHasSegBloat bool
 	for _, w := range shFresh.StorageWarnings {
 		if w.Target == "control-db" && w.Path == ctrlMainDB {
 			t.Fatalf("expected ?refresh=1 to clear removed orphan dir warning, still got %+v", w)
 		}
+		if w.Target == "org/alpha" && w.Kind == "orphaned_dir" && w.Path == repoBakDir && w.Bytes == 6144 {
+			stillHasRepoBak = true
+		}
+		if w.Target == "org/alpha" && w.Kind == "column_asset_segments" && w.Count == 68 {
+			stillHasSegBloat = true
+		}
+	}
+	if !stillHasRepoBak || !stillHasSegBloat {
+		t.Fatalf("expected repo warnings to remain after removing only control-db orphan (repoBak=%v segBloat=%v), got %+v",
+			stillHasRepoBak, stillHasSegBloat, shFresh.StorageWarnings)
 	}
 }
 
