@@ -782,6 +782,20 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			if err != nil {
 				return errToolResult(err.Error())
 			}
+			if rec.Status == "working" && strings.TrimSpace(input.Summary) != "" && strings.TrimSpace(rec.Repo) != "" {
+				if overlaps := s.detectSemanticOverlaps(ctx, semanticOverlapRequest{
+					Repo:           rec.Repo,
+					AgentID:        rec.AgentID,
+					SessionID:      rec.SessionID,
+					ExcludeTaskRef: rec.TaskRef,
+					QueryText:      buildSemanticOverlapQueryText(input.Summary, input.TaskRef, ""),
+				}); len(overlaps) > 0 {
+					return jsonToolResultWithSemanticOverlaps(telemetryTurnWithOverlaps{
+						TurnRecord:       rec,
+						SemanticOverlaps: overlaps,
+					}, overlaps)
+				}
+			}
 			return jsonToolResult(rec)
 		}
 		coordSvc, err := s.activeCoord()
@@ -804,6 +818,20 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		})
 		if err != nil {
 			return errToolResult(err.Error())
+		}
+		if rec.Status == "working" && strings.TrimSpace(input.Summary) != "" && strings.TrimSpace(rec.Repo) != "" {
+			if overlaps := s.detectSemanticOverlaps(ctx, semanticOverlapRequest{
+				Repo:           rec.Repo,
+				AgentID:        rec.AgentID,
+				SessionID:      rec.SessionID,
+				ExcludeTaskRef: rec.TaskRef,
+				QueryText:      buildSemanticOverlapQueryText(input.Summary, input.TaskRef, ""),
+			}); len(overlaps) > 0 {
+				return jsonToolResultWithSemanticOverlaps(coordTurnWithOverlaps{
+					TurnRecord:       rec,
+					SemanticOverlaps: overlaps,
+				}, overlaps)
+			}
 		}
 		return jsonToolResult(rec)
 
@@ -1153,6 +1181,25 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			})
 			if err != nil {
 				return errToolResult(err.Error())
+			}
+			effRepo := strings.TrimSpace(params.Repo)
+			if effRepo == "" && res.Lease != nil {
+				effRepo = strings.TrimSpace(res.Lease.Repo)
+			}
+			if res.OK && res.Acquired && strings.TrimSpace(params.Summary) != "" && effRepo != "" {
+				if overlaps := s.detectSemanticOverlaps(ctx, semanticOverlapRequest{
+					Repo:            effRepo,
+					AgentID:         aid,
+					SessionID:       sid,
+					ExcludeResource: params.Resource,
+					ExcludeTaskRef:  params.TaskRef,
+					QueryText:       buildSemanticOverlapQueryText(params.Summary, params.TaskRef, params.Resource),
+				}); len(overlaps) > 0 {
+					return jsonToolResultWithSemanticOverlaps(leaseResultWithOverlaps{
+						LeaseResult:      res,
+						SemanticOverlaps: overlaps,
+					}, overlaps)
+				}
 			}
 			return jsonToolResult(res)
 		case "heartbeat":

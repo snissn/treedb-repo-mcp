@@ -460,6 +460,78 @@ func (s *Store) EmbedQuery(ctx context.Context, text string) ([]float32, error) 
 	return vecs[0], nil
 }
 
+// EmbedQueryBatch embeds a batch of query texts using the dedicated query
+// embedder and bounded defaultQueryEmbedCache. All cache hits are served
+// without acquiring s.queryEmbMu; remaining unique cache misses are embedded
+// in a single EmbedBatch RPC under s.queryEmbMu with a cache double-check.
+func (s *Store) EmbedQueryBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if s == nil || s.queryEmbedder == nil {
+		return nil, errors.New("store: embeddings are not configured")
+	}
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	fp := s.cfg.Embedding.Fingerprint()
+	out := make([][]float32, len(texts))
+	var missIdx []int
+	for i, text := range texts {
+		if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
+			out[i] = cached
+			continue
+		}
+		missIdx = append(missIdx, i)
+	}
+	if len(missIdx) == 0 {
+		return out, nil
+	}
+
+	s.queryEmbMu.Lock()
+	defer s.queryEmbMu.Unlock()
+
+	uniqueMissIdx := make(map[string][]int, len(missIdx))
+	uniqueTexts := make([]string, 0, len(missIdx))
+	missBytes := make([][]byte, 0, len(missIdx))
+	for _, idx := range missIdx {
+		text := texts[idx]
+		if existing, dup := uniqueMissIdx[text]; dup {
+			uniqueMissIdx[text] = append(existing, idx)
+			continue
+		}
+		if cached, ok := defaultQueryEmbedCache.Get(fp, text); ok {
+			out[idx] = cached
+			continue
+		}
+		uniqueMissIdx[text] = []int{idx}
+		uniqueTexts = append(uniqueTexts, text)
+		missBytes = append(missBytes, []byte(text))
+	}
+	if len(missBytes) == 0 {
+		return out, nil
+	}
+
+	vecs, err := s.queryEmbedder.EmbedBatch(ctx, missBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != len(uniqueTexts) {
+		return nil, fmt.Errorf("store: query embedder returned %d vectors, want %d", len(vecs), len(uniqueTexts))
+	}
+	for j, text := range uniqueTexts {
+		vec := vecs[j]
+		defaultQueryEmbedCache.Put(fp, text, vec)
+		for k, idx := range uniqueMissIdx[text] {
+			if k == 0 {
+				out[idx] = vec
+				continue
+			}
+			cloned := make([]float32, len(vec))
+			copy(cloned, vec)
+			out[idx] = cloned
+		}
+	}
+	return out, nil
+}
+
 // WarmupVectorIndex runs one lightweight vector search probe on RepoChunks so
 // TreeDB's quantized/packed vector assets and OS page cache are warm before the
 // first agent query arrives.
@@ -1926,26 +1998,26 @@ func CompactStorageDebtBytes(d backenddb.CompactStorageDebt) int64 {
 // StorageHygieneSnapshot captures live on-disk size breakdown, column-asset
 // segment health, and TreeDB CompactStoragePlan debt for one Store.
 type StorageHygieneSnapshot struct {
-	DataDir                   string                                             `json:"data_dir,omitempty"`
-	DBDir                     string                                             `json:"db_dir"`
-	TotalBytes                int64                                              `json:"total_bytes"`
-	IndexDBBytes              int64                                              `json:"index_db_bytes"`
-	LeafLogBytes              int64                                              `json:"leaf_vlog_bytes"`
-	ValueLogBytes             int64                                              `json:"value_vlog_bytes"`
-	ColumnAssetsBytes         int64                                              `json:"column_assets_bytes"`
-	ColumnAssetSegmentFiles   int                                                `json:"column_asset_segment_files"`
+	DataDir                      string                                             `json:"data_dir,omitempty"`
+	DBDir                        string                                             `json:"db_dir"`
+	TotalBytes                   int64                                              `json:"total_bytes"`
+	IndexDBBytes                 int64                                              `json:"index_db_bytes"`
+	LeafLogBytes                 int64                                              `json:"leaf_vlog_bytes"`
+	ValueLogBytes                int64                                              `json:"value_vlog_bytes"`
+	ColumnAssetsBytes            int64                                              `json:"column_assets_bytes"`
+	ColumnAssetSegmentFiles      int                                                `json:"column_asset_segment_files"`
 	ReclaimableColumnSegments    int                                                `json:"reclaimable_column_segments"`
 	ReclaimableColumnBytes       int64                                              `json:"reclaimable_column_bytes"`
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan"`
-	HasCompactDebt            bool                                               `json:"has_compact_debt,omitempty"`
-	LeafPackUnsupported       bool                                               `json:"leaf_pack_unsupported,omitempty"`
-	CompactDebt               backenddb.CompactStorageDebt                       `json:"compact_debt"`
-	TypedStorageDebt          map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
-	CompactReclaimableBytes   int64                                              `json:"compact_reclaimable_bytes"`
-	CompactPlanError          string                                             `json:"compact_plan_error,omitempty"`
-	ColumnAssetGCError        string                                             `json:"column_asset_gc_error,omitempty"`
+	HasCompactDebt               bool                                               `json:"has_compact_debt,omitempty"`
+	LeafPackUnsupported          bool                                               `json:"leaf_pack_unsupported,omitempty"`
+	CompactDebt                  backenddb.CompactStorageDebt                       `json:"compact_debt"`
+	TypedStorageDebt             map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
+	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
+	CompactPlanError             string                                             `json:"compact_plan_error,omitempty"`
+	ColumnAssetGCError           string                                             `json:"column_asset_gc_error,omitempty"`
 }
 
 // InspectStorageHygiene inspects on-disk footprint, dry-run ColumnAssetGC
