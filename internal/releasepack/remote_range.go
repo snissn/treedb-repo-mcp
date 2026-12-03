@@ -415,6 +415,7 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 	}
 
 	var localEntries []FileEntry
+	var localBytes int64
 	remoteSet := make(map[string]struct{}, len(m.RemoteSegments))
 	remotePaths := make(map[string]struct{}, len(m.RemoteSegments))
 	var remoteBytes int64
@@ -426,7 +427,11 @@ func fetchRemoteRangeFromGitHubRelease(ctx context.Context, spec string, opts Fe
 	for _, fe := range m.Files {
 		if _, ok := remoteSet[fe.Path]; !ok {
 			localEntries = append(localEntries, fe)
+			localBytes += fe.Bytes
 		}
+	}
+	if !opts.Yes && localBytes > limit {
+		return FetchRemoteRangeResult{}, fmt.Errorf("%w: unpacked local metadata bytes %d exceeds max_bytes %d", ErrSizeLimitExceeded, localBytes, limit)
 	}
 
 	cacheRoot := ResolveCacheDir(opts.CacheDir)
