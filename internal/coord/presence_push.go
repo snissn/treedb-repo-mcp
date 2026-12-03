@@ -1312,6 +1312,36 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 	if err == nil && len(inbox.Messages) > 0 {
 		filtered := filterMessagesAfterID(inbox.Messages, opts.AfterID)
 		if len(filtered) > 0 {
+			// Because SubscribeMessages runs before Inbox, a message sent right
+			// after subscribing may already be persisted AND buffered on sub.Ch
+			// (SendMessage holds s.mu across insertDoc + broker.Publish). Drain
+			// sub.Ch non-blockingly so live pushes during setup report Pushed: true
+			// while pre-existing unread mail still reports Pushed: false.
+			var pushedIDs map[string]struct{}
+			for {
+				select {
+				case pushedMsg, open := <-sub.Ch:
+					if !open {
+						goto doneDrainInbox
+					}
+					if pushedIDs == nil {
+						pushedIDs = make(map[string]struct{})
+					}
+					pushedIDs[pushedMsg.ID] = struct{}{}
+				default:
+					goto doneDrainInbox
+				}
+			}
+		doneDrainInbox:
+			pushed := false
+			if len(pushedIDs) > 0 {
+				for _, m := range filtered {
+					if _, ok := pushedIDs[m.ID]; ok {
+						pushed = true
+						break
+					}
+				}
+			}
 			if opts.MarkDelivered && !s.readOnly {
 				ids := make([]string, 0, len(filtered))
 				for _, m := range filtered {
@@ -1322,7 +1352,7 @@ func (s *Service) WaitForMessages(ctx context.Context, opts WaitMessagesOptions)
 			return WaitMessagesResult{
 				AgentID:  aid,
 				Messages: filtered,
-				Pushed:   false,
+				Pushed:   pushed,
 			}, nil
 		}
 	}
