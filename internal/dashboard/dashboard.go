@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -26,6 +27,13 @@ import (
 //go:embed dashboard.html
 var dashboardHTML []byte
 
+const defaultStorageHygieneCacheTTL = 45 * time.Second
+
+type storageHygieneCacheEntry struct {
+	report    *telemetry.StorageHygieneReport
+	expiresAt time.Time
+}
+
 // Handler serves the embedded Owner Activity Dashboard (/dashboard) and JSON
 // control/telemetry/coordination APIs (/api/dashboard, /api/turns, /api/events,
 // /api/repos*, /api/memories*, /api/leases*, /api/messages*, /api/activity,
@@ -34,11 +42,18 @@ type Handler struct {
 	md              *daemon.MultiDaemon
 	standaloneMem   *memory.Service
 	standaloneCoord *coord.Service
+
+	hygieneRefreshMu sync.Mutex
+	hygieneCache     atomic.Pointer[storageHygieneCacheEntry]
+	hygieneTTL       time.Duration
 }
 
 // New creates a dashboard HTTP handler backed by a multi-repo daemon.
 func New(md *daemon.MultiDaemon) *Handler {
-	return &Handler{md: md}
+	return &Handler{
+		md:         md,
+		hygieneTTL: defaultStorageHygieneCacheTTL,
+	}
 }
 
 // NewStandalone creates a dashboard HTTP handler backed by a standalone
@@ -47,7 +62,77 @@ func NewStandalone(memSvc *memory.Service, coordSvc *coord.Service) *Handler {
 	return &Handler{
 		standaloneMem:   memSvc,
 		standaloneCoord: coordSvc,
+		hygieneTTL:      defaultStorageHygieneCacheTTL,
 	}
+}
+
+func (h *Handler) invalidateStorageHygieneCache() {
+	h.hygieneCache.Store(nil)
+}
+
+func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *telemetry.StorageHygieneReport {
+	ttl := h.hygieneTTL
+	if ttl <= 0 {
+		ttl = defaultStorageHygieneCacheTTL
+	}
+	if !forceRefresh {
+		if entry := h.hygieneCache.Load(); entry != nil && time.Now().Before(entry.expiresAt) {
+			return entry.report
+		}
+	}
+
+	h.hygieneRefreshMu.Lock()
+	defer h.hygieneRefreshMu.Unlock()
+
+	if !forceRefresh {
+		if entry := h.hygieneCache.Load(); entry != nil && time.Now().Before(entry.expiresAt) {
+			return entry.report
+		}
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		if entry := h.hygieneCache.Load(); entry != nil {
+			return entry.report
+		}
+		return telemetry.AggregateStorageHygiene()
+	}
+
+	// Use an independent bounded context for the shared cache refresh so one
+	// canceled HTTP request cannot populate the fleet cache with a partial scan.
+	scanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var dbs []telemetry.DBStorageHygiene
+	if h.md != nil {
+		if cs := h.md.ControlStore(); cs != nil {
+			dbs = append(dbs, cs.InspectStorageHygiene(scanCtx))
+		}
+		if gs := h.md.GlobalStore(); gs != nil {
+			dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, "global-memory", gs))
+		}
+		for _, mr := range h.md.Repos() {
+			if mr == nil {
+				continue
+			}
+			if st := mr.ActiveStore(); st != nil {
+				dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, mr.Name, st))
+			} else {
+				cfg := mr.ActiveConfig()
+				if strings.TrimSpace(cfg.DataDir) != "" {
+					dbs = append(dbs, telemetry.InspectDirStorageHygiene(mr.Name, cfg.DataDir, cfg.DBDir()))
+				}
+			}
+		}
+	}
+
+	rep := telemetry.AggregateStorageHygiene(dbs...)
+	if scanCtx.Err() == nil {
+		h.hygieneCache.Store(&storageHygieneCacheEntry{
+			report:    rep,
+			expiresAt: time.Now().Add(ttl),
+		})
+	}
+	return rep
 }
 
 func (h *Handler) coordService() *coord.Service {
@@ -549,6 +634,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		if backfillQueue == nil {
 			backfillQueue = []string{}
 		}
+		hygiene := h.cachedStorageHygiene(r.Context(), false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"generated_at":      now.Format(time.RFC3339),
 			"mode":              mode,
@@ -575,6 +661,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 			"sessions":          sessions,
 			"recent_turns":      recentTurns,
 			"recent_events":     recentEvents,
+			"storage_warnings":  hygiene.Warnings,
+			"storage_hygiene":   hygiene,
 		})
 		return
 	}
@@ -616,6 +704,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		backfillQueue = []string{}
 	}
 
+	hygiene := h.cachedStorageHygiene(r.Context(), false)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"generated_at":      now.Format(time.RFC3339),
 		"mode":              mode,
@@ -642,6 +731,8 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		"sessions":          sessions,
 		"recent_turns":      recentTurns,
 		"recent_events":     recentEvents,
+		"storage_warnings":  hygiene.Warnings,
+		"storage_hygiene":   hygiene,
 	})
 }
 
@@ -873,6 +964,7 @@ func (h *Handler) handleRegisterRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	h.invalidateStorageHygieneCache()
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -892,6 +984,7 @@ func (h *Handler) handleRemoveRepo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	h.invalidateStorageHygieneCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": repo})
 }
 
@@ -1763,12 +1856,21 @@ func (h *Handler) handleActivity(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSchemaHealth(w http.ResponseWriter, r *http.Request) {
+	rawRefresh := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	forceRefresh := strings.EqualFold(rawRefresh, "1") || strings.EqualFold(rawRefresh, "true")
+	hygiene := h.cachedStorageHygiene(r.Context(), forceRefresh)
+
 	if h.md != nil && h.md.ControlStore() != nil {
-		writeJSON(w, http.StatusOK, h.md.ControlStore().SchemaHealth())
+		rep := h.md.ControlStore().SchemaHealth()
+		rep.StorageWarnings = hygiene.Warnings
+		rep.StorageHygiene = hygiene
+		writeJSON(w, http.StatusOK, rep)
 		return
 	}
 	rep := telemetry.SchemaHealthReport{
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		GeneratedAt:     time.Now().UTC().Format(time.RFC3339),
+		StorageWarnings: hygiene.Warnings,
+		StorageHygiene:  hygiene,
 	}
 	if coordSvc := h.coordService(); coordSvc != nil {
 		st := coordSvc.IndexStats()

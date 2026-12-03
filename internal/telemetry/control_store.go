@@ -220,16 +220,18 @@ type ControlStore struct {
 	usageCol  *collections.Collection
 	coord     *coord.Service
 
-	mu          sync.RWMutex // RLock for all active operations; Lock ONLY for Close()
-	eventsMu    sync.RWMutex // narrow per-collection lock for mcp_events reads vs mutations
-	turnsMu     sync.RWMutex // narrow per-collection lock for agent_turns reads vs mutations
-	usageMu     sync.RWMutex // narrow per-collection lock for repo_usage reads vs Get+Upsert RMW
-	syncMu      sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
-	closed      bool
-	idxStats    telemetryIndexStats
-	turnsCount  atomic.Int64
-	eventsCount atomic.Int64
-	usageCount  atomic.Int64
+	mu                  sync.RWMutex // RLock for all active operations; Lock ONLY for Close()
+	eventsMu            sync.RWMutex // narrow per-collection lock for mcp_events reads vs mutations
+	turnsMu             sync.RWMutex // narrow per-collection lock for agent_turns reads vs mutations
+	usageMu             sync.RWMutex // narrow per-collection lock for repo_usage reads vs mutations
+	compactMu           sync.Mutex   // serializes CompactIfNeeded (lock order: compactMu -> mu.RLock -> syncMu)
+	syncMu              sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
+	closed              bool
+	idxStats            telemetryIndexStats
+	turnsCount          atomic.Int64
+	eventsCount         atomic.Int64
+	usageCount          atomic.Int64
+	leafPackUnsupported atomic.Bool
 }
 
 // OpenControlStore opens or creates the TreeDB control store at dir.
@@ -474,6 +476,151 @@ func (c *ControlStore) flushAllWithRetry() error {
 		time.Sleep(time.Duration(1<<min(attempt, 6)) * time.Microsecond)
 	}
 	return err
+}
+
+// ControlStoreCompactStats summarizes a ControlStore.CompactIfNeeded execution.
+type ControlStoreCompactStats struct {
+	Compacted           bool                         `json:"compacted"`
+	LeafPackUnsupported bool                         `json:"leaf_pack_unsupported,omitempty"`
+	BeforeBytes         int64                        `json:"before_bytes"`
+	AfterBytes          int64                        `json:"after_bytes"`
+	ReclaimedBytes      int64                        `json:"reclaimed_bytes"`
+	BeforeDebt          backenddb.CompactStorageDebt `json:"before_debt"`
+	RemainingDebt       backenddb.CompactStorageDebt `json:"remaining_debt"`
+	DurationMs          int64                        `json:"duration_ms"`
+}
+
+func hasActionableCompactDebt(d backenddb.CompactStorageDebt, ignoreLeafPack bool) bool {
+	if d.ValueLogRewriteSegments > 0 || d.ValueLogRewriteBytes > 0 ||
+		d.ValueLogGCSegments > 0 || d.ValueLogGCBytes > 0 ||
+		d.LeafGCGenerations > 0 || d.LeafGCBytes > 0 ||
+		d.ZeroByteValueLogFiles > 0 || d.IndexVacuumRequired {
+		return true
+	}
+	if !ignoreLeafPack && (d.LeafPackGenerations > 0 || d.LeafPackBytes > 0) {
+		return true
+	}
+	return false
+}
+
+func compactStorageHasUnsupportedLeafPack(phases []backenddb.CompactStoragePhaseStats) bool {
+	for _, p := range phases {
+		if strings.HasPrefix(p.Name, "leaf-generation-pack") &&
+			p.Status == backenddb.CompactStoragePhaseStatusUnsupported {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *ControlStore) compactStorageWithRetry(ctx context.Context, opts collections.CompactStorageOptions) (collections.CompactStorageStats, error) {
+	var res collections.CompactStorageStats
+	var err error
+	for attempt := 0; attempt < 8; attempt++ {
+		if err = ctx.Err(); err != nil {
+			return res, err
+		}
+		res, err = c.manager.CompactStorage(ctx, opts)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return res, err
+		}
+		backoff := time.Duration(1<<min(attempt, 4)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return res, ctx.Err()
+		case <-time.After(backoff):
+		}
+	}
+	return res, err
+}
+
+// CompactIfNeeded inspects control-db compaction debt and runs exhaustive
+// TreeDB storage compaction when debt is non-empty, reclaiming dead leaf_vlog,
+// value_vlog, and index.db slack. It never holds c.mu.Lock() across I/O so
+// concurrent dashboard readers and event writers stay unblocked while Close()
+// remains deadlock- and race-free.
+func (c *ControlStore) CompactIfNeeded(ctx context.Context) (ControlStoreCompactStats, error) {
+	var stats ControlStoreCompactStats
+	if c == nil {
+		return stats, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	start := time.Now()
+
+	// Strict lock order: compactMu -> mu.RLock -> syncMu.
+	// Close() acquires mu.Lock -> syncMu (never compactMu), preventing AB-BA deadlocks.
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.manager == nil || c.backend == nil {
+		return stats, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	if err := c.syncDurable(); err != nil {
+		return stats, err
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	dbDir := filepath.Join(c.dir, "db")
+	stats.BeforeBytes = store.ScanDBDirStorageUsage(dbDir).TotalBytes
+	stats.AfterBytes = stats.BeforeBytes
+
+	opts := collections.CompactStorageOptions{
+		Mode:                                backenddb.CompactStorageFull,
+		LeafPackForce:                       true,
+		ValueLogRewriteMinSegmentStaleRatio: 0.15,
+		ValueLogRewriteMinSegmentStaleBytes: 1,
+	}
+	plan, err := c.manager.CompactStoragePlan(ctx, opts)
+	if err != nil {
+		return stats, fmt.Errorf("telemetry: compact storage plan: %w", err)
+	}
+	stats.BeforeDebt = plan.Storage.RemainingDebt
+	stats.RemainingDebt = plan.Storage.RemainingDebt
+	ignoreLeafPack := c.leafPackUnsupported.Load()
+	stats.LeafPackUnsupported = ignoreLeafPack
+	if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) {
+		stats.DurationMs = time.Since(start).Milliseconds()
+		return stats, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+
+	c.syncMu.Lock()
+	compactRes, err := c.compactStorageWithRetry(ctx, opts)
+	c.syncMu.Unlock()
+	if err != nil {
+		return stats, fmt.Errorf("telemetry: compact storage: %w", err)
+	}
+
+	if compactStorageHasUnsupportedLeafPack(compactRes.Storage.Phases) {
+		c.leafPackUnsupported.Store(true)
+		stats.LeafPackUnsupported = true
+	}
+	stats.Compacted = true
+	stats.RemainingDebt = compactRes.Storage.RemainingDebt
+	stats.AfterBytes = store.ScanDBDirStorageUsage(dbDir).TotalBytes
+	if stats.BeforeBytes > stats.AfterBytes {
+		stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
+	}
+	stats.DurationMs = time.Since(start).Milliseconds()
+	return stats, nil
 }
 
 func newTimeSortedID(prefix string, now time.Time) string {
