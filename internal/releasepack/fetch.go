@@ -447,6 +447,16 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		return FetchResult{}, fmt.Errorf("releasepack: create dest dir %q: %w", destClean, err)
 	}
 
+	dstDB := filepath.Join(destClean, "treedb")
+	// Coordinate with TreeDB's own LOCK/INIT.LOCK BEFORE downloading or moving
+	// dstDB aside so we fail closed if a daemon/writer currently has the
+	// destination database open (and hold the lock across swap on Unix).
+	releaseDestDBLock, err := acquireDestDBLock(dstDB)
+	if err != nil {
+		return FetchResult{}, err
+	}
+	defer releaseDestDBLock()
+
 	stageDir, err := os.MkdirTemp(destClean, ".treedb-fetch-stage-*")
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("releasepack: create staging dir: %w", err)
@@ -470,7 +480,6 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		return FetchResult{}, err
 	}
 
-	dstDB := filepath.Join(destClean, "treedb")
 	srcDB := filepath.Join(extractDir, "treedb")
 	backupDB := filepath.Join(stageDir, "prev-treedb")
 	hadPrevDB := false

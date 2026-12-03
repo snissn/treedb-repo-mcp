@@ -185,3 +185,70 @@ func isGenerationPinned(genDir string) bool {
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return false
 }
+
+// acquireDestDBLock acquires a non-blocking exclusive flock on TreeDB's LOCK
+// (and INIT.LOCK when present) inside an existing dbDir so FetchIntoDir refuses
+// to replace a database currently opened by an active daemon/writer and blocks
+// concurrent writers from opening the old directory mid-swap.
+func acquireDestDBLock(dbDir string) (func(), error) {
+	fi, err := os.Stat(dbDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("releasepack: stat destination db %q: %w", dbDir, err)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("releasepack: destination db path %q is not a directory", dbDir)
+	}
+
+	var held []*os.File
+	releaseAll := func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			_ = syscall.Flock(int(held[i].Fd()), syscall.LOCK_UN)
+			_ = held[i].Close()
+		}
+		held = nil
+	}
+
+	lockFile := func(path string, create bool) error {
+		flags := os.O_RDWR
+		if create {
+			flags |= os.O_CREATE
+		}
+		f, err := os.OpenFile(path, flags, 0o644)
+		if err != nil {
+			if !create && os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("releasepack: open destination db lock %q: %w", path, err)
+		}
+		for {
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if err == nil {
+				held = append(held, f)
+				return nil
+			}
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			_ = f.Close()
+			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+				return fmt.Errorf("releasepack: destination database %q is currently open/locked", dbDir)
+			}
+			return fmt.Errorf("releasepack: lock destination db %q: %w", path, err)
+		}
+	}
+
+	if err := lockFile(filepath.Join(dbDir, "LOCK"), true); err != nil {
+		releaseAll()
+		return nil, err
+	}
+	if err := lockFile(filepath.Join(dbDir, "INIT.LOCK"), false); err != nil {
+		releaseAll()
+		return nil, err
+	}
+
+	var once sync.Once
+	return func() { once.Do(releaseAll) }, nil
+}

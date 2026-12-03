@@ -1049,3 +1049,53 @@ func TestCodeRabbitHardeningRegressions(t *testing.T) {
 		t.Fatalf("expected active generation to survive failed prune on corrupt pointer: %v", err)
 	}
 }
+
+func TestFetchIntoDirRejectsOpenDestinationStore(t *testing.T) {
+	ctx := context.Background()
+	gh := newMockGitHubReleaseServer(t)
+
+	packV1 := buildPhysicalPackFixture(t, "snissn/openlock", "v1.0.0", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "OpenLockV1", "")
+	packV2 := buildPhysicalPackFixture(t, "snissn/openlock", "v2.0.0", "cccccccccccccccccccccccccccccccccccccccc", "OpenLockV2", "")
+	gh.setRelease("snissn/openlock", "v1.0.0", &mockReleaseAsset{pack: packV1, etag: `"ol-v1"`})
+	gh.setRelease("snissn/openlock", "v2.0.0", &mockReleaseAsset{pack: packV2, etag: `"ol-v2"`})
+
+	intoDir := filepath.Join(t.TempDir(), "into-open")
+	if _, err := releasepack.FetchIntoDir(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/openlock@v1.0.0",
+		APIBaseURL: gh.srv.URL,
+	}, intoDir); err != nil {
+		t.Fatalf("FetchIntoDir v1: %v", err)
+	}
+
+	// Open the destination store in RW mode (holding TreeDB's LOCK file).
+	cfg := config.ReadOnlyPackConfig(intoDir, "snissn/openlock", "v1.0.0")
+	rwStore, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open RW destination store: %v", err)
+	}
+
+	// Installing v2 over an open RW store must fail closed without replacing v1.
+	_, lockErr := releasepack.FetchIntoDir(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/openlock@v2.0.0",
+		APIBaseURL: gh.srv.URL,
+	}, intoDir)
+	if lockErr == nil || !strings.Contains(strings.ToLower(lockErr.Error()), "locked") {
+		_ = rwStore.Close()
+		t.Fatalf("expected locked error when replacing open store, got %v", lockErr)
+	}
+	if err := rwStore.Close(); err != nil {
+		t.Fatalf("close RW destination store: %v", err)
+	}
+
+	// Original v1 must still be intact.
+	assertPackSearchable(t, intoDir, "snissn/openlock", "v1.0.0", "OpenLockV1")
+
+	// Once closed, installing v2 succeeds cleanly.
+	if _, err := releasepack.FetchIntoDir(ctx, releasepack.FetchOptions{
+		Spec:       "snissn/openlock@v2.0.0",
+		APIBaseURL: gh.srv.URL,
+	}, intoDir); err != nil {
+		t.Fatalf("FetchIntoDir v2 after close: %v", err)
+	}
+	assertPackSearchable(t, intoDir, "snissn/openlock", "v2.0.0", "OpenLockV2")
+}

@@ -185,3 +185,54 @@ func isGenerationPinned(genDir string) bool {
 	_ = windows.UnlockFileEx(h, 0, 1, 0, &uol)
 	return false
 }
+
+// acquireDestDBLock probes TreeDB's LOCK (and INIT.LOCK when present) with a
+// non-blocking exclusive LockFileEx so FetchIntoDir rejects installing over an
+// open database. Handles are closed before returning because Windows rejects
+// renaming a directory with any open handle (which itself guards against a
+// writer opening the directory during rename).
+func acquireDestDBLock(dbDir string) (func(), error) {
+	fi, err := os.Stat(dbDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("releasepack: stat destination db %q: %w", dbDir, err)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("releasepack: destination db path %q is not a directory", dbDir)
+	}
+
+	probe := func(path string) error {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if isWindowsLockContention(err) {
+				return fmt.Errorf("releasepack: destination database %q is currently open/locked", dbDir)
+			}
+			return fmt.Errorf("releasepack: open destination db lock %q: %w", path, err)
+		}
+		defer f.Close()
+		h := windows.Handle(f.Fd())
+		var ol windows.Overlapped
+		if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ol); err != nil {
+			if isWindowsLockContention(err) {
+				return fmt.Errorf("releasepack: destination database %q is currently open/locked", dbDir)
+			}
+			return fmt.Errorf("releasepack: lock destination db %q: %w", path, err)
+		}
+		var uol windows.Overlapped
+		_ = windows.UnlockFileEx(h, 0, 1, 0, &uol)
+		return nil
+	}
+
+	if err := probe(filepath.Join(dbDir, "LOCK")); err != nil {
+		return nil, err
+	}
+	if err := probe(filepath.Join(dbDir, "INIT.LOCK")); err != nil {
+		return nil, err
+	}
+	return func() {}, nil
+}

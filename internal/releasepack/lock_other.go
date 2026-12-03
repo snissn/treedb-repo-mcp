@@ -27,3 +27,8 @@ func isGenerationPinned(genDir string) bool {
 	_ = genDir
 	return true
 }
+
+func acquireDestDBLock(dbDir string) (func(), error) {
+	_ = dbDir
+	return nil, errUnsupportedCrossProcessLock
+}
