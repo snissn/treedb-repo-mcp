@@ -59,7 +59,8 @@ type FallbackExtractor struct {
 }
 
 // NewDefaultExtractor creates the default PDF extractor for mode:
-//   - "", "auto", "liteparse", "lit": LiteParseExtractor with FallbackExtractor fallback when lit is unavailable/offline
+//   - "", "auto": LiteParseExtractor with FallbackExtractor fallback when lit is unavailable/offline
+//   - "liteparse", "lit": explicit LiteParseExtractor (no silent pdftotext fallback)
 //   - "pdftotext": FallbackExtractor using pdftotext only
 //   - "off": FallbackExtractor disabled (returns ErrExtractorUnavailable)
 func NewDefaultExtractor(mode string) PDFExtractor {
@@ -67,16 +68,14 @@ func NewDefaultExtractor(mode string) PDFExtractor {
 	switch m {
 	case "off", "pdftotext":
 		return &FallbackExtractor{Mode: m}
-	case "", "auto", "liteparse", "lit":
-		if m == "" {
-			m = "auto"
-		}
-		if m == "lit" {
-			m = "liteparse"
-		}
+	case "", "auto":
 		return &LiteParseExtractor{
-			Mode:     m,
+			Mode:     "auto",
 			Fallback: &FallbackExtractor{Mode: "auto"},
+		}
+	case "liteparse", "lit":
+		return &LiteParseExtractor{
+			Mode: "liteparse",
 		}
 	default:
 		return &FallbackExtractor{Mode: m}

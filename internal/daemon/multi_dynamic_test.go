@@ -676,4 +676,17 @@ func TestMultiDaemonRegisterLocalPDFCorpusAndValidation(t *testing.T) {
 	if entry.SourceKind != config.SourceKindCorpus || entry.IndexPDFs == nil || !*entry.IndexPDFs || entry.MaxDocBytes != 32<<20 || entry.PDFOCR != "off" {
 		t.Fatalf("persisted entry mismatch: %+v", entry)
 	}
+
+	// Re-registering an already-mounted repo with conflicting PDF/corpus settings must return an error.
+	falseVal := false
+	for name, conflictReq := range map[string]RegisterRepoRequest{
+		"source_kind":   {Path: corpusDir, SourceKind: "git_repo"},
+		"index_pdfs":    {Path: corpusDir, IndexPDFs: &falseVal},
+		"max_doc_bytes": {Path: corpusDir, MaxDocBytes: 64 << 20},
+		"pdf_ocr":       {Path: corpusDir, PDFOCR: "all"},
+	} {
+		if _, err := md.RegisterRepo(ctx, conflictReq); err == nil || !strings.Contains(err.Error(), "conflicts") {
+			t.Fatalf("expected conflict error for %s re-registration, got %v", name, err)
+		}
+	}
 }

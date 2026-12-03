@@ -1472,6 +1472,30 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				)
 			}
 		}
+		if normSourceKind != "" && normSourceKind != existingCfg.ResolvedSourceKind() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with source_kind=%q, which conflicts with requested %q; remove_repo first to change source_kind",
+				existing.Name, existingCfg.ResolvedSourceKind(), normSourceKind,
+			)
+		}
+		if req.IndexPDFs != nil && *req.IndexPDFs != existingCfg.EffectiveIndexPDFs() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with index_pdfs=%t, which conflicts with requested %t; remove_repo first to change index_pdfs",
+				existing.Name, existingCfg.EffectiveIndexPDFs(), *req.IndexPDFs,
+			)
+		}
+		if req.MaxDocBytes > 0 && req.MaxDocBytes != existingCfg.EffectiveMaxDocBytes() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with max_doc_bytes=%d, which conflicts with requested %d; remove_repo first to change max_doc_bytes",
+				existing.Name, existingCfg.EffectiveMaxDocBytes(), req.MaxDocBytes,
+			)
+		}
+		if normPDFOCR != "" && normPDFOCR != existingCfg.EffectivePDFOCR() {
+			return RegisterRepoResult{}, fmt.Errorf(
+				"repository %q is already mounted with pdf_ocr=%q, which conflicts with requested %q; remove_repo first to change pdf_ocr",
+				existing.Name, existingCfg.EffectivePDFOCR(), normPDFOCR,
+			)
+		}
 
 		mergeAliases := make([]string, 0, len(req.Aliases)+2)
 		mergeAliases = append(mergeAliases, req.Aliases...)

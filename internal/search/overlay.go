@@ -1029,6 +1029,9 @@ func (e *Engine) searchOverlayCode(
 	if ov == nil || len(ov.Files) == 0 {
 		return nil
 	}
+	if strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0 {
+		return nil
+	}
 	qMode := normalizeQueryMode(opts.QueryMode)
 	var mustTerms, shouldTerms, notTerms []string
 	var mustPhrases, shouldPhrases, notPhrases []overlayPhraseClause

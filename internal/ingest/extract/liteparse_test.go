@@ -394,7 +394,7 @@ func TestLiteParseAutoDownloadSHA256AndNodeTagRejection(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 
-	// Reject node-* tags explicitly.
+	// Reject node-* tags and unsafe path-traversal tags explicitly.
 	t.Setenv("TREEDB_LIT_BIN", "")
 	if _, err := extract.ResolveLiteParseBinary(ctx, extract.LiteParseResolveOptions{
 		Tag:                 "node-v2.21.5",
@@ -403,6 +403,26 @@ func TestLiteParseAutoDownloadSHA256AndNodeTagRejection(t *testing.T) {
 		SkipPATH:            true,
 	}); err == nil || !strings.Contains(err.Error(), "node-*") {
 		t.Fatalf("expected node-* rejection error, got %v", err)
+	}
+	for _, badTag := range []string{"crates-../evil", "crates-v2/evil", "v2.21.5"} {
+		if _, err := extract.ResolveLiteParseBinary(ctx, extract.LiteParseResolveOptions{
+			Tag:                 badTag,
+			CacheDir:            filepath.Join(tmp, "cache"),
+			DisableAutoDownload: true,
+			SkipPATH:            true,
+		}); err == nil || !strings.Contains(err.Error(), "invalid LiteParse tag") {
+			t.Fatalf("expected invalid tag rejection for %q, got %v", badTag, err)
+		}
+	}
+	// Refuse unverified auto-download for an unpinned override tag without TREEDB_LIT_SHA256.
+	t.Setenv("TREEDB_LIT_SHA256", "")
+	if _, err := extract.ResolveLiteParseBinary(ctx, extract.LiteParseResolveOptions{
+		Tag:                     "crates-v9.9.9",
+		CacheDir:                filepath.Join(tmp, "unverified-cache"),
+		AllowAutoDownloadInTest: true,
+		SkipPATH:                true,
+	}); err == nil || !strings.Contains(err.Error(), "no pinned SHA-256 digest") {
+		t.Fatalf("expected unverified auto-download refusal, got %v", err)
 	}
 
 	// Build an in-memory crates-* tar.gz with lit-<os>-<arch>/lit + libpdfium sibling.
@@ -498,6 +518,29 @@ func TestLiteParseAutoDownloadSHA256AndNodeTagRejection(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(binPath), libName)); err != nil {
 		t.Fatalf("expected bundled %s extracted next to lit: %v", libName, err)
 	}
+
+	// Corrupt pre-existing cache dir must be replaced cleanly on rename conflict instead of returning a broken binary.
+	corruptCache := filepath.Join(tmp, "corrupt-cache")
+	corruptDest := filepath.Join(corruptCache, "lit-"+extract.DefaultLiteParseTag)
+	if err := os.MkdirAll(corruptDest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDest, "lit"), []byte("#!/bin/sh\necho 'lit 18.1.8'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	healedBin, err := extract.ResolveLiteParseBinary(ctx, extract.LiteParseResolveOptions{
+		CacheDir:                corruptCache,
+		BaseURL:                 srv.URL,
+		ExpectedSHA256:          wantSHA,
+		AllowAutoDownloadInTest: true,
+		SkipPATH:                true,
+	})
+	if err != nil {
+		t.Fatalf("expected corrupt cache dir to self-heal, got %v", err)
+	}
+	if _, ok := extract.VerifyLiteParseBinary(ctx, healedBin); !ok {
+		t.Fatalf("healed binary %q failed LiteParse verification", healedBin)
+	}
 }
 
 func TestLiteParseOfflineFallbackToFallbackExtractor(t *testing.T) {
@@ -530,10 +573,18 @@ printf 'Fallback extracted page 1\fFallback extracted page 2\f'
 	}
 
 	// NewDefaultExtractor wires LiteParseExtractor for "", "auto", and "liteparse".
+	// Explicit "liteparse" has no silent FallbackExtractor; "auto"/"" keep fallback.
 	for _, mode := range []string{"", "auto", "liteparse"} {
 		defExt := extract.NewDefaultExtractor(mode)
-		if _, ok := defExt.(*extract.LiteParseExtractor); !ok {
+		lp, ok := defExt.(*extract.LiteParseExtractor)
+		if !ok {
 			t.Fatalf("NewDefaultExtractor(%q) = %T, want *extract.LiteParseExtractor", mode, defExt)
+		}
+		if mode == "liteparse" && lp.Fallback != nil {
+			t.Fatalf("NewDefaultExtractor(liteparse) must not attach silent FallbackExtractor")
+		}
+		if mode != "liteparse" && lp.Fallback == nil {
+			t.Fatalf("NewDefaultExtractor(%q) expected FallbackExtractor attached", mode)
 		}
 	}
 	if _, ok := extract.NewDefaultExtractor("off").(*extract.FallbackExtractor); !ok {

@@ -83,7 +83,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.sourceKind, "source-kind", "", "Source kind (auto, git_repo, or corpus)")
 	fs.Var(&f.indexPDFs, "index-pdfs", "Enable or disable PDF indexing (default: false for git_repo, true for corpus)")
 	fs.Int64Var(&f.maxDocBytes, "max-doc-bytes", config.DefaultMaxDocBytes, "Maximum single PDF/document file size in bytes")
-	fs.StringVar(&f.pdfExtractor, "pdf-extractor", "", "PDF extractor backend (auto, pdftotext, or off)")
+	fs.StringVar(&f.pdfExtractor, "pdf-extractor", "", "PDF extractor backend (auto, liteparse, pdftotext, or off)")
 	fs.StringVar(&f.pdfOCR, "pdf-ocr", "", "PDF OCR mode (auto, all, off, or cmd)")
 	fs.IntVar(&f.pdfMaxPages, "pdf-max-pages", config.DefaultPDFMaxPages, "Maximum PDF pages extracted per document")
 	fs.IntVar(&f.pdfChunkSize, "pdf-chunk-size", config.DefaultPDFChunkSizeRunes, "Target PDF chunk size in runes")

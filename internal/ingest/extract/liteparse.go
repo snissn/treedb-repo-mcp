@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -29,6 +30,9 @@ const (
 	defaultIsComplexTimeout     = 30 * time.Second
 	defaultScreenshotTimeout    = 30 * time.Second
 	defaultScreenshotDPI        = 150
+	maxLiteParseIsComplexStdout = 16 << 20  // 16 MiB cap on `lit is-complex` JSON array
+	minLiteParseWindowStdout    = 32 << 20  // 32 MiB floor for one 32-page `lit parse` window JSON
+	maxLiteParseWindowStdout    = 128 << 20 // 128 MiB hard cap per `lit parse` window JSON
 )
 
 // LiteParseExtractor extracts PDFs using the pinned run-llama/liteparse `lit`
@@ -209,8 +213,9 @@ func (e *LiteParseExtractor) Extract(ctx context.Context, pdfPath string, opts E
 	knownTotalPages := probedPages
 	useWindows := probedPages == 0 || probedPages > winSize
 
+	windowStdoutCap := liteParseWindowStdoutCap(maxBytes)
 	if !useWindows {
-		parsed, pErr := runLiteParseWindow(ctx, litBin, pdfPath, maxPages, workers, "")
+		parsed, pErr := runLiteParseWindow(ctx, litBin, pdfPath, maxPages, workers, "", windowStdoutCap)
 		if pErr != nil {
 			return nil, pErr
 		}
@@ -234,7 +239,7 @@ func (e *LiteParseExtractor) Extract(ctx context.Context, pdfPath string, opts E
 				break
 			}
 			targetRange := fmt.Sprintf("%d-%d", startPage, endPage)
-			parsed, pErr := runLiteParseWindow(ctx, litBin, pdfPath, maxPages, workers, targetRange)
+			parsed, pErr := runLiteParseWindow(ctx, litBin, pdfPath, maxPages, workers, targetRange, windowStdoutCap)
 			if pErr != nil {
 				return nil, pErr
 			}
@@ -326,6 +331,80 @@ type isComplexPageEntry struct {
 	textChars     int
 }
 
+func liteParseWindowStdoutCap(maxExtractedBytes int64) int64 {
+	capBytes := int64(minLiteParseWindowStdout)
+	if maxExtractedBytes > 0 {
+		if maxExtractedBytes > maxLiteParseWindowStdout/4 {
+			capBytes = maxLiteParseWindowStdout
+		} else if scaled := maxExtractedBytes * 4; scaled > capBytes {
+			capBytes = scaled
+		}
+	}
+	if capBytes > maxLiteParseWindowStdout {
+		capBytes = maxLiteParseWindowStdout
+	}
+	return capBytes
+}
+
+// runBoundedLiteParseCmd executes litBin with bounded stdout and stderr buffers,
+// killing the child process if stdout exceeds maxStdoutBytes or runCtx cancels.
+func runBoundedLiteParseCmd(runCtx context.Context, litBin string, args []string, maxStdoutBytes int64) (stdoutBytes []byte, stderrText string, exitCode int, overflowed bool, runErr error) {
+	cmd := exec.CommandContext(runCtx, litBin, args...)
+	cmd.Env = liteParseCmdEnv(litBin)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, "", 0, false, err
+	}
+	stderr := &limitedBuffer{max: maxPDFToTextStderrBytes}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return nil, "", 0, false, err
+	}
+
+	readDone := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-runCtx.Done():
+			_ = stdout.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-readDone:
+		}
+	}()
+
+	rawOut, readErr := io.ReadAll(io.LimitReader(stdout, maxStdoutBytes+1))
+	close(readDone)
+	<-cancelDone
+
+	if int64(len(rawOut)) > maxStdoutBytes {
+		overflowed = true
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+	waitErr := cmd.Wait()
+	if runCtx.Err() != nil {
+		return nil, strings.TrimSpace(stderr.String()), 0, overflowed, runCtx.Err()
+	}
+	if overflowed {
+		return nil, strings.TrimSpace(stderr.String()), 0, true, nil
+	}
+	if readErr != nil {
+		return nil, strings.TrimSpace(stderr.String()), 0, false, readErr
+	}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			return rawOut, strings.TrimSpace(stderr.String()), exitErr.ExitCode(), false, waitErr
+		}
+		return rawOut, strings.TrimSpace(stderr.String()), 0, false, waitErr
+	}
+	return rawOut, strings.TrimSpace(stderr.String()), 0, false, nil
+}
+
 func runLiteParseIsComplex(ctx context.Context, litBin, pdfPath string, maxPages int) (map[int]isComplexPageEntry, int, error) {
 	runCtx := ctx
 	var cancel context.CancelFunc
@@ -340,28 +419,21 @@ func runLiteParseIsComplex(ctx context.Context, litBin, pdfPath string, maxPages
 	}
 	args = append(args, pdfPath)
 
-	cmd := exec.CommandContext(runCtx, litBin, args...)
-	cmd.Env = liteParseCmdEnv(litBin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
+	rawOut, stderrMsg, exitCode, overflowed, err := runBoundedLiteParseCmd(runCtx, litBin, args, maxLiteParseIsComplexStdout)
 	if runCtx.Err() != nil {
 		return nil, 0, runCtx.Err()
 	}
-
-	exitCode := 0
+	if overflowed {
+		return nil, 0, fmt.Errorf("%w: lit is-complex stdout exceeded %d bytes", ErrCorruptPDF, maxLiteParseIsComplexStdout)
+	}
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
+		if !errors.As(err, &exitErr) {
 			return nil, 0, fmt.Errorf("run lit is-complex: %w", err)
 		}
 	}
 
-	raw := bytes.TrimSpace(stdout.Bytes())
+	raw := bytes.TrimSpace(rawOut)
 	// CRITICAL: `lit is-complex` exits rc=0 (0 pages flagged) OR rc=1 (>=1 page flagged),
 	// emitting a JSON array to stdout in both cases.
 	if (exitCode == 0 || exitCode == 1) && isJSONArrayBytes(raw) {
@@ -372,7 +444,7 @@ func runLiteParseIsComplex(ctx context.Context, litBin, pdfPath string, maxPages
 		return byPage, maxPage, nil
 	}
 
-	msg := strings.TrimSpace(stderr.String())
+	msg := stderrMsg
 	if msg == "" {
 		msg = fmt.Sprintf("exit code %d", exitCode)
 	}
@@ -459,7 +531,7 @@ type liteParseWindowResult struct {
 	pages      []ExtractedPage
 }
 
-func runLiteParseWindow(ctx context.Context, litBin, pdfPath string, maxPages, numWorkers int, targetPages string) (*liteParseWindowResult, error) {
+func runLiteParseWindow(ctx context.Context, litBin, pdfPath string, maxPages, numWorkers int, targetPages string, maxStdoutBytes int64) (*liteParseWindowResult, error) {
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -482,24 +554,21 @@ func runLiteParseWindow(ctx context.Context, litBin, pdfPath string, maxPages, n
 	}
 	args = append(args, pdfPath)
 
-	cmd := exec.CommandContext(runCtx, litBin, args...)
-	cmd.Env = liteParseCmdEnv(litBin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		if runCtx.Err() != nil {
-			return nil, runCtx.Err()
-		}
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return nil, fmt.Errorf("%w: lit parse: %s", ErrCorruptPDF, msg)
+	rawOut, stderrMsg, _, overflowed, err := runBoundedLiteParseCmd(runCtx, litBin, args, maxStdoutBytes)
+	if runCtx.Err() != nil {
+		return nil, runCtx.Err()
+	}
+	if overflowed {
+		return nil, fmt.Errorf("%w: lit parse stdout exceeded %d bytes", ErrCorruptPDF, maxStdoutBytes)
+	}
+	if err != nil {
+		if stderrMsg != "" {
+			return nil, fmt.Errorf("%w: lit parse: %s", ErrCorruptPDF, stderrMsg)
 		}
 		return nil, fmt.Errorf("%w: lit parse: %v", ErrCorruptPDF, err)
 	}
 
-	raw := bytes.TrimSpace(stdout.Bytes())
+	raw := bytes.TrimSpace(rawOut)
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("%w: lit parse produced empty output", ErrCorruptPDF)
 	}
@@ -874,8 +943,8 @@ func RenderPagesPNG(ctx context.Context, litBin, pdfPath string, pages []int, dp
 	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Env = liteParseCmdEnv(bin)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{max: maxPDFToTextStderrBytes}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		if runCtx.Err() != nil {
 			return nil, runCtx.Err()

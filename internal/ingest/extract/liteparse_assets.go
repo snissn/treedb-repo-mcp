@@ -135,6 +135,9 @@ func ResolveLiteParseBinary(ctx context.Context, opts LiteParseResolveOptions) (
 	if strings.HasPrefix(strings.ToLower(tag), "node-") {
 		return "", fmt.Errorf("invalid LiteParse tag %q: node-* tarballs omit libpdfium; use crates-* releases only", tag)
 	}
+	if !isValidLiteParseTag(tag) {
+		return "", fmt.Errorf("invalid LiteParse tag %q: expected crates-[A-Za-z0-9._-]+ without path separators or '..'", tag)
+	}
 
 	cacheDir := strings.TrimSpace(opts.CacheDir)
 	if cacheDir == "" {
@@ -310,6 +313,23 @@ func liteParseAssetForPlatform(tag, plat string) (assetName, sha string, err err
 	}
 }
 
+func isValidLiteParseTag(tag string) bool {
+	if !strings.HasPrefix(tag, "crates-") || len(tag) <= len("crates-") || len(tag) > 64 {
+		return false
+	}
+	if strings.Contains(tag, "..") || strings.ContainsAny(tag, `/\`) {
+		return false
+	}
+	for i := len("crates-"); i < len(tag); i++ {
+		c := tag[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func downloadLiteParseTarball(ctx context.Context, cacheDir, destDir, binPath, tag, baseURL, overrideSHA string) (string, error) {
 	plat := runtime.GOOS + "/" + runtime.GOARCH
 	assetName, wantSHA, err := liteParseAssetForPlatform(tag, plat)
@@ -318,6 +338,11 @@ func downloadLiteParseTarball(ctx context.Context, cacheDir, destDir, binPath, t
 	}
 	if strings.TrimSpace(overrideSHA) != "" {
 		wantSHA = strings.TrimSpace(overrideSHA)
+	} else if wantSHA == "" {
+		wantSHA = strings.TrimSpace(os.Getenv("TREEDB_LIT_SHA256"))
+	}
+	if wantSHA == "" {
+		return "", fmt.Errorf("refusing unverified auto-download for LiteParse tag %q (%s): no pinned SHA-256 digest (set TREEDB_LIT_SHA256 or TREEDB_LIT_BIN)", tag, plat)
 	}
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = defaultLiteParseReleaseBaseURL
@@ -341,7 +366,7 @@ func downloadLiteParseTarball(ctx context.Context, cacheDir, destDir, binPath, t
 	if err != nil {
 		return "", fmt.Errorf("download LiteParse %s: %w", assetName, err)
 	}
-	if wantSHA != "" && !strings.EqualFold(gotSHA, wantSHA) {
+	if !strings.EqualFold(gotSHA, wantSHA) {
 		return "", fmt.Errorf("SHA-256 mismatch for %s: got %s want %s", assetName, gotSHA, wantSHA)
 	}
 
@@ -360,12 +385,19 @@ func downloadLiteParseTarball(ctx context.Context, cacheDir, destDir, binPath, t
 	}
 	_ = os.Chmod(stagedBin, 0o755)
 
-	// Atomically move staged directory into destDir (tolerant of concurrent provisioners).
+	// Atomically move staged directory into destDir (tolerant of concurrent
+	// provisioners, and self-healing if an earlier destDir is corrupt).
 	if err := os.Rename(stageDir, destDir); err != nil {
-		if _, statErr := os.Stat(binPath); statErr == nil {
+		if _, ok := VerifyLiteParseBinary(ctx, binPath); ok {
 			return binPath, nil
 		}
-		return "", fmt.Errorf("install LiteParse into %s: %w", destDir, err)
+		_ = os.RemoveAll(destDir)
+		if retryErr := os.Rename(stageDir, destDir); retryErr != nil {
+			if _, ok := VerifyLiteParseBinary(ctx, binPath); ok {
+				return binPath, nil
+			}
+			return "", fmt.Errorf("install LiteParse into %s: %w", destDir, retryErr)
+		}
 	}
 	fmt.Fprintf(os.Stderr, "[extract] installed LiteParse %s (%s)\n", tag, plat)
 	return binPath, nil
@@ -518,12 +550,13 @@ func liteParseCmdEnv(litBin string) []string {
 	out := make([]string, 0, len(base)+1)
 	prefix := envKey + "="
 	found := false
+	cleanDir := filepath.Clean(dir)
 	for _, kv := range base {
 		if strings.HasPrefix(kv, prefix) {
 			existing := strings.TrimPrefix(kv, prefix)
 			if existing == "" {
 				out = append(out, prefix+dir)
-			} else if !strings.Contains(existing, dir) {
+			} else if !pathListContainsDir(existing, cleanDir) {
 				out = append(out, prefix+dir+string(os.PathListSeparator)+existing)
 			} else {
 				out = append(out, kv)
@@ -537,6 +570,15 @@ func liteParseCmdEnv(litBin string) []string {
 		out = append(out, prefix+dir)
 	}
 	return out
+}
+
+func pathListContainsDir(list, cleanDir string) bool {
+	for _, elem := range filepath.SplitList(list) {
+		if elem != "" && filepath.Clean(elem) == cleanDir {
+			return true
+		}
+	}
+	return false
 }
 
 // isJSONArrayBytes reports whether trimmed b starts with '['.

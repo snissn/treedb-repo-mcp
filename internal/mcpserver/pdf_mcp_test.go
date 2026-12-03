@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,6 +93,9 @@ func TestMCPPDFUXOutlinePageSliceIncludeImageAndPackFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(pdfFull, []byte("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corpusDir, "helper.go"), []byte("package p\nfunc Helper() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -217,6 +222,43 @@ exit 2
 	})
 	if !capEnv.Result.IsError || !strings.Contains(capEnv.Result.Content[0].Text, "at most 3 pages") {
 		t.Fatalf("expected >3 page include_image cap error, got %+v", capEnv)
+	}
+
+	// 4b. include_image on non-PDF path skips rendering cleanly without invoking lit screenshot.
+	nonPDFEnv := callMCPToolFull(t, srv, "get_file_context", map[string]any{
+		"path":          "helper.go",
+		"include_image": true,
+	})
+	if nonPDFEnv.Result.IsError || len(nonPDFEnv.Result.Content) != 1 || !strings.Contains(nonPDFEnv.Result.Content[0].Text, "path is not a PDF") {
+		t.Fatalf("expected non-PDF include_image skip note, got %+v", nonPDFEnv)
+	}
+
+	// 4c. PDF-only args rejected in batch `paths` mode instead of silently ignored.
+	batchPDFEnv := callMCPToolFull(t, srv, "get_file_context", map[string]any{
+		"paths":   []string{pdfRel},
+		"outline": true,
+	})
+	if !batchPDFEnv.Result.IsError || !strings.Contains(batchPDFEnv.Result.Content[0].Text, "single-path") {
+		t.Fatalf("expected batch paths + outline error, got %+v", batchPDFEnv)
+	}
+
+	// 4d. Invalid HTTP X-TreeDB-Profile / ?profile= returns 400 Bad Request (does not silently widen to full).
+	httpSrv := mcpserver.New(st, nil)
+	listBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	badHdrReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(listBody))
+	badHdrReq.Header.Set("Content-Type", "application/json")
+	badHdrReq.Header.Set("X-TreeDB-Profile", "bogus")
+	badHdrRec := httptest.NewRecorder()
+	httpSrv.ServeHTTP(badHdrRec, badHdrReq)
+	if badHdrRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for invalid X-TreeDB-Profile, got %d body=%s", badHdrRec.Code, badHdrRec.Body.String())
+	}
+	badQReq := httptest.NewRequest(http.MethodPost, "/mcp?profile=invalid", bytes.NewReader(listBody))
+	badQReq.Header.Set("Content-Type", "application/json")
+	badQRec := httptest.NewRecorder()
+	httpSrv.ServeHTTP(badQRec, badQReq)
+	if badQRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for invalid ?profile=, got %d body=%s", badQRec.Code, badQRec.Body.String())
 	}
 
 	// 5. Repo-less --pack mode with include_image=true fails closed with diagnostic note while still returning indexed text!

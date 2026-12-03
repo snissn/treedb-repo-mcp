@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -334,7 +335,92 @@ func TestPDFSearchFormattingFiltersOutlinesAndZeroClonePack(t *testing.T) {
 		t.Fatalf("expected full=true to return through page 16, got end=%d", fullPageResp.EndPage)
 	}
 
-	// 7. Zero-clone --pack read: delete raw PDFs from disk AND open store in repo-less ReadOnlyPackConfig!
+	// 7. Regression tests for review findings:
+	// (a) Single-identifier query with PageMin/Author must NOT boost Go symbol defs.
+	symFilterResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:   "CodeHelper",
+		PageMin: 1,
+		TopK:    5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode single-ident with PageMin: %v", err)
+	}
+	if len(symFilterResp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for Go symbol CodeHelper when PageMin=1, got %+v", symFilterResp.Hits)
+	}
+	symAuthorResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:  "CodeHelper",
+		Author: "knuth",
+		TopK:   5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode single-ident with Author: %v", err)
+	}
+	if len(symAuthorResp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for Go symbol CodeHelper when Author=knuth, got %+v", symAuthorResp.Hits)
+	}
+
+	// (b) Outline=true combined with Full=true or StartLine/EndLine preserves Outline, PageCount, ComplexPages.
+	outFullResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "alpha.pdf",
+		Outline: true,
+		Full:    true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions outline+full: %v", err)
+	}
+	if outFullResp.Outline == nil || outFullResp.PageCount != 16 || len(outFullResp.ComplexPages) != 2 || len(outFullResp.Chunks) == 0 {
+		t.Fatalf("outline+full dropped metadata or chunks: outline=%v pages=%d complex=%v chunks=%d", outFullResp.Outline != nil, outFullResp.PageCount, outFullResp.ComplexPages, len(outFullResp.Chunks))
+	}
+	outLineResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "alpha.pdf",
+		Outline:   true,
+		StartLine: 1,
+		EndLine:   5,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions outline+lines: %v", err)
+	}
+	if outLineResp.Outline == nil || outLineResp.PageCount != 16 || len(outLineResp.Chunks) == 0 {
+		t.Fatalf("outline+lines dropped metadata or chunks: outline=%v pages=%d chunks=%d", outLineResp.Outline != nil, outLineResp.PageCount, len(outLineResp.Chunks))
+	}
+
+	// (c) Requesting end_page > PageCount on a 6-page PDF clamps cleanly without spurious 10-page cap note.
+	shortRangeResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "beta.pdf",
+		StartPage: 1,
+		EndPage:   50,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions beta 1..50: %v", err)
+	}
+	if shortRangeResp.EndPage != 6 || len(shortRangeResp.Notes) != 0 {
+		t.Fatalf("expected beta 1..50 clamped to 6 without spurious 10-page cap note, got end=%d notes=%v", shortRangeResp.EndPage, shortRangeResp.Notes)
+	}
+
+	// (d) PhraseSearch locations mode prefixes PDF page citation & TOC heading.
+	phraseResp, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase:       "marker_page_004",
+		ResponseMode: search.ResponseModeLocations,
+		TopK:         5,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch locations PDF: %v", err)
+	}
+	if len(phraseResp.Hits) == 0 || !strings.Contains(phraseResp.Hits[0].MatchExcerpt, "p.4") || !strings.Contains(phraseResp.Hits[0].MatchExcerpt, "Architecture") {
+		t.Fatalf("expected PhraseSearch locations excerpt with p.4 and Architecture, got %+v", phraseResp.Hits)
+	}
+
+	// (e) Invalid ref on PDF outline/page query fails closed instead of silently ignoring ref.
+	if _, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "alpha.pdf",
+		Ref:     "nonexistent-ref-xyz",
+		Outline: true,
+	}); err == nil {
+		t.Fatalf("expected invalid ref error on PDF outline query")
+	}
+
+	// 8. Zero-clone --pack read: delete raw PDFs from disk AND open store in repo-less ReadOnlyPackConfig!
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -374,6 +460,91 @@ func TestPDFSearchFormattingFiltersOutlinesAndZeroClonePack(t *testing.T) {
 	}
 	if !strings.Contains(packBody, "marker_page_010") || !strings.Contains(packBody, "marker_page_011") {
 		t.Fatalf("zero-clone --pack page slice missing expected text:\n%s", packBody)
+	}
+}
+
+func TestPDFGetFileContextHonorsCommitRef(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(repoDir, "doc.pdf"), []byte("%PDF-1.7\n%doc.pdf v1\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "code.go"), []byte("package p\nfunc Unchanged() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "v1")
+	sha1 := runGit("rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "doc.pdf"), []byte("%PDF-1.7\n%doc.pdf v2\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "doc.pdf")
+	runGit("commit", "-m", "v2")
+	sha2 := runGit("rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "git-pdf-ref-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"doc.pdf": buildTestMultiPagePDFDoc("Versioned Doc", "Author", 4, nil),
+		},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatal(err)
+	}
+	eng := search.NewEngine(st)
+
+	// 1. Exact indexed HEAD ref succeeds and stamps VerifiedCommit == sha2.
+	headResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "doc.pdf",
+		Ref:     sha2,
+		Outline: true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions at indexed HEAD: %v", err)
+	}
+	if headResp.Outline == nil || headResp.Snapshot == nil || headResp.Snapshot.VerifiedCommit != sha2 {
+		t.Fatalf("expected verified HEAD outline snapshot, got %+v", headResp)
+	}
+
+	// 2. Historical ref where doc.pdf differs fails closed instead of silently serving HEAD outline/pages!
+	if _, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "doc.pdf",
+		Ref:       sha1,
+		StartPage: 1,
+		EndPage:   2,
+	}); err == nil || !strings.Contains(err.Error(), "failed closed") {
+		t.Fatalf("expected fail-closed error for modified PDF at historical ref %s, got %v", sha1, err)
 	}
 }
 

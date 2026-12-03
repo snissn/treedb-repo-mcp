@@ -1579,6 +1579,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			return errToolResult("path or paths is required")
 		}
 		if hasPaths {
+			if params.IncludeImage || params.Outline || params.StartPage > 0 || params.EndPage > 0 {
+				return errToolResult("outline, start_page, end_page, and include_image are only supported with single-path `path` (not batch `paths`)")
+			}
 			if len(params.Paths) > search.MaxFileContextBatch {
 				return errToolResult(fmt.Sprintf("paths exceeds maximum batch size of %d (got %d)", search.MaxFileContextBatch, len(params.Paths)))
 			}
@@ -1688,47 +1691,51 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		var imgBlocks []toolContent
 		if ctxResp.Status == "indexed" {
-			renderPages := resolveIncludeImagePages(params.StartPage, params.EndPage, ctxResp.StartPage, ctxResp.EndPage, ctxResp.PageCount)
-			if len(renderPages) > maxIncludeImagePages {
-				return errToolResult(fmt.Sprintf("include_image supports at most %d pages per call; narrow start_page..end_page", maxIncludeImagePages))
-			}
-			if len(renderPages) == 0 {
-				ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: no PDF page range resolved for path")
+			if !isPDFPath(ctxResp.Path) {
+				ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: path is not a PDF")
 			} else {
-				var repoDir string
-				if target.Store != nil {
-					repoDir = target.Store.Config().RepoDir
+				renderPages := resolveIncludeImagePages(params.StartPage, params.EndPage, ctxResp.StartPage, ctxResp.EndPage, ctxResp.PageCount)
+				if len(renderPages) > maxIncludeImagePages {
+					return errToolResult(fmt.Sprintf("include_image supports at most %d pages per call; narrow start_page..end_page", maxIncludeImagePages))
 				}
-				localPDF, ok := resolveLocalPDFPath(repoDir, ctxResp.Path)
-				if !ok {
-					ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: local PDF file not present on disk (repo-less --pack mode or missing source); returning indexed text only")
+				if len(renderPages) == 0 {
+					ctxResp.Notes = append(ctxResp.Notes, "include_image skipped: no PDF page range resolved for path")
 				} else {
-					tmpDir, tmpErr := os.MkdirTemp("", "treedb-pdf-img-*")
-					if tmpErr != nil {
-						ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+tmpErr.Error())
+					var repoDir string
+					if target.Store != nil {
+						repoDir = target.Store.Config().RepoDir
+					}
+					localPDF, ok := resolveLocalPDFPath(repoDir, ctxResp.Path)
+					if !ok {
+						ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: local PDF file not present on disk (repo-less --pack mode or missing source); returning indexed text only")
 					} else {
-						defer os.RemoveAll(tmpDir)
-						rendered, rErr := extract.RenderPagesPNG(ctx, "", localPDF, renderPages, includeImageDPI, tmpDir)
-						if rErr != nil {
-							ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+rErr.Error()+"; returning indexed text only")
+						tmpDir, tmpErr := os.MkdirTemp("", "treedb-pdf-img-*")
+						if tmpErr != nil {
+							ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+tmpErr.Error())
 						} else {
-							for _, pn := range renderPages {
-								pngPath, exists := rendered[pn]
-								if !exists {
-									continue
+							defer os.RemoveAll(tmpDir)
+							rendered, rErr := extract.RenderPagesPNG(ctx, "", localPDF, renderPages, includeImageDPI, tmpDir)
+							if rErr != nil {
+								ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: "+rErr.Error()+"; returning indexed text only")
+							} else {
+								for _, pn := range renderPages {
+									pngPath, exists := rendered[pn]
+									if !exists {
+										continue
+									}
+									rawPNG, readErr := os.ReadFile(pngPath)
+									if readErr != nil || len(rawPNG) == 0 {
+										continue
+									}
+									imgBlocks = append(imgBlocks, toolContent{
+										Type:     "image",
+										MimeType: "image/png",
+										Data:     base64.StdEncoding.EncodeToString(rawPNG),
+									})
 								}
-								rawPNG, readErr := os.ReadFile(pngPath)
-								if readErr != nil || len(rawPNG) == 0 {
-									continue
+								if len(imgBlocks) == 0 {
+									ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: no PNG images generated; returning indexed text only")
 								}
-								imgBlocks = append(imgBlocks, toolContent{
-									Type:     "image",
-									MimeType: "image/png",
-									Data:     base64.StdEncoding.EncodeToString(rawPNG),
-								})
-							}
-							if len(imgBlocks) == 0 {
-								ctxResp.Notes = append(ctxResp.Notes, "include_image unavailable: no PNG images generated; returning indexed text only")
 							}
 						}
 					}
@@ -2300,11 +2307,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reqCtx := r.Context()
 	if rawProf := strings.TrimSpace(r.Header.Get("X-TreeDB-Profile")); rawProf != "" {
-		if normProf, pErr := NormalizeProfile(rawProf); pErr == nil && normProf != ProfileFull {
+		normProf, pErr := NormalizeProfile(rawProf)
+		if pErr != nil {
+			http.Error(w, pErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if normProf != ProfileFull {
 			reqCtx = withProfile(reqCtx, normProf)
 		}
 	} else if rawProf := strings.TrimSpace(r.URL.Query().Get("profile")); rawProf != "" {
-		if normProf, pErr := NormalizeProfile(rawProf); pErr == nil && normProf != ProfileFull {
+		normProf, pErr := NormalizeProfile(rawProf)
+		if pErr != nil {
+			http.Error(w, pErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if normProf != ProfileFull {
 			reqCtx = withProfile(reqCtx, normProf)
 		}
 	} else if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-TreeDB-Code-Only")), "1") ||
