@@ -509,3 +509,110 @@ func TestPDFIngestExtractsFromImmutableTempSnapshot(t *testing.T) {
 		t.Fatalf("expected temp snapshot %q removed after SyncRepo, statErr=%v", capturedPath, statErr)
 	}
 }
+
+func TestPDFIngestReplaceIndexedWithScannedOrCorruptReportsMutationAndUpdatesWatermark(t *testing.T) {
+	corpusDir := t.TempDir()
+	notePath := filepath.Join(corpusDir, "note.md")
+	pdfPath := filepath.Join(corpusDir, "report.pdf")
+	if err := os.WriteFile(notePath, []byte("# Note\n\nSurviving markdown note.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\nversion-1\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-pdf-clear-mutation")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// 1. Initial sync indexes note.md (1 chunk) and report.pdf (2 chunks).
+	extOK := &mockPDFExtractor{version: "lit-v1"}
+	s1, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extOK})
+	if err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if s1.FilesIndexed != 2 || s1.ChunksWritten < 3 {
+		t.Fatalf("unexpected initial stats: %+v", s1)
+	}
+	stateBefore, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || stateBefore.FilesIndexed != 2 || stateBefore.ChunksIndexed < 3 {
+		t.Fatalf("unexpected initial sync_state: ok=%v err=%v rec=%+v", ok, err, stateBefore)
+	}
+
+	// 2. Overwrite report.pdf with a scanned PDF (no text) and sync incrementally via SyncRepoPaths.
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\nversion-2-scanned\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extScanned := &mockPDFExtractor{
+		version: "lit-v1",
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return &extract.ExtractedDoc{
+				PageCount:         4,
+				ExtractorVersion:  "lit-v1",
+				ExtractionQuality: "scanned_no_text",
+				Pages:             []extract.ExtractedPage{{PageNum: 1, Text: ""}},
+			}, extract.ErrScannedNoText
+		},
+	}
+	s2, err := ingest.SyncRepoPaths(context.Background(), st, []string{"report.pdf"}, ingest.RepoSyncOptions{PDFExtractor: extScanned})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths scanned replacement: %v", err)
+	}
+	if s2.FilesDeleted != 1 || s2.FilesIndexed != 0 {
+		t.Fatalf("expected FilesDeleted=1 FilesIndexed=0 when indexed PDF becomes scanned_no_text, got %+v", s2)
+	}
+
+	// Verify old chunks and doc_outlines were removed and sync_state totals were updated.
+	eng := search.NewEngine(st)
+	if resp, err := eng.SearchCode(context.Background(), search.CodeOptions{Query: "theorem_alpha_9912", TopK: 5}); err != nil || len(resp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for cleared PDF, got hits=%d err=%v", len(resp.Hits), err)
+	}
+	if rawOutline, _ := doccodec.GetJSON(st.DocOutlines, []byte(store.EncodeParentID("report.pdf"))); len(rawOutline) != 0 {
+		t.Fatalf("expected doc_outline deleted on scanned replacement, got %s", string(rawOutline))
+	}
+	stateAfterScanned, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState after scanned replacement: ok=%v err=%v", ok, err)
+	}
+	if stateAfterScanned.FilesIndexed != 1 || stateAfterScanned.ChunksIndexed != 1 {
+		t.Fatalf("sync_state totals not updated after scanned replacement: got files=%d chunks=%d (want 1, 1)",
+			stateAfterScanned.FilesIndexed, stateAfterScanned.ChunksIndexed)
+	}
+
+	// 3. Re-index report.pdf cleanly, then replace with a corrupt PDF via SyncRepoPaths.
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\nversion-3-good\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if s3, err := ingest.SyncRepoPaths(context.Background(), st, []string{"report.pdf"}, ingest.RepoSyncOptions{PDFExtractor: extOK}); err != nil || s3.FilesIndexed != 1 {
+		t.Fatalf("re-index good PDF failed: stats=%+v err=%v", s3, err)
+	}
+	if err := os.WriteFile(pdfPath, []byte("not-a-pdf-corrupt-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extCorrupt := &mockPDFExtractor{
+		version: "lit-v1",
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return nil, extract.ErrCorruptPDF
+		},
+	}
+	s4, err := ingest.SyncRepoPaths(context.Background(), st, []string{"report.pdf"}, ingest.RepoSyncOptions{PDFExtractor: extCorrupt})
+	if err != nil {
+		t.Fatalf("SyncRepoPaths corrupt replacement: %v", err)
+	}
+	if s4.FilesDeleted != 1 || s4.FilesIndexed != 0 {
+		t.Fatalf("expected FilesDeleted=1 FilesIndexed=0 when indexed PDF becomes corrupt, got %+v", s4)
+	}
+	stateAfterCorrupt, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok || stateAfterCorrupt.FilesIndexed != 1 || stateAfterCorrupt.ChunksIndexed != 1 {
+		t.Fatalf("sync_state totals not updated after corrupt replacement: ok=%v err=%v rec=%+v", ok, err, stateAfterCorrupt)
+	}
+}

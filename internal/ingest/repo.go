@@ -888,17 +888,26 @@ func applyPreparedRepoBatch(
 			}
 		}
 	}
+	filesIndexed := 0
+	filesCleared := 0
+	for _, m := range prep.metas {
+		if m.ChunkCount > 0 {
+			filesIndexed++
+		} else if prev, hadPrev := existingMeta[m.Path]; hadPrev && prev.ChunkCount > 0 {
+			// A previously indexed document lost all searchable chunks (e.g. replaced
+			// with a scanned or corrupt PDF); report it as a deletion mutation so
+			// watermarks, vector rebuilds, and daemon maintenance stay coherent.
+			filesCleared++
+		}
+	}
 	if err := upsertRepoFileMetasBatch(st, existingMeta, prep.metas); err != nil {
 		return err
 	}
 	stats.ChunksWritten += len(prep.ids)
 	stats.SymbolsWritten += len(prep.symbolIDs)
 	stats.EdgesWritten += prep.edgesWritten
-	for _, m := range prep.metas {
-		if m.ChunkCount > 0 {
-			stats.FilesIndexed++
-		}
-	}
+	stats.FilesIndexed += filesIndexed
+	stats.FilesDeleted += filesCleared
 	stats.OversizedEmbedTexts += prep.oversizedEmbedTexts
 	return nil
 }
