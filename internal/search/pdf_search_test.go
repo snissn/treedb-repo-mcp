@@ -1,0 +1,455 @@
+package search_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest"
+	"github.com/snissn/treedb-repo-mcp/internal/ingest/extract"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+type multiPDFMockExtractor struct {
+	docs map[string]*extract.ExtractedDoc
+}
+
+func (m multiPDFMockExtractor) Name() string    { return "mock-liteparse" }
+func (m multiPDFMockExtractor) Version() string { return "liteparse-mock-v1" }
+func (m multiPDFMockExtractor) Extract(_ context.Context, pdfPath string, _ extract.ExtractOptions) (*extract.ExtractedDoc, error) {
+	if doc, ok := m.docs[filepath.Base(pdfPath)]; ok {
+		return doc, nil
+	}
+	if raw, err := os.ReadFile(pdfPath); err == nil {
+		s := string(raw)
+		for name, doc := range m.docs {
+			if strings.Contains(s, "%"+name) {
+				return doc, nil
+			}
+		}
+	}
+	return nil, extract.ErrCorruptPDF
+}
+
+func buildTestMultiPagePDFDoc(title, author string, pageCount int, complexPages map[int]string) *extract.ExtractedDoc {
+	pages := make([]extract.ExtractedPage, pageCount)
+	outline := []extract.OutlineNode{
+		{Title: "Introduction", Level: 1, Page: 1},
+	}
+	if pageCount >= 4 {
+		outline = append(outline, extract.OutlineNode{Title: "Architecture", Level: 1, Page: 4})
+	}
+	if pageCount >= 10 {
+		outline = append(outline, extract.OutlineNode{Title: "Benchmarks", Level: 1, Page: 10})
+	}
+	if pageCount >= 15 {
+		outline = append(outline, extract.OutlineNode{Title: "References", Level: 1, Page: pageCount})
+	}
+	for i := 0; i < pageCount; i++ {
+		p := i + 1
+		heading := ""
+		switch p {
+		case 1:
+			heading = "# Introduction\n\n"
+		case 4:
+			heading = "# Architecture\n\n"
+		case 6:
+			heading = "## Details\n\n"
+		case 10:
+			heading = "# Benchmarks\n\n"
+		case pageCount:
+			if pageCount >= 15 {
+				heading = "# References\n\n"
+			}
+		}
+		reason, isComplex := complexPages[p]
+		pages[i] = extract.ExtractedPage{
+			PageNum:          p,
+			PageLabel:        fmt.Sprintf("%d", p),
+			Text:             fmt.Sprintf("%sUnique content for %s on physical page %d with marker_page_%03d and shared_pdf_term. %s", heading, title, p, p, strings.Repeat(fmt.Sprintf("detail_p%03d ", p), 28)),
+			Complex:          isComplex,
+			ComplexityReason: reason,
+			BBoxes: []extract.BBox{
+				{Page: p, X0: 0.1, Y0: 0.1, X1: 0.9, Y1: 0.85, Kind: "text"},
+			},
+		}
+	}
+	return &extract.ExtractedDoc{
+		Title:             title,
+		Author:            author,
+		PageCount:         pageCount,
+		ExtractorVersion:  "liteparse-mock-v1",
+		ExtractionQuality: "liteparse",
+		ComplexPageCount:  len(complexPages),
+		Outline:           outline,
+		Pages:             pages,
+	}
+}
+
+func TestPDFSearchFormattingFiltersOutlinesAndZeroClonePack(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+
+	// Write a code file + two PDFs into the same directory.
+	if err := os.WriteFile(filepath.Join(corpusDir, "helper.go"), []byte("package demo\n\nfunc CodeHelper() string { return \"code_parity_token shared_pdf_term\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"alpha.pdf", "beta.pdf"} {
+		if err := os.WriteFile(filepath.Join(corpusDir, name), []byte("%PDF-1.7\n%"+name+"\n%%EOF\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "pdf-search-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	// Use smaller chunk size so each page maps to distinct chunks for crisp page testing.
+	cfg.PDFChunkSizeRunes = 350
+	cfg.PDFChunkOverlapRunes = 0
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"alpha.pdf": buildTestMultiPagePDFDoc("Alpha Systems Paper", "Donald Knuth", 16, map[int]string{
+				3:  "dense_diagram",
+				12: "scanned",
+			}),
+			"beta.pdf": buildTestMultiPagePDFDoc("Beta Storage Paper", "Barbara Liskov", 6, nil),
+		},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if err := st.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+
+	// 1. Code-hit parity: searching a code token emits ZERO PDF fields on Hit JSON.
+	codeResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:        "code_parity_token",
+		ResponseMode: search.ResponseModeLocations,
+		TopK:         5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode code parity: %v", err)
+	}
+	if len(codeResp.Hits) != 1 || codeResp.Hits[0].Path != "helper.go" {
+		t.Fatalf("expected 1 helper.go hit, got %+v", codeResp.Hits)
+	}
+	codeHitJSON, err := json.Marshal(codeResp.Hits[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pdfKey := range []string{"start_page", "end_page", "page_label", "bbox", "doc_title", "media_kind", "is_references", "author"} {
+		if strings.Contains(string(codeHitJSON), `"`+pdfKey+`"`) {
+			t.Fatalf("code hit must omit PDF key %q, got: %s", pdfKey, string(codeHitJSON))
+		}
+	}
+
+	// 2. PDF hit formatting in locations and passage modes includes page citations & TOC breadcrumbs.
+	for _, mode := range []string{search.ResponseModeLocations, search.ResponseModePassage} {
+		pdfResp, err := eng.SearchCode(ctx, search.CodeOptions{
+			Query:        "marker_page_004",
+			ResponseMode: mode,
+			TopK:         5,
+		})
+		if err != nil {
+			t.Fatalf("SearchCode mode=%s: %v", mode, err)
+		}
+		if len(pdfResp.Hits) == 0 {
+			t.Fatalf("expected hits for marker_page_004 in mode=%s", mode)
+		}
+		var alphaHit *search.Hit
+		for i := range pdfResp.Hits {
+			if pdfResp.Hits[i].Path == "alpha.pdf" {
+				alphaHit = &pdfResp.Hits[i]
+				break
+			}
+		}
+		if alphaHit == nil {
+			t.Fatalf("expected alpha.pdf hit in mode=%s, got %+v", mode, pdfResp.Hits)
+		}
+		if alphaHit.StartPage != 4 || alphaHit.MediaKind != "pdf" || alphaHit.DocTitle != "Alpha Systems Paper" || alphaHit.Author != "Donald Knuth" {
+			t.Fatalf("mode=%s unexpected PDF hit metadata: %+v", mode, alphaHit)
+		}
+		if alphaHit.BBox == nil || alphaHit.BBox.Page != 4 {
+			t.Fatalf("mode=%s expected BBox on page 4, got %+v", mode, alphaHit.BBox)
+		}
+		textField := alphaHit.MatchExcerpt
+		if mode == search.ResponseModePassage {
+			textField = alphaHit.Passage
+		}
+		if !strings.Contains(textField, "p.4") || !strings.Contains(textField, "Architecture") {
+			t.Fatalf("mode=%s expected page citation and TOC heading in %q", mode, textField)
+		}
+	}
+
+	// 3. Author, PageMin, PageMax filters in SearchCode and SearchUnified.
+	knuthResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:  "shared_pdf_term",
+		Author: "knuth",
+		TopK:   10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode author filter: %v", err)
+	}
+	if len(knuthResp.Hits) == 0 {
+		t.Fatalf("expected hits for author=knuth")
+	}
+	for _, h := range knuthResp.Hits {
+		if h.Path != "alpha.pdf" {
+			t.Fatalf("author=knuth leaked non-matching hit: %+v", h)
+		}
+	}
+
+	pageResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "shared_pdf_term",
+		Author:           "knuth",
+		PageMin:          10,
+		PageMax:          12,
+		MaxChunksPerFile: 10,
+		TopK:             10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode page range filter: %v", err)
+	}
+	if len(pageResp.Hits) == 0 {
+		t.Fatalf("expected hits in pages 10..12")
+	}
+	for _, h := range pageResp.Hits {
+		if h.StartPage > 12 || max(h.EndPage, h.StartPage) < 10 {
+			t.Fatalf("hit outside [10,12]: %+v", h)
+		}
+	}
+
+	uniResp, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "shared_pdf_term",
+		Author:  "liskov",
+		PageMin: 2,
+		PageMax: 3,
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified author+page filter: %v", err)
+	}
+	if len(uniResp.Hits) == 0 {
+		t.Fatalf("expected unified hits for liskov pages 2..3")
+	}
+	for _, h := range uniResp.Hits {
+		if h.Path != "beta.pdf" || h.StartPage > 3 || max(h.EndPage, h.StartPage) < 2 {
+			t.Fatalf("unexpected unified filtered hit: %+v", h)
+		}
+	}
+
+	// 4. Outline-only read: O(1) doc_outlines lookup returns Outline, PageCount, ComplexPages, 0 chunks.
+	outResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "alpha.pdf",
+		Outline: true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions outline: %v", err)
+	}
+	if outResp.Status != "indexed" || outResp.Outline == nil || outResp.PageCount != 16 || len(outResp.Chunks) != 0 {
+		t.Fatalf("unexpected outline-only response: %+v", outResp)
+	}
+	if len(outResp.ComplexPages) != 2 || outResp.ComplexPages[0] != 3 || outResp.ComplexPages[1] != 12 {
+		t.Fatalf("ComplexPages = %v, want [3 12]", outResp.ComplexPages)
+	}
+	if len(outResp.Outline.Outline) < 3 || len(outResp.Outline.Pages) != 16 {
+		t.Fatalf("unexpected outline payload: %+v", outResp.Outline)
+	}
+
+	// 5. Smart PDF default: no explicit line/page/chunk/full -> returns Outline + pages 1..2.
+	defResp, err := eng.GetFileContextDetailed("alpha.pdf", -1, 0, 0)
+	if err != nil {
+		t.Fatalf("GetFileContextDetailed smart default: %v", err)
+	}
+	if defResp.Status != "indexed" || defResp.Outline == nil || defResp.StartPage != 1 || defResp.EndPage != 2 || len(defResp.Chunks) == 0 {
+		t.Fatalf("unexpected smart PDF default response: status=%q outline=%v pages=%d..%d chunks=%d", defResp.Status, defResp.Outline != nil, defResp.StartPage, defResp.EndPage, len(defResp.Chunks))
+	}
+	for _, ch := range defResp.Chunks {
+		if ch.StartPage > 2 {
+			t.Fatalf("smart PDF default returned page > 2: %+v", ch)
+		}
+	}
+
+	// 6. O(1) page-slice read + 10-page default cap + full=true bypass.
+	sliceResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "alpha.pdf",
+		StartPage: 4,
+		EndPage:   5,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions pages 4..5: %v", err)
+	}
+	if sliceResp.StartPage != 4 || sliceResp.EndPage != 5 || len(sliceResp.Chunks) == 0 {
+		t.Fatalf("unexpected page slice 4..5: %+v", sliceResp)
+	}
+	joined := ""
+	for _, ch := range sliceResp.Chunks {
+		joined += ch.Body + "\n"
+	}
+	if !strings.Contains(joined, "marker_page_004") || !strings.Contains(joined, "marker_page_005") || strings.Contains(joined, "marker_page_006") {
+		t.Fatalf("unexpected page slice content:\n%s", joined)
+	}
+
+	clampedResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "alpha.pdf",
+		StartPage: 1,
+		EndPage:   16,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions clamped: %v", err)
+	}
+	if clampedResp.EndPage != 10 || len(clampedResp.Notes) == 0 {
+		t.Fatalf("expected 1..16 clamped to 1..10 with note, got end=%d notes=%v", clampedResp.EndPage, clampedResp.Notes)
+	}
+
+	fullPageResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "alpha.pdf",
+		StartPage: 1,
+		EndPage:   16,
+		Full:      true,
+	})
+	if err != nil {
+		t.Fatalf("GetFileContextWithOptions full: %v", err)
+	}
+	if fullPageResp.EndPage != 16 {
+		t.Fatalf("expected full=true to return through page 16, got end=%d", fullPageResp.EndPage)
+	}
+
+	// 7. Zero-clone --pack read: delete raw PDFs from disk AND open store in repo-less ReadOnlyPackConfig!
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(corpusDir, "alpha.pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(corpusDir, "beta.pdf")); err != nil {
+		t.Fatal(err)
+	}
+
+	packCfg := config.ReadOnlyPackConfig(cfg.DataDir, "demo/corpus", "pack-v1")
+	packStore, err := store.Open(packCfg, true)
+	if err != nil {
+		t.Fatalf("store.Open ReadOnlyPackConfig: %v", err)
+	}
+	defer packStore.Close()
+	packEng := search.NewEngine(packStore)
+
+	packOut, err := packEng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "alpha.pdf",
+		Outline: true,
+	})
+	if err != nil || packOut.Status != "indexed" || packOut.Outline == nil || packOut.PageCount != 16 {
+		t.Fatalf("zero-clone --pack outline failed: resp=%+v err=%v", packOut, err)
+	}
+	packSlice, err := packEng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "alpha.pdf",
+		StartPage: 10,
+		EndPage:   11,
+	})
+	if err != nil || packSlice.Status != "indexed" || len(packSlice.Chunks) == 0 {
+		t.Fatalf("zero-clone --pack page slice failed: resp=%+v err=%v", packSlice, err)
+	}
+	packBody := ""
+	for _, ch := range packSlice.Chunks {
+		packBody += ch.Body + "\n"
+	}
+	if !strings.Contains(packBody, "marker_page_010") || !strings.Contains(packBody, "marker_page_011") {
+		t.Fatalf("zero-clone --pack page slice missing expected text:\n%s", packBody)
+	}
+}
+
+func BenchmarkPDFGetFileContextPageSliceVsFull(b *testing.B) {
+	ctx := context.Background()
+	corpusDir := b.TempDir()
+	if err := os.WriteFile(filepath.Join(corpusDir, "spec200.pdf"), []byte("%PDF-1.7\n%spec200.pdf\n%%EOF\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(b.TempDir(), "bench-pdf-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.PDFChunkSizeRunes = 400
+	cfg.PDFChunkOverlapRunes = 0
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"spec200.pdf": buildTestMultiPagePDFDoc("200-Page RFC Spec", "IETF", 200, map[int]string{15: "table"}),
+		},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		b.Fatal(err)
+	}
+	eng := search.NewEngine(st)
+
+	b.Run("o1_doc_outlines_pages_100_102", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+				Path:      "spec200.pdf",
+				StartPage: 100,
+				EndPage:   102,
+			})
+			if err != nil || len(res.Chunks) == 0 {
+				b.Fatalf("page slice failed: len=%d err=%v", len(res.Chunks), err)
+			}
+		}
+	})
+
+	b.Run("o1_doc_outlines_only", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+				Path:    "spec200.pdf",
+				Outline: true,
+			})
+			if err != nil || res.Outline == nil {
+				b.Fatalf("outline failed: err=%v", err)
+			}
+		}
+	})
+
+	b.Run("full_doc_scan_200p", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+				Path: "spec200.pdf",
+				Full: true,
+			})
+			if err != nil || len(res.Chunks) == 0 {
+				b.Fatalf("full scan failed: len=%d err=%v", len(res.Chunks), err)
+			}
+		}
+	})
+}
