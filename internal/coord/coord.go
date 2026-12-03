@@ -1512,22 +1512,50 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	return res, nil
 }
 
-func (s *Service) isLeaseHolderLocked(rec LeaseRecord, agentID, sessionID string) bool {
+func leaseOwnedByIdentity(rec LeaseRecord, agentID, rawSessionID, callerSess string, callerAliases map[string]struct{}) bool {
+	holderSessTrim := strings.TrimSpace(rec.HolderSessionID)
+	holderCanon := ""
+	if isCanonicalSessionID(holderSessTrim) {
+		holderCanon = strings.ToLower(holderSessTrim)
+	}
 	if strings.EqualFold(rec.HolderAgentID, agentID) {
+		// Exact holder agent matches unless the caller explicitly presented a
+		// different session than the lease's recorded canonical HolderSessionID.
+		if holderCanon != "" {
+			rawTrim := strings.TrimSpace(rawSessionID)
+			if rawTrim != "" && !strings.EqualFold(rawTrim, holderCanon) {
+				return false
+			}
+		}
 		return true
 	}
-	callerSess, callerAliases := s.resolveSessionIdentityLocked(agentID, sessionID)
-	holderLow := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
-	if holderLow != "" {
-		if _, ok := callerAliases[holderLow]; ok {
-			return true
+	// Cross-alias ownership:
+	// 1. If the lease has a recorded HolderSessionID, require it to be canonical
+	//    and match the caller's resolved canonical session (never accept current
+	//    presence aliases from a different session after the original agent moved
+	//    to a new session).
+	if holderSessTrim != "" {
+		if holderCanon == "" {
+			return false
+		}
+		return callerSess != "" && callerSess == holderCanon
+	}
+	// 2. Legacy lease with no HolderSessionID recorded: allow co-holder only when
+	//    the caller has a canonical session whose alias set contains HolderAgentID.
+	if callerSess != "" {
+		holderLow := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
+		if holderLow != "" {
+			if _, ok := callerAliases[holderLow]; ok {
+				return true
+			}
 		}
 	}
-	if callerSess != "" && isCanonicalSessionID(rec.HolderSessionID) &&
-		strings.ToLower(strings.TrimSpace(rec.HolderSessionID)) == callerSess {
-		return true
-	}
 	return false
+}
+
+func (s *Service) isLeaseHolderLocked(rec LeaseRecord, agentID, sessionID string) bool {
+	callerSess, callerAliases := s.resolveSessionIdentityLocked(agentID, sessionID)
+	return leaseOwnedByIdentity(rec, agentID, sessionID, callerSess, callerAliases)
 }
 
 func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID string, ownedPaths []string, now time.Time) []LeaseRecord {
@@ -1573,12 +1601,7 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID s
 		if !s.repoMatchesKeys(other.Repo, repoKeys) {
 			continue
 		}
-		otherHolderLow := strings.ToLower(strings.TrimSpace(other.HolderAgentID))
-		if _, sameAlias := aliasLowers[otherHolderLow]; sameAlias {
-			continue
-		}
-		if canonSessionLower != "" && isCanonicalSessionID(other.HolderSessionID) &&
-			strings.ToLower(strings.TrimSpace(other.HolderSessionID)) == canonSessionLower {
+		if leaseOwnedByIdentity(other, agentID, sessionID, canonSessionLower, aliasLowers) {
 			continue
 		}
 		if pathSlicesOverlap(ownedPaths, other.OwnedPaths) {

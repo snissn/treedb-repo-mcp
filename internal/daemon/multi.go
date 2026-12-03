@@ -849,7 +849,7 @@ func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
 	}
 	seen := make(map[string]struct{}, 4+len(mr.Aliases))
 	out := make([]string, 0, 4+len(mr.Aliases))
-	add := func(v string) {
+	addIfUnique := func(v string) {
 		v = strings.TrimSpace(v)
 		if v == "" {
 			return
@@ -858,23 +858,29 @@ func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
 		if _, dup := seen[k]; dup {
 			return
 		}
+		// Only include names/aliases that resolve uniquely back to mr under
+		// CanonicalRepoName precedence so colliding or ambiguous aliases never
+		// leak another mounted repository's records.
+		if m.resolveRepoForCanonicalLocked(k) != mr {
+			return
+		}
 		seen[k] = struct{}{}
 		out = append(out, v)
 	}
-	add(mr.Name)
+	addIfUnique(mr.Name)
 	for _, a := range mr.Aliases {
-		add(a)
+		addIfUnique(a)
 	}
 	if gh := strings.TrimSpace(mr.ActiveConfig().GitHubRepo); gh != "" {
-		add(gh)
+		addIfUnique(gh)
 	}
 	if idx := strings.LastIndex(mr.Name, "/"); idx >= 0 && idx+1 < len(mr.Name) {
 		short := strings.TrimSpace(mr.Name[idx+1:])
-		if short != "" && m.resolveRepoForCanonicalLocked(strings.ToLower(short)) == mr {
-			add(short)
+		if short != "" {
+			addIfUnique(short)
 		}
 	}
-	add(trimmed)
+	addIfUnique(trimmed)
 	return out
 }
 

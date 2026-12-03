@@ -511,3 +511,117 @@ func TestConcurrentSwapStoreAndCanonicalRepoResolutionRace(t *testing.T) {
 	close(stopCh)
 	wg.Wait()
 }
+
+func TestNewMultiWithoutDynCtrlExcludesCollidingRepoAliases(t *testing.T) {
+	tmp := t.TempDir()
+	openDB := func(name string) *store.Store {
+		t.Helper()
+		st, err := store.Open(config.Config{
+			RepoDir:       tmp,
+			DataDir:       filepath.Join(tmp, name),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		}, false)
+		if err != nil {
+			t.Fatalf("store.Open(%s): %v", name, err)
+		}
+		return st
+	}
+	stA := openDB("db-a")
+	defer stA.Close()
+	stB := openDB("db-b")
+	defer stB.Close()
+
+	// Repo A declares an alias colliding with repo B's primary name ("org/repo-b")
+	// and an ambiguous alias shared with B ("shared-alias").
+	srv, err := mcpserver.NewMulti([]mcpserver.RepoTarget{
+		{Name: "org/repo-a", Aliases: []string{"org/repo-b", "shared-alias", "unique-a"}, Store: stA},
+		{Name: "org/repo-b", Aliases: []string{"shared-alias", "unique-b"}, Store: stB},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	callTool := func(name string, args map[string]any) (string, bool) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		resp, err := http.Post(ts.URL+"/mcp", "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		return env.Result.Content[0].Text, env.Result.IsError
+	}
+
+	// Acquire path lease in org/repo-b.
+	txtB, isErr := callTool("agent_lease", map[string]any{
+		"action":      "acquire",
+		"resource":    "org/repo-b#PR-1",
+		"repo":        "org/repo-b",
+		"agent_id":    "agent-b",
+		"session_id":  "bbbbbbbb-1111-4222-8333-bbbbbbbbbbbb",
+		"owned_paths": []string{"internal/shared"},
+		"ttl_sec":     600,
+	})
+	if isErr {
+		t.Fatalf("acquire B failed: %s", txtB)
+	}
+
+	// Listing leases for org/repo-a MUST NOT include org/repo-b's lease!
+	listA, isErr := callTool("agent_lease", map[string]any{
+		"action": "list",
+		"repo":   "org/repo-a",
+		"status": "active",
+	})
+	if isErr {
+		t.Fatalf("list A failed: %s", listA)
+	}
+	var listResp struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal([]byte(listA), &listResp); err != nil {
+		t.Fatalf("decode list A: %v", err)
+	}
+	if listResp.Count != 0 {
+		t.Fatalf("expected 0 leases in org/repo-a (must not leak org/repo-b via colliding alias), got %s", listA)
+	}
+
+	// Acquiring overlapping path in org/repo-a MUST NOT be blocked by org/repo-b's lease!
+	txtA, isErr := callTool("agent_lease", map[string]any{
+		"action":      "acquire",
+		"resource":    "org/repo-a#PR-1",
+		"repo":        "org/repo-a",
+		"agent_id":    "agent-a",
+		"session_id":  "aaaaaaaa-1111-4222-8333-aaaaaaaaaaaa",
+		"owned_paths": []string{"internal/shared/file.go"},
+		"ttl_sec":     600,
+	})
+	if isErr {
+		t.Fatalf("acquire A failed: %s", txtA)
+	}
+	var acqA coord.LeaseResult
+	if err := json.Unmarshal([]byte(txtA), &acqA); err != nil {
+		t.Fatalf("decode acquire A: %v", err)
+	}
+	if !acqA.OK {
+		t.Fatalf("expected org/repo-a acquire to succeed without conflicting with org/repo-b, got %+v", acqA)
+	}
+}

@@ -697,6 +697,147 @@ func TestLeaseIDOnlyInspectHeartbeatAndRelease(t *testing.T) {
 	}
 }
 
+func TestLeaseOwnershipDoesNotLeakAcrossReboundPresenceSession(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const sess1 = "11111111-aaaa-4bbb-8ccc-111111111111"
+	const sess2 = "22222222-dddd-4eee-8fff-222222222222"
+
+	// 1. Agent A acquires a lease under canonical session S1.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agent-a",
+		SessionID: sess1,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence A in S1: %v", err)
+	}
+	acq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/astra-work#PR-99",
+		Repo:       "snissn/astra-work",
+		AgentID:    "agent-a",
+		SessionID:  sess1,
+		OwnedPaths: []string{"internal/coord"},
+		TTLSec:     600,
+	})
+	if err != nil || !acq.OK || acq.Lease == nil {
+		t.Fatalf("AcquireLease A in S1: err=%v res=%+v", err, acq)
+	}
+	leaseID := acq.Lease.LeaseID
+
+	// 2. Agent A updates its presence to a NEW canonical session S2, where agent B also lives.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agent-a",
+		SessionID: sess2,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence A in S2: %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agent-b",
+		SessionID: sess2,
+		Repo:      "snissn/astra-work",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence B in S2: %v", err)
+	}
+
+	// 3. Agent B (in S2) MUST NOT be treated as the holder of S1's active lease
+	//    across AcquireLease, HeartbeatLease, ReleaseLease, and findPathConflictsLocked
+	//    (whether passing SessionID=S2 explicitly or omitting SessionID).
+	for _, callerSess := range []string{sess2, ""} {
+		acqB, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+			Resource:  "snissn/astra-work#PR-99",
+			Repo:      "snissn/astra-work",
+			AgentID:   "agent-b",
+			SessionID: callerSess,
+			TTLSec:    600,
+		})
+		if err != nil || acqB.OK || acqB.Conflict != "ACTIVE_LEASE_HELD" {
+			t.Fatalf("AcquireLease by B (sess=%q) must get ACTIVE_LEASE_HELD, got err=%v res=%+v", callerSess, err, acqB)
+		}
+
+		hbRes, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+			Resource:  "snissn/astra-work#PR-99",
+			AgentID:   "agent-b",
+			SessionID: callerSess,
+		})
+		if err != nil || hbRes.OK || hbRes.Conflict != "NOT_LEASE_HOLDER" {
+			t.Fatalf("HeartbeatLease by resource for B (sess=%q) must get NOT_LEASE_HOLDER, got err=%v res=%+v", callerSess, err, hbRes)
+		}
+
+		hbByID, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+			LeaseID:   leaseID,
+			AgentID:   "agent-b",
+			SessionID: callerSess,
+		})
+		if err != nil || hbByID.OK || hbByID.Conflict != "NOT_LEASE_HOLDER" {
+			t.Fatalf("HeartbeatLease by lease_id for B (sess=%q) must get NOT_LEASE_HOLDER, got err=%v res=%+v", callerSess, err, hbByID)
+		}
+
+		relRes, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+			Resource:  "snissn/astra-work#PR-99",
+			AgentID:   "agent-b",
+			SessionID: callerSess,
+		})
+		if err != nil || relRes.OK || relRes.Conflict != "NOT_LEASE_HOLDER" {
+			t.Fatalf("ReleaseLease by resource for B (sess=%q) must get NOT_LEASE_HOLDER, got err=%v res=%+v", callerSess, err, relRes)
+		}
+
+		relByID, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+			LeaseID:   leaseID,
+			AgentID:   "agent-b",
+			SessionID: callerSess,
+		})
+		if err != nil || relByID.OK || relByID.Conflict != "NOT_LEASE_HOLDER" {
+			t.Fatalf("ReleaseLease by lease_id for B (sess=%q) must get NOT_LEASE_HOLDER, got err=%v res=%+v", callerSess, err, relByID)
+		}
+
+		pathRes, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+			Resource:   "snissn/astra-work#PR-100",
+			Repo:       "snissn/astra-work",
+			AgentID:    "agent-b",
+			SessionID:  callerSess,
+			OwnedPaths: []string{"internal/coord/coord.go"},
+			TTLSec:     600,
+		})
+		if err != nil || pathRes.OK || pathRes.Conflict != "OVERLAPPING_PATH_LEASE" {
+			t.Fatalf("AcquireLease overlapping paths for B (sess=%q) must get OVERLAPPING_PATH_LEASE, got err=%v res=%+v", callerSess, err, pathRes)
+		}
+	}
+
+	// 4. Agent A explicitly presenting the DIFFERENT session S2 is also rejected,
+	//    while an alias still presenting S1 succeeds on HeartbeatLease and ReleaseLease.
+	if hbA2, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		LeaseID:   leaseID,
+		AgentID:   "agent-a",
+		SessionID: sess2,
+	}); err != nil || hbA2.OK || hbA2.Conflict != "NOT_LEASE_HOLDER" {
+		t.Fatalf("HeartbeatLease by A with explicit S2 must get NOT_LEASE_HOLDER, got err=%v res=%+v", err, hbA2)
+	}
+	if hbS1, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		LeaseID:   leaseID,
+		AgentID:   "agent-a-alias",
+		SessionID: sess1,
+	}); err != nil || !hbS1.OK || !hbS1.Renewed {
+		t.Fatalf("HeartbeatLease by same-session S1 alias must succeed, got err=%v res=%+v", err, hbS1)
+	}
+	if relS1, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		LeaseID:   leaseID,
+		AgentID:   "agent-a-alias",
+		SessionID: sess1,
+		Reason:    "done",
+	}); err != nil || !relS1.OK || relS1.Lease == nil || relS1.Lease.State != "released" {
+		t.Fatalf("ReleaseLease by same-session S1 alias must succeed, got err=%v res=%+v", err, relS1)
+	}
+}
+
 func BenchmarkPopPiggybackMessagesForSession(b *testing.B) {
 	ctx := context.Background()
 	st, err := store.Open(config.Config{

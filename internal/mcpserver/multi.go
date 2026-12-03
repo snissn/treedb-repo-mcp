@@ -350,7 +350,7 @@ func repoAliasesFromEntries(entries []repoCanonicalEntry, raw string) []string {
 	}
 	seen := make(map[string]struct{}, 4+len(matched.Aliases))
 	out := make([]string, 0, 4+len(matched.Aliases))
-	add := func(v string) {
+	addIfUnique := func(v string) {
 		v = strings.TrimSpace(v)
 		if v == "" {
 			return
@@ -359,23 +359,27 @@ func repoAliasesFromEntries(entries []repoCanonicalEntry, raw string) []string {
 		if _, dup := seen[k]; dup {
 			return
 		}
+		// Only include names/aliases that resolve uniquely back to matched under
+		// canonicalRepoFromEntries precedence so colliding or ambiguous aliases
+		// never leak another repository's records.
+		if _, resolved := canonicalRepoFromEntries(entries, v); resolved != matched {
+			return
+		}
 		seen[k] = struct{}{}
 		out = append(out, v)
 	}
-	add(matched.Name)
+	addIfUnique(matched.Name)
 	for _, a := range matched.Aliases {
-		add(a)
+		addIfUnique(a)
 	}
-	add(matched.GitHubRepo)
+	addIfUnique(matched.GitHubRepo)
 	if idx := strings.LastIndex(matched.Name, "/"); idx >= 0 && idx+1 < len(matched.Name) {
 		short := strings.TrimSpace(matched.Name[idx+1:])
 		if short != "" {
-			if _, sm := canonicalRepoFromEntries(entries, short); sm == matched {
-				add(short)
-			}
+			addIfUnique(short)
 		}
 	}
-	add(trimmed)
+	addIfUnique(trimmed)
 	return out
 }
 
