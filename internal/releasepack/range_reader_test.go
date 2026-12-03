@@ -472,8 +472,9 @@ func TestHTTPRangeReaderAt_DiskCachePersistence(t *testing.T) {
 	if rangeReqs.Load() == 0 {
 		t.Fatal("expected HTTP Range requests from cold reader 1")
 	}
-	if dc1.Bytes() != int64(len(payload)) {
-		t.Fatalf("expected disk cache bytes %d, got %d", len(payload), dc1.Bytes())
+	wantDiskBytes := int64(len(payload) + 4*diskBlockTrailerBytes)
+	if dc1.Bytes() != wantDiskBytes {
+		t.Fatalf("expected disk cache bytes %d, got %d", wantDiskBytes, dc1.Bytes())
 	}
 
 	// Reader 2: fresh reader + fresh DiskRangeBlockCache handle -> 100% DiskCacheHits, 0 HTTP requests!
@@ -529,7 +530,8 @@ func TestDiskRangeBlockCache_EvictionAndDisable(t *testing.T) {
 	}
 
 	const blockSize = 8 << 10
-	const capBytes = 3 * blockSize
+	const entrySize = blockSize + diskBlockTrailerBytes
+	const capBytes = 3 * entrySize
 	dc := NewDiskRangeBlockCache(dir, capBytes)
 	segHash := diskCacheSegHash("seg-evict", 8*blockSize, blockSize)
 
@@ -568,14 +570,15 @@ func TestDiskRangeBlockCache_EvictionAndDisable(t *testing.T) {
 
 func TestDiskRangeBlockCache_SharedDirMultiHandleAccounting(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
-	const budget = 24
 	const blkSize = 8
+	const entrySize = blkSize + diskBlockTrailerBytes
+	const budget = 3 * entrySize
 	dc1 := NewDiskRangeBlockCache(dir, budget)
 	dc2 := NewDiskRangeBlockCache(dir, budget)
 	segHash := diskCacheSegHash("seg-multi-handle", 64, blkSize)
 
-	// Four alternating 8-byte writes across two independent handles with a 24-byte budget
-	// must never leave > 24 bytes on disk.
+	// Four alternating writes across two independent handles with a 3-block budget
+	// must never leave > budget bytes on disk.
 	handles := []*DiskRangeBlockCache{dc1, dc2, dc1, dc2}
 	for i, h := range handles {
 		blk := bytes.Repeat([]byte{byte(i + 1)}, blkSize)
@@ -624,7 +627,8 @@ func TestDiskRangeBlockCache_SharedDirMultiHandleAccounting(t *testing.T) {
 func TestDiskRangeBlockCache_ReopenWithSmallerBudgetEnforcesCap(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
 	const blkSize = 8
-	dc1 := NewDiskRangeBlockCache(dir, 64)
+	const entrySize = blkSize + diskBlockTrailerBytes
+	dc1 := NewDiskRangeBlockCache(dir, 8*entrySize)
 	segHash := diskCacheSegHash("seg-shrink", 64, blkSize)
 
 	for i := int64(0); i < 4; i++ {
@@ -638,14 +642,14 @@ func TestDiskRangeBlockCache_ReopenWithSmallerBudgetEnforcesCap(t *testing.T) {
 			t.Fatalf("Chtimes(%d): %v", i, err)
 		}
 	}
-	if got := dc1.Bytes(); got != 32 {
-		t.Fatalf("expected 32 bytes populated before shrink, got %d", got)
+	if got := dc1.Bytes(); got != 4*entrySize {
+		t.Fatalf("expected %d bytes populated before shrink, got %d", 4*entrySize, got)
 	}
 
-	// Reopen the warm cache with a smaller 8-byte budget: must enforce cap immediately without any Put.
-	dc2 := NewDiskRangeBlockCache(dir, 8)
-	if got := dc2.Bytes(); got > 8 {
-		t.Fatalf("expected disk bytes <= 8 immediately after reopen with smaller budget, got %d", got)
+	// Reopen the warm cache with a 1-block budget: must enforce cap immediately without any Put.
+	dc2 := NewDiskRangeBlockCache(dir, entrySize)
+	if got := dc2.Bytes(); got > entrySize {
+		t.Fatalf("expected disk bytes <= %d immediately after reopen with smaller budget, got %d", entrySize, got)
 	}
 	for i := int64(0); i < 3; i++ {
 		if _, ok := dc2.Get(segHash, i, blkSize); ok {
@@ -656,8 +660,27 @@ func TestDiskRangeBlockCache_ReopenWithSmallerBudgetEnforcesCap(t *testing.T) {
 	if !ok || len(got) != blkSize || got[0] != 4 {
 		t.Fatalf("expected newest block 3 to remain after shrink, ok=%v len=%d", ok, len(got))
 	}
-	if gotBytes := dc2.Bytes(); gotBytes != 8 {
-		t.Fatalf("expected exact 8 bytes on disk after read, got %d", gotBytes)
+	if gotBytes := dc2.Bytes(); gotBytes != entrySize {
+		t.Fatalf("expected exact %d bytes on disk after read, got %d", entrySize, gotBytes)
+	}
+}
+
+func TestDiskRangeBlockCache_LockAcquisitionRespectsContextCancellation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	dc := NewDiskRangeBlockCache(dir, 1<<20)
+	segHash := diskCacheSegHash("seg-cancel", 64, 8)
+
+	// Hold the directory lock so subsequent PutContext must wait and observe cancellation.
+	unlock, err := dc.lockDir(context.Background())
+	if err != nil {
+		t.Fatalf("lockDir: %v", err)
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := dc.PutContext(ctx, segHash, 0, []byte("12345678")); err == nil {
+		t.Fatal("expected PutContext to fail when context is cancelled while lock is held")
 	}
 }
 
@@ -747,6 +770,37 @@ func TestHTTPRangeReaderAt_DiskCacheCorruptedBlockSelfHeals(t *testing.T) {
 	st3 := rr3.Stats()
 	if st3.DiskCacheHits != 1 || st3.Requests != 0 || rangeReqs.Load() != 0 {
 		t.Fatalf("expected healed disk cache hit (0 HTTP reqs), got stats=%+v server=%d", st3, rangeReqs.Load())
+	}
+	_ = rr3.Close()
+
+	// Same-length bit-flip corruption (CRC32C mismatch) must also be detected, removed, and self-healed.
+	rawBlk, err := os.ReadFile(blkPath)
+	if err != nil {
+		t.Fatalf("ReadFile(.blk): %v", err)
+	}
+	rawBlk[0] ^= 0xFF
+	if err := os.WriteFile(blkPath, rawBlk, 0o644); err != nil {
+		t.Fatalf("write bit-flipped .blk: %v", err)
+	}
+	rangeReqs.Store(0)
+	rr4, err := NewHTTPRangeReaderAt(HTTPRangeReaderOptions{
+		URL:        segURL,
+		Size:       int64(len(payload)),
+		BlockSize:  blockSize,
+		DiskCache:  dc,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPRangeReaderAt(4): %v", err)
+	}
+	defer rr4.Close()
+	got4 := make([]byte, blockSize)
+	if n, err := rr4.ReadAt(got4, 0); err != nil || n != blockSize || !bytes.Equal(got4, payload[:blockSize]) {
+		t.Fatalf("rr4.ReadAt after bit-flip failed: n=%d err=%v", n, err)
+	}
+	st4 := rr4.Stats()
+	if st4.DiskCacheHits != 0 || st4.Requests != 1 || rangeReqs.Load() != 1 {
+		t.Fatalf("expected 0 disk hits and 1 HTTP refetch on bit-flipped block, got stats=%+v server=%d", st4, rangeReqs.Load())
 	}
 }
 

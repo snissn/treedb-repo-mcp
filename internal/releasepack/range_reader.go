@@ -4,9 +4,11 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/url"
@@ -153,13 +155,28 @@ func (c *SharedRangeBlockCache) evictReader(readerID uint64) {
 	}
 }
 
-const rangeDiskCacheLockFileName = ".cache.lock"
+const (
+	rangeDiskCacheLockFileName = ".cache.lock"
+	diskBlockTrailerBytes      = 4
+)
+
+var diskBlockCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+
+func verifyDiskBlockChecksum(raw []byte, expectedLen int) bool {
+	if len(raw) != expectedLen+diskBlockTrailerBytes {
+		return false
+	}
+	want := binary.LittleEndian.Uint32(raw[expectedLen:])
+	got := crc32.Checksum(raw[:expectedLen], diskBlockCRC32CTable)
+	return got == want
+}
 
 // DiskRangeBlockCache is a thread-safe, cross-instance and cross-process
 // strictly bounded persistent local disk block cache layered beneath
 // SharedRangeBlockCache. Immutable aligned blocks are stored atomically at
-// <dir>/<segIDHash>/<blockIdx>.blk and evicted by oldest mtime under a shared
-// directory lock whenever total on-disk .blk bytes exceed maxBytes.
+// <dir>/<segIDHash>/<blockIdx>.blk with a 4-byte CRC32C trailer and evicted by
+// oldest mtime under a shared directory lock whenever total on-disk .blk bytes
+// exceed maxBytes.
 type DiskRangeBlockCache struct {
 	dir      string
 	maxBytes int64
@@ -180,7 +197,7 @@ func NewDiskRangeBlockCache(dir string, maxBytes int64) *DiskRangeBlockCache {
 		maxBytes: maxBytes,
 	}
 	if _, err := os.Stat(c.dir); err == nil {
-		if unlock, lockErr := c.lockDir(); lockErr == nil {
+		if unlock, lockErr := c.lockDir(context.Background()); lockErr == nil {
 			c.evictLocked("")
 			unlock()
 		}
@@ -188,8 +205,8 @@ func NewDiskRangeBlockCache(dir string, maxBytes int64) *DiskRangeBlockCache {
 	return c
 }
 
-func (c *DiskRangeBlockCache) lockDir() (func(), error) {
-	return acquireTargetLock(context.Background(), filepath.Join(c.dir, rangeDiskCacheLockFileName))
+func (c *DiskRangeBlockCache) lockDir(ctx context.Context) (func(), error) {
+	return acquireTargetLock(ctx, filepath.Join(c.dir, rangeDiskCacheLockFileName))
 }
 
 // Dir returns the root directory of the disk block cache.
@@ -216,7 +233,7 @@ func (c *DiskRangeBlockCache) Bytes() int64 {
 	if _, err := os.Stat(c.dir); err != nil {
 		return 0
 	}
-	unlock, err := c.lockDir()
+	unlock, err := c.lockDir(context.Background())
 	if err != nil {
 		return c.scanBytesLocked()
 	}
@@ -228,20 +245,27 @@ func (c *DiskRangeBlockCache) blockPath(segHash string, blockIdx int64) string {
 	return filepath.Join(c.dir, segHash, strconv.FormatInt(blockIdx, 10)+".blk")
 }
 
-// Get reads a cached aligned block from disk, verifying its length matches
-// expectedLen. Corrupted or truncated files are removed and treated as a miss.
+// Get reads a cached aligned block from disk, verifying both its length and
+// CRC32C checksum. Corrupted or truncated files are removed and treated as a miss.
 func (c *DiskRangeBlockCache) Get(segHash string, blockIdx int64, expectedLen int) ([]byte, bool) {
+	return c.GetContext(context.Background(), segHash, blockIdx, expectedLen)
+}
+
+// GetContext reads a cached aligned block from disk, verifying both its length
+// and CRC32C checksum while observing ctx cancellation if corrupt-block cleanup
+// needs to acquire the directory lock.
+func (c *DiskRangeBlockCache) GetContext(ctx context.Context, segHash string, blockIdx int64, expectedLen int) ([]byte, bool) {
 	if c == nil || segHash == "" || blockIdx < 0 || expectedLen <= 0 {
 		return nil, false
 	}
 	p := c.blockPath(segHash, blockIdx)
-	data, err := os.ReadFile(p)
+	raw, err := os.ReadFile(p)
 	if err != nil {
 		return nil, false
 	}
-	if len(data) != expectedLen {
-		if unlock, lockErr := c.lockDir(); lockErr == nil {
-			if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().IsRegular() && fi.Size() != int64(expectedLen) {
+	if !verifyDiskBlockChecksum(raw, expectedLen) {
+		if unlock, lockErr := c.lockDir(ctx); lockErr == nil {
+			if cur, readErr := os.ReadFile(p); readErr == nil && !verifyDiskBlockChecksum(cur, expectedLen) {
 				_ = os.Remove(p)
 			}
 			unlock()
@@ -250,17 +274,23 @@ func (c *DiskRangeBlockCache) Get(segHash string, blockIdx int64, expectedLen in
 	}
 	now := time.Now()
 	_ = os.Chtimes(p, now, now)
-	return data, true
+	return raw[:expectedLen], true
 }
 
-// Put atomically persists an aligned block to disk (temp file + rename) and
-// enforces the configured byte budget across all handles and processes sharing
-// the cache directory by evicting oldest-mtime .blk files under a directory lock.
+// Put atomically persists an aligned block with a CRC32C trailer to disk (temp
+// file + rename) and enforces the configured byte budget across all handles and
+// processes sharing the cache directory.
 func (c *DiskRangeBlockCache) Put(segHash string, blockIdx int64, data []byte) error {
-	if c == nil || segHash == "" || blockIdx < 0 || len(data) == 0 || int64(len(data)) > c.maxBytes {
+	return c.PutContext(context.Background(), segHash, blockIdx, data)
+}
+
+// PutContext atomically persists an aligned block with a CRC32C trailer to disk
+// while observing ctx cancellation when acquiring the shared directory lock.
+func (c *DiskRangeBlockCache) PutContext(ctx context.Context, segHash string, blockIdx int64, data []byte) error {
+	if c == nil || segHash == "" || blockIdx < 0 || len(data) == 0 || int64(len(data)+diskBlockTrailerBytes) > c.maxBytes {
 		return nil
 	}
-	unlock, err := c.lockDir()
+	unlock, err := c.lockDir(ctx)
 	if err != nil {
 		return err
 	}
@@ -272,12 +302,20 @@ func (c *DiskRangeBlockCache) Put(segHash string, blockIdx int64, data []byte) e
 	}
 	finalPath := c.blockPath(segHash, blockIdx)
 
+	var trailer [diskBlockTrailerBytes]byte
+	binary.LittleEndian.PutUint32(trailer[:], crc32.Checksum(data, diskBlockCRC32CTable))
+
 	tmp, err := os.CreateTemp(segDir, ".blk-tmp-*")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(trailer[:]); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 		return err
@@ -804,7 +842,7 @@ func (r *HTTPRangeReaderAt) getBlock(blockIdx int64, allowPrefetch bool) ([]byte
 	diskHit := false
 	if r.diskCache != nil {
 		if expectedLen := r.blockExpectedLen(blockIdx); expectedLen > 0 {
-			if cached, ok := r.diskCache.Get(r.diskSegHash, blockIdx, expectedLen); ok {
+			if cached, ok := r.diskCache.GetContext(r.closeCtx, r.diskSegHash, blockIdx, expectedLen); ok {
 				data = cached
 				diskHit = true
 				r.diskCacheHits.Add(1)
@@ -820,7 +858,7 @@ func (r *HTTPRangeReaderAt) getBlock(blockIdx int64, allowPrefetch bool) ([]byte
 			data, err = r.fetchBlock(blockIdx)
 			r.releaseFetchSlot()
 			if err == nil && r.diskCache != nil {
-				_ = r.diskCache.Put(r.diskSegHash, blockIdx, data)
+				_ = r.diskCache.PutContext(r.closeCtx, r.diskSegHash, blockIdx, data)
 			}
 		}
 	}
