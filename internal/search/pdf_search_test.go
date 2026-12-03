@@ -291,6 +291,24 @@ func TestPDFSearchFormattingFiltersOutlinesAndZeroClonePack(t *testing.T) {
 		}
 	}
 
+	// 5b. Legacy GetFileContext(path, -1, 0, 0) preserves full-chunk retrieval without smart-default truncation.
+	legacyChunks, err := eng.GetFileContext("alpha.pdf", -1, 0, 0)
+	if err != nil {
+		t.Fatalf("legacy GetFileContext full PDF: %v", err)
+	}
+	maxLegacyPage := 0
+	for _, ch := range legacyChunks {
+		if ch.EndPage > maxLegacyPage {
+			maxLegacyPage = ch.EndPage
+		}
+		if ch.StartPage > maxLegacyPage {
+			maxLegacyPage = ch.StartPage
+		}
+	}
+	if maxLegacyPage < 16 || len(legacyChunks) <= len(defResp.Chunks) {
+		t.Fatalf("expected legacy GetFileContext to return full 16-page PDF chunks, got count=%d (smartDefault=%d) maxPage=%d", len(legacyChunks), len(defResp.Chunks), maxLegacyPage)
+	}
+
 	// 6. O(1) page-slice read + 10-page default cap + full=true bypass.
 	sliceResp, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
 		Path:      "alpha.pdf",
@@ -546,6 +564,177 @@ func TestPDFGetFileContextHonorsCommitRef(t *testing.T) {
 		EndPage:   2,
 	}); err == nil || !strings.Contains(err.Error(), "failed closed") {
 		t.Fatalf("expected fail-closed error for modified PDF at historical ref %s, got %v", sha1, err)
+	}
+
+	// 3. Retained/mismatched PDF SHA-256 in RepoFilesMeta fails closed even when ref == indexed HEAD!
+	metaKey := []byte(store.EncodeParentID("doc.pdf"))
+	rawMeta, err := doccodec.GetJSON(st.RepoFilesMeta, metaKey)
+	if err != nil || len(rawMeta) == 0 {
+		t.Fatalf("read RepoFilesMeta for doc.pdf: len=%d err=%v", len(rawMeta), err)
+	}
+	var metaObj map[string]any
+	if err := json.Unmarshal(rawMeta, &metaObj); err != nil {
+		t.Fatalf("unmarshal RepoFilesMeta: %v", err)
+	}
+	metaObj["sha256"] = strings.Repeat("a", 64)
+	patchedMeta, err := json.Marshal(metaObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := doccodec.UpdateJSON(st.RepoFilesMeta, metaKey, patchedMeta); err != nil {
+		t.Fatalf("update RepoFilesMeta sha256: %v", err)
+	}
+	if _, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "doc.pdf",
+		Ref:     sha2,
+		Outline: true,
+	}); err == nil || !strings.Contains(err.Error(), "failed closed") || !strings.Contains(err.Error(), "does not match commit") {
+		t.Fatalf("expected fail-closed SHA-256 mismatch error at HEAD ref %s, got %v", sha2, err)
+	}
+	if _, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:      "doc.pdf",
+		Ref:       sha2,
+		StartPage: 1,
+		EndPage:   2,
+	}); err == nil || !strings.Contains(err.Error(), "failed closed") {
+		t.Fatalf("expected fail-closed SHA-256 mismatch error on page slice at HEAD ref %s, got %v", sha2, err)
+	}
+
+	// 4. Missing RepoFilesMeta entry also fails closed when verifying commit-pinned PDF.
+	if err := st.RepoFilesMeta.Delete(metaKey); err != nil {
+		t.Fatalf("delete RepoFilesMeta: %v", err)
+	}
+	if _, err := eng.GetFileContextWithOptions(ctx, search.FileContextOptions{
+		Path:    "doc.pdf",
+		Ref:     sha2,
+		Outline: true,
+	}); err == nil || !strings.Contains(err.Error(), "failed closed") {
+		t.Fatalf("expected fail-closed error when RepoFilesMeta is missing at ref %s, got %v", sha2, err)
+	}
+}
+
+func TestCommitPinnedRefSearchWithPDFFiltersFailsClosedOnChangedPDF(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(repoDir, "alpha.pdf"), []byte("%PDF-1.7\n%alpha.pdf v1\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "code.go"), []byte("package p\n// shared_pdf_term\nfunc V1() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "c1")
+	sha1 := runGit("rev-parse", "HEAD")
+
+	// Commit 2 modifies alpha.pdf.
+	if err := os.WriteFile(filepath.Join(repoDir, "alpha.pdf"), []byte("%PDF-1.7\n%alpha.pdf v2\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "alpha.pdf")
+	runGit("commit", "-m", "c2-pdf-change")
+	sha2 := runGit("rev-parse", "HEAD")
+
+	// Commit 3 modifies only code.go (alpha.pdf unchanged between sha2 and sha3).
+	if err := os.WriteFile(filepath.Join(repoDir, "code.go"), []byte("package p\n// shared_pdf_term\nfunc V2() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "code.go")
+	runGit("commit", "-m", "c3-code-only-change")
+	sha3 := runGit("rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "git-pdf-filter-ref-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"alpha.pdf": buildTestMultiPagePDFDoc("Alpha Paper", "Donald Knuth", 4, nil),
+		},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatal(err)
+	}
+	eng := search.NewEngine(st)
+
+	// 1. Querying ref=sha1 (where alpha.pdf changed relative to indexed sha3) with Author or PageMin MUST fail closed.
+	if _, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:  "shared_pdf_term",
+		Ref:    sha1,
+		Author: "knuth",
+		TopK:   10,
+	}); err == nil || !strings.Contains(err.Error(), "failed closed") || !strings.Contains(err.Error(), "alpha.pdf") {
+		t.Fatalf("expected fail-closed error in SearchCode when PDF changed at ref %s, got %v", sha1, err)
+	}
+	if _, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "shared_pdf_term",
+		Ref:     sha1,
+		PageMin: 2,
+		TopK:    10,
+	}); err == nil || !strings.Contains(err.Error(), "failed closed") || !strings.Contains(err.Error(), "alpha.pdf") {
+		t.Fatalf("expected fail-closed error in SearchUnified when PDF changed at ref %s, got %v", sha1, err)
+	}
+
+	// 2. Querying ref=sha2 (where ONLY code.go changed, NO PDF changed) with Author/PageMin succeeds cleanly!
+	codeRes, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:   "shared_pdf_term",
+		Ref:     sha2,
+		Author:  "knuth",
+		PageMin: 2,
+		PageMax: 3,
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode at ref %s with unchanged PDFs failed: %v", sha2, err)
+	}
+	if len(codeRes.Hits) == 0 || codeRes.Snapshot == nil || codeRes.Snapshot.VerifiedCommit != sha2 {
+		t.Fatalf("expected verified hits for alpha.pdf at sha2 (base=%s), got hits=%d snap=%+v", sha3, len(codeRes.Hits), codeRes.Snapshot)
+	}
+	for _, h := range codeRes.Hits {
+		if h.Path != "alpha.pdf" || h.StartPage > 3 || max(h.EndPage, h.StartPage) < 2 {
+			t.Fatalf("unexpected hit in code-only-diff ref search: %+v", h)
+		}
+	}
+
+	uniRes, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "shared_pdf_term",
+		Ref:     sha2,
+		Author:  "knuth",
+		PageMin: 2,
+		PageMax: 3,
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified at ref %s with unchanged PDFs failed: %v", sha2, err)
+	}
+	if len(uniRes.Hits) == 0 || uniRes.Snapshot == nil || uniRes.Snapshot.VerifiedCommit != sha2 {
+		t.Fatalf("expected verified unified hits at sha2, got hits=%d snap=%+v", len(uniRes.Hits), uniRes.Snapshot)
 	}
 }
 

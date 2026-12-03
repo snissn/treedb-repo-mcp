@@ -70,17 +70,23 @@ type LiteParseResolveOptions struct {
 	SkipPATH                bool
 }
 
-// DefaultToolsCacheDir returns the persistent cache directory for auto-provisioned
-// CLI helper tools (such as LiteParse `lit` + bundled `libpdfium`).
-func DefaultToolsCacheDir() string {
+// DefaultToolsCacheDir returns the persistent private cache directory for
+// auto-provisioned CLI helper tools (such as LiteParse `lit` + bundled `libpdfium`).
+// Never falls back to a shared world-writable temp directory such as `/tmp`.
+func DefaultToolsCacheDir() (string, error) {
 	if env := strings.TrimSpace(os.Getenv("TREEDB_TOOLS_CACHE_DIR")); env != "" {
-		return env
+		return env, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "treedb-repo-mcp", "tools")
+	if env := strings.TrimSpace(os.Getenv("TREEDB_LIT_CACHE_DIR")); env != "" {
+		return env, nil
 	}
-	return filepath.Join(home, ".cache", "treedb-repo-mcp", "tools")
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".cache", "treedb-repo-mcp", "tools"), nil
+	}
+	if cacheBase, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheBase) != "" {
+		return filepath.Join(cacheBase, "treedb-repo-mcp", "tools"), nil
+	}
+	return "", errors.New("cannot determine private tools cache dir: set CacheDir, TREEDB_TOOLS_CACHE_DIR, TREEDB_LIT_CACHE_DIR, or HOME")
 }
 
 // EnsureLiteParseBinary resolves or auto-downloads the pinned LiteParse `lit`
@@ -140,16 +146,20 @@ func ResolveLiteParseBinary(ctx context.Context, opts LiteParseResolveOptions) (
 	}
 
 	cacheDir := strings.TrimSpace(opts.CacheDir)
+	var cacheDirErr error
 	if cacheDir == "" {
-		cacheDir = DefaultToolsCacheDir()
+		cacheDir, cacheDirErr = DefaultToolsCacheDir()
 	}
-	destDir := filepath.Join(cacheDir, "lit-"+tag)
-	cachedBin := filepath.Join(destDir, "lit")
 
-	// 2. Cached ~/.cache/treedb-repo-mcp/tools/lit-<tag>/lit.
-	if info, err := os.Stat(cachedBin); err == nil && !info.IsDir() {
-		if _, ok := VerifyLiteParseBinary(ctx, cachedBin); ok {
-			return cachedBin, nil
+	// 2. Cached ~/.cache/treedb-repo-mcp/tools/lit-<tag>/lit when a private cache dir is available.
+	var destDir, cachedBin string
+	if cacheDir != "" {
+		destDir = filepath.Join(cacheDir, "lit-"+tag)
+		cachedBin = filepath.Join(destDir, "lit")
+		if info, err := os.Stat(cachedBin); err == nil && !info.IsDir() {
+			if _, ok := VerifyLiteParseBinary(ctx, cachedBin); ok {
+				return cachedBin, nil
+			}
 		}
 	}
 
@@ -165,6 +175,12 @@ func ResolveLiteParseBinary(ctx context.Context, opts LiteParseResolveOptions) (
 	// 4. Auto-download pinned crates-* release tarball when allowed.
 	if opts.DisableAutoDownload || isLiteParseAutoDownloadDisabled(opts.AllowAutoDownloadInTest) {
 		return "", ErrExtractorUnavailable
+	}
+	if cacheDir == "" {
+		if cacheDirErr != nil {
+			return "", cacheDirErr
+		}
+		return "", errors.New("cannot auto-download LiteParse without a private cache dir: set CacheDir, TREEDB_TOOLS_CACHE_DIR, TREEDB_LIT_CACHE_DIR, or HOME")
 	}
 	return downloadLiteParseTarball(ctx, cacheDir, destDir, cachedBin, tag, opts.BaseURL, opts.ExpectedSHA256)
 }
@@ -196,8 +212,12 @@ var (
 
 // VerifyLiteParseBinary checks whether binPath is the run-llama/liteparse `lit`
 // CLI rather than an unrelated tool such as LLVM's Integrated Tester (`/usr/local/bin/lit`).
-// Results are cached by (path, mtime, size) to avoid repeated subprocess probes.
+// Completed probe results are cached by (path, mtime, size) to avoid repeated subprocess probes;
+// canceled or timed-out probes are NOT cached so transient cancellations cannot poison later probes.
 func VerifyLiteParseBinary(ctx context.Context, binPath string) (string, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", false
+	}
 	info, err := os.Stat(binPath)
 	if err != nil || info.IsDir() {
 		return "", false
@@ -212,7 +232,10 @@ func VerifyLiteParseBinary(ctx context.Context, binPath string) (string, bool) {
 	}
 	litVerifyCacheMu.RUnlock()
 
-	ver, ok := probeLiteParseBinary(ctx, binPath)
+	ver, ok, cacheable := probeLiteParseBinary(ctx, binPath)
+	if !cacheable {
+		return ver, ok
+	}
 
 	litVerifyCacheMu.Lock()
 	if len(litVerifyCache) > 64 {
@@ -228,9 +251,12 @@ func VerifyLiteParseBinary(ctx context.Context, binPath string) (string, bool) {
 	return ver, ok
 }
 
-func probeLiteParseBinary(ctx context.Context, binPath string) (string, bool) {
+func probeLiteParseBinary(ctx context.Context, binPath string) (ver string, ok bool, cacheable bool) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return "", false, false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, litVersionProbeTimeout)
 	defer cancel()
@@ -238,27 +264,30 @@ func probeLiteParseBinary(ctx context.Context, binPath string) (string, bool) {
 	cmd := exec.CommandContext(probeCtx, binPath, "--version")
 	cmd.Env = liteParseCmdEnv(binPath)
 	raw, err := cmd.CombinedOutput()
+	if ctx.Err() != nil || probeCtx.Err() != nil {
+		return "", false, false
+	}
 	if err != nil {
-		return "", false
+		return "", false, true
 	}
 	out := strings.TrimSpace(string(raw))
 	if out == "" {
-		return "", false
+		return "", false, true
 	}
 	lower := strings.ToLower(out)
 	// Reject LLVM lit explicitly.
 	if strings.Contains(lower, "llvm") || strings.Contains(lower, "integrated tester") {
-		return "", false
+		return "", false, true
 	}
 	firstLine := firstNonEmptyTrimmedLine(out)
 	// Fast accept when --version explicitly identifies LiteParse.
 	if strings.Contains(lower, "liteparse") {
-		return firstLine, true
+		return firstLine, true, true
 	}
 	// Real `lit` from crates-v2.21.5 prints `lit 2.21.5` (which collides in
 	// format with LLVM `lit 18.1.8`). Disambiguate using `lit --help`.
 	if !strings.HasPrefix(lower, "lit ") && lower != "lit" {
-		return "", false
+		return "", false, true
 	}
 
 	helpCtx, helpCancel := context.WithTimeout(ctx, litVersionProbeTimeout)
@@ -266,20 +295,23 @@ func probeLiteParseBinary(ctx context.Context, binPath string) (string, bool) {
 	helpCmd := exec.CommandContext(helpCtx, binPath, "--help")
 	helpCmd.Env = liteParseCmdEnv(binPath)
 	helpRaw, helpErr := helpCmd.CombinedOutput()
+	if ctx.Err() != nil || helpCtx.Err() != nil {
+		return "", false, false
+	}
 	if helpErr != nil && len(helpRaw) == 0 {
-		return "", false
+		return "", false, true
 	}
 	helpLower := strings.ToLower(string(helpRaw))
 	if strings.Contains(helpLower, "llvm") || strings.Contains(helpLower, "integrated tester") || strings.Contains(helpLower, "test suites") {
-		return "", false
+		return "", false, true
 	}
 	if strings.Contains(helpLower, "is-complex") ||
 		strings.Contains(helpLower, "liteparse") ||
 		strings.Contains(helpLower, "document parsing") ||
 		(strings.Contains(helpLower, "screenshot") && strings.Contains(helpLower, "parse")) {
-		return firstLine, true
+		return firstLine, true, true
 	}
-	return "", false
+	return "", false, true
 }
 
 func firstNonEmptyTrimmedLine(s string) string {

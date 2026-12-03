@@ -14,7 +14,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/snissn/compress/gzip"
 
@@ -589,5 +591,314 @@ printf 'Fallback extracted page 1\fFallback extracted page 2\f'
 	}
 	if _, ok := extract.NewDefaultExtractor("off").(*extract.FallbackExtractor); !ok {
 		t.Fatalf("NewDefaultExtractor(off) should return *extract.FallbackExtractor")
+	}
+}
+
+func TestDefaultToolsCacheDirNeverFallsBackToTmp(t *testing.T) {
+	t.Setenv("TREEDB_TOOLS_CACHE_DIR", "")
+	t.Setenv("TREEDB_LIT_CACHE_DIR", "")
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+
+	dir, err := extract.DefaultToolsCacheDir()
+	if err == nil {
+		t.Fatalf("expected error when no private cache dir env/home is available, got dir=%q", dir)
+	}
+	if strings.Contains(dir, os.TempDir()) && dir != "" {
+		t.Fatalf("DefaultToolsCacheDir must never fall back to shared temp dir, got %q", dir)
+	}
+
+	// ResolveLiteParseBinary must also fail cleanly (not write into /tmp) when auto-downloading without a cache dir.
+	t.Setenv("TREEDB_LIT_BIN", "")
+	t.Setenv("TREEDB_LIT_OFFLINE", "")
+	t.Setenv("TREEDB_LIT_AUTO_DOWNLOAD", "")
+	if _, rErr := extract.ResolveLiteParseBinary(context.Background(), extract.LiteParseResolveOptions{
+		AllowAutoDownloadInTest: true,
+		SkipPATH:                true,
+	}); rErr == nil || !strings.Contains(rErr.Error(), "cache dir") {
+		t.Fatalf("expected private cache dir error on auto-download without HOME/cache env, got %v", rErr)
+	}
+
+	// Explicit TREEDB_LIT_CACHE_DIR is honored.
+	customDir := filepath.Join(t.TempDir(), "custom-lit-cache")
+	t.Setenv("TREEDB_LIT_CACHE_DIR", customDir)
+	gotDir, err := extract.DefaultToolsCacheDir()
+	if err != nil || gotDir != customDir {
+		t.Fatalf("DefaultToolsCacheDir with TREEDB_LIT_CACHE_DIR = (%q, %v), want (%q, nil)", gotDir, err, customDir)
+	}
+}
+
+func TestVerifyLiteParseBinaryCanceledOrTimedOutProbeDoesNotPoisonCache(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Pre-canceled context fails without poisoning subsequent live probe.
+	liveLit := writeExecutableScript(t, tmp, "live-lit", `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "lit 2.21.5 (liteparse)"
+  exit 0
+fi
+exit 1
+`)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := extract.VerifyLiteParseBinary(canceledCtx, liveLit); ok {
+		t.Fatalf("expected canceled probe to return ok=false")
+	}
+	if ver, ok := extract.VerifyLiteParseBinary(context.Background(), liveLit); !ok || ver != "lit 2.21.5 (liteparse)" {
+		t.Fatalf("canceled probe poisoned cache: subsequent live probe got ok=%v ver=%q", ok, ver)
+	}
+
+	// 2. Mid-probe timeout fails without poisoning subsequent live probe on the same file.
+	marker := filepath.Join(tmp, "slow-once.marker")
+	slowOnceLit := writeExecutableScript(t, tmp, "slow-once-lit", fmt.Sprintf(`#!/bin/sh
+if [ ! -f %q ]; then
+  touch %q
+  sleep 2
+fi
+if [ "$1" = "--version" ]; then
+  echo "lit 2.21.5 (liteparse)"
+  exit 0
+fi
+exit 1
+`, marker, marker))
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer shortCancel()
+	if _, ok := extract.VerifyLiteParseBinary(shortCtx, slowOnceLit); ok {
+		t.Fatalf("expected timed-out probe to return ok=false")
+	}
+	if ver, ok := extract.VerifyLiteParseBinary(context.Background(), slowOnceLit); !ok || ver != "lit 2.21.5 (liteparse)" {
+		t.Fatalf("timed-out probe poisoned cache: subsequent live probe got ok=%v ver=%q", ok, ver)
+	}
+}
+
+func TestLiteParseAutoFallbackCooldownStabilizesVersion(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	pdfPath := writeDummyPDF(t, tmp, "cooldown.pdf")
+
+	t.Setenv("TREEDB_LIT_BIN", "")
+	t.Setenv("TREEDB_LIT_OFFLINE", "")
+	t.Setenv("TREEDB_LIT_AUTO_DOWNLOAD", "")
+
+	var downloadHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloadHits.Add(1)
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	fakePDFToText := writeExecutableScript(t, tmp, "fake-pdftotext-cd", `#!/bin/sh
+printf 'Cooldown page 1\fCooldown page 2\f'
+`)
+	fb := &extract.FallbackExtractor{
+		Mode:          "pdftotext",
+		PDFToTextPath: fakePDFToText,
+	}
+	ext := &extract.LiteParseExtractor{
+		Mode:                    "auto",
+		CacheDir:                filepath.Join(tmp, "empty-cache"),
+		BaseURL:                 srv.URL,
+		AllowAutoDownloadInTest: true,
+		SkipPATH:                true,
+		FallbackRetryCooldown:   2 * time.Second,
+		Fallback:                fb,
+	}
+
+	// Before first failed provisioning attempt, auto mode advertises LiteParse version.
+	if got := ext.Version(); got != "liteparse-"+extract.DefaultLiteParseTag {
+		t.Fatalf("pre-fallback Version() = %q, want %q", got, "liteparse-"+extract.DefaultLiteParseTag)
+	}
+
+	// First Extract attempts provisioning (1 HTTP hit), fails, and falls back to pdftotext.
+	doc1, err := ext.Extract(ctx, pdfPath, extract.ExtractOptions{})
+	if err != nil {
+		t.Fatalf("first Extract fallback: %v", err)
+	}
+	if len(doc1.Pages) != 2 {
+		t.Fatalf("first Extract pages = %d, want 2", len(doc1.Pages))
+	}
+	if got := downloadHits.Load(); got != 1 {
+		t.Fatalf("downloadHits after first Extract = %d, want 1", got)
+	}
+
+	// During fallback cooldown, Name() and Version() MUST report the effective fallback backend
+	// so incremental sync SHA-256 skip does not bust on every sync!
+	if got := ext.Name(); got != fb.Name() {
+		t.Fatalf("fallback Name() = %q, want %q", got, fb.Name())
+	}
+	if got := ext.Version(); got != fb.Version() {
+		t.Fatalf("fallback Version() = %q, want %q", got, fb.Version())
+	}
+
+	// Second Extract within cooldown reuses fallback immediately without hammering the download endpoint.
+	doc2, err := ext.Extract(ctx, pdfPath, extract.ExtractOptions{})
+	if err != nil || len(doc2.Pages) != 2 {
+		t.Fatalf("second Extract during cooldown failed: doc=%+v err=%v", doc2, err)
+	}
+	if got := downloadHits.Load(); got != 1 {
+		t.Fatalf("downloadHits during cooldown = %d, want 1 (should skip retries during cooldown)", got)
+	}
+
+	// Resetting fallback state restores LiteParse provisioning attempts.
+	ext.ResetFallbackState()
+	if got := ext.Version(); got != "liteparse-"+extract.DefaultLiteParseTag {
+		t.Fatalf("post-reset Version() = %q, want %q", got, "liteparse-"+extract.DefaultLiteParseTag)
+	}
+}
+
+func TestLiteParseWindowStdoutOverflowSplitsAndPreservesNonCorruptError(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	pdfPath := writeDummyPDF(t, tmp, "dense.pdf")
+	rangesLog := filepath.Join(tmp, "ranges.log")
+
+	// Mock lit emits ~200 bytes per page so 10-page and 8-page windows exceed MaxWindowStdoutBytes=450,
+	// forcing recursive splitting down to 1-page windows (which each fit under 450 bytes).
+	splitLit := writeExecutableScript(t, tmp, "split-lit", fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "lit 2.21.5 (liteparse)"
+  exit 0
+fi
+if [ "$1" = "is-complex" ]; then
+  printf '['
+  i=1
+  while [ "$i" -le 10 ]; do
+    if [ "$i" -gt 1 ]; then printf ','; fi
+    printf '{"page_number":%%d,"needs_ocr":false,"reasons":[]}' "$i"
+    i=$((i+1))
+  done
+  printf ']\n'
+  exit 0
+fi
+if [ "$1" = "parse" ]; then
+  range="1-10"
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--target-pages" ]; then
+      range="$arg"
+    fi
+    prev="$arg"
+  done
+  echo "$range" >> %q
+  start=${range%%-*}
+  end=${range##*-}
+  printf '{"total_pages":10,"pages":['
+  i="$start"
+  first=1
+  while [ "$i" -le "$end" ]; do
+    if [ "$first" -eq 0 ]; then printf ','; fi
+    first=0
+    printf '{"page":%%d,"text":"Dense page %%d content padding 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}' "$i" "$i"
+    i=$((i+1))
+  done
+  printf ']}\n'
+  exit 0
+fi
+exit 1
+`, rangesLog))
+
+	ext := &extract.LiteParseExtractor{
+		BinPath:              splitLit,
+		WindowPages:          10,
+		MaxWindowStdoutBytes: 260,
+		DisableAutoDownload:  true,
+		SkipPATH:             true,
+	}
+	doc, err := ext.Extract(ctx, pdfPath, extract.ExtractOptions{})
+	if err != nil {
+		t.Fatalf("expected recursive window splitting to succeed, got %v", err)
+	}
+	if len(doc.Pages) != 10 {
+		t.Fatalf("got %d pages after recursive split, want 10", len(doc.Pages))
+	}
+	logged, _ := os.ReadFile(rangesLog)
+	logStr := string(logged)
+	if !strings.Contains(logStr, "1-8") || !strings.Contains(logStr, "1-1") || !strings.Contains(logStr, "10-10") {
+		t.Fatalf("expected recursive 10->8->1 split ranges in log, got:\n%s", logStr)
+	}
+
+	// Single-page overflow MUST NOT wrap ErrCorruptPDF (so ingest preserves previously indexed chunks).
+	tinyExt := &extract.LiteParseExtractor{
+		BinPath:              splitLit,
+		WindowPages:          10,
+		MaxWindowStdoutBytes: 80, // even 1 page exceeds 80 bytes
+		DisableAutoDownload:  true,
+		SkipPATH:             true,
+	}
+	_, err = tinyExt.Extract(ctx, pdfPath, extract.ExtractOptions{})
+	if err == nil {
+		t.Fatalf("expected error when 1-page stdout exceeds cap")
+	}
+	if errors.Is(err, extract.ErrCorruptPDF) {
+		t.Fatalf("1-page stdout limit overflow must NOT wrap ErrCorruptPDF, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "stdout exceeded limit") {
+		t.Fatalf("unexpected 1-page stdout limit error: %v", err)
+	}
+}
+
+func TestLiteParseEnrichesMissingTitleAndAuthorFromPDFInfo(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Mock lit omits title and author completely from parse JSON.
+	noMetaLit := writeExecutableScript(t, tmp, "nometa-lit", `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "lit 2.21.5 (liteparse)"
+  exit 0
+fi
+if [ "$1" = "is-complex" ]; then
+  echo '[{"page_number":1,"needs_ocr":false,"reasons":[]}]'
+  exit 0
+fi
+if [ "$1" = "parse" ]; then
+  echo '{"total_pages":1,"pages":[{"page":1,"text":"Analytical engine note page body text."}]}'
+  exit 0
+fi
+exit 1
+`)
+
+	ext := &extract.LiteParseExtractor{
+		BinPath:             noMetaLit,
+		DisableAutoDownload: true,
+		SkipPATH:            true,
+	}
+
+	// 1. Literal strings with escaped parentheses + /Info indirect ref + competing outline /Title dict.
+	pdf1 := filepath.Join(tmp, "literal-info.pdf")
+	pdf1Body := "%PDF-1.7\n" +
+		"1 0 obj\n<< /Title (Chapter 1 Bookmark) /Parent 9 0 R >>\nendobj\n" +
+		"2 0 obj\n<< /Title (Notes on the \\(Analytical\\) Engine) /Author (Ada Lovelace) >>\nendobj\n" +
+		"trailer\n<< /Info 2 0 R >>\n%%EOF\n"
+	if err := os.WriteFile(pdf1, []byte(pdf1Body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc1, err := ext.Extract(ctx, pdf1, extract.ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract literal-info.pdf: %v", err)
+	}
+	if doc1.Title != "Notes on the (Analytical) Engine" {
+		t.Fatalf("doc1.Title = %q, want %q", doc1.Title, "Notes on the (Analytical) Engine")
+	}
+	if doc1.Author != "Ada Lovelace" {
+		t.Fatalf("doc1.Author = %q, want %q", doc1.Author, "Ada Lovelace")
+	}
+
+	// 2. UTF-16BE hex strings in inline /Info dict.
+	pdf2 := filepath.Join(tmp, "hex-info.pdf")
+	pdf2Body := "%PDF-1.7\n" +
+		"trailer\n<< /Info << /Title <FEFF0053007000650063> /Author <FEFF004100640061> >> >>\n%%EOF\n"
+	if err := os.WriteFile(pdf2, []byte(pdf2Body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := ext.Extract(ctx, pdf2, extract.ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract hex-info.pdf: %v", err)
+	}
+	if doc2.Title != "Spec" {
+		t.Fatalf("doc2.Title = %q, want %q", doc2.Title, "Spec")
+	}
+	if doc2.Author != "Ada" {
+		t.Fatalf("doc2.Author = %q, want %q", doc2.Author, "Ada")
 	}
 }

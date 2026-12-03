@@ -1378,6 +1378,19 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			if mode == "vector" {
 				return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
 			}
+			hasPDFMetaFilter := strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0
+			if hasPDFMetaFilter {
+				if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+					refLabel := strings.TrimSpace(opts.Ref)
+					if refLabel == "" {
+						refLabel = ov.TargetSHA
+					}
+					return Response{}, fmt.Errorf(
+						"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
+						refLabel, pdfPath, ov.BaseSHA,
+					)
+				}
+			}
 			baseOpts := opts
 			baseOpts.Ref = ""
 			// Defer content deduplication and archive down-weighting until after
@@ -2533,6 +2546,14 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		}
 		if mode == "vector" && !ov.isFastPath() {
 			return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
+		}
+		if !ov.isFastPath() && (strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0) {
+			if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+				return Response{}, fmt.Errorf(
+					"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
+					strings.TrimSpace(opts.Ref), pdfPath, ov.BaseSHA,
+				)
+			}
 		}
 		pinnedOverlay = ov
 	}
@@ -3699,9 +3720,22 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		pinnedOv = ov
 	}
 
+	var savedOutline *DocOutlineView
+	var savedPageCount int
+	var savedComplexPages []int
+
 	finalizeRef := func(resp FileContextResponse) (FileContextResponse, error) {
 		if pinnedOv == nil {
 			return resp, nil
+		}
+		if resp.Status == "indexed" && (pdfPath || isPDFPath(resp.Path) || savedOutline != nil || resp.Outline != nil) {
+			verifyPath := resp.Path
+			if norm, ok := normalizeSafeRelPath(verifyPath); ok {
+				verifyPath = norm
+			}
+			if verifyErr := e.verifyIndexedPDFMatchesCommit(ctx, trimmedRef, pinnedOv.TargetSHA, verifyPath); verifyErr != nil {
+				return FileContextResponse{}, verifyErr
+			}
 		}
 		if !e.verifyOverlayBaseStable(pinnedOv) {
 			return FileContextResponse{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
@@ -3709,10 +3743,6 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		resp.Snapshot = pinnedOv.stampSnapshot(resp.Snapshot)
 		return resp, nil
 	}
-
-	var savedOutline *DocOutlineView
-	var savedPageCount int
-	var savedComplexPages []int
 
 	// Fast O(1) doc_outlines path for PDFs, outline requests, or page-range slices.
 	if opts.Outline || hasExplicitPage || (pdfPath && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full) {
@@ -3995,8 +4025,21 @@ func readFileContextFromView(ctx context.Context, col *collections.Collection, v
 
 // GetFileContext returns stored chunk(s) for a repo path, optionally filtered by
 // ordinal (with ±neighbor expansion) or overlapping [startLine, endLine].
+// Legacy chunk-only callers with ordinal < 0 and startLine <= 0 && endLine <= 0
+// receive all indexed chunks (including full PDFs) rather than smart-default truncation.
 func (e *Engine) GetFileContext(path string, ordinal int, startLine, endLine int) ([]FileChunkView, error) {
-	resp, err := e.GetFileContextDetailed(path, ordinal, startLine, endLine)
+	opts := FileContextOptions{
+		Path:      path,
+		StartLine: startLine,
+		EndLine:   endLine,
+	}
+	if ordinal >= 0 {
+		o := ordinal
+		opts.ChunkOrdinal = &o
+	} else if startLine <= 0 && endLine <= 0 {
+		opts.Full = true
+	}
+	resp, err := e.GetFileContextWithOptions(context.Background(), opts)
 	if err != nil {
 		return nil, err
 	}

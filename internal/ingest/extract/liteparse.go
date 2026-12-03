@@ -3,6 +3,7 @@ package extract
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 
@@ -24,33 +27,47 @@ import (
 const (
 	// DefaultLiteParseWindowPages caps pages parsed per `lit parse` invocation
 	// so peak RSS remains bounded (~450 MB vs 2.6 GB unwindowed on 200p PDFs).
-	DefaultLiteParseWindowPages = 32
-	defaultLiteParseWorkers     = 2
-	defaultLiteParseTimeout     = 120 * time.Second
-	defaultIsComplexTimeout     = 30 * time.Second
-	defaultScreenshotTimeout    = 30 * time.Second
-	defaultScreenshotDPI        = 150
-	maxLiteParseIsComplexStdout = 16 << 20  // 16 MiB cap on `lit is-complex` JSON array
-	minLiteParseWindowStdout    = 32 << 20  // 32 MiB floor for one 32-page `lit parse` window JSON
-	maxLiteParseWindowStdout    = 128 << 20 // 128 MiB hard cap per `lit parse` window JSON
+	DefaultLiteParseWindowPages      = 32
+	defaultLiteParseWorkers          = 2
+	defaultLiteParseTimeout          = 120 * time.Second
+	defaultIsComplexTimeout          = 30 * time.Second
+	defaultScreenshotTimeout         = 30 * time.Second
+	defaultScreenshotDPI             = 150
+	defaultLiteParseFallbackCooldown = 5 * time.Minute
+	maxLiteParseIsComplexStdout      = 16 << 20  // 16 MiB cap on `lit is-complex` JSON array
+	minLiteParseWindowStdout         = 32 << 20  // 32 MiB floor for one 32-page `lit parse` window JSON
+	maxLiteParseWindowStdout         = 128 << 20 // 128 MiB hard cap per `lit parse` window JSON
+	pdfMetaScanWindowBytes           = 64 << 10  // 64 KiB bounded head/tail window for /Info scan
+	maxPDFMetaDecodedBytes           = 1024      // cap decoded /Title and /Author raw byte length
 )
+
+// errStdoutLimitExceeded indicates a `lit` invocation exceeded its stdout byte
+// cap. It intentionally does NOT wrap ErrCorruptPDF so multi-page windows can
+// recursively split and 1-page limit errors preserve previously indexed chunks.
+var errStdoutLimitExceeded = errors.New("lit parse stdout exceeded limit")
 
 // LiteParseExtractor extracts PDFs using the pinned run-llama/liteparse `lit`
 // CLI (`crates-*` tarball with bundled libpdfium) in bounded 32-page windows
 // with `--no-ocr --num-workers 2 --format json` and `lit is-complex` triage.
 type LiteParseExtractor struct {
-	Mode                string       // "auto" or "liteparse"
-	BinPath             string       // optional explicit `lit` binary path
-	CacheDir            string       // optional tools cache dir override
-	DisableAutoDownload bool         // when true, skip network provisioning
-	SkipPATH            bool         // when true, skip $PATH lookup (tests)
-	WindowPages         int          // pages per `lit parse` window (default 32)
-	NumWorkers          int          // `--num-workers` value (default 2)
-	Fallback            PDFExtractor // fallback when `lit` is unavailable/offline
+	Mode                    string        // "auto" or "liteparse"
+	BinPath                 string        // optional explicit `lit` binary path
+	CacheDir                string        // optional tools cache dir override
+	BaseURL                 string        // optional release base URL override (tests)
+	DisableAutoDownload     bool          // when true, skip network provisioning
+	AllowAutoDownloadInTest bool          // when true, allow auto-download inside `go test`
+	SkipPATH                bool          // when true, skip $PATH lookup (tests)
+	WindowPages             int           // pages per `lit parse` window (default 32)
+	NumWorkers              int           // `--num-workers` value (default 2)
+	Fallback                PDFExtractor  // fallback when `lit` is unavailable/offline
+	FallbackRetryCooldown   time.Duration // cooldown after falling back before retrying provisioning (default 5m; <0 disables)
+	MaxWindowStdoutBytes    int64         // optional per-window stdout cap override (tests)
 
-	resolveMu   sync.Mutex
-	resolvedBin string
-	resolvedVer string
+	resolveMu      sync.Mutex
+	resolvedBin    string
+	resolvedVer    string
+	fallbackActive bool
+	fallbackUntil  time.Time
 }
 
 func (e *LiteParseExtractor) windowSize() int {
@@ -65,6 +82,62 @@ func (e *LiteParseExtractor) numWorkers() int {
 		return e.NumWorkers
 	}
 	return defaultLiteParseWorkers
+}
+
+func (e *LiteParseExtractor) fallbackCooldown() time.Duration {
+	if e == nil {
+		return 0
+	}
+	if e.FallbackRetryCooldown < 0 {
+		return 0
+	}
+	if e.FallbackRetryCooldown == 0 {
+		return defaultLiteParseFallbackCooldown
+	}
+	return e.FallbackRetryCooldown
+}
+
+// ResetFallbackState clears any active provisioning-retry cooldown so the next
+// Extract call retries LiteParse resolution immediately.
+func (e *LiteParseExtractor) ResetFallbackState() {
+	if e == nil {
+		return
+	}
+	e.resolveMu.Lock()
+	e.fallbackActive = false
+	e.fallbackUntil = time.Time{}
+	e.resolveMu.Unlock()
+}
+
+func (e *LiteParseExtractor) isFallbackActive() bool {
+	if e == nil {
+		return false
+	}
+	now := time.Now()
+	e.resolveMu.Lock()
+	active := e.fallbackActive && now.Before(e.fallbackUntil)
+	if e.fallbackActive && !active {
+		e.fallbackActive = false
+		e.fallbackUntil = time.Time{}
+	}
+	e.resolveMu.Unlock()
+	return active
+}
+
+func (e *LiteParseExtractor) recordFallback() {
+	if e == nil || e.Fallback == nil {
+		return
+	}
+	cd := e.fallbackCooldown()
+	e.resolveMu.Lock()
+	if cd <= 0 {
+		e.fallbackActive = false
+		e.fallbackUntil = time.Time{}
+	} else {
+		e.fallbackActive = true
+		e.fallbackUntil = time.Now().Add(cd)
+	}
+	e.resolveMu.Unlock()
 }
 
 func (e *LiteParseExtractor) resolveFast() (bin, ver string, ok bool) {
@@ -92,6 +165,8 @@ func (e *LiteParseExtractor) resolveFast() (bin, ver string, ok bool) {
 	e.resolveMu.Lock()
 	e.resolvedBin = bin
 	e.resolvedVer = ver
+	e.fallbackActive = false
+	e.fallbackUntil = time.Time{}
 	e.resolveMu.Unlock()
 	return bin, ver, true
 }
@@ -100,27 +175,43 @@ func (e *LiteParseExtractor) resolveForExtract(ctx context.Context) (string, str
 	if e == nil {
 		return "", "", ErrExtractorUnavailable
 	}
+	now := time.Now()
 	e.resolveMu.Lock()
 	if e.resolvedBin != "" {
 		b, v := e.resolvedBin, e.resolvedVer
 		e.resolveMu.Unlock()
 		return b, v, nil
 	}
+	if e.Fallback != nil && e.fallbackActive && now.Before(e.fallbackUntil) {
+		e.resolveMu.Unlock()
+		return "", "", ErrExtractorUnavailable
+	}
+	if e.fallbackActive && !now.Before(e.fallbackUntil) {
+		e.fallbackActive = false
+		e.fallbackUntil = time.Time{}
+	}
 	e.resolveMu.Unlock()
 
 	bin, err := ResolveLiteParseBinary(ctx, LiteParseResolveOptions{
-		ExplicitBin:         e.BinPath,
-		CacheDir:            e.CacheDir,
-		DisableAutoDownload: e.DisableAutoDownload,
-		SkipPATH:            e.SkipPATH,
+		ExplicitBin:             e.BinPath,
+		CacheDir:                e.CacheDir,
+		BaseURL:                 e.BaseURL,
+		DisableAutoDownload:     e.DisableAutoDownload,
+		AllowAutoDownloadInTest: e.AllowAutoDownloadInTest,
+		SkipPATH:                e.SkipPATH,
 	})
 	if err != nil {
+		if ctx.Err() == nil && e.Fallback != nil {
+			e.recordFallback()
+		}
 		return "", "", err
 	}
 	ver, _ := VerifyLiteParseBinary(ctx, bin)
 	e.resolveMu.Lock()
 	e.resolvedBin = bin
 	e.resolvedVer = ver
+	e.fallbackActive = false
+	e.fallbackUntil = time.Time{}
 	e.resolveMu.Unlock()
 	return bin, ver, nil
 }
@@ -130,7 +221,8 @@ func (e *LiteParseExtractor) Name() string {
 	if _, _, ok := e.resolveFast(); ok {
 		return "liteparse"
 	}
-	if e != nil && (e.DisableAutoDownload || isLiteParseAutoDownloadDisabled(false)) && e.Fallback != nil {
+	if e != nil && e.Fallback != nil &&
+		(e.DisableAutoDownload || isLiteParseAutoDownloadDisabled(e.AllowAutoDownloadInTest) || e.isFallbackActive()) {
 		return e.Fallback.Name()
 	}
 	return "liteparse"
@@ -141,7 +233,8 @@ func (e *LiteParseExtractor) Version() string {
 	if _, ver, ok := e.resolveFast(); ok {
 		return formatLiteParseVersion(ver)
 	}
-	if e != nil && (e.DisableAutoDownload || isLiteParseAutoDownloadDisabled(false)) && e.Fallback != nil {
+	if e != nil && e.Fallback != nil &&
+		(e.DisableAutoDownload || isLiteParseAutoDownloadDisabled(e.AllowAutoDownloadInTest) || e.isFallbackActive()) {
 		return e.Fallback.Version()
 	}
 	return "liteparse-" + DefaultLiteParseTag
@@ -214,14 +307,30 @@ func (e *LiteParseExtractor) Extract(ctx context.Context, pdfPath string, opts E
 	useWindows := probedPages == 0 || probedPages > winSize
 
 	windowStdoutCap := liteParseWindowStdoutCap(maxBytes)
+	if e != nil && e.MaxWindowStdoutBytes > 0 {
+		windowStdoutCap = e.MaxWindowStdoutBytes
+	}
 	if !useWindows {
 		parsed, pErr := runLiteParseWindow(ctx, litBin, pdfPath, maxPages, workers, "", windowStdoutCap)
 		if pErr != nil {
-			return nil, pErr
-		}
-		mergeParsedWindow(doc, parsed, pagesByNum, &totalBytes)
-		if parsed.totalPages > knownTotalPages {
-			knownTotalPages = parsed.totalPages
+			if !errors.Is(pErr, errStdoutLimitExceeded) {
+				return nil, pErr
+			}
+			endPage := probedPages
+			if maxPages > 0 && endPage > maxPages {
+				endPage = maxPages
+			}
+			if endPage <= 1 {
+				return nil, fmt.Errorf("page 1: %w", pErr)
+			}
+			if _, splitErr := extractLiteParseSubRanges(ctx, litBin, pdfPath, maxPages, workers, 1, endPage, windowStdoutCap, maxBytes, doc, pagesByNum, &totalBytes, &knownTotalPages); splitErr != nil {
+				return nil, splitErr
+			}
+		} else {
+			mergeParsedWindow(doc, parsed, pagesByNum, &totalBytes)
+			if parsed.totalPages > knownTotalPages {
+				knownTotalPages = parsed.totalPages
+			}
 		}
 	} else {
 		for startPage := 1; startPage <= maxPages; startPage += winSize {
@@ -238,15 +347,10 @@ func (e *LiteParseExtractor) Extract(ctx context.Context, pdfPath string, opts E
 			if startPage > endPage {
 				break
 			}
-			targetRange := fmt.Sprintf("%d-%d", startPage, endPage)
-			parsed, pErr := runLiteParseWindow(ctx, litBin, pdfPath, maxPages, workers, targetRange, windowStdoutCap)
+			nPages, pErr := extractLiteParseRange(ctx, litBin, pdfPath, maxPages, workers, startPage, endPage, windowStdoutCap, maxBytes, doc, pagesByNum, &totalBytes, &knownTotalPages)
 			if pErr != nil {
 				return nil, pErr
 			}
-			if parsed.totalPages > knownTotalPages {
-				knownTotalPages = parsed.totalPages
-			}
-			mergeParsedWindow(doc, parsed, pagesByNum, &totalBytes)
 
 			if totalBytes > maxBytes {
 				doc.Truncated = true
@@ -255,10 +359,14 @@ func (e *LiteParseExtractor) Extract(ctx context.Context, pdfPath string, opts E
 			if knownTotalPages > 0 && endPage >= knownTotalPages {
 				break
 			}
-			if knownTotalPages == 0 && len(parsed.pages) < winSize {
+			if knownTotalPages == 0 && nPages < winSize {
 				break
 			}
 		}
+	}
+
+	if doc.Title == "" || doc.Author == "" {
+		enrichPDFMetadataFromFile(pdfPath, doc)
 	}
 
 	if knownTotalPages > maxPages {
@@ -424,7 +532,7 @@ func runLiteParseIsComplex(ctx context.Context, litBin, pdfPath string, maxPages
 		return nil, 0, runCtx.Err()
 	}
 	if overflowed {
-		return nil, 0, fmt.Errorf("%w: lit is-complex stdout exceeded %d bytes", ErrCorruptPDF, maxLiteParseIsComplexStdout)
+		return nil, 0, fmt.Errorf("%w: lit is-complex stdout exceeded %d bytes", errStdoutLimitExceeded, maxLiteParseIsComplexStdout)
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -559,7 +667,7 @@ func runLiteParseWindow(ctx context.Context, litBin, pdfPath string, maxPages, n
 		return nil, runCtx.Err()
 	}
 	if overflowed {
-		return nil, fmt.Errorf("%w: lit parse stdout exceeded %d bytes", ErrCorruptPDF, maxStdoutBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", errStdoutLimitExceeded, maxStdoutBytes)
 	}
 	if err != nil {
 		if stderrMsg != "" {
@@ -602,6 +710,597 @@ func mergeParsedWindow(doc *ExtractedDoc, win *liteParseWindowResult, pagesByNum
 		pagesByNum[p.PageNum] = p
 		*totalBytes += int64(len(p.Text))
 	}
+}
+
+func extractLiteParseRange(
+	ctx context.Context,
+	litBin, pdfPath string,
+	maxPages, workers int,
+	startPage, endPage int,
+	windowStdoutCap, maxBytes int64,
+	doc *ExtractedDoc,
+	pagesByNum map[int]ExtractedPage,
+	totalBytes *int64,
+	knownTotalPages *int,
+) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	targetRange := fmt.Sprintf("%d-%d", startPage, endPage)
+	parsed, pErr := runLiteParseWindow(ctx, litBin, pdfPath, maxPages, workers, targetRange, windowStdoutCap)
+	if pErr == nil {
+		if parsed.totalPages > *knownTotalPages {
+			*knownTotalPages = parsed.totalPages
+		}
+		mergeParsedWindow(doc, parsed, pagesByNum, totalBytes)
+		return len(parsed.pages), nil
+	}
+	if !errors.Is(pErr, errStdoutLimitExceeded) {
+		return 0, pErr
+	}
+	if endPage <= startPage {
+		return 0, fmt.Errorf("page %d: %w", startPage, pErr)
+	}
+	return extractLiteParseSubRanges(ctx, litBin, pdfPath, maxPages, workers, startPage, endPage, windowStdoutCap, maxBytes, doc, pagesByNum, totalBytes, knownTotalPages)
+}
+
+func extractLiteParseSubRanges(
+	ctx context.Context,
+	litBin, pdfPath string,
+	maxPages, workers int,
+	startPage, endPage int,
+	windowStdoutCap, maxBytes int64,
+	doc *ExtractedDoc,
+	pagesByNum map[int]ExtractedPage,
+	totalBytes *int64,
+	knownTotalPages *int,
+) (int, error) {
+	span := endPage - startPage + 1
+	step := 1
+	if span > 8 {
+		step = 8
+	}
+	totalReturned := 0
+	for s := startPage; s <= endPage; s += step {
+		if err := ctx.Err(); err != nil {
+			return totalReturned, err
+		}
+		e := s + step - 1
+		if e > endPage {
+			e = endPage
+		}
+		if *knownTotalPages > 0 && e > *knownTotalPages {
+			e = *knownTotalPages
+		}
+		if s > e {
+			break
+		}
+		n, err := extractLiteParseRange(ctx, litBin, pdfPath, maxPages, workers, s, e, windowStdoutCap, maxBytes, doc, pagesByNum, totalBytes, knownTotalPages)
+		if err != nil {
+			return totalReturned, err
+		}
+		totalReturned += n
+		if *totalBytes > maxBytes {
+			doc.Truncated = true
+			break
+		}
+		if *knownTotalPages > 0 && e >= *knownTotalPages {
+			break
+		}
+	}
+	return totalReturned, nil
+}
+
+// enrichPDFMetadataFromFile populates missing doc.Title / doc.Author fields
+// from the PDF's `/Info` dictionary using a strictly bounded (first + last 64 KiB)
+// pure-Go scan. Panic-safe and best-effort so real PDFs whose `lit parse` JSON
+// omits document-level metadata still support `author=...` filters.
+func enrichPDFMetadataFromFile(pdfPath string, doc *ExtractedDoc) {
+	defer func() { _ = recover() }()
+	if doc == nil || (doc.Title != "" && doc.Author != "") || strings.TrimSpace(pdfPath) == "" {
+		return
+	}
+	f, err := os.Open(pdfPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || info.Size() <= 0 {
+		return
+	}
+	size := info.Size()
+
+	headLen := size
+	if headLen > pdfMetaScanWindowBytes {
+		headLen = pdfMetaScanWindowBytes
+	}
+	headBuf := make([]byte, headLen)
+	n, _ := io.ReadFull(f, headBuf)
+	headBuf = headBuf[:n]
+
+	var tailBuf []byte
+	if size > pdfMetaScanWindowBytes {
+		tailOffset := size - pdfMetaScanWindowBytes
+		if _, sErr := f.Seek(tailOffset, io.SeekStart); sErr == nil {
+			tailBuf = make([]byte, pdfMetaScanWindowBytes)
+			tn, _ := io.ReadFull(f, tailBuf)
+			tailBuf = tailBuf[:tn]
+		}
+	}
+
+	title, author := extractPDFInfoMetadata(headBuf, tailBuf)
+	if doc.Title == "" && title != "" {
+		doc.Title = title
+	}
+	if doc.Author == "" && author != "" {
+		doc.Author = author
+	}
+}
+
+func extractPDFInfoMetadata(headBuf, tailBuf []byte) (title, author string) {
+	// Prefer tail first (standard PDFs place trailer and /Info near EOF), then head (linearized PDFs).
+	windows := make([][]byte, 0, 2)
+	if len(tailBuf) > 0 {
+		windows = append(windows, tailBuf)
+	}
+	if len(headBuf) > 0 {
+		windows = append(windows, headBuf)
+	}
+
+	// 1. Follow explicit `/Info N G R` or inline `/Info << ... >>` in trailer/header.
+	for _, w := range windows {
+		if dict, objNum, gen, ok := findPDFInfoRefOrInline(w); ok {
+			if len(dict) > 0 {
+				t, a := parsePDFInfoDictTitleAuthor(dict)
+				if t != "" || a != "" {
+					return t, a
+				}
+			} else if objNum > 0 {
+				for _, searchWin := range windows {
+					if objDict, found := findPDFObjectDict(searchWin, objNum, gen); found {
+						t, a := parsePDFInfoDictTitleAuthor(objDict)
+						if t != "" || a != "" {
+							return t, a
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Fallback: scan `<< ... >>` dictionaries that look like an /Info dict
+	// (skipping outline/bookmark items which carry /Parent, /Dest, /First, /Next, /Prev, or /A).
+	for _, w := range windows {
+		pos := 0
+		for pos < len(w) {
+			idx := bytes.Index(w[pos:], []byte("<<"))
+			if idx < 0 {
+				break
+			}
+			dictStart := pos + idx
+			dictEnd := findMatchingPDFDictEnd(w, dictStart)
+			if dictEnd < 0 {
+				pos = dictStart + 2
+				continue
+			}
+			dict := w[dictStart+2 : dictEnd]
+			pos = dictEnd + 2
+			if isLikelyPDFOutlineDict(dict) {
+				continue
+			}
+			t, a := parsePDFInfoDictTitleAuthor(dict)
+			if title == "" && t != "" {
+				title = t
+			}
+			if author == "" && a != "" {
+				author = a
+			}
+			if title != "" && author != "" {
+				return title, author
+			}
+		}
+	}
+	return title, author
+}
+
+func isPDFDelimiterOrSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '\f', 0, '(', ')', '<', '>', '[', ']', '{', '}', '/', '%':
+		return true
+	default:
+		return false
+	}
+}
+
+func skipPDFWhitespace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n', '\f', 0:
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func findPDFInfoRefOrInline(buf []byte) (inlineDict []byte, objNum int, gen int, ok bool) {
+	pos := 0
+	for pos < len(buf) {
+		idx := bytes.Index(buf[pos:], []byte("/Info"))
+		if idx < 0 {
+			return nil, 0, 0, false
+		}
+		after := pos + idx + len("/Info")
+		pos = after
+		if after >= len(buf) || !isPDFDelimiterOrSpace(buf[after]) {
+			continue
+		}
+		cur := skipPDFWhitespace(buf, after)
+		if cur+1 < len(buf) && buf[cur] == '<' && buf[cur+1] == '<' {
+			end := findMatchingPDFDictEnd(buf, cur)
+			if end > cur+2 {
+				return buf[cur+2 : end], 0, 0, true
+			}
+			continue
+		}
+		n, nextIdx, nOk := parsePDFUnsignedInt(buf, cur)
+		if !nOk || n <= 0 {
+			continue
+		}
+		cur = skipPDFWhitespace(buf, nextIdx)
+		g, nextIdx2, gOk := parsePDFUnsignedInt(buf, cur)
+		if !gOk {
+			continue
+		}
+		cur = skipPDFWhitespace(buf, nextIdx2)
+		if cur < len(buf) && buf[cur] == 'R' && (cur+1 >= len(buf) || isPDFDelimiterOrSpace(buf[cur+1])) {
+			return nil, n, g, true
+		}
+	}
+	return nil, 0, 0, false
+}
+
+func parsePDFUnsignedInt(b []byte, start int) (val int, next int, ok bool) {
+	i := start
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		if i-start > 9 {
+			return 0, start, false
+		}
+		val = val*10 + int(b[i]-'0')
+		i++
+	}
+	if i == start {
+		return 0, start, false
+	}
+	return val, i, true
+}
+
+func findPDFObjectDict(buf []byte, objNum, gen int) ([]byte, bool) {
+	marker := []byte(fmt.Sprintf("%d %d obj", objNum, gen))
+	pos := 0
+	for pos < len(buf) {
+		idx := bytes.Index(buf[pos:], marker)
+		if idx < 0 {
+			return nil, false
+		}
+		abs := pos + idx
+		pos = abs + len(marker)
+		if abs > 0 && !isPDFDelimiterOrSpace(buf[abs-1]) {
+			continue
+		}
+		after := abs + len(marker)
+		if after < len(buf) && !isPDFDelimiterOrSpace(buf[after]) {
+			continue
+		}
+		cur := skipPDFWhitespace(buf, after)
+		if cur+1 < len(buf) && buf[cur] == '<' && buf[cur+1] == '<' {
+			end := findMatchingPDFDictEnd(buf, cur)
+			if end > cur+2 {
+				return buf[cur+2 : end], true
+			}
+		}
+	}
+	return nil, false
+}
+
+func findMatchingPDFDictEnd(buf []byte, start int) int {
+	if start+1 >= len(buf) || buf[start] != '<' || buf[start+1] != '<' {
+		return -1
+	}
+	depth := 1
+	i := start + 2
+	maxEnd := start + 16384
+	if maxEnd > len(buf) {
+		maxEnd = len(buf)
+	}
+	for i < maxEnd {
+		switch buf[i] {
+		case '(':
+			_, next := decodePDFLiteralString(buf, i)
+			if next <= i {
+				i++
+			} else {
+				i = next
+			}
+		case '<':
+			if i+1 < maxEnd && buf[i+1] == '<' {
+				depth++
+				i += 2
+			} else {
+				i++
+			}
+		case '>':
+			if i+1 < maxEnd && buf[i+1] == '>' {
+				depth--
+				if depth == 0 {
+					return i
+				}
+				i += 2
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+func isLikelyPDFOutlineDict(dict []byte) bool {
+	for _, key := range [][]byte{[]byte("/Parent"), []byte("/Dest"), []byte("/First"), []byte("/Next"), []byte("/Prev")} {
+		if hasPDFDictKey(dict, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPDFDictKey(dict, key []byte) bool {
+	pos := 0
+	for pos < len(dict) {
+		idx := bytes.Index(dict[pos:], key)
+		if idx < 0 {
+			return false
+		}
+		after := pos + idx + len(key)
+		pos = after
+		if after >= len(dict) || isPDFDelimiterOrSpace(dict[after]) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePDFInfoDictTitleAuthor(dict []byte) (title, author string) {
+	title = extractPDFDictStringValue(dict, []byte("/Title"))
+	author = extractPDFDictStringValue(dict, []byte("/Author"))
+	return title, author
+}
+
+func extractPDFDictStringValue(dict, key []byte) string {
+	pos := 0
+	for pos < len(dict) {
+		idx := bytes.Index(dict[pos:], key)
+		if idx < 0 {
+			return ""
+		}
+		after := pos + idx + len(key)
+		pos = after
+		if after >= len(dict) || !isPDFDelimiterOrSpace(dict[after]) {
+			continue
+		}
+		cur := skipPDFWhitespace(dict, after)
+		if cur >= len(dict) {
+			return ""
+		}
+		var raw []byte
+		switch dict[cur] {
+		case '(':
+			raw, _ = decodePDFLiteralString(dict, cur)
+		case '<':
+			if cur+1 < len(dict) && dict[cur+1] == '<' {
+				continue
+			}
+			raw, _ = decodePDFHexString(dict, cur)
+		default:
+			continue
+		}
+		if s := sanitizePDFMetadataString(decodePDFTextBytes(raw)); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func decodePDFLiteralString(buf []byte, start int) ([]byte, int) {
+	if start >= len(buf) || buf[start] != '(' {
+		return nil, start
+	}
+	out := make([]byte, 0, 64)
+	depth := 1
+	i := start + 1
+	for i < len(buf) && depth > 0 {
+		b := buf[i]
+		if b == '\\' {
+			i++
+			if i >= len(buf) {
+				break
+			}
+			esc := buf[i]
+			switch esc {
+			case 'n':
+				appendCappedByte(&out, '\n')
+				i++
+			case 'r':
+				appendCappedByte(&out, '\r')
+				i++
+			case 't':
+				appendCappedByte(&out, '\t')
+				i++
+			case 'b':
+				appendCappedByte(&out, '\b')
+				i++
+			case 'f':
+				appendCappedByte(&out, '\f')
+				i++
+			case '(', ')', '\\':
+				appendCappedByte(&out, esc)
+				i++
+			case '\r':
+				i++
+				if i < len(buf) && buf[i] == '\n' {
+					i++
+				}
+			case '\n':
+				i++
+			default:
+				if esc >= '0' && esc <= '7' {
+					val := int(esc - '0')
+					i++
+					for digits := 1; digits < 3 && i < len(buf) && buf[i] >= '0' && buf[i] <= '7'; digits++ {
+						val = val*8 + int(buf[i]-'0')
+						i++
+					}
+					appendCappedByte(&out, byte(val&0xff))
+				} else {
+					appendCappedByte(&out, esc)
+					i++
+				}
+			}
+			continue
+		}
+		switch b {
+		case '(':
+			depth++
+			appendCappedByte(&out, b)
+		case ')':
+			depth--
+			if depth > 0 {
+				appendCappedByte(&out, b)
+			}
+		default:
+			appendCappedByte(&out, b)
+		}
+		i++
+	}
+	return out, i
+}
+
+func decodePDFHexString(buf []byte, start int) ([]byte, int) {
+	if start >= len(buf) || buf[start] != '<' {
+		return nil, start
+	}
+	out := make([]byte, 0, 64)
+	i := start + 1
+	haveHi := false
+	var hi byte
+	for i < len(buf) {
+		b := buf[i]
+		i++
+		if b == '>' {
+			break
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' {
+			continue
+		}
+		nib, ok := hexNibble(b)
+		if !ok {
+			return nil, i
+		}
+		if !haveHi {
+			hi = nib
+			haveHi = true
+		} else {
+			appendCappedByte(&out, (hi<<4)|nib)
+			haveHi = false
+		}
+	}
+	if haveHi {
+		appendCappedByte(&out, hi<<4)
+	}
+	return out, i
+}
+
+func hexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func appendCappedByte(out *[]byte, b byte) {
+	if len(*out) < maxPDFMetaDecodedBytes {
+		*out = append(*out, b)
+	}
+}
+
+func decodePDFTextBytes(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	// UTF-16BE with BOM (PDF standard Unicode text string).
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		body := raw[2:]
+		u16 := make([]uint16, 0, len(body)/2)
+		for i := 0; i+1 < len(body); i += 2 {
+			u16 = append(u16, binary.BigEndian.Uint16(body[i:i+2]))
+		}
+		return string(utf16.Decode(u16))
+	}
+	// UTF-16LE with BOM.
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		body := raw[2:]
+		u16 := make([]uint16, 0, len(body)/2)
+		for i := 0; i+1 < len(body); i += 2 {
+			u16 = append(u16, binary.LittleEndian.Uint16(body[i:i+2]))
+		}
+		return string(utf16.Decode(u16))
+	}
+	// UTF-8 with BOM (PDF 2.0).
+	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		raw = raw[3:]
+	}
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for _, b := range raw {
+		sb.WriteRune(rune(b))
+	}
+	return sb.String()
+}
+
+func sanitizePDFMetadataString(s string) string {
+	if s == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	runes := 0
+	for _, r := range s {
+		if r == 0 || (r < 0x20 && r != ' ' && r != '\t') || r == 0x7f {
+			continue
+		}
+		if r == '\t' {
+			r = ' '
+		}
+		sb.WriteRune(r)
+		runes++
+		if runes >= 256 {
+			break
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 func parseLiteParseJSON(raw []byte) (*liteParseWindowResult, error) {
