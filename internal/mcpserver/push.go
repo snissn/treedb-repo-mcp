@@ -665,6 +665,9 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
+			if !coordSvc.SubscriptionAcceptsMessage(sessionKey, agentID, sub.ID, msg) {
+				continue
+			}
 			if repoLow != "" && msg.Repo != "" && strings.ToLower(s.canonicalRepoName(msg.Repo)) != repoLow {
 				continue
 			}

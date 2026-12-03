@@ -204,21 +204,22 @@ type AgentListSummary struct {
 // PushSubscription represents one low-resource live message push stream
 // (SSE, MCP Streamable HTTP SSE, or HTTP long-poll).
 type PushSubscription struct {
-	ID              uint64
-	AgentID         string
-	AgentLower      string
-	MCPSessionID    string
-	MCPSessionLower string
-	Transport       string // sse | mcp-sse | longpoll | watch
-	SessionID       string
-	Host            string
-	Repo            string
-	ConnectedAt     int64
-	BindGen         uint64
-	ServerBindSeq   uint64
-	DeliverUnread   bool
-	AfterID         string
-	Ch              chan MessageRecord
+	ID               uint64
+	AgentID          string
+	AgentLower       string
+	MCPSessionID     string
+	MCPSessionLower  string
+	Transport        string // sse | mcp-sse | longpoll | watch
+	SessionID        string
+	Host             string
+	Repo             string
+	ConnectedAt      int64
+	BindGen          uint64
+	ServerBindSeq    uint64
+	DeliverUnread    bool
+	AfterID          string
+	supersededAgents map[string]struct{}
+	Ch               chan MessageRecord
 }
 
 // SubscribeSessionOptions configures a session-bound live push subscription,
@@ -488,6 +489,7 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 		oldAgentID := sub.AgentID
 		oldAgentLow := sub.AgentLower
 		oldSess := sub.SessionID
+		oldSessLow := strings.ToLower(strings.TrimSpace(oldSess))
 		wasUnbound := oldAgentLow == ""
 		agentChanged := oldAgentLow != newAgentLow
 		if agentChanged {
@@ -498,7 +500,12 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 						delete(b.byAgent, oldAgentLow)
 					}
 				}
+				if sub.supersededAgents == nil {
+					sub.supersededAgents = make(map[string]struct{}, 2)
+				}
+				sub.supersededAgents[oldAgentLow] = struct{}{}
 			}
+			delete(sub.supersededAgents, newAgentLow)
 			sub.AgentID = newAgentTrim
 			sub.AgentLower = newAgentLow
 			dst := b.byAgent[newAgentLow]
@@ -519,9 +526,23 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 		if repoTrim != "" && sub.Repo == "" {
 			sub.Repo = repoTrim
 		}
+		newSessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
 		sessionChanged := sub.SessionID != oldSess
 		if wasUnbound || agentChanged || sessionChanged {
 			sub.BindGen++
+		}
+		// Atomically drain any pre-rebind buffered messages from sub.Ch under
+		// b.mu.Lock() (all senders hold b.mu.RLock()) when a bound stream moves
+		// to a different agent or session so superseded mail never leaks.
+		if (oldAgentLow != "" && oldAgentLow != newAgentLow) || (oldSessLow != "" && newSessLow != "" && oldSessLow != newSessLow) {
+			for {
+				select {
+				case <-sub.Ch:
+				default:
+					goto doneDrainRebind
+				}
+			}
+		doneDrainRebind:
 		}
 		out = append(out, reboundSubInfo{
 			ID:              sub.ID,
@@ -572,6 +593,35 @@ func (b *pushBroker) SubscriptionMatchesBindGen(mcpSessionLower, agentLower stri
 		return false
 	}
 	return true
+}
+
+func (b *pushBroker) subscriptionIdentity(mcpSessionID, agentID string, subID uint64) (agentLower, sessionID, repo string, superseded map[string]struct{}, ok bool) {
+	if b == nil || subID == 0 {
+		return "", "", "", nil, false
+	}
+	mcpSessLow := strings.ToLower(strings.TrimSpace(mcpSessionID))
+	agentLow := strings.ToLower(strings.TrimSpace(agentID))
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return "", "", "", nil, false
+	}
+	var sub *PushSubscription
+	if mcpSessLow != "" {
+		sub = b.bySession[mcpSessLow][subID]
+	} else if agentLow != "" {
+		sub = b.byAgent[agentLow][subID]
+	}
+	if sub == nil || sub.AgentLower == "" {
+		return "", "", "", nil, false
+	}
+	if len(sub.supersededAgents) > 0 {
+		superseded = make(map[string]struct{}, len(sub.supersededAgents))
+		for k := range sub.supersededAgents {
+			superseded[k] = struct{}{}
+		}
+	}
+	return sub.AgentLower, sub.SessionID, sub.Repo, superseded, true
 }
 
 // TryDeliverToSubscription performs a non-blocking send onto a live subscription
@@ -1357,6 +1407,44 @@ func (s *Service) SubscriptionMatchesBindGen(mcpSessionID, agentID string, subID
 		return false
 	}
 	return s.broker.SubscriptionMatchesBindGen(mcpSessionID, agentID, subID, expectedBindGen)
+}
+
+// SubscriptionAcceptsMessage reports whether msg still matches the current
+// bound identity and repo filter of live subscription subID, preventing
+// messages popped from sub.Ch right before a concurrent RebindSession from
+// leaking onto a newly bound agent/session.
+func (s *Service) SubscriptionAcceptsMessage(mcpSessionID, agentID string, subID uint64, msg MessageRecord) bool {
+	if s == nil || s.broker == nil || subID == 0 {
+		return false
+	}
+	curAgentLow, curSessID, curRepo, superseded, ok := s.broker.subscriptionIdentity(mcpSessionID, agentID, subID)
+	if !ok {
+		return false
+	}
+	if curRepo != "" && msg.Repo != "" {
+		if !s.repoMatchesKeys(msg.Repo, s.repoMatchKeys(curRepo)) {
+			return false
+		}
+	}
+	s.mu.RLock()
+	canonSess, aliasLowers := s.resolveSessionIdentityLocked(curAgentLow, curSessID)
+	s.mu.RUnlock()
+	if msg.Broadcast || isBroadcastTarget(msg.ToAgentID) {
+		return !isFromSameIdentity(msg, canonSess, aliasLowers)
+	}
+	toLow := strings.ToLower(strings.TrimSpace(msg.ToAgentID))
+	if toLow == curAgentLow {
+		return true
+	}
+	if canonSess != "" && toLow == canonSess {
+		return true
+	}
+	if len(superseded) > 0 {
+		if _, stale := superseded[toLow]; stale {
+			return false
+		}
+	}
+	return messageMatchesIdentity(msg, canonSess, aliasLowers)
 }
 
 // RebindSessionPush dynamically binds any live push streams registered under
