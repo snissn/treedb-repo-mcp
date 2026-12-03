@@ -703,7 +703,7 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 	if err := ctx.Err(); err != nil {
 		return collections.TextIndexMaintenanceManagerStats{}, err
 	}
-	const maxMaintainAttempts = 4
+	const maxMaintainAttempts = 8
 	var (
 		stats collections.TextIndexMaintenanceManagerStats
 		err   error
@@ -725,8 +725,16 @@ func (s *Store) Maintain(ctx context.Context, force bool, compact bool) (collect
 		if err == nil {
 			break
 		}
-		if !isRetryableVectorIndexRebuildError(err) || attempt+1 >= maxMaintainAttempts {
+		if !isRetryableMaintainError(err) || attempt+1 >= maxMaintainAttempts {
 			return stats, err
+		}
+		if isRetryableColumnAssetGCError(err) && s.backend != nil {
+			if cpErr := s.backend.Checkpoint(); cpErr != nil {
+				return stats, cpErr
+			}
+		}
+		if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+			return stats, waitErr
 		}
 	}
 	if stats.StorageCompacted && stats.StorageCompaction != nil {
@@ -1478,6 +1486,7 @@ func isRetryableVectorIndexRebuildError(err error) bool {
 	if err == nil ||
 		backenddb.CommitPublicationAccepted(err) ||
 		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) ||
 		errors.Is(err, backenddb.ErrClosed) ||
 		errors.Is(err, backenddb.ErrReadOnly) ||
 		errors.Is(err, backenddb.ErrRecoveryRequired) ||
@@ -1500,6 +1509,47 @@ func isRetryableVectorIndexRebuildError(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "concurrent schema modification detected") &&
 		strings.Contains(msg, "diff=manifest_progress")
+}
+
+func isRetryableMaintainError(err error) bool {
+	if err == nil ||
+		backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrColumnAssetReachabilityIncomplete) ||
+		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, backenddb.ErrReadOnly) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrClosed) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return false
+	}
+	return isRetryableVectorIndexRebuildError(err) ||
+		isRetryableColumnAssetGCError(err) ||
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale)
+}
+
+func waitRetryBackoff(ctx context.Context, attempt int) error {
+	delay := time.Duration(attempt+1) * 10 * time.Millisecond
+	if delay > 50*time.Millisecond {
+		delay = 50 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *Store) rebuildCollectionVectorIndexLocked(ctx context.Context, col *collections.Collection, liveDocs uint64, force bool) (bool, error) {
@@ -1634,12 +1684,17 @@ func (s *Store) gcColumnAssets(ctx context.Context, col *collections.Collection)
 			return err
 		}
 		lastErr = err
-		if attempt+1 < maxAttempts && s.backend != nil {
-			if err := ctx.Err(); err != nil {
-				return err
+		if attempt+1 < maxAttempts {
+			if s.backend != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if cpErr := s.backend.Checkpoint(); cpErr != nil {
+					return cpErr
+				}
 			}
-			if cpErr := s.backend.Checkpoint(); cpErr != nil {
-				return cpErr
+			if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+				return waitErr
 			}
 		}
 	}
