@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
@@ -33,7 +34,8 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	doSync := fs.Bool("sync", false, "Sync repository before checkpointing and packing (default: false)")
 	gitRef := fs.String("git-ref", "", "Optional git ref label recorded in the manifest (e.g. refs/heads/main)")
 	tag := fs.String("tag", "", "Optional release tag label recorded in the manifest (e.g. treedb-index-latest)")
-	doCheckpoint := fs.Bool("checkpoint", true, "Run Maintain + Checkpoint on the TreeDB store before packing (default: true)")
+	builtAtRaw := fs.String("built-at", "", "Optional RFC 3339 UTC timestamp recorded in the manifest (defaults deterministically to max source file mtime)")
+	doCheckpoint := fs.Bool("checkpoint", true, "Run Maintain + Checkpoint on an existing store before packing (applies when --sync=false; default: true)")
 	includeGitHub := fs.Bool("include-github", false, "When --sync is set, also sync GitHub issues/PRs/comments (default: false)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -48,6 +50,9 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	if outPath == "" {
 		return errors.New("pack requires --out <dir>")
 	}
+	if *doSync && explicit["checkpoint"] && !*doCheckpoint {
+		return errors.New("pack: --checkpoint=false cannot be combined with --sync")
+	}
 
 	var packOpts releasepack.PackOptions
 	packOpts.OutDir = outPath
@@ -55,6 +60,13 @@ func runPackWithWriters(ctx context.Context, args []string, stdout, stderr io.Wr
 	packOpts.TreeDBRepoMCPVersion = mcpserver.ServerVersion
 	packOpts.GitRef = strings.TrimSpace(*gitRef)
 	packOpts.Tag = strings.TrimSpace(*tag)
+	if raw := strings.TrimSpace(*builtAtRaw); raw != "" {
+		ts, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return fmt.Errorf("pack: invalid --built-at %q (want RFC 3339): %w", raw, err)
+		}
+		packOpts.BuiltAt = ts.UTC()
+	}
 
 	if *doSync {
 		cf.noGitHub = !*includeGitHub

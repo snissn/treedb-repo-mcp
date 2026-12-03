@@ -260,31 +260,42 @@ func FormatChecksumLine(sha256Hex, archiveName string) string {
 	return fmt.Sprintf("%s  %s\n", strings.ToLower(strings.TrimSpace(sha256Hex)), archiveName)
 }
 
-// ParseChecksumFile parses a single-entry SHA-256 checksum file ("<sha256>  <archive_name>\n").
+// ParseChecksumFile parses a single-entry SHA-256 checksum file ("<sha256>  <archive_name>\n"),
+// preserving any internal spaces inside archive_name while rejecting unsafe basenames.
 func ParseChecksumFile(raw []byte) (sha256Hex string, archiveName string, err error) {
 	var line string
 	for _, rawLine := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" {
+		rawLine = strings.TrimSuffix(rawLine, "\r")
+		if strings.TrimSpace(rawLine) == "" {
 			continue
 		}
 		if line != "" {
 			return "", "", errors.New("releasepack: checksum file contains multiple entries")
 		}
-		line = trimmed
+		line = rawLine
 	}
 	if line == "" {
 		return "", "", errors.New("releasepack: checksum file is empty")
 	}
-	fields := strings.Fields(line)
-	if len(fields) != 2 {
+	if len(line) <= 65 {
 		return "", "", fmt.Errorf("releasepack: malformed checksum line %q", line)
 	}
-	sum := strings.ToLower(fields[0])
-	if len(sum) != 64 || !isLowerHex(sum) {
-		return "", "", fmt.Errorf("releasepack: invalid sha256 digest %q in checksum file", fields[0])
+	sum := strings.ToLower(line[:64])
+	if !isLowerHex(sum) {
+		return "", "", fmt.Errorf("releasepack: invalid sha256 digest %q in checksum file", line[:64])
 	}
-	name := fields[1]
+	rest := line[64:]
+	var name string
+	switch {
+	case strings.HasPrefix(rest, "  "):
+		name = rest[2:]
+	case strings.HasPrefix(rest, " *"):
+		name = rest[2:]
+	case strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, "\t"):
+		name = rest[1:]
+	default:
+		return "", "", fmt.Errorf("releasepack: malformed checksum separator in %q", line)
+	}
 	if err := ValidateArchiveBaseName(name); err != nil {
 		return "", "", fmt.Errorf("releasepack: invalid archive name in checksum file: %w", err)
 	}

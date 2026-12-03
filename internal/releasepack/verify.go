@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -29,7 +30,7 @@ type ExtractOptions struct {
 	// ArchivePath is the path to the .tar.zst archive (required).
 	ArchivePath string
 	// DestDir is the destination directory where treedb/ and treedb-index-manifest.json
-	// will be extracted (required).
+	// will be published after full verification (must not be a symlink or non-empty dir).
 	DestDir string
 	// ExpectedManifest, if non-nil, enforces archive_name, archive_sha256,
 	// archive_bytes, and full field/file-list parity with the embedded manifest.
@@ -65,6 +66,7 @@ type VerifyOptions struct {
 	// MaxUnpackedBytes overrides DefaultMaxUnpackedBytes when > 0.
 	MaxUnpackedBytes int64
 	// SmokeQuery overrides the default smoke lexical query ("func") when non-empty.
+	// When explicitly provided, VerifyPack requires at least 1 search hit.
 	SmokeQuery string
 }
 
@@ -83,8 +85,16 @@ type VerifyResult struct {
 }
 
 // ExtractVerified streams and verifies a physical TreeDB release-pack archive
-// into opts.DestDir with fail-closed zip-slip, symlink, zip-bomb, archive hash,
-// embedded-vs-outer manifest parity, and per-file SHA-256 verification.
+// into a private sibling staging directory constrained by os.Root, performs all
+// hash/manifest/parity checks and durable-root physical identity rebinding
+// inside staging, and only then atomically publishes into opts.DestDir.
+//
+// Fail-closed guarantees:
+//   - Rejects DestDir if it is a symlink, a non-directory, or already non-empty.
+//   - Never writes to or leaves partial files in DestDir on any verification error.
+//   - Enforces bounded zstd decompression, per-file MaxUnpackedBytes, zip-slip,
+//     symlink/hardlink, ephemeral-path, archive SHA-256, checksum sidecar,
+//     embedded-vs-outer manifest parity, and per-file SHA-256 verification.
 func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -113,12 +123,30 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 		if err := validateOuterManifest(*opts.ExpectedManifest); err != nil {
 			return ExtractResult{}, err
 		}
+		manifestSHA := strings.ToLower(strings.TrimSpace(opts.ExpectedManifest.ArchiveSHA256))
 		if expectedSHA == "" {
-			expectedSHA = strings.ToLower(strings.TrimSpace(opts.ExpectedManifest.ArchiveSHA256))
+			expectedSHA = manifestSHA
+		} else if expectedSHA != manifestSHA {
+			return ExtractResult{}, fmt.Errorf("releasepack: conflicting expected sha256 %q vs manifest archive_sha256 %q", expectedSHA, manifestSHA)
 		}
 		if expectedBytes <= 0 {
 			expectedBytes = opts.ExpectedManifest.ArchiveBytes
+		} else if expectedBytes != opts.ExpectedManifest.ArchiveBytes {
+			return ExtractResult{}, fmt.Errorf("releasepack: conflicting expected bytes %d vs manifest archive_bytes %d", expectedBytes, opts.ExpectedManifest.ArchiveBytes)
 		}
+	}
+
+	destClean := filepath.Clean(destDir)
+	absDest, err := filepath.Abs(destClean)
+	if err != nil {
+		return ExtractResult{}, fmt.Errorf("releasepack: resolve dest dir %q: %w", destDir, err)
+	}
+	if absDest == filepath.Dir(absDest) {
+		return ExtractResult{}, fmt.Errorf("releasepack: destination %q cannot be filesystem root", destDir)
+	}
+
+	if _, err := checkDestDirVacant(absDest); err != nil {
+		return ExtractResult{}, err
 	}
 
 	f, err := os.Open(archivePath)
@@ -138,10 +166,32 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 		return ExtractResult{}, fmt.Errorf("releasepack: archive size mismatch: got %d want %d", fi.Size(), expectedBytes)
 	}
 
-	destClean := filepath.Clean(destDir)
-	if err := os.MkdirAll(destClean, 0o755); err != nil {
-		return ExtractResult{}, fmt.Errorf("releasepack: create dest dir %q: %w", destClean, err)
+	parentDir := filepath.Dir(absDest)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return ExtractResult{}, fmt.Errorf("releasepack: create parent dir %q: %w", parentDir, err)
 	}
+
+	stageDir, err := os.MkdirTemp(parentDir, ".treedb-extract-*")
+	if err != nil {
+		return ExtractResult{}, fmt.Errorf("releasepack: create staging dir: %w", err)
+	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	root, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return ExtractResult{}, fmt.Errorf("releasepack: open staging root: %w", err)
+	}
+	rootClosed := false
+	defer func() {
+		if !rootClosed {
+			_ = root.Close()
+		}
+	}()
 
 	archiveHasher := sha256.New()
 	archiveCounter := &countingReader{r: io.TeeReader(f, archiveHasher)}
@@ -153,7 +203,12 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 	}
 	defer zr.Close()
 
-	tr := tar.NewReader(zr)
+	// Bound the raw decompressed zstd stream before tar.Reader so malicious tar
+	// header spam or zero-filled trailers cannot bypass MaxUnpackedBytes.
+	maxDecodedBytes := maxDecodedStreamLimit(maxBytes)
+	zstdBounded := &boundedReader{r: zr, limit: maxDecodedBytes}
+
+	tr := tar.NewReader(zstdBounded)
 	copyBuf := make([]byte, 64<<10)
 	fileHasher := sha256.New()
 
@@ -171,6 +226,9 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 			break
 		}
 		if err != nil {
+			if zstdBounded.exceeded {
+				return ExtractResult{}, fmt.Errorf("releasepack: decompressed stream exceeds max unpacked limit (%d bytes)", maxBytes)
+			}
 			return ExtractResult{}, fmt.Errorf("releasepack: read tar entry: %w", err)
 		}
 
@@ -180,11 +238,7 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 			if err != nil {
 				return ExtractResult{}, err
 			}
-			target, err := safeJoinUnder(destClean, cleanSlash)
-			if err != nil {
-				return ExtractResult{}, err
-			}
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := mkdirAllRoot(root, cleanSlash); err != nil {
 				return ExtractResult{}, fmt.Errorf("releasepack: mkdir %q: %w", cleanSlash, err)
 			}
 
@@ -203,16 +257,17 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 			if hdr.Size > remaining {
 				return ExtractResult{}, fmt.Errorf("releasepack: unpacked size exceeds max limit of %d bytes at %q", maxBytes, cleanSlash)
 			}
-
-			target, err := safeJoinUnder(destClean, cleanSlash)
-			if err != nil {
-				return ExtractResult{}, err
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return ExtractResult{}, fmt.Errorf("releasepack: mkdir parent for %q: %w", cleanSlash, err)
+			if cleanSlash == ManifestFileName && hdr.Size > maxManifestReadBytes {
+				return ExtractResult{}, fmt.Errorf("releasepack: embedded manifest exceeds %d bytes limit", maxManifestReadBytes)
 			}
 
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if parent := path.Dir(cleanSlash); parent != "." && parent != "" {
+				if err := mkdirAllRoot(root, parent); err != nil {
+					return ExtractResult{}, fmt.Errorf("releasepack: mkdir parent for %q: %w", cleanSlash, err)
+				}
+			}
+
+			out, err := root.OpenFile(cleanSlash, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 			if err != nil {
 				return ExtractResult{}, fmt.Errorf("releasepack: create %q: %w", cleanSlash, err)
 			}
@@ -220,30 +275,26 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 			var dst io.Writer = io.MultiWriter(out, fileHasher)
 			var manifestBuf bytes.Buffer
 			if cleanSlash == ManifestFileName {
-				if hdr.Size > maxManifestReadBytes {
-					_ = out.Close()
-					_ = os.Remove(target)
-					return ExtractResult{}, fmt.Errorf("releasepack: embedded manifest exceeds %d bytes limit", maxManifestReadBytes)
-				}
 				dst = io.MultiWriter(out, fileHasher, &manifestBuf)
 			}
 
-			n, copyErr := io.CopyBuffer(dst, io.LimitReader(tr, remaining+1), copyBuf)
+			// tr is already bounded to hdr.Size <= remaining, avoiding any
+			// remaining+1 int64 overflow when MaxUnpackedBytes == math.MaxInt64.
+			n, copyErr := io.CopyBuffer(dst, tr, copyBuf)
 			closeErr := out.Close()
 			if copyErr != nil {
-				_ = os.Remove(target)
+				if zstdBounded.exceeded {
+					return ExtractResult{}, fmt.Errorf("releasepack: decompressed stream exceeds max unpacked limit (%d bytes)", maxBytes)
+				}
 				return ExtractResult{}, fmt.Errorf("releasepack: extract %q: %w", cleanSlash, copyErr)
 			}
 			if closeErr != nil {
-				_ = os.Remove(target)
 				return ExtractResult{}, fmt.Errorf("releasepack: close %q: %w", cleanSlash, closeErr)
 			}
 			if n > remaining {
-				_ = os.Remove(target)
 				return ExtractResult{}, fmt.Errorf("releasepack: unpacked size exceeds max limit of %d bytes at %q", maxBytes, cleanSlash)
 			}
 			if n != hdr.Size {
-				_ = os.Remove(target)
 				return ExtractResult{}, fmt.Errorf("releasepack: size mismatch extracting %q: got %d want %d", cleanSlash, n, hdr.Size)
 			}
 			totalExtracted += n
@@ -264,6 +315,10 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 		default:
 			return ExtractResult{}, fmt.Errorf("releasepack: archive contains unsupported entry type %q for %q", string(hdr.Typeflag), hdr.Name)
 		}
+	}
+
+	if zstdBounded.exceeded {
+		return ExtractResult{}, fmt.Errorf("releasepack: decompressed stream exceeds max unpacked limit (%d bytes)", maxBytes)
 	}
 
 	// Drain any remaining bytes from the underlying file so archiveHasher covers
@@ -317,19 +372,34 @@ func ExtractVerified(ctx context.Context, opts ExtractOptions) (ExtractResult, e
 		effectiveManifest = *opts.ExpectedManifest
 	}
 
-	dbDir := filepath.Join(destClean, "treedb")
-	// Rebind durable-root dependency manifests in the extracted index.db to the
-	// newly materialized local file/directory physical identities (dev+ino) after
-	// all archive and per-file SHA-256 checks have passed.
-	if err := backenddb.RebindDurableRootSnapshotLayoutWithContextV1(ctx, dbDir, ""); err != nil {
+	if err := root.Close(); err != nil {
+		rootClosed = true
+		return ExtractResult{}, fmt.Errorf("releasepack: close staging root: %w", err)
+	}
+	rootClosed = true
+
+	// Rebind durable-root dependency manifests in the staged index.db to the
+	// newly materialized local file/directory physical identities (dev+ino)
+	// AFTER all archive and per-file SHA-256 checks have passed and BEFORE
+	// publishing into DestDir. Atomic rename within parentDir preserves inodes.
+	stageDBDir := filepath.Join(stageDir, "treedb")
+	if err := backenddb.RebindDurableRootSnapshotLayoutWithContextV1(ctx, stageDBDir, ""); err != nil {
 		return ExtractResult{}, fmt.Errorf("releasepack: rebind extracted durable root snapshot: %w", err)
 	}
+
+	if err := os.Chmod(stageDir, 0o755); err != nil {
+		return ExtractResult{}, fmt.Errorf("releasepack: chmod staging dir: %w", err)
+	}
+	if err := publishStagedDir(stageDir, absDest); err != nil {
+		return ExtractResult{}, err
+	}
+	cleanupStage = false
 
 	return ExtractResult{
 		Manifest:         effectiveManifest,
 		EmbeddedManifest: embedded,
 		DestDir:          destClean,
-		DBDir:            dbDir,
+		DBDir:            filepath.Join(destClean, "treedb"),
 		ArchiveSHA256:    gotArchiveSHA,
 		ArchiveBytes:     gotArchiveBytes,
 		ExtractedFiles:   len(extracted),
@@ -381,15 +451,16 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 		return VerifyResult{}, fmt.Errorf("releasepack: stat checksum file %q: %w", checksumPath, statErr)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "treedb-verify-pack-*")
+	tmpParent, err := os.MkdirTemp("", "treedb-verify-pack-*")
 	if err != nil {
 		return VerifyResult{}, fmt.Errorf("releasepack: create verify temp dir: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer os.RemoveAll(tmpParent)
 
+	extractDest := filepath.Join(tmpParent, "extracted")
 	extractRes, err := ExtractVerified(ctx, ExtractOptions{
 		ArchivePath:      archivePath,
-		DestDir:          tmpDir,
+		DestDir:          extractDest,
 		ExpectedManifest: &outer,
 		ChecksumPath:     checksumPath,
 		MaxUnpackedBytes: opts.MaxUnpackedBytes,
@@ -399,7 +470,7 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 	}
 
 	cfg := config.Config{
-		DataDir:       tmpDir,
+		DataDir:       extractDest,
 		DisableGitHub: true,
 		DisableWatch:  true,
 	}
@@ -414,6 +485,7 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 		return VerifyResult{}, fmt.Errorf("releasepack: read sync_state: %w", err)
 	}
 
+	explicitSmokeQuery := strings.TrimSpace(opts.SmokeQuery) != ""
 	smokeQuery := strings.TrimSpace(opts.SmokeQuery)
 	if smokeQuery == "" {
 		smokeQuery = "func"
@@ -427,6 +499,10 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 	if err != nil {
 		_ = st.Close()
 		return VerifyResult{}, fmt.Errorf("releasepack: smoke lexical search failed: %w", err)
+	}
+	if explicitSmokeQuery && len(resp.Hits) == 0 {
+		_ = st.Close()
+		return VerifyResult{}, fmt.Errorf("releasepack: explicit smoke query %q returned 0 hits", smokeQuery)
 	}
 
 	if err := st.Close(); err != nil {
@@ -445,6 +521,92 @@ func VerifyPack(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 		SmokeQuery:       smokeQuery,
 		SmokeHits:        len(resp.Hits),
 	}, nil
+}
+
+func checkDestDirVacant(absDest string) (bool, error) {
+	lstat, err := os.Lstat(absDest)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("releasepack: lstat dest %q: %w", absDest, err)
+	}
+	if lstat.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("releasepack: destination %q must not be a symlink", absDest)
+	}
+	if !lstat.IsDir() {
+		return false, fmt.Errorf("releasepack: destination %q exists and is not a directory", absDest)
+	}
+	entries, err := os.ReadDir(absDest)
+	if err != nil {
+		return false, fmt.Errorf("releasepack: read destination %q: %w", absDest, err)
+	}
+	if len(entries) > 0 {
+		return false, fmt.Errorf("releasepack: destination %q is not empty", absDest)
+	}
+	return true, nil
+}
+
+func publishStagedDir(stageDir, absDest string) error {
+	destExisted, err := checkDestDirVacant(absDest)
+	if err != nil {
+		return err
+	}
+	if destExisted {
+		// os.Remove only removes an empty directory (failing closed if anything
+		// appeared concurrently), allowing os.Rename to work portably on macOS
+		// APFS, Linux, and Windows while keeping zero partial files on failure.
+		if err := os.Remove(absDest); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("releasepack: remove empty destination %q before publish: %w", absDest, err)
+		}
+	}
+	if err := os.Rename(stageDir, absDest); err != nil {
+		if destExisted {
+			_ = os.Mkdir(absDest, 0o755)
+		}
+		return fmt.Errorf("releasepack: publish extracted directory to %q: %w", absDest, err)
+	}
+	return nil
+}
+
+func mkdirAllRoot(root *os.Root, relSlash string) error {
+	parts := strings.Split(relSlash, "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		if err := root.Mkdir(cur, 0o755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				st, sErr := root.Lstat(cur)
+				if sErr != nil {
+					return sErr
+				}
+				if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+					return fmt.Errorf("path %q exists and is not a directory", cur)
+				}
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func maxDecodedStreamLimit(maxUnpackedBytes int64) int64 {
+	slack := maxUnpackedBytes / 8
+	if slack < 16<<20 {
+		slack = 16 << 20
+	}
+	if maxUnpackedBytes >= math.MaxInt64-1-slack {
+		return math.MaxInt64 - 1
+	}
+	return maxUnpackedBytes + slack
 }
 
 func validateCommonManifest(m Manifest) error {
@@ -657,15 +819,6 @@ func validateTarEntryPath(rawName string, isDir bool) (string, error) {
 	return "", fmt.Errorf("releasepack: tar entry %q outside allowed paths", rawName)
 }
 
-func safeJoinUnder(destClean, relSlash string) (string, error) {
-	target := filepath.Join(destClean, filepath.FromSlash(relSlash))
-	prefix := destClean + string(filepath.Separator)
-	if !strings.HasPrefix(target, prefix) {
-		return "", fmt.Errorf("releasepack: archive entry %q escapes destination", relSlash)
-	}
-	return target, nil
-}
-
 type countingReader struct {
 	r io.Reader
 	n int64
@@ -674,5 +827,31 @@ type countingReader struct {
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
+	return n, err
+}
+
+type boundedReader struct {
+	r        io.Reader
+	limit    int64
+	n        int64
+	exceeded bool
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.n >= b.limit {
+		var one [1]byte
+		k, err := b.r.Read(one[:])
+		if k > 0 {
+			b.exceeded = true
+			return 0, fmt.Errorf("releasepack: decompressed stream exceeds max unpacked limit (%d bytes)", b.limit)
+		}
+		return 0, err
+	}
+	rem := b.limit - b.n
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.r.Read(p)
+	b.n += int64(n)
 	return n, err
 }

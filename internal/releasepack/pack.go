@@ -41,7 +41,7 @@ type PackOptions struct {
 	GitRef               string
 	Tag                  string
 	IndexedSHA           string
-	BuiltAt              time.Time // defaults to time.Now().UTC()
+	BuiltAt              time.Time // defaults deterministically to max source file mtime (UTC second) when zero
 	FilesIndexed         int
 	ChunksIndexed        int
 	SymbolsIndexed       int
@@ -86,13 +86,17 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		return PackResult{}, errors.New("releasepack: OutDir is required")
 	}
 
+	if err := rejectOutDirInsideDBDir(dbDir, outDir); err != nil {
+		return PackResult{}, err
+	}
+
 	indexPath := filepath.Join(dbDir, "index.db")
-	indexInfo, err := os.Stat(indexPath)
+	indexInfo, err := os.Lstat(indexPath)
 	if err != nil {
 		return PackResult{}, fmt.Errorf("releasepack: missing durable TreeDB index %q: %w", indexPath, err)
 	}
-	if !indexInfo.Mode().IsRegular() {
-		return PackResult{}, fmt.Errorf("releasepack: TreeDB index %q is not a regular file", indexPath)
+	if indexInfo.Mode()&os.ModeSymlink != 0 || !indexInfo.Mode().IsRegular() {
+		return PackResult{}, fmt.Errorf("releasepack: TreeDB index %q must be a regular file (not a symlink)", indexPath)
 	}
 
 	archiveName, err := ArchiveNameForSHA(opts.IndexedSHA)
@@ -133,6 +137,8 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 	}
 	copyBuf := make([]byte, 64<<10)
 	var unpackedBytes int64
+	var maxSourceModTime time.Time
+	hasIndexDB := false
 
 	walkErr := filepath.WalkDir(dbDir, func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {
@@ -166,11 +172,25 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 			return nil
 		}
 
+		fi, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", relSlash, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil
+		}
+		if mt := fi.ModTime().UTC().Truncate(time.Second); mt.After(maxSourceModTime) {
+			maxSourceModTime = mt
+		}
+
 		size, sumHex, err := hashRegularFile(p, copyBuf)
 		if err != nil {
 			return fmt.Errorf("hash %s: %w", relSlash, err)
 		}
 		archPath := "treedb/" + relSlash
+		if archPath == "treedb/index.db" {
+			hasIndexDB = true
+		}
 		sources = append(sources, sourceFile{
 			absPath:     p,
 			archivePath: archPath,
@@ -195,6 +215,9 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 	}
 	if len(sources) == 0 {
 		return PackResult{}, fmt.Errorf("releasepack: no durable files found under %q", dbDir)
+	}
+	if !hasIndexDB {
+		return PackResult{}, fmt.Errorf("releasepack: durable treedb/index.db missing from scanned files under %q", dbDir)
 	}
 
 	sort.Slice(sources, func(i, j int) bool {
@@ -222,7 +245,14 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 	}
 	builtAt := opts.BuiltAt
 	if builtAt.IsZero() {
-		builtAt = time.Now().UTC()
+		// Derive deterministic built_at from the source DB files so packing
+		// the exact same prepared directory twice with default options is
+		// byte-for-byte reproducible across wall-clock seconds.
+		if !maxSourceModTime.IsZero() {
+			builtAt = maxSourceModTime
+		} else {
+			builtAt = time.Unix(0, 0).UTC()
+		}
 	} else {
 		builtAt = builtAt.UTC()
 	}
@@ -264,8 +294,7 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		return PackResult{}, fmt.Errorf("releasepack: create out dir %q: %w", outDir, err)
 	}
 
-	archivePath := filepath.Join(outDir, archiveName)
-	tmpArchiveFile, err := os.CreateTemp(outDir, ".treedb-pack-*.tmp")
+	tmpArchiveFile, err := os.CreateTemp(outDir, ".treedb-pack-archive-*.tmp")
 	if err != nil {
 		return PackResult{}, fmt.Errorf("releasepack: create temp archive: %w", err)
 	}
@@ -364,6 +393,10 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		_ = tmpArchiveFile.Close()
 		return PackResult{}, fmt.Errorf("releasepack: flush archive buffer: %w", err)
 	}
+	if err := tmpArchiveFile.Chmod(0o644); err != nil {
+		_ = tmpArchiveFile.Close()
+		return PackResult{}, fmt.Errorf("releasepack: chmod archive file: %w", err)
+	}
 	if err := tmpArchiveFile.Close(); err != nil {
 		return PackResult{}, fmt.Errorf("releasepack: close archive file: %w", err)
 	}
@@ -377,20 +410,48 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 	}
 	checksumBytes := []byte(FormatChecksumLine(manifest.ArchiveSHA256, manifest.ArchiveName))
 
-	if err := os.Rename(tmpArchivePath, archivePath); err != nil {
-		return PackResult{}, fmt.Errorf("releasepack: commit archive %q: %w", archivePath, err)
+	// Stage manifest and checksum temp files BEFORE committing any rename so a
+	// disk-full or write failure never leaves a half-published pack or clobbers
+	// an existing release pack in outDir.
+	tmpManifestPath, err := stageTempFile(outDir, ".treedb-pack-manifest-*.tmp", outerManifestBytes, 0o644)
+	if err != nil {
+		return PackResult{}, fmt.Errorf("releasepack: stage outer manifest: %w", err)
+	}
+	cleanupManifestTmp := true
+	defer func() {
+		if cleanupManifestTmp {
+			_ = os.Remove(tmpManifestPath)
+		}
+	}()
+
+	tmpChecksumPath, err := stageTempFile(outDir, ".treedb-pack-checksum-*.tmp", checksumBytes, 0o644)
+	if err != nil {
+		return PackResult{}, fmt.Errorf("releasepack: stage checksum file: %w", err)
+	}
+	cleanupChecksumTmp := true
+	defer func() {
+		if cleanupChecksumTmp {
+			_ = os.Remove(tmpChecksumPath)
+		}
+	}()
+
+	archivePath := filepath.Join(outDir, archiveName)
+	manifestPath := filepath.Join(outDir, ManifestFileName)
+	checksumPath := filepath.Join(outDir, ChecksumFileName)
+
+	// Commit archive -> checksum -> manifest with backup-and-rollback so any
+	// mid-commit rename failure restores previously published files intact.
+	commits := []stagedCommit{
+		{tmpPath: tmpArchivePath, dstPath: archivePath},
+		{tmpPath: tmpChecksumPath, dstPath: checksumPath},
+		{tmpPath: tmpManifestPath, dstPath: manifestPath},
+	}
+	if err := commitStagedFiles(outDir, commits); err != nil {
+		return PackResult{}, err
 	}
 	cleanupArchiveTmp = false
-
-	manifestPath := filepath.Join(outDir, ManifestFileName)
-	if err := writeFileAtomic(manifestPath, outerManifestBytes, 0o644); err != nil {
-		return PackResult{}, fmt.Errorf("releasepack: write outer manifest: %w", err)
-	}
-
-	checksumPath := filepath.Join(outDir, ChecksumFileName)
-	if err := writeFileAtomic(checksumPath, checksumBytes, 0o644); err != nil {
-		return PackResult{}, fmt.Errorf("releasepack: write checksum file: %w", err)
-	}
+	cleanupChecksumTmp = false
+	cleanupManifestTmp = false
 
 	return PackResult{
 		Manifest:     manifest,
@@ -398,6 +459,148 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 		ManifestPath: manifestPath,
 		ChecksumPath: checksumPath,
 	}, nil
+}
+
+type stagedCommit struct {
+	tmpPath string
+	dstPath string
+	bakPath string
+	hadPrev bool
+}
+
+func stageTempFile(dir, pattern string, data []byte, perm os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return tmpPath, nil
+}
+
+func commitStagedFiles(outDir string, commits []stagedCommit) error {
+	// Capture hardlink backups of any pre-existing targets before modifying any of them.
+	cleanupBackups := func() {
+		for i := range commits {
+			if commits[i].bakPath != "" {
+				_ = os.Remove(commits[i].bakPath)
+			}
+		}
+	}
+	for i := range commits {
+		if _, err := os.Lstat(commits[i].dstPath); err == nil {
+			bakFile, bErr := os.CreateTemp(outDir, ".treedb-pack-bak-*")
+			if bErr != nil {
+				cleanupBackups()
+				return fmt.Errorf("releasepack: prepare backup for %q: %w", commits[i].dstPath, bErr)
+			}
+			bakPath := bakFile.Name()
+			_ = bakFile.Close()
+			_ = os.Remove(bakPath)
+			if lErr := os.Link(commits[i].dstPath, bakPath); lErr != nil {
+				// Fall back to copying bytes when hardlinks are unsupported on the filesystem.
+				raw, rErr := os.ReadFile(commits[i].dstPath)
+				if rErr != nil {
+					cleanupBackups()
+					return fmt.Errorf("releasepack: read existing %q for backup: %w", commits[i].dstPath, rErr)
+				}
+				if wErr := os.WriteFile(bakPath, raw, 0o644); wErr != nil {
+					cleanupBackups()
+					return fmt.Errorf("releasepack: write backup for %q: %w", commits[i].dstPath, wErr)
+				}
+			}
+			commits[i].bakPath = bakPath
+			commits[i].hadPrev = true
+		} else if !os.IsNotExist(err) {
+			cleanupBackups()
+			return fmt.Errorf("releasepack: stat target %q: %w", commits[i].dstPath, err)
+		}
+	}
+
+	committed := 0
+	for i := range commits {
+		if err := os.Rename(commits[i].tmpPath, commits[i].dstPath); err != nil {
+			// Roll back previously committed files so outDir stays consistent.
+			for j := committed - 1; j >= 0; j-- {
+				if commits[j].hadPrev && commits[j].bakPath != "" {
+					_ = os.Rename(commits[j].bakPath, commits[j].dstPath)
+					commits[j].bakPath = ""
+				} else {
+					_ = os.Remove(commits[j].dstPath)
+				}
+			}
+			cleanupBackups()
+			return fmt.Errorf("releasepack: commit %q: %w", commits[i].dstPath, err)
+		}
+		committed++
+	}
+
+	cleanupBackups()
+	return nil
+}
+
+func rejectOutDirInsideDBDir(dbDir, outDir string) error {
+	canonDB, err := canonicalPathForCheck(dbDir)
+	if err != nil {
+		return fmt.Errorf("releasepack: resolve db dir %q: %w", dbDir, err)
+	}
+	canonOut, err := canonicalPathForCheck(outDir)
+	if err != nil {
+		return fmt.Errorf("releasepack: resolve out dir %q: %w", outDir, err)
+	}
+	rel, err := filepath.Rel(canonDB, canonOut)
+	if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		return fmt.Errorf("releasepack: OutDir %q must not be equal to or inside DBDir %q", outDir, dbDir)
+	}
+	return nil
+}
+
+func canonicalPathForCheck(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	// Walk up to the deepest existing ancestor so symlinks (e.g. /var -> /private/var)
+	// are still resolved for not-yet-created directories.
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+	}
 }
 
 func writeSourceFileToTar(
@@ -474,37 +677,6 @@ func hashRegularFile(filePath string, buf []byte) (int64, string, error) {
 		return 0, "", err
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(dstPath)
-	tmp, err := os.CreateTemp(dir, ".treedb-pack-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 func detectGoMapModuleVersion() string {

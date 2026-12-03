@@ -139,4 +139,13 @@ func TestPreparePortableSnapshotNoWALFastAndClosedRejection(t *testing.T) {
 	if err := st.PreparePortableSnapshot(ctx); err == nil {
 		t.Fatalf("expected PreparePortableSnapshot on closed RW store to fail")
 	}
+
+	// Uninitialized zero-value Store must also fail closed.
+	var uninit store.Store
+	if err := uninit.Checkpoint(); err == nil {
+		t.Fatalf("expected Checkpoint on uninitialized store to fail")
+	}
+	if err := uninit.PreparePortableSnapshot(ctx); err == nil {
+		t.Fatalf("expected PreparePortableSnapshot on uninitialized store to fail")
+	}
 }

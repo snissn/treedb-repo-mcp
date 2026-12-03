@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,6 +272,59 @@ func TestCLIPackNoSyncDoesNotProbeCWDOrCreateEmptyDB(t *testing.T) {
 			SmokeQuery: "ExistingPersistedSymbol",
 		}); err != nil {
 			t.Fatalf("VerifyPack after --checkpoint=false: %v", err)
+		}
+	})
+
+	t.Run("explicit_built_at_flag_recorded", func(t *testing.T) {
+		outDir := filepath.Join(t.TempDir(), "out-built-at")
+		var stdout, stderr bytes.Buffer
+		err := runPackWithWriters(ctx, []string{
+			"--data-dir", existingDataDir,
+			"--out", outDir,
+			"--built-at", "2026-04-02T12:34:56Z",
+			"--checkpoint=false",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("pack --built-at failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		var m releasepack.Manifest
+		if err := json.Unmarshal(stdout.Bytes(), &m); err != nil {
+			t.Fatalf("unmarshal manifest: %v", err)
+		}
+		if m.BuiltAt != "2026-04-02T12:34:56Z" {
+			t.Fatalf("BuiltAt = %q, want 2026-04-02T12:34:56Z", m.BuiltAt)
+		}
+	})
+}
+
+func TestCLIPackRejectsSyncWithCheckpointFalseAndHelpReturnsErrHelp(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sync_with_checkpoint_false_rejected", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runPackWithWriters(ctx, []string{
+			"--sync",
+			"--checkpoint=false",
+			"--out", filepath.Join(t.TempDir(), "out"),
+		}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "--checkpoint=false cannot be combined with --sync") {
+			t.Fatalf("expected --checkpoint=false with --sync error, got: %v", err)
+		}
+	})
+
+	t.Run("pack_help_returns_flag_ErrHelp", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runPackWithWriters(ctx, []string{"--help"}, &stdout, &stderr)
+		if !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("pack --help err = %v, want flag.ErrHelp", err)
+		}
+	})
+
+	t.Run("verify_pack_help_returns_flag_ErrHelp", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := runVerifyPackWithWriters(ctx, []string{"--help"}, &stdout, &stderr)
+		if !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("verify-pack --help err = %v, want flag.ErrHelp", err)
 		}
 	})
 }

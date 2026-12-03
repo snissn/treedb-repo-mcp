@@ -627,17 +627,13 @@ func (s *Store) Checkpoint() error {
 	if s.readOnly {
 		return errors.New("store: cannot checkpoint read-only store")
 	}
-	if s.manager != nil {
-		if err := s.manager.FlushAll(); err != nil {
-			return err
-		}
+	if s.manager == nil || s.backend == nil {
+		return errors.New("store: cannot checkpoint uninitialized store")
 	}
-	if s.backend != nil {
-		if err := s.backend.Checkpoint(); err != nil {
-			return err
-		}
+	if err := s.manager.FlushAll(); err != nil {
+		return err
 	}
-	return nil
+	return s.backend.Checkpoint()
 }
 
 // PreparePortableSnapshot flushes, maintains/compacts text and vector indexes,
@@ -651,12 +647,16 @@ func (s *Store) PreparePortableSnapshot(ctx context.Context) error {
 	s.closeMu.RLock()
 	closed := s.closed
 	readOnly := s.readOnly
+	uninitialized := s.manager == nil || s.backend == nil
 	s.closeMu.RUnlock()
 	if closed {
 		return errors.New("store: cannot prepare portable snapshot on closed store")
 	}
 	if readOnly {
 		return errors.New("store: cannot prepare portable snapshot on read-only store")
+	}
+	if uninitialized {
+		return errors.New("store: cannot prepare portable snapshot on uninitialized store")
 	}
 	if ctx == nil {
 		ctx = context.Background()

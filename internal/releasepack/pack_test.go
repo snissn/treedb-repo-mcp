@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,7 +106,9 @@ func seedCommandWALDurableStore(t *testing.T, headSHA string) (config.Config, st
 	if err := os.WriteFile(filepath.Join(dbDir, "other.lock"), []byte("lock"), 0o644); err != nil {
 		t.Fatalf("write other.lock: %v", err)
 	}
-	_ = os.Symlink(filepath.Join(dbDir, "index.db"), filepath.Join(dbDir, "index-link.db"))
+	if err := os.Symlink(filepath.Join(dbDir, "index.db"), filepath.Join(dbDir, "index-link.db")); err != nil {
+		t.Fatalf("plant symlink index-link.db: %v", err)
+	}
 
 	return cfg, dataDir
 }
@@ -188,6 +191,15 @@ func TestPackPhysicalStoreExcludesWALAndLocks(t *testing.T) {
 		t.Fatalf("expected non-empty manifest files inventory")
 	}
 
+	// Verify archive file permissions are 0644 (not 0600 from CreateTemp).
+	fi, err := os.Stat(res.ArchivePath)
+	if err != nil {
+		t.Fatalf("stat archive: %v", err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("archive perm = %o, want 0644", fi.Mode().Perm())
+	}
+
 	entries := listTarEntries(t, res.ArchivePath)
 	foundManifest := false
 	foundIndexDB := false
@@ -240,50 +252,94 @@ func TestPackPhysicalStoreExcludesWALAndLocks(t *testing.T) {
 func TestPackDeterministicArchiveBytes(t *testing.T) {
 	ctx := context.Background()
 	const headSHA = "fedcba9876543210fedcba9876543210fedcba98"
-	_, dataDir := seedCommandWALDurableStore(t, headSHA)
-	fixedTime := time.Date(2026, 4, 2, 12, 0, 0, 0, time.UTC)
+	cfg, dataDir := seedCommandWALDurableStore(t, headSHA)
 
-	out1 := filepath.Join(t.TempDir(), "out1")
-	out2 := filepath.Join(t.TempDir(), "out2")
+	t.Run("default_built_at_is_wall_clock_independent", func(t *testing.T) {
+		pinnedMtime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+		if err := filepath.WalkDir(cfg.DBDir(), func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
+				return err
+			}
+			return os.Chtimes(p, pinnedMtime, pinnedMtime)
+		}); err != nil {
+			t.Fatalf("chtimes fixture files: %v", err)
+		}
 
-	opts := releasepack.PackOptions{
-		DataDir:              dataDir,
-		SchemaVersion:        store.SchemaVersion,
-		TreeDBRepoMCPVersion: "0.9.0-test",
-		Repo:                 "snissn/releasepack-fixture",
-		IndexedSHA:           headSHA,
-		BuiltAt:              fixedTime,
-	}
+		out1 := filepath.Join(t.TempDir(), "out1")
+		out2 := filepath.Join(t.TempDir(), "out2")
+		baseOpts := releasepack.PackOptions{
+			DataDir:              dataDir,
+			SchemaVersion:        store.SchemaVersion,
+			TreeDBRepoMCPVersion: "0.9.0-test",
+			Repo:                 "snissn/releasepack-fixture",
+			IndexedSHA:           headSHA,
+		}
+		opts1 := baseOpts
+		opts1.OutDir = out1
+		res1, err := releasepack.PackPhysicalStore(ctx, opts1)
+		if err != nil {
+			t.Fatalf("PackPhysicalStore 1: %v", err)
+		}
+		opts2 := baseOpts
+		opts2.OutDir = out2
+		res2, err := releasepack.PackPhysicalStore(ctx, opts2)
+		if err != nil {
+			t.Fatalf("PackPhysicalStore 2: %v", err)
+		}
 
-	opts1 := opts
-	opts1.OutDir = out1
-	res1, err := releasepack.PackPhysicalStore(ctx, opts1)
-	if err != nil {
-		t.Fatalf("PackPhysicalStore 1: %v", err)
-	}
+		if res1.Manifest.BuiltAt != "2025-01-02T03:04:05Z" || res2.Manifest.BuiltAt != "2025-01-02T03:04:05Z" {
+			t.Fatalf("default BuiltAt = (%q, %q), want 2025-01-02T03:04:05Z", res1.Manifest.BuiltAt, res2.Manifest.BuiltAt)
+		}
+		b1, err := os.ReadFile(res1.ArchivePath)
+		if err != nil {
+			t.Fatalf("read archive 1: %v", err)
+		}
+		b2, err := os.ReadFile(res2.ArchivePath)
+		if err != nil {
+			t.Fatalf("read archive 2: %v", err)
+		}
+		if !bytes.Equal(b1, b2) {
+			t.Fatalf("default BuiltAt archive bytes differed: sha1=%s vs sha2=%s", res1.Manifest.ArchiveSHA256, res2.Manifest.ArchiveSHA256)
+		}
+	})
 
-	opts2 := opts
-	opts2.OutDir = out2
-	res2, err := releasepack.PackPhysicalStore(ctx, opts2)
-	if err != nil {
-		t.Fatalf("PackPhysicalStore 2: %v", err)
-	}
-
-	b1, err := os.ReadFile(res1.ArchivePath)
-	if err != nil {
-		t.Fatalf("read archive 1: %v", err)
-	}
-	b2, err := os.ReadFile(res2.ArchivePath)
-	if err != nil {
-		t.Fatalf("read archive 2: %v", err)
-	}
-	if !bytes.Equal(b1, b2) {
-		t.Fatalf("expected deterministic byte-for-byte archive output: sha1=%s (%d B) vs sha2=%s (%d B)",
-			res1.Manifest.ArchiveSHA256, len(b1), res2.Manifest.ArchiveSHA256, len(b2))
-	}
-	if res1.Manifest.ArchiveSHA256 != res2.Manifest.ArchiveSHA256 {
-		t.Fatalf("ArchiveSHA256 mismatch: %s vs %s", res1.Manifest.ArchiveSHA256, res2.Manifest.ArchiveSHA256)
-	}
+	t.Run("explicit_built_at_is_deterministic", func(t *testing.T) {
+		fixedTime := time.Date(2026, 4, 2, 12, 0, 0, 0, time.UTC)
+		out1 := filepath.Join(t.TempDir(), "out1")
+		out2 := filepath.Join(t.TempDir(), "out2")
+		opts := releasepack.PackOptions{
+			DataDir:              dataDir,
+			SchemaVersion:        store.SchemaVersion,
+			TreeDBRepoMCPVersion: "0.9.0-test",
+			Repo:                 "snissn/releasepack-fixture",
+			IndexedSHA:           headSHA,
+			BuiltAt:              fixedTime,
+		}
+		opts1 := opts
+		opts1.OutDir = out1
+		res1, err := releasepack.PackPhysicalStore(ctx, opts1)
+		if err != nil {
+			t.Fatalf("PackPhysicalStore 1: %v", err)
+		}
+		opts2 := opts
+		opts2.OutDir = out2
+		res2, err := releasepack.PackPhysicalStore(ctx, opts2)
+		if err != nil {
+			t.Fatalf("PackPhysicalStore 2: %v", err)
+		}
+		b1, err := os.ReadFile(res1.ArchivePath)
+		if err != nil {
+			t.Fatalf("read archive 1: %v", err)
+		}
+		b2, err := os.ReadFile(res2.ArchivePath)
+		if err != nil {
+			t.Fatalf("read archive 2: %v", err)
+		}
+		if !bytes.Equal(b1, b2) || res1.Manifest.ArchiveSHA256 != res2.Manifest.ArchiveSHA256 {
+			t.Fatalf("expected deterministic byte-for-byte archive output: sha1=%s (%d B) vs sha2=%s (%d B)",
+				res1.Manifest.ArchiveSHA256, len(b1), res2.Manifest.ArchiveSHA256, len(b2))
+		}
+	})
 }
 
 func TestExtractedCommandWALDurablePackReopensReadWrite(t *testing.T) {
@@ -444,6 +500,24 @@ func TestManifestRoundTripAndStrictDecode(t *testing.T) {
 	}
 }
 
+func TestParseChecksumFilePreservesSpaces(t *testing.T) {
+	sum := strings.Repeat("a", 64)
+	name := "treedb index snapshot.tar.zst"
+	line := releasepack.FormatChecksumLine(sum, name)
+	gotSHA, gotName, err := releasepack.ParseChecksumFile([]byte(line))
+	if err != nil {
+		t.Fatalf("ParseChecksumFile(%q): %v", line, err)
+	}
+	if gotSHA != sum || gotName != name {
+		t.Fatalf("got (%q, %q), want (%q, %q)", gotSHA, gotName, sum, name)
+	}
+
+	// Leading/trailing whitespace in archive name is still rejected.
+	if _, _, err := releasepack.ParseChecksumFile([]byte(sum + "   leading.tar.zst\n")); err == nil {
+		t.Fatalf("expected leading whitespace in checksum archive name to fail")
+	}
+}
+
 func writeCustomZstdTar(t *testing.T, archivePath string, writeFn func(tw *tar.Writer) error) (string, int64) {
 	t.Helper()
 	f, err := os.Create(archivePath)
@@ -451,7 +525,6 @@ func writeCustomZstdTar(t *testing.T, archivePath string, writeFn func(tw *tar.W
 		t.Fatalf("create custom archive: %v", err)
 	}
 	h := sha256.New()
-	var nBytes int64
 	cw := &struct {
 		io.Writer
 	}{Writer: io.MultiWriter(f, h)}
@@ -483,8 +556,7 @@ func writeCustomZstdTar(t *testing.T, archivePath string, writeFn func(tw *tar.W
 	if err != nil {
 		t.Fatalf("stat custom archive: %v", err)
 	}
-	nBytes = fi.Size()
-	return hex.EncodeToString(h.Sum(nil)), nBytes
+	return hex.EncodeToString(h.Sum(nil)), fi.Size()
 }
 
 func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
@@ -533,8 +605,13 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 		if err := os.WriteFile(archPath, b, 0o644); err != nil {
 			t.Fatalf("write tampered archive: %v", err)
 		}
-		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
+		_, err = releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil {
 			t.Fatalf("VerifyPack accepted tampered archive byte")
+		}
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "sha256") && !strings.Contains(msg, "read tar") && !strings.Contains(msg, "extract") && !strings.Contains(msg, "corrupt") && !strings.Contains(msg, "invalid") {
+			t.Fatalf("unexpected error for tampered archive byte: %v", err)
 		}
 	})
 
@@ -544,8 +621,9 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, releasepack.ChecksumFileName), []byte(badLine), 0o644); err != nil {
 			t.Fatalf("write bad checksum: %v", err)
 		}
-		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
-			t.Fatalf("VerifyPack accepted mismatched .sha256 file")
+		_, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil || !strings.Contains(err.Error(), "checksum sha256 mismatch") {
+			t.Fatalf("VerifyPack err = %v, want checksum sha256 mismatch", err)
 		}
 	})
 
@@ -565,8 +643,9 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, releasepack.ManifestFileName), raw, 0o644); err != nil {
 			t.Fatalf("write manifest: %v", err)
 		}
-		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
-			t.Fatalf("VerifyPack accepted malicious archive_name ../evil.tar.zst")
+		_, err = releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil || !strings.Contains(err.Error(), "unsafe archive name") {
+			t.Fatalf("VerifyPack err = %v, want unsafe archive name", err)
 		}
 	})
 
@@ -585,13 +664,22 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 			_, err := tw.Write(payload)
 			return err
 		})
-		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		parent := t.TempDir()
+		dest := filepath.Join(parent, "dest")
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
 			ArchivePath:    archPath,
-			DestDir:        t.TempDir(),
+			DestDir:        dest,
 			ExpectedSHA256: sum,
 			ExpectedBytes:  size,
-		}); err == nil {
-			t.Fatalf("ExtractVerified accepted zip-slip ../escape.txt tar entry")
+		})
+		if err == nil || !strings.Contains(err.Error(), "unsafe tar entry path") {
+			t.Fatalf("ExtractVerified err = %v, want unsafe tar entry path", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(parent, "escape.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("escape.txt was created outside destination (statErr=%v)", statErr)
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("dest should not exist after failed extraction (statErr=%v)", statErr)
 		}
 	})
 
@@ -605,19 +693,49 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 				Mode:     0o777,
 			})
 		})
-		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		dest := filepath.Join(t.TempDir(), "dest")
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
 			ArchivePath:    archPath,
-			DestDir:        t.TempDir(),
+			DestDir:        dest,
 			ExpectedSHA256: sum,
 			ExpectedBytes:  size,
-		}); err == nil {
-			t.Fatalf("ExtractVerified accepted symlink tar entry")
+		})
+		if err == nil || !strings.Contains(err.Error(), "forbidden link entry") {
+			t.Fatalf("ExtractVerified err = %v, want forbidden link entry", err)
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("dest should not exist after symlink rejection")
+		}
+	})
+
+	t.Run("hardlink_tar_entry", func(t *testing.T) {
+		archPath := filepath.Join(t.TempDir(), "hardlink.tar.zst")
+		sum, size := writeCustomZstdTar(t, archPath, func(tw *tar.Writer) error {
+			return tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeLink,
+				Name:     "treedb/evil-hardlink",
+				Linkname: "treedb/index.db",
+				Mode:     0o644,
+			})
+		})
+		dest := filepath.Join(t.TempDir(), "dest")
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:    archPath,
+			DestDir:        dest,
+			ExpectedSHA256: sum,
+			ExpectedBytes:  size,
+		})
+		if err == nil || !strings.Contains(err.Error(), "forbidden link entry") {
+			t.Fatalf("ExtractVerified err = %v, want forbidden link entry", err)
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("dest should not exist after hardlink rejection")
 		}
 	})
 
 	t.Run("zip_bomb_exceeds_max_unpacked_bytes", func(t *testing.T) {
 		archPath := filepath.Join(t.TempDir(), "bomb.tar.zst")
-		payload := bytes.Repeat([]byte("A"), 256<<10) // 256 KiB of zeros/As compresses tiny
+		payload := bytes.Repeat([]byte("A"), 256<<10) // 256 KiB compresses tiny
 		sum, size := writeCustomZstdTar(t, archPath, func(tw *tar.Writer) error {
 			if err := tw.WriteHeader(&tar.Header{
 				Typeflag: tar.TypeReg,
@@ -630,14 +748,75 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 			_, err := tw.Write(payload)
 			return err
 		})
-		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		dest := filepath.Join(t.TempDir(), "dest")
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
 			ArchivePath:      archPath,
-			DestDir:          t.TempDir(),
+			DestDir:          dest,
 			ExpectedSHA256:   sum,
 			ExpectedBytes:    size,
 			MaxUnpackedBytes: 16 << 10, // 16 KiB limit
-		}); err == nil {
-			t.Fatalf("ExtractVerified accepted archive exceeding MaxUnpackedBytes")
+		})
+		if err == nil || !strings.Contains(err.Error(), "exceeds max") {
+			t.Fatalf("ExtractVerified err = %v, want exceeds max limit", err)
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("dest should not exist after zip-bomb rejection")
+		}
+	})
+
+	t.Run("zstd_stream_spam_exceeds_decoded_limit", func(t *testing.T) {
+		// Create a compressed zstd stream of >17 MiB of zero-filled tar blocks
+		// with no file payloads to prove the bounded reader before tar.Reader
+		// rejects unbounded decoded zstd streams.
+		archPath := filepath.Join(t.TempDir(), "spam.tar.zst")
+		f, err := os.Create(archPath)
+		if err != nil {
+			t.Fatalf("create spam archive: %v", err)
+		}
+		h := sha256.New()
+		zw, err := zstd.NewWriter(io.MultiWriter(f, h), zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("zstd.NewWriter: %v", err)
+		}
+		tw := tar.NewWriter(zw)
+		// Emit ~18 MiB of tiny zero-byte directory headers so tar.Reader keeps
+		// reading headers until the bounded zstd decoder cap (16 MiB + maxBytes) fires.
+		for i := 0; i < 36000; i++ {
+			if err := tw.WriteHeader(&tar.Header{
+				Typeflag: tar.TypeDir,
+				Name:     "treedb/",
+				Mode:     0o755,
+			}); err != nil {
+				t.Fatalf("write spam header %d: %v", i, err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatalf("close tar: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("close zstd: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close file: %v", err)
+		}
+		fi, err := os.Stat(archPath)
+		if err != nil {
+			t.Fatalf("stat spam archive: %v", err)
+		}
+		dest := filepath.Join(t.TempDir(), "dest")
+		_, err = releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:      archPath,
+			DestDir:          dest,
+			ExpectedSHA256:   hex.EncodeToString(h.Sum(nil)),
+			ExpectedBytes:    fi.Size(),
+			MaxUnpackedBytes: 64 << 10, // 64 KiB payload limit -> decoded stream cap ~16 MiB
+		})
+		if err == nil || !strings.Contains(err.Error(), "decompressed stream exceeds max unpacked limit") {
+			t.Fatalf("ExtractVerified err = %v, want decompressed stream exceeds max unpacked limit", err)
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("dest should not exist after zstd stream spam rejection")
 		}
 	})
 
@@ -652,8 +831,9 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, releasepack.ManifestFileName), raw, 0o644); err != nil {
 			t.Fatalf("write spoofed outer manifest: %v", err)
 		}
-		if _, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir}); err == nil {
-			t.Fatalf("VerifyPack accepted outer manifest with spoofed repo field")
+		_, err = releasepack.VerifyPack(ctx, releasepack.VerifyOptions{Dir: dir})
+		if err == nil || !strings.Contains(err.Error(), "manifest repo mismatch") {
+			t.Fatalf("VerifyPack err = %v, want manifest repo mismatch", err)
 		}
 	})
 
@@ -672,13 +852,258 @@ func TestVerifyPackRejectsTamperedArchiveAndTraversal(t *testing.T) {
 			_, err := tw.Write(payload)
 			return err
 		})
-		if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		dest := filepath.Join(t.TempDir(), "dest")
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
 			ArchivePath:    archPath,
-			DestDir:        t.TempDir(),
+			DestDir:        dest,
 			ExpectedSHA256: sum,
 			ExpectedBytes:  size,
-		}); err == nil {
-			t.Fatalf("ExtractVerified accepted forbidden treedb/wal/ entry")
+		})
+		if err == nil || !strings.Contains(err.Error(), "forbidden ephemeral entry") {
+			t.Fatalf("ExtractVerified err = %v, want forbidden ephemeral entry", err)
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("dest should not exist after forbidden WAL entry rejection")
+		}
+	})
+}
+
+func TestExtractVerifiedRejectsSymlinkAndNonEmptyDestDir(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "223344556677889900aabbccddeeff0011223344"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	outDir := filepath.Join(t.TempDir(), "out")
+
+	packRes, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:    dataDir,
+		OutDir:     outDir,
+		Repo:       "snissn/releasepack-fixture",
+		IndexedSHA: headSHA,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+
+	t.Run("preexisting_symlink_treedb_inside_dest_fails_closed", func(t *testing.T) {
+		outside := t.TempDir()
+		dest := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(dest, "treedb")); err != nil {
+			t.Fatalf("symlink treedb -> outside: %v", err)
+		}
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:      packRes.ArchivePath,
+			DestDir:          dest,
+			ExpectedManifest: &packRes.Manifest,
+			ChecksumPath:     packRes.ChecksumPath,
+		})
+		if err == nil || !strings.Contains(err.Error(), "is not empty") {
+			t.Fatalf("ExtractVerified err = %v, want destination is not empty", err)
+		}
+		entries, err := os.ReadDir(outside)
+		if err != nil {
+			t.Fatalf("readdir outside: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("writes leaked outside DestDir via symlink: %v", entries)
+		}
+	})
+
+	t.Run("dest_dir_itself_is_symlink_fails_closed", func(t *testing.T) {
+		outside := t.TempDir()
+		linkDest := filepath.Join(t.TempDir(), "link-dest")
+		if err := os.Symlink(outside, linkDest); err != nil {
+			t.Fatalf("symlink linkDest -> outside: %v", err)
+		}
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:      packRes.ArchivePath,
+			DestDir:          linkDest,
+			ExpectedManifest: &packRes.Manifest,
+			ChecksumPath:     packRes.ChecksumPath,
+		})
+		if err == nil || !strings.Contains(err.Error(), "must not be a symlink") {
+			t.Fatalf("ExtractVerified err = %v, want must not be a symlink", err)
+		}
+		entries, err := os.ReadDir(outside)
+		if err != nil {
+			t.Fatalf("readdir outside: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("writes leaked into symlink target: %v", entries)
+		}
+	})
+
+	t.Run("non_empty_dest_dir_fails_closed_untouched", func(t *testing.T) {
+		dest := t.TempDir()
+		sentinel := filepath.Join(dest, "keep.txt")
+		if err := os.WriteFile(sentinel, []byte("precious"), 0o644); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:      packRes.ArchivePath,
+			DestDir:          dest,
+			ExpectedManifest: &packRes.Manifest,
+			ChecksumPath:     packRes.ChecksumPath,
+		})
+		if err == nil || !strings.Contains(err.Error(), "is not empty") {
+			t.Fatalf("ExtractVerified err = %v, want destination is not empty", err)
+		}
+		got, err := os.ReadFile(sentinel)
+		if err != nil || string(got) != "precious" {
+			t.Fatalf("existing file modified: got %q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("sha256_mismatch_leaves_dest_completely_clean", func(t *testing.T) {
+		dest := t.TempDir() // pre-existing empty dir
+		_, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:    packRes.ArchivePath,
+			DestDir:        dest,
+			ExpectedSHA256: strings.Repeat("0", 64),
+		})
+		if err == nil || !strings.Contains(err.Error(), "archive sha256 mismatch") {
+			t.Fatalf("ExtractVerified err = %v, want archive sha256 mismatch", err)
+		}
+		entries, err := os.ReadDir(dest)
+		if err != nil {
+			t.Fatalf("readdir dest: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected empty dest after sha256 mismatch, got entries: %v", entries)
+		}
+	})
+
+	t.Run("preexisting_empty_dest_dir_succeeds", func(t *testing.T) {
+		dest := t.TempDir()
+		res, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+			ArchivePath:      packRes.ArchivePath,
+			DestDir:          dest,
+			ExpectedManifest: &packRes.Manifest,
+			ChecksumPath:     packRes.ChecksumPath,
+		})
+		if err != nil {
+			t.Fatalf("ExtractVerified into empty existing dir: %v", err)
+		}
+		if res.ExtractedFiles == 0 {
+			t.Fatalf("expected ExtractedFiles > 0")
+		}
+	})
+}
+
+func TestExtractVerifiedMaxInt64LimitAndConflictingExpectations(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "3344556677889900aabbccddeeff001122334455"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	outDir := filepath.Join(t.TempDir(), "out")
+
+	packRes, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:    dataDir,
+		OutDir:     outDir,
+		Repo:       "snissn/releasepack-fixture",
+		IndexedSHA: headSHA,
+	})
+	if err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+
+	// MaxUnpackedBytes == math.MaxInt64 must not overflow int64.
+	dest := filepath.Join(t.TempDir(), "maxint64")
+	if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		ArchivePath:      packRes.ArchivePath,
+		DestDir:          dest,
+		ExpectedManifest: &packRes.Manifest,
+		ChecksumPath:     packRes.ChecksumPath,
+		MaxUnpackedBytes: math.MaxInt64,
+	}); err != nil {
+		t.Fatalf("ExtractVerified with MaxUnpackedBytes=math.MaxInt64 failed: %v", err)
+	}
+
+	// Conflicting ExpectedSHA256 vs ExpectedManifest fails closed.
+	if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		ArchivePath:      packRes.ArchivePath,
+		DestDir:          filepath.Join(t.TempDir(), "conflict-sha"),
+		ExpectedManifest: &packRes.Manifest,
+		ExpectedSHA256:   strings.Repeat("f", 64),
+	}); err == nil || !strings.Contains(err.Error(), "conflicting expected sha256") {
+		t.Fatalf("expected conflicting expected sha256 error, got: %v", err)
+	}
+
+	// Conflicting ExpectedBytes vs ExpectedManifest fails closed.
+	if _, err := releasepack.ExtractVerified(ctx, releasepack.ExtractOptions{
+		ArchivePath:      packRes.ArchivePath,
+		DestDir:          filepath.Join(t.TempDir(), "conflict-bytes"),
+		ExpectedManifest: &packRes.Manifest,
+		ExpectedBytes:    packRes.Manifest.ArchiveBytes + 1,
+	}); err == nil || !strings.Contains(err.Error(), "conflicting expected bytes") {
+		t.Fatalf("expected conflicting expected bytes error, got: %v", err)
+	}
+}
+
+func TestVerifyPackExplicitSmokeQueryRequiresHits(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "44556677889900aabbccddeeff00112233445566"
+	_, dataDir := seedCommandWALDurableStore(t, headSHA)
+	outDir := filepath.Join(t.TempDir(), "out")
+
+	if _, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+		DataDir:    dataDir,
+		OutDir:     outDir,
+		Repo:       "snissn/releasepack-fixture",
+		IndexedSHA: headSHA,
+	}); err != nil {
+		t.Fatalf("PackPhysicalStore: %v", err)
+	}
+
+	_, err := releasepack.VerifyPack(ctx, releasepack.VerifyOptions{
+		Dir:        outDir,
+		SmokeQuery: "NonExistentSmokeSentinelToken99999",
+	})
+	if err == nil || !strings.Contains(err.Error(), "returned 0 hits") {
+		t.Fatalf("VerifyPack explicit missing smoke query err = %v, want returned 0 hits", err)
+	}
+}
+
+func TestPackRejectsSymlinkIndexDBAndNestedOutDir(t *testing.T) {
+	ctx := context.Background()
+	const headSHA = "556677889900aabbccddeeff0011223344556677"
+	cfg, dataDir := seedCommandWALDurableStore(t, headSHA)
+
+	t.Run("out_dir_equal_to_db_dir", func(t *testing.T) {
+		_, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+			DataDir:    dataDir,
+			OutDir:     cfg.DBDir(),
+			IndexedSHA: headSHA,
+		})
+		if err == nil || !strings.Contains(err.Error(), "must not be equal to or inside DBDir") {
+			t.Fatalf("expected OutDir inside DBDir error, got: %v", err)
+		}
+	})
+
+	t.Run("out_dir_nested_inside_db_dir", func(t *testing.T) {
+		_, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+			DataDir:    dataDir,
+			OutDir:     filepath.Join(cfg.DBDir(), "nested", "release-out"),
+			IndexedSHA: headSHA,
+		})
+		if err == nil || !strings.Contains(err.Error(), "must not be equal to or inside DBDir") {
+			t.Fatalf("expected nested OutDir inside DBDir error, got: %v", err)
+		}
+	})
+
+	t.Run("symlink_index_db_rejected", func(t *testing.T) {
+		fakeDB := filepath.Join(t.TempDir(), "fake-treedb")
+		if err := os.MkdirAll(fakeDB, 0o755); err != nil {
+			t.Fatalf("mkdir fakeDB: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(cfg.DBDir(), "index.db"), filepath.Join(fakeDB, "index.db")); err != nil {
+			t.Fatalf("symlink index.db: %v", err)
+		}
+		_, err := releasepack.PackPhysicalStore(ctx, releasepack.PackOptions{
+			DBDir:      fakeDB,
+			OutDir:     filepath.Join(t.TempDir(), "out"),
+			IndexedSHA: headSHA,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not a symlink") {
+			t.Fatalf("expected symlink index.db rejection, got: %v", err)
 		}
 	})
 }
