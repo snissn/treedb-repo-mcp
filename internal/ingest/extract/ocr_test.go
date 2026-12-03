@@ -50,28 +50,35 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 	if lazyOCR.Name() != "lightonocr-llama" || lazyOCR.Version() != localembed.LightOnOCR3Version {
 		t.Fatalf("unexpected LlamaPageOCR identity: name=%q ver=%q", lazyOCR.Name(), lazyOCR.Version())
 	}
+	customPromptOCR := &extract.LlamaPageOCR{Prompt: "Custom OCR prompt"}
+	if customPromptOCR.Version() == lazyOCR.Version() {
+		t.Fatalf("expected custom Prompt to change LlamaPageOCR.Version(), both=%q", customPromptOCR.Version())
+	}
 
-	// 2. Mock loopback /v1/chat/completions verifying payload, temperature=0, verbatim prompt, and decode.
+	// 2. Mock loopback /v1/chat/completions verifying payload, temperature=0, verbatim prompt, finish_reason, and decode.
 	var gotBody []byte
 	var gotPath string
-	var mode atomic.Int32 // 0=ok string, 1=ok array content, 2=empty, 3=slow timeout
+	var mode atomic.Int32 // 0=ok string, 1=ok array content, 2=empty, 3=slow timeout, 4=finish_reason length
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotBody, _ = io.ReadAll(r.Body)
 		switch mode.Load() {
 		case 0:
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"# Theorem 1\n\n$$E = mc^2$$\n\n| A | B |\n|---|---|\n| 1 | 2 |"}}]}`))
+			_, _ = w.Write([]byte(`{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"# Theorem 1\n\n$$E = mc^2$$\n\n| A | B |\n|---|---|\n| 1 | 2 |"}}]}`))
 		case 1:
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":[{"type":"text","text":"Line one"},{"type":"text","text":"Line two"}]}}]}`))
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":[{"type":"text","text":"Line one"},{"type":"text","text":"Line two"}]}}]}`))
 		case 2:
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"   "}}]}`))
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"   "}}]}`))
 		case 3:
 			time.Sleep(350 * time.Millisecond)
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"late"}}]}`))
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"late"}}]}`))
+		case 4:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"content":"truncated partial transcription"}}]}`))
 		}
 	}))
 	defer srv.Close()
@@ -129,7 +136,13 @@ func TestLlamaPageOCRRequestPayloadDecodeTimeoutAndLazyZeroWake(t *testing.T) {
 		t.Fatalf("expected ErrOCRTransient on empty content, got %v", err)
 	}
 
-	// 5. Timeout fails closed with ErrOCRTransient.
+	// 5. Truncated completion (finish_reason=length) fails closed with ErrOCRTransient.
+	mode.Store(4)
+	if _, err := ocr.OCRPage(context.Background(), pngPath, 3); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient on finish_reason=length, got %v", err)
+	}
+
+	// 6. Timeout fails closed with ErrOCRTransient.
 	mode.Store(3)
 	shortOCR := &extract.LlamaPageOCR{
 		EndpointURL: srv.URL,
@@ -179,14 +192,20 @@ echo "Harness transcribed page $TREEDB_PDF_OCR_PAGE"
 		t.Fatalf("read harness report: %v", err)
 	}
 	report := string(rawReport)
-	var childPWD string
+	var childPWD, childArg1 string
 	for _, line := range strings.Split(strings.TrimSpace(report), "\n") {
 		if strings.HasPrefix(line, "PWD=") {
 			childPWD = strings.TrimPrefix(line, "PWD=")
 		}
+		if strings.HasPrefix(line, "ARG1=") {
+			childArg1 = strings.TrimPrefix(line, "ARG1=")
+		}
 	}
 	if childPWD == "" || childPWD == workspaceDir || !strings.Contains(filepath.Base(childPWD), "treedb-ocr-harness-") {
 		t.Fatalf("expected isolated temp cmd.Dir, got PWD=%q (workspace=%q)", childPWD, workspaceDir)
+	}
+	if filepath.Base(childArg1) != "page_7.png" || filepath.Base(filepath.Dir(childArg1)) != filepath.Base(childPWD) {
+		t.Fatalf("expected ARG1 inside %q as page_7.png, got %q", childPWD, childArg1)
 	}
 	if !strings.Contains(report, "CHILD=1") {
 		t.Fatalf("expected TREEDB_PDF_OCR_CHILD=1 in child env, got:\n%s", report)
@@ -199,7 +218,7 @@ echo "Harness transcribed page $TREEDB_PDF_OCR_PAGE"
 		t.Fatalf("expected isolated temp dir %q to be removed after OCRPage, stat err=%v", childPWD, err)
 	}
 
-	// 2. Omitted {image} still passes isolated image as final arg safely.
+	// 2. Omitted {image} still passes isolated image as final arg safely, and {{image}}/{{page}} expand cleanly.
 	hImplicit := &extract.HarnessPageOCR{
 		Command: scriptPath,
 		Timeout: 5 * time.Second,
@@ -207,6 +226,42 @@ echo "Harness transcribed page $TREEDB_PDF_OCR_PAGE"
 	got2, err := hImplicit.OCRPage(context.Background(), pngPath, 2)
 	if err != nil || got2 != "Harness transcribed page 2" {
 		t.Fatalf("implicit arg harness failed: got=%q err=%v", got2, err)
+	}
+	rawReport2, err := os.ReadFile(reportFile)
+	if err != nil {
+		t.Fatalf("read implicit report: %v", err)
+	}
+	var pwd2, arg1_2 string
+	for _, line := range strings.Split(strings.TrimSpace(string(rawReport2)), "\n") {
+		if strings.HasPrefix(line, "PWD=") {
+			pwd2 = strings.TrimPrefix(line, "PWD=")
+		}
+		if strings.HasPrefix(line, "ARG1=") {
+			arg1_2 = strings.TrimPrefix(line, "ARG1=")
+		}
+	}
+	if filepath.Base(arg1_2) != "page_2.png" || filepath.Base(filepath.Dir(arg1_2)) != filepath.Base(pwd2) {
+		t.Fatalf("implicit ARG1=%q, want inside %q as page_2.png", arg1_2, pwd2)
+	}
+
+	doubleBraceScript := writeExecutableScript(t, tmp, "brace-ocr.sh", "#!/bin/sh\necho \"img=$(basename \"$1\") page=$2\"\n")
+	hDouble := &extract.HarnessPageOCR{
+		Command: doubleBraceScript + " {{image}} {{page}}",
+		Timeout: 5 * time.Second,
+	}
+	gotDouble, err := hDouble.OCRPage(context.Background(), pngPath, 9)
+	if err != nil || gotDouble != "img=page_9.png page=9" {
+		t.Fatalf("{{image}}/{{page}} harness got=%q err=%v", gotDouble, err)
+	}
+
+	// 2b. Exit 0 with empty stdout (pure illustration page) returns ("", nil), NOT ErrOCRTransient.
+	emptyScript := writeExecutableScript(t, tmp, "empty-ocr.sh", "#!/bin/sh\nexit 0\n")
+	hEmpty := &extract.HarnessPageOCR{
+		Command: emptyScript + " {image}",
+		Timeout: 5 * time.Second,
+	}
+	if gotEmpty, err := hEmpty.OCRPage(context.Background(), pngPath, 4); err != nil || gotEmpty != "" {
+		t.Fatalf("exit-0 empty stdout expected (\"\", nil), got (%q, %v)", gotEmpty, err)
 	}
 
 	// 3. Recursion guard rejects immediately when TREEDB_PDF_OCR_CHILD=1 is already set.
@@ -459,5 +514,32 @@ func TestSelectiveOCROrchestrationModesConcurrencyAndCaps(t *testing.T) {
 		OCR:     ocrFail,
 	}); !errors.Is(err, extract.ErrOCRTransient) {
 		t.Fatalf("expected ErrOCRTransient when OCR fails on page 8, got %v", err)
+	}
+
+	// (f) Slow injected PageOCR is stopped by ExtractOptions.OCRTimeout.
+	ocrSlow := &recordingPageOCR{version: "rec-slow", delay: 400 * time.Millisecond}
+	slowStart := time.Now()
+	if _, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
+		OCRMode:    "auto",
+		OCR:        ocrSlow,
+		OCRTimeout: 50 * time.Millisecond,
+	}); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient on slow injected PageOCR timeout, got %v", err)
+	}
+	if elapsed := time.Since(slowStart); elapsed >= 350*time.Millisecond {
+		t.Fatalf("expected OCRTimeout=50ms to cancel slow injected PageOCR promptly, took %v", elapsed)
+	}
+
+	// (g) Harness exiting 0 with empty stdout preserves existing digital text on complex page and continues indexing.
+	emptyHarnessScript := writeExecutableScript(t, tmp, "empty-page-ocr.sh", "#!/bin/sh\nexit 0\n")
+	docEmptyHarness, err := extMixed.Extract(ctx, pdfPath, extract.ExtractOptions{
+		OCRMode: "cmd",
+		OCR:     &extract.HarnessPageOCR{Command: emptyHarnessScript + " {image}", Timeout: 5 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("expected empty-stdout exit-0 harness to succeed, got %v", err)
+	}
+	if !docEmptyHarness.Pages[2].OCRUsed || !strings.Contains(docEmptyHarness.Pages[2].Text, "Digital text for page 3") {
+		t.Fatalf("expected page 3 digital text preserved when harness outputs empty text, got %+v", docEmptyHarness.Pages[2])
 	}
 }

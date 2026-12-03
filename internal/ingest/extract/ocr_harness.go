@@ -106,8 +106,10 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 	runCtx, cancel := context.WithTimeout(ctx, h.effectiveTimeout())
 	defer cancel()
 
-	// Pass isolatedPNG strictly as positional parameter $1 (never interpolated into shell syntax).
-	cmd := exec.CommandContext(runCtx, "sh", "-c", script, "treedb-pdf-ocr-harness", isolatedPNG)
+	// Pass isolatedPNG ($1) and 1-based page number ($2) strictly as positional
+	// parameters (never interpolated into shell syntax).
+	pageStr := strconv.Itoa(pageNum)
+	cmd := exec.CommandContext(runCtx, "sh", "-c", script, "treedb-pdf-ocr-harness", isolatedPNG, pageStr)
 	cmd.Dir = tmpDir
 	configureHarnessProcAttr(cmd)
 	cmd.WaitDelay = 250 * time.Millisecond
@@ -118,7 +120,7 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 	cmd.Env = setEnvVars(os.Environ(), map[string]string{
 		OCRChildEnvVar: "1",
 		OCRImageEnvVar: isolatedPNG,
-		OCRPageEnvVar:  strconv.Itoa(pageNum),
+		OCRPageEnvVar:  pageStr,
 	})
 
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -132,7 +134,10 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 		return "", fmt.Errorf("%w: page %d: start harness: %v", ErrOCRTransient, pageNum, err)
 	}
 
-	readDone := make(chan struct{})
+	// Keep the cancellation watcher active until AFTER cmd.Wait() returns so
+	// background descendants holding stderr open after stdout EOF still get
+	// process-group SIGKILLed if the deadline expires during Wait().
+	waitDone := make(chan struct{})
 	cancelDone := make(chan struct{})
 	go func() {
 		defer close(cancelDone)
@@ -140,19 +145,18 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 		case <-runCtx.Done():
 			_ = stdoutPipe.Close()
 			killHarnessProcessTree(cmd)
-		case <-readDone:
+		case <-waitDone:
 		}
 	}()
 
 	rawOut, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxHarnessStdoutBytes+1))
-	close(readDone)
-	<-cancelDone
-
 	overflowed := int64(len(rawOut)) > maxHarnessStdoutBytes
 	if overflowed {
 		killHarnessProcessTree(cmd)
 	}
 	waitErr := cmd.Wait()
+	close(waitDone)
+	<-cancelDone
 
 	if runCtx.Err() != nil {
 		if ctx.Err() != nil {
@@ -174,11 +178,10 @@ func (h *HarnessPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum 
 		return "", fmt.Errorf("%w: page %d: harness failed: %v", ErrOCRTransient, pageNum, waitErr)
 	}
 
-	text := strings.TrimSpace(string(rawOut))
-	if text == "" {
-		return "", fmt.Errorf("%w: page %d: harness produced empty output", ErrOCRTransient, pageNum)
-	}
-	return text, nil
+	// Exit 0 with empty stdout is valid for blank or pure-illustration pages;
+	// return ("", nil) so the caller preserves any existing digital text and
+	// continues indexing the remaining pages.
+	return strings.TrimSpace(string(rawOut)), nil
 }
 
 func readBoundedOCRImage(imgPath string) ([]byte, error) {
@@ -200,17 +203,23 @@ func readBoundedOCRImage(imgPath string) ([]byte, error) {
 	return raw, nil
 }
 
-// buildHarnessShellScript replaces {image} placeholders (quoted or unquoted)
-// with safely double-quoted positional parameter "$1", or appends "$1" when
-// {image} is omitted so filenames are never shell-interpolated.
+// buildHarnessShellScript replaces {image}/{{image}} and {page}/{{page}}
+// placeholders (quoted or unquoted) with safely double-quoted positional
+// parameters "$1" and "$2", or appends "$1" when no image placeholder is
+// present so filenames are never shell-interpolated.
 func buildHarnessShellScript(tmpl string) string {
-	if strings.Contains(tmpl, "{image}") {
-		s := strings.ReplaceAll(tmpl, `"{image}"`, `"$1"`)
-		s = strings.ReplaceAll(s, `'{image}'`, `"$1"`)
-		s = strings.ReplaceAll(s, `{image}`, `"$1"`)
-		return s
+	hasImage := strings.Contains(tmpl, "{{image}}") || strings.Contains(tmpl, "{image}")
+	s := tmpl
+	for _, tok := range []string{`"{{image}}"`, `'{{image}}'`, `{{image}}`, `"{image}"`, `'{image}'`, `{image}`} {
+		s = strings.ReplaceAll(s, tok, `"$1"`)
 	}
-	return tmpl + ` "$1"`
+	for _, tok := range []string{`"{{page}}"`, `'{{page}}'`, `{{page}}`, `"{page}"`, `'{page}'`, `{page}`} {
+		s = strings.ReplaceAll(s, tok, `"$2"`)
+	}
+	if !hasImage {
+		s += ` "$1"`
+	}
+	return s
 }
 
 func setEnvVars(base []string, overrides map[string]string) []string {

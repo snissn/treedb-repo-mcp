@@ -3,7 +3,9 @@ package extract
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -22,35 +24,56 @@ const (
 	// with LightOnOCR-3-0.8B on managed llama-server (with thinking disabled).
 	LightOnOCRVerbatimPrompt = "Transcribe all text, tables (HTML or Markdown), and mathematical equations (LaTeX) from this page verbatim. Output ONLY the exact page transcription, never summarize or describe the page."
 
-	defaultLlamaOCRMaxRespBytes = 16 << 20 // 16 MiB
+	defaultLlamaOCRMaxRespBytes     = 16 << 20         // 16 MiB
+	defaultLlamaOCRProvisionTimeout = 30 * time.Minute // bounded one-time download/boot deadline
 )
 
 // LlamaPageOCR implements PageOCR by calling loopback POST /v1/chat/completions
 // on a managed LightOnOCR-3-0.8B llama-server instance (or an injected test
 // endpoint). Construction is zero-cost and NEVER wakes llama-server; the server
-// is only started lazily on the first OCRPage call.
+// is only started lazily on the first OCRPage call. Timeout (--pdf-ocr-timeout)
+// bounds per-page inference, while one-time model provisioning/boot uses a
+// bounded 30-minute download deadline derived from the parent context.
 type LlamaPageOCR struct {
 	EndpointURL string              // optional explicit base URL (e.g. httptest.Server)
 	Manager     *localembed.Manager // optional manager override (defaults to DefaultManager lazily)
 	Spec        localembed.Spec     // optional spec override (defaults to DefaultLightOnOCRSpec)
-	Timeout     time.Duration       // per-page request timeout (default 60s)
+	Timeout     time.Duration       // per-page inference timeout (default 60s)
 	HTTPClient  *http.Client        // optional HTTP client override
 	Prompt      string              // optional prompt override (default LightOnOCRVerbatimPrompt)
 }
+
+func (*LlamaPageOCR) managesOwnTimeout() bool { return true }
 
 // Name returns the PageOCR backend identifier.
 func (o *LlamaPageOCR) Name() string {
 	return "lightonocr-llama"
 }
 
-// Version returns the pinned model/backend version fingerprint.
+// Version returns the pinned model/backend version fingerprint, including a
+// deterministic short hash suffix whenever a non-default model or prompt is
+// configured so prompt/model overrides invalidate cached OCR extractions.
 func (o *LlamaPageOCR) Version() string {
-	if o != nil {
-		if p := strings.TrimSpace(o.Spec.Preset); p != "" && p != localembed.LightOnOCR3Preset {
-			return p
-		}
+	base := localembed.LightOnOCR3Version
+	if o == nil {
+		return base
 	}
-	return localembed.LightOnOCR3Version
+	if p := strings.TrimSpace(o.Spec.Preset); p != "" && p != localembed.LightOnOCR3Preset {
+		base = p
+	}
+	customModel := strings.TrimSpace(o.Spec.Model)
+	if customModel == localembed.LightOnOCR3Model {
+		customModel = ""
+	}
+	customPrompt := strings.TrimSpace(o.Prompt)
+	if customPrompt == LightOnOCRVerbatimPrompt {
+		customPrompt = ""
+	}
+	if customModel == "" && customPrompt == "" {
+		return base
+	}
+	sum := sha256.Sum256([]byte(customModel + "\x00" + customPrompt))
+	return base + "-" + hex.EncodeToString(sum[:6])
 }
 
 func (o *LlamaPageOCR) effectiveSpec() localembed.Spec {
@@ -173,16 +196,20 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			return fmt.Errorf("%w: page %d: HTTP %d from /v1/chat/completions: %s", ErrOCRTransient, pageNum, resp.StatusCode, strings.TrimSpace(string(errBody)))
 		}
-		respRaw, err := jsoncodec.ReadAllAndTrim(resp.Body, defaultLlamaOCRMaxRespBytes+1)
+		rawResp, err := io.ReadAll(io.LimitReader(resp.Body, defaultLlamaOCRMaxRespBytes+1))
 		if err != nil {
 			return fmt.Errorf("%w: page %d: read response: %v", ErrOCRTransient, pageNum, err)
 		}
-		if len(respRaw) > defaultLlamaOCRMaxRespBytes {
+		if len(rawResp) > defaultLlamaOCRMaxRespBytes {
 			return fmt.Errorf("%w: page %d: /v1/chat/completions response exceeded %d-byte limit", ErrOCRTransient, pageNum, defaultLlamaOCRMaxRespBytes)
 		}
-		decoded, decErr := decodeChatCompletionContent(respRaw)
+		respRaw := bytes.TrimSpace(rawResp)
+		decoded, finishReason, decErr := decodeChatCompletionContent(respRaw)
 		if decErr != nil {
 			return fmt.Errorf("%w: page %d: decode response: %v", ErrOCRTransient, pageNum, decErr)
+		}
+		if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
+			return fmt.Errorf("%w: page %d: truncated OCR completion (finish_reason=length)", ErrOCRTransient, pageNum)
 		}
 		decoded = strings.TrimSpace(decoded)
 		if decoded == "" {
@@ -203,7 +230,9 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 	if mgr == nil {
 		mgr = localembed.DefaultManager()
 	}
-	if err := mgr.WithEndpoint(ctx, spec, callEndpoint); err != nil {
+	provCtx, provCancel := context.WithTimeout(ctx, defaultLlamaOCRProvisionTimeout)
+	defer provCancel()
+	if err := mgr.WithEndpoint(provCtx, spec, callEndpoint); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -215,10 +244,12 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 	return text, nil
 }
 
-// decodeChatCompletionContent extracts choices[0].message.content from an
-// OpenAI-compatible /v1/chat/completions JSON payload using buger/jsonparser.
-func decodeChatCompletionContent(raw []byte) (string, error) {
+// decodeChatCompletionContent extracts choices[0].message.content and
+// choices[0].finish_reason from an OpenAI-compatible /v1/chat/completions JSON
+// payload using buger/jsonparser.
+func decodeChatCompletionContent(raw []byte) (string, string, error) {
 	var content string
+	var finishReason string
 	var foundChoice bool
 	var scratch []byte
 
@@ -239,73 +270,92 @@ func decodeChatCompletionContent(raw []byte) (string, error) {
 			if edt != jsonparser.Object {
 				return fmt.Errorf("expected choice object, got %s", edt)
 			}
-			return jsoncodec.DecodeObject(elem, func(ck, cv []byte, cdt jsonparser.ValueType) error {
-				if string(ck) != "message" || cdt != jsonparser.Object {
+			var choiceHasContent bool
+			cErr := jsoncodec.DecodeObject(elem, func(ck, cv []byte, cdt jsonparser.ValueType) error {
+				switch string(ck) {
+				case "finish_reason":
+					if cdt == jsonparser.String {
+						var frErr error
+						finishReason, frErr = jsoncodec.String(cv, cdt, &scratch)
+						return frErr
+					}
 					return nil
-				}
-				return jsoncodec.DecodeObject(cv, func(mk, mv []byte, mdt jsonparser.ValueType) error {
-					if string(mk) != "content" {
+				case "message":
+					if cdt != jsonparser.Object {
 						return nil
 					}
-					switch mdt {
-					case jsonparser.String:
-						s, sErr := jsoncodec.String(mv, mdt, &scratch)
-						if sErr != nil {
-							return sErr
-						}
-						content = s
-						foundChoice = true
-					case jsonparser.Array:
-						var parts []string
-						if aErr := jsoncodec.DecodeArray(mv, func(pe []byte, pdt jsonparser.ValueType) error {
-							if pdt == jsonparser.String {
-								s, sErr := jsoncodec.String(pe, pdt, &scratch)
-								if sErr != nil {
-									return sErr
-								}
-								if s != "" {
-									parts = append(parts, s)
-								}
-								return nil
-							}
-							if pdt != jsonparser.Object {
-								return nil
-							}
-							var partText string
-							if pErr := jsoncodec.DecodeObject(pe, func(pk, pv []byte, pvdt jsonparser.ValueType) error {
-								if string(pk) == "text" && pvdt == jsonparser.String {
-									var tErr error
-									partText, tErr = jsoncodec.String(pv, pvdt, &scratch)
-									return tErr
-								}
-								return nil
-							}); pErr != nil {
-								return pErr
-							}
-							if partText != "" {
-								parts = append(parts, partText)
-							}
+					return jsoncodec.DecodeObject(cv, func(mk, mv []byte, mdt jsonparser.ValueType) error {
+						if string(mk) != "content" {
 							return nil
-						}); aErr != nil {
-							return aErr
 						}
-						content = strings.Join(parts, "\n")
-						foundChoice = true
-					case jsonparser.Null:
-						foundChoice = true
-					default:
-						return fmt.Errorf("unexpected message.content type %s", mdt)
-					}
-					return nil
-				})
+						switch mdt {
+						case jsonparser.String:
+							s, sErr := jsoncodec.String(mv, mdt, &scratch)
+							if sErr != nil {
+								return sErr
+							}
+							content = s
+							choiceHasContent = true
+						case jsonparser.Array:
+							var parts []string
+							if aErr := jsoncodec.DecodeArray(mv, func(pe []byte, pdt jsonparser.ValueType) error {
+								if pdt == jsonparser.String {
+									s, sErr := jsoncodec.String(pe, pdt, &scratch)
+									if sErr != nil {
+										return sErr
+									}
+									if s != "" {
+										parts = append(parts, s)
+									}
+									return nil
+								}
+								if pdt != jsonparser.Object {
+									return nil
+								}
+								var partText string
+								if pErr := jsoncodec.DecodeObject(pe, func(pk, pv []byte, pvdt jsonparser.ValueType) error {
+									if string(pk) == "text" && pvdt == jsonparser.String {
+										var tErr error
+										partText, tErr = jsoncodec.String(pv, pvdt, &scratch)
+										return tErr
+									}
+									return nil
+								}); pErr != nil {
+									return pErr
+								}
+								if partText != "" {
+									parts = append(parts, partText)
+								}
+								return nil
+							}); aErr != nil {
+								return aErr
+							}
+							content = strings.Join(parts, "\n")
+							choiceHasContent = true
+						case jsonparser.Null:
+							choiceHasContent = true
+						default:
+							return fmt.Errorf("unexpected message.content type %s", mdt)
+						}
+						return nil
+					})
+				}
+				return nil
 			})
+			if cErr != nil {
+				return cErr
+			}
+			if choiceHasContent {
+				foundChoice = true
+			}
+			return nil
 		})
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !foundChoice {
-		return "", fmt.Errorf("response missing choices[0].message.content")
+		return "", "", fmt.Errorf("response missing choices[0].message.content")
 	}
-	return content, nil
+	return content, finishReason, nil
 }

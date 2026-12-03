@@ -1429,6 +1429,9 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 	}
 	normPDFOCR := strings.ToLower(strings.TrimSpace(req.PDFOCR))
 	normPDFOCRCmd := strings.TrimSpace(req.PDFOCRCmd)
+	if normPDFOCRCmd != "" || normPDFOCR == "cmd" {
+		return RegisterRepoResult{}, errors.New("pdf_ocr_cmd / pdf_ocr=cmd must be configured locally via CLI flags or repos.toml, not via dynamic register_repo")
+	}
 	normPDFOCRTimeout := strings.TrimSpace(req.PDFOCRTimeout)
 	var parsedOCRTimeout time.Duration
 	if normPDFOCRTimeout != "" {

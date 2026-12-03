@@ -61,6 +61,13 @@ type PageOCR interface {
 	OCRPage(ctx context.Context, imagePath string, pageNum int) (string, error)
 }
 
+// selfTimedPageOCR is an optional internal marker implemented by OCR backends
+// (such as LlamaPageOCR) that separate one-time model provisioning from
+// per-page inference timeouts internally.
+type selfTimedPageOCR interface {
+	managesOwnTimeout() bool
+}
+
 // ExtractOptions bounds PDF extraction cost and configures optional OCR.
 type ExtractOptions struct {
 	MaxPages          int

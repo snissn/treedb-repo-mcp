@@ -794,6 +794,11 @@ func applyRepoSettings(cfg *Config, s RepoSettings) error {
 	}
 	if strings.TrimSpace(s.PDFOCRCmd) != "" {
 		cfg.PDFOCRCmd = strings.TrimSpace(s.PDFOCRCmd)
+		// If this entry specifies pdf_ocr_cmd without an explicit pdf_ocr mode,
+		// infer "cmd" cleanly (overriding any inherited default like "auto").
+		if strings.TrimSpace(s.PDFOCR) == "" {
+			cfg.PDFOCR = "cmd"
+		}
 	}
 	if s.PDFOCRConcurrency < 0 {
 		return fmt.Errorf("pdf_ocr_concurrency must be >= 0, got %d", s.PDFOCRConcurrency)

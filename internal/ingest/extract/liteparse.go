@@ -493,13 +493,13 @@ func runSelectiveOCR(
 	if len(targetPageNums) == 0 || opts.OCR == nil {
 		return nil
 	}
-	tmpDir, err := os.MkdirTemp("", "treedb-pdf-ocr-*")
-	if err != nil {
-		return fmt.Errorf("%w: create ocr render temp dir: %v", ErrOCRTransient, err)
-	}
-	defer os.RemoveAll(tmpDir)
 
-	rendered := make(map[int]string, len(targetPageNums))
+	results := make([]string, len(targetPageNums))
+	perPageTimeout := opts.EffectiveOCRTimeout()
+	maxWorkers := opts.EffectiveOCRConcurrency()
+
+	// Process in 32-page windows so at most one window of rendered PNGs resides
+	// on disk at a time instead of materializing up to 200 PNGs up front.
 	for start := 0; start < len(targetPageNums); start += DefaultLiteParseWindowPages {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -508,40 +508,72 @@ func runSelectiveOCR(
 		if end > len(targetPageNums) {
 			end = len(targetPageNums)
 		}
-		chunkRendered, rErr := RenderPagesPNG(ctx, litBin, pdfPath, targetPageNums[start:end], DefaultOCRDPI, tmpDir)
-		if rErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("%w: render pages for ocr: %v", ErrOCRTransient, rErr)
-		}
-		for pn, imgPath := range chunkRendered {
-			rendered[pn] = imgPath
+		if err := runSelectiveOCRBatch(
+			ctx,
+			litBin,
+			pdfPath,
+			targetPageNums[start:end],
+			results[start:end],
+			opts.OCR,
+			maxWorkers,
+			perPageTimeout,
+		); err != nil {
+			return err
 		}
 	}
 
-	workers := opts.EffectiveOCRConcurrency()
-	if workers > len(targetPageNums) {
-		workers = len(targetPageNums)
+	for i, sliceIdx := range targetIndices {
+		if normText := NormalizePageText(results[i]); normText != "" {
+			pages[sliceIdx].Text = normText
+		}
+		pages[sliceIdx].OCRUsed = true
+	}
+	return nil
+}
+
+func runSelectiveOCRBatch(
+	ctx context.Context,
+	litBin, pdfPath string,
+	batchPages []int,
+	batchResults []string,
+	ocr PageOCR,
+	maxWorkers int,
+	perPageTimeout time.Duration,
+) error {
+	batchDir, err := os.MkdirTemp("", "treedb-pdf-ocr-*")
+	if err != nil {
+		return fmt.Errorf("%w: create ocr render temp dir: %v", ErrOCRTransient, err)
+	}
+	defer os.RemoveAll(batchDir)
+
+	rendered, err := RenderPagesPNG(ctx, litBin, pdfPath, batchPages, DefaultOCRDPI, batchDir)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: render pages for ocr: %v", ErrOCRTransient, err)
+	}
+
+	workers := maxWorkers
+	if workers > len(batchPages) {
+		workers = len(batchPages)
 	}
 	if workers < 1 {
 		workers = 1
 	}
 
 	type ocrJob struct {
-		pos      int
-		sliceIdx int
-		pageNum  int
+		pos     int
+		pageNum int
 	}
-	results := make([]string, len(targetPageNums))
-	errs := make([]error, len(targetPageNums))
+	errs := make([]error, len(batchPages))
 
 	workCtx, cancelWork := context.WithCancel(ctx)
 	defer cancelWork()
 
-	jobs := make(chan ocrJob, len(targetPageNums))
-	for i := range targetPageNums {
-		jobs <- ocrJob{pos: i, sliceIdx: targetIndices[i], pageNum: targetPageNums[i]}
+	jobs := make(chan ocrJob, len(batchPages))
+	for i, pn := range batchPages {
+		jobs <- ocrJob{pos: i, pageNum: pn}
 	}
 	close(jobs)
 
@@ -561,13 +593,13 @@ func runSelectiveOCR(
 					cancelWork()
 					continue
 				}
-				text, pageErr := invokePageOCRSafe(workCtx, opts.OCR, pngPath, job.pageNum)
+				text, pageErr := invokePageOCRSafe(workCtx, ocr, pngPath, job.pageNum, perPageTimeout)
 				if pageErr != nil {
 					errs[job.pos] = pageErr
 					cancelWork()
 					continue
 				}
-				results[job.pos] = text
+				batchResults[job.pos] = text
 			}
 		}()
 	}
@@ -593,11 +625,11 @@ func runSelectiveOCR(
 			if errors.Is(pageErr, ErrOCRTransient) {
 				return pageErr
 			}
-			return fmt.Errorf("%w: page %d: %v", ErrOCRTransient, targetPageNums[i], pageErr)
+			return fmt.Errorf("%w: page %d: %v", ErrOCRTransient, batchPages[i], pageErr)
 		}
 		if canceledErr == nil {
 			canceledErr = pageErr
-			canceledPage = targetPageNums[i]
+			canceledPage = batchPages[i]
 		}
 	}
 	if canceledErr != nil {
@@ -606,22 +638,28 @@ func runSelectiveOCR(
 		}
 		return fmt.Errorf("%w: page %d: %v", ErrOCRTransient, canceledPage, canceledErr)
 	}
-
-	for i, sliceIdx := range targetIndices {
-		pages[sliceIdx].Text = NormalizePageText(results[i])
-		pages[sliceIdx].OCRUsed = true
-	}
 	return nil
 }
 
-func invokePageOCRSafe(ctx context.Context, ocr PageOCR, pngPath string, pageNum int) (text string, err error) {
+func invokePageOCRSafe(ctx context.Context, ocr PageOCR, pngPath string, pageNum int, timeout time.Duration) (text string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			text = ""
 			err = fmt.Errorf("%w: page %d: ocr backend %q panicked: %v", ErrOCRTransient, pageNum, ocr.Name(), r)
 		}
 	}()
-	return ocr.OCRPage(ctx, pngPath, pageNum)
+	// Backends implementing selfTimedPageOCR (e.g. LlamaPageOCR) enforce
+	// per-page inference timeout internally after lazy model provisioning.
+	if st, ok := ocr.(selfTimedPageOCR); ok && st.managesOwnTimeout() {
+		return ocr.OCRPage(ctx, pngPath, pageNum)
+	}
+	pageCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		pageCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return ocr.OCRPage(pageCtx, pngPath, pageNum)
 }
 
 type isComplexPageEntry struct {

@@ -44,6 +44,7 @@ func TestSplitPathPageAnchor(t *testing.T) {
 	}{
 		{"papers/attention.pdf#p4", "papers/attention.pdf", "#p4"},
 		{"papers/attention.pdf#P4", "papers/attention.pdf", "#p4"},
+		{"papers/SPEC.PDF#p4", "papers/SPEC.PDF", "#p4"},
 		{"papers/attention.pdf#page=12", "papers/attention.pdf", "#page=12"},
 		{"papers/attention.pdf#PAGE=12", "papers/attention.pdf", "#page=12"},
 		{"papers/attention.pdf", "papers/attention.pdf", ""},
@@ -51,6 +52,8 @@ func TestSplitPathPageAnchor(t *testing.T) {
 		{"papers/attention.pdf#page=0", "papers/attention.pdf#page=0", ""},
 		{"papers/attention.pdf#section-intro", "papers/attention.pdf#section-intro", ""},
 		{"docs/note#1.md", "docs/note#1.md", ""},
+		{"docs/revision#p3", "docs/revision#p3", ""},
+		{"notes/issue#page=2", "notes/issue#page=2", ""},
 	}
 	for _, tc := range cases {
 		gotBase, gotAnchor := memory.SplitPathPageAnchor(tc.in)
@@ -280,6 +283,47 @@ func TestUntrackedPDFDocDriftInGitRepo(t *testing.T) {
 	}
 	if len(rec.Memories) == 0 || !rec.Memories[0].StaleCodeWarning || !strings.Contains(rec.Memories[0].StaleCodeReason, "[STALE_DOC_DRIFT]") {
 		t.Fatalf("expected [STALE_DOC_DRIFT] for modified untracked PDF in git repo, got %+v", rec.Memories)
+	}
+
+	// Mixed memory linked to BOTH git-tracked main.go and untracked PDF:
+	// when BOTH main.go (git commit) and untracked PDF (SHA-256) drift, BOTH
+	// paths and [STALE_DOC_DRIFT] are merged cleanly!
+	mixedMem, err := svc.Retain(ctx, memory.RetainInput{
+		Kind:        "fact",
+		Title:       "Mixed code and PDF constraint",
+		Body:        "Mixed constraint referencing main.go and untracked PDF page 4.",
+		LinkedPaths: []string{"main.go", "papers/untracked.pdf#p4"},
+		DedupeMode:  "off",
+	})
+	if err != nil {
+		t.Fatalf("Retain mixed memory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() { println(1) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", "main.go")
+	runGit(t, repoDir, "commit", "-m", "update main.go")
+	if err := os.WriteFile(pdfFull, []byte("%PDF-1.7\nUntracked spec v3 changed again\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: corpusMockPDFExtractor{}}); err != nil {
+		t.Fatalf("SyncRepo mixed drift: %v", err)
+	}
+	recMixed, err := svc.Recall(ctx, memory.RecallOptions{Query: "Mixed constraint referencing main.go"})
+	if err != nil {
+		t.Fatalf("Recall mixed: %v", err)
+	}
+	var gotMixed *memory.MemoryView
+	for i := range recMixed.Memories {
+		if recMixed.Memories[i].ID == mixedMem.ID {
+			gotMixed = &recMixed.Memories[i]
+			break
+		}
+	}
+	if gotMixed == nil || !gotMixed.StaleCodeWarning ||
+		!strings.Contains(gotMixed.StaleCodeReason, "[STALE_DOC_DRIFT]") ||
+		len(gotMixed.ChangedPaths) != 2 {
+		t.Fatalf("expected merged git + [STALE_DOC_DRIFT] with 2 changed paths for %s, got %+v", mixedMem.ID, recMixed.Memories)
 	}
 }
 

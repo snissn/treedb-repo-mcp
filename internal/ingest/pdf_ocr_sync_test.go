@@ -2,9 +2,12 @@ package ingest_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -135,25 +138,86 @@ func TestPDFSelectiveOCRUnchangedSyncSkipsAndRetentionGuardPreservesChunks(t *te
 		t.Fatalf("sync 2 expected unchanged skip (0 new OCR calls), got stats=%+v calls=%d", s2, ocr.calls.Load())
 	}
 
-	// 3. Transient OCR failure when PDF changes triggers retention guard:
+	// 3. Transient OCR failure when PDF changes returns ErrOCRTransient (so
+	// sync_state is NOT falsely marked clean) AND triggers retention guard:
 	// prior indexed chunks remain searchable instead of being wiped!
 	ocr.fail.Store(true)
 	if err := os.WriteFile(pdfPath, []byte("%PDF-1.7\n% modified bytes\n1 0 obj\n<<>>\nendobj\n%%EOF\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s3, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{
 		PDFExtractor: ext,
 		PageOCR:      ocr,
-	})
-	if err != nil {
-		t.Fatalf("SyncRepo 3 (transient OCR failure should not abort sync): %v", err)
-	}
-	if s3.FilesSkipped != 1 {
-		t.Fatalf("expected 1 skipped PDF on transient OCR failure, got %+v", s3)
+	}); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient from SyncRepo 3 so daemon retries, got %v", err)
 	}
 	hitsAfterFail, err := eng.SearchCode(ctx, search.CodeOptions{Query: "QUANTUM_9941", TopK: 5})
 	if err != nil || len(hitsAfterFail.Hits) == 0 {
 		t.Fatalf("retention guard failed: prior indexed PDF chunks should stay searchable after transient OCR failure, err=%v hits=%+v", err, hitsAfterFail.Hits)
+	}
+
+	// 4. In a git repo, transient OCR failure on commit B must NOT advance
+	// sync_state.HeadCommit from commit A to commit B!
+	gitDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, gErr := cmd.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, gErr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	gitPDF := filepath.Join(gitDir, "tracked.pdf")
+	if err := os.WriteFile(gitPDF, []byte("%PDF-1.7\n% commit A\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.pdf")
+	runGit("commit", "-m", "commit A")
+	commitA := runGit("rev-parse", "HEAD")
+
+	gitCfg, err := config.DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitCfg.DataDir = filepath.Join(t.TempDir(), "git-db")
+	gitCfg.DisableGitHub = true
+	gitCfg.SetIndexPDFs(true)
+	gitCfg.PDFOCR = "auto"
+
+	gitStore, err := store.Open(gitCfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gitStore.Close()
+
+	ocr.fail.Store(false)
+	if _, err := ingest.SyncRepo(ctx, gitStore, ingest.RepoSyncOptions{PDFExtractor: ext, PageOCR: ocr}); err != nil {
+		t.Fatalf("git SyncRepo commit A: %v", err)
+	}
+	ssA, ok, err := gitStore.GetSyncState("repo")
+	if err != nil || !ok || ssA.HeadSHA != commitA {
+		t.Fatalf("expected sync_state HeadSHA=%s after commit A, got ok=%v ss=%+v err=%v", commitA, ok, ssA, err)
+	}
+
+	if err := os.WriteFile(gitPDF, []byte("%PDF-1.7\n% commit B\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.pdf")
+	runGit("commit", "-m", "commit B")
+
+	ocr.fail.Store(true)
+	if _, err := ingest.SyncRepo(ctx, gitStore, ingest.RepoSyncOptions{PDFExtractor: ext, PageOCR: ocr}); !errors.Is(err, extract.ErrOCRTransient) {
+		t.Fatalf("expected ErrOCRTransient on commit B, got %v", err)
+	}
+	ssB, ok, err := gitStore.GetSyncState("repo")
+	if err != nil || !ok || ssB.HeadSHA != commitA {
+		t.Fatalf("sync_state HeadSHA must stay at %s after transient OCR failure (not advance to commit B), got %+v", commitA, ssB)
 	}
 }
 

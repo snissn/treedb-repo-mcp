@@ -690,14 +690,17 @@ func TestMultiDaemonRegisterLocalPDFCorpusAndValidation(t *testing.T) {
 		}
 	}
 
-	// Invalid PDF OCR combinations must be rejected by RegisterRepo.
+	// Dynamic RegisterRepo MUST reject pdf_ocr="cmd" and pdf_ocr_cmd (local CLI/repos.toml only),
+	// as well as bogus modes and negative bounds.
 	for name, badReq := range map[string]RegisterRepoRequest{
-		"bogus_mode":      {Path: corpusDir, Name: "bad-1", PDFOCR: "bogus"},
-		"cmd_without_cmd": {Path: corpusDir, Name: "bad-2", PDFOCR: "cmd"},
-		"off_with_cmd":    {Path: corpusDir, Name: "bad-3", PDFOCR: "off", PDFOCRCmd: "my-ocr {image}"},
-		"neg_concurrency": {Path: corpusDir, Name: "bad-4", PDFOCRConcurrency: -1},
-		"neg_max_pages":   {Path: corpusDir, Name: "bad-5", PDFOCRMaxPages: -1},
-		"neg_timeout":     {Path: corpusDir, Name: "bad-6", PDFOCRTimeout: "-2s"},
+		"cmd_mode_rejected": {Path: corpusDir, Name: "bad-cmd-1", PDFOCR: "cmd", PDFOCRCmd: "echo hi {image}"},
+		"cmd_only_rejected": {Path: corpusDir, Name: "bad-cmd-2", PDFOCRCmd: "echo hi {image}"},
+		"bogus_mode":        {Path: corpusDir, Name: "bad-1", PDFOCR: "bogus"},
+		"cmd_without_cmd":   {Path: corpusDir, Name: "bad-2", PDFOCR: "cmd"},
+		"off_with_cmd":      {Path: corpusDir, Name: "bad-3", PDFOCR: "off", PDFOCRCmd: "my-ocr {image}"},
+		"neg_concurrency":   {Path: corpusDir, Name: "bad-4", PDFOCRConcurrency: -1},
+		"neg_max_pages":     {Path: corpusDir, Name: "bad-5", PDFOCRMaxPages: -1},
+		"neg_timeout":       {Path: corpusDir, Name: "bad-6", PDFOCRTimeout: "-2s"},
 	} {
 		if _, err := md.RegisterRepo(ctx, badReq); err == nil {
 			t.Fatalf("expected RegisterRepo validation error for %s, got nil", name)

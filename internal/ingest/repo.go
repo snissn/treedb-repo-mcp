@@ -1275,12 +1275,10 @@ func syncFileList(
 			case errors.Is(extErr, extract.ErrCorruptPDF):
 				return buildSkippedPDFMeta("corrupt_pdf", pageCount)
 			case errors.Is(extErr, extract.ErrOCRTransient), errors.Is(extErr, extract.ErrOCRRecursionGuard):
-				// Retention guard: when prior indexed chunks exist, keep them
-				// intact instead of wiping them on a transient OCR failure.
-				if hadPrev && prev.ChunkCount > 0 {
-					return processedRepoFile{norm: norm, skipped: true}
-				}
-				return buildSkippedPDFMeta("ocr_transient_error", pageCount)
+				// Transient OCR errors and recursion guard rejections must NOT wipe
+				// existing chunks/outlines AND must return an error so sync_state
+				// HeadCommit is NOT falsely marked clean past a failed PDF.
+				return processedRepoFile{norm: norm, err: fmt.Errorf("extract pdf %s: %w", norm, extErr)}
 			default:
 				// Transient/I/O/timeout extraction failures must NOT wipe existing chunks/outlines.
 				return processedRepoFile{norm: norm, err: fmt.Errorf("extract pdf %s: %w", norm, extErr)}

@@ -1510,12 +1510,39 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 			}
 		}
 		// Non-git corpus or untracked document SHA-256 drift check via repo_files_meta.
-		if !v.StaleCodeWarning && !explicitGitRef && len(m.rec.LinkedFileHashes) > 0 {
+		// Runs independently of git commit drift (when no explicit git ref was supplied)
+		// so memories linked to both git-tracked files and untracked PDFs report all drift.
+		if !explicitGitRef && len(m.rec.LinkedFileHashes) > 0 {
 			drifted := s.detectDocHashDrift(m.rec.LinkedFileHashes, fileHashCache)
 			if len(drifted) > 0 {
-				v.StaleCodeWarning = true
-				v.ChangedPaths = drifted
-				v.StaleCodeReason = fmt.Sprintf("[STALE_DOC_DRIFT] %d linked document(s) changed or removed since memory capture", len(drifted))
+				docReason := fmt.Sprintf("[STALE_DOC_DRIFT] %d linked document(s) changed or removed since memory capture", len(drifted))
+				if !v.StaleCodeWarning {
+					v.StaleCodeWarning = true
+					v.ChangedPaths = drifted
+					v.StaleCodeReason = docReason
+				} else {
+					seenPaths := make(map[string]struct{}, len(v.ChangedPaths)+len(drifted))
+					merged := make([]string, 0, len(v.ChangedPaths)+len(drifted))
+					for _, p := range v.ChangedPaths {
+						if _, dup := seenPaths[p]; !dup {
+							seenPaths[p] = struct{}{}
+							merged = append(merged, p)
+						}
+					}
+					for _, p := range drifted {
+						if _, dup := seenPaths[p]; !dup {
+							seenPaths[p] = struct{}{}
+							merged = append(merged, p)
+						}
+					}
+					sort.Strings(merged)
+					v.ChangedPaths = merged
+					if v.StaleCodeReason == "" {
+						v.StaleCodeReason = docReason
+					} else {
+						v.StaleCodeReason += "; " + docReason
+					}
+				}
 			}
 		}
 		returnedIDs = append(returnedIDs, m.rec.ID)
@@ -1802,11 +1829,17 @@ func normalizeStringSlice(items []string, lower bool) []string {
 
 // SplitPathPageAnchor splits a trailing PDF page anchor ("#pN" or "#page=N",
 // where N is a positive integer) from raw, returning the base path and
-// canonical lowercase anchor (or "" if no valid page anchor is present).
+// canonical lowercase anchor (or "" if no valid PDF page anchor is present).
+// Anchors are only stripped for .pdf base paths (case-insensitive) so literal
+// non-PDF filenames containing "#pN" are preserved unchanged.
 func SplitPathPageAnchor(raw string) (basePath string, anchor string) {
 	s := strings.TrimSpace(raw)
 	idx := strings.LastIndexByte(s, '#')
 	if idx < 0 || idx == len(s)-1 {
+		return s, ""
+	}
+	base := s[:idx]
+	if !strings.HasSuffix(strings.ToLower(base), ".pdf") {
 		return s, ""
 	}
 	frag := s[idx+1:]
@@ -1837,7 +1870,7 @@ func SplitPathPageAnchor(raw string) (basePath string, anchor string) {
 	if !nonZero {
 		return s, ""
 	}
-	return s[:idx], prefix + digits
+	return base, prefix + digits
 }
 
 func (s *Service) lookupRepoFileSHA256(basePath string) string {
