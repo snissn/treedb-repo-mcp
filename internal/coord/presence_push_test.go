@@ -721,3 +721,51 @@ func TestRebindSessionPushVersionedRejectsOutOfOrderBindSeq(t *testing.T) {
 			svc.broker.StreamCount("agent-newest"), svc.broker.StreamCount("agent-newer"))
 	}
 }
+
+func TestSubscriptionMatchesBindGen(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	const mcpSess = "mcp_matchgen_001"
+	sub, unsub, err := svc.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		MCPSessionID:  mcpSess,
+		AgentID:       "agent-init",
+		Transport:     "mcp-sse",
+		SessionID:     mcpSess,
+		Host:          "host1",
+		ServerBindSeq: 1,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeSessionWithOptions: %v", err)
+	}
+
+	// Initially matches BindGen=0 for agent-init, rejects wrong agent or BindGen=1.
+	if !svc.SubscriptionMatchesBindGen(mcpSess, "agent-init", sub.ID, 0) {
+		t.Fatal("expected SubscriptionMatchesBindGen=true for agent-init at BindGen=0 before rebind")
+	}
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-other", sub.ID, 0) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false for mismatched agent")
+	}
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-init", sub.ID, 1) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false for future BindGen=1")
+	}
+
+	// Immediately after RebindSessionVersioned -> BindGen increments to 1, so BindGen=0 returns false!
+	rebound := svc.broker.RebindSessionVersioned(mcpSess, "agent-rebound", mcpSess, "host1", "", 2)
+	if len(rebound) != 1 || rebound[0].BindGen != 1 {
+		t.Fatalf("expected rebound BindGen=1, got %+v", rebound)
+	}
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-init", sub.ID, 0) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false for old agent-init at BindGen=0 after rebind")
+	}
+	if !svc.SubscriptionMatchesBindGen(mcpSess, "agent-rebound", sub.ID, 1) {
+		t.Fatal("expected SubscriptionMatchesBindGen=true for agent-rebound at BindGen=1")
+	}
+
+	// After unsub(), SubscriptionMatchesBindGen returns false.
+	unsub()
+	if svc.SubscriptionMatchesBindGen(mcpSess, "agent-rebound", sub.ID, 1) {
+		t.Fatal("expected SubscriptionMatchesBindGen=false after unsub")
+	}
+}

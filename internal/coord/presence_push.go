@@ -545,6 +545,35 @@ func (b *pushBroker) RebindSessionVersioned(mcpSessionID, newAgentID, newSession
 	return out
 }
 
+// SubscriptionMatchesBindGen reports whether subID is still registered and
+// matches expectedBindGen (and agentLower when provided) under b.mu.RLock().
+func (b *pushBroker) SubscriptionMatchesBindGen(mcpSessionLower, agentLower string, subID, expectedBindGen uint64) bool {
+	if b == nil || subID == 0 {
+		return false
+	}
+	mcpSessLow := strings.ToLower(strings.TrimSpace(mcpSessionLower))
+	agentLow := strings.ToLower(strings.TrimSpace(agentLower))
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return false
+	}
+	var sub *PushSubscription
+	if mcpSessLow != "" {
+		sub = b.bySession[mcpSessLow][subID]
+	}
+	if sub == nil && agentLow != "" {
+		sub = b.byAgent[agentLow][subID]
+	}
+	if sub == nil || sub.BindGen != expectedBindGen {
+		return false
+	}
+	if agentLow != "" && sub.AgentLower != agentLow {
+		return false
+	}
+	return true
+}
+
 // TryDeliverToSubscription performs a non-blocking send onto a live subscription
 // under b.mu.RLock() only if the subscription still matches expectedBindGen (and
 // agentLower when provided), so catch-up replay can never race with unsub(),
@@ -1318,6 +1347,16 @@ func (s *Service) HasSessionPush(sessionID string) bool {
 		return false
 	}
 	return s.broker.SessionStreamCount(sessionID) > 0
+}
+
+// SubscriptionMatchesBindGen reports whether the live push subscription subID
+// still belongs to agentID at expectedBindGen (i.e., has not been concurrently
+// rebound or closed).
+func (s *Service) SubscriptionMatchesBindGen(mcpSessionID, agentID string, subID, expectedBindGen uint64) bool {
+	if s == nil || s.broker == nil {
+		return false
+	}
+	return s.broker.SubscriptionMatchesBindGen(mcpSessionID, agentID, subID, expectedBindGen)
 }
 
 // RebindSessionPush dynamically binds any live push streams registered under

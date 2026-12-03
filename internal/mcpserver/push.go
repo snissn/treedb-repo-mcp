@@ -486,9 +486,11 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 		agentID = strings.TrimSpace(r.Header.Get("X-Agent-Id"))
 	}
 	var initialBindSeq uint64
-	if agentID == "" && mcpSess != "" {
-		agentID = strings.TrimSpace(initialBound.AgentID)
+	if mcpSess != "" {
 		initialBindSeq = initialBound.BindSeq
+		if agentID == "" {
+			agentID = strings.TrimSpace(initialBound.AgentID)
+		}
 	}
 	sessionID := strings.TrimSpace(q.Get("session_id"))
 	if sessionID == "" {
@@ -592,7 +594,23 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 
 	if agentID != "" {
-		if deliverUnread {
+		if mcpSess != "" {
+			if latest := s.lookupSessionAgent(mcpSess); latest.BindSeq > initialBindSeq && strings.TrimSpace(latest.AgentID) != "" {
+				rebindSess := strings.TrimSpace(latest.SessionID)
+				if rebindSess == "" {
+					rebindSess = sessionID
+				}
+				rebindHost := host
+				if rebindHost == "" {
+					rebindHost = strings.TrimSpace(latest.Host)
+				}
+				coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(latest.AgentID), rebindSess, rebindHost, repo, latest.BindSeq)
+			}
+		}
+		// Only replay initial unread mail if sub is still at its initial BindGen (0)
+		// for agentID; validate under broker lock before each write so a concurrent
+		// rebind cannot leak or mis-deliver superseded agent mail.
+		if deliverUnread && coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
 			unreadOnly := true
 			if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 				AgentID:    agentID,
@@ -608,6 +626,9 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 					if lastEventID != "" && m.ID <= lastEventID {
 						continue
 					}
+					if !coordSvc.SubscriptionMatchesBindGen(sessionKey, agentID, sub.ID, 0) {
+						break
+					}
 					if !writeNotif(m) {
 						return
 					}
@@ -616,19 +637,6 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 				if len(deliveredIDs) > 0 {
 					coordSvc.MarkDeliveredForSession(r.Context(), agentID, sessionID, deliveredIDs, "mcp-sse")
 				}
-			}
-		}
-		if mcpSess != "" {
-			if latest := s.lookupSessionAgent(mcpSess); latest.BindSeq > initialBindSeq && strings.TrimSpace(latest.AgentID) != "" {
-				rebindSess := strings.TrimSpace(latest.SessionID)
-				if rebindSess == "" {
-					rebindSess = sessionID
-				}
-				rebindHost := host
-				if rebindHost == "" {
-					rebindHost = strings.TrimSpace(latest.Host)
-				}
-				coordSvc.RebindSessionPushVersioned(r.Context(), sessionKey, strings.TrimSpace(latest.AgentID), rebindSess, rebindHost, repo, latest.BindSeq)
 			}
 		}
 	} else if mcpSess != "" {
