@@ -2,7 +2,9 @@ package coord
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -275,6 +277,8 @@ func TestRepoAliasNormalizationAndLegacyUnion(t *testing.T) {
 
 	if stats := svc.IndexStats(); stats.FullScanQueries != baseStats.FullScanQueries {
 		t.Fatalf("expected 0 new FullScanQueries across canonical/alias queries, before=%+v after=%+v", baseStats, stats)
+	} else if hits := stats.PerIndexHits[ColCoordTurns+".repo_lower"] - baseStats.PerIndexHits[ColCoordTurns+".repo_lower"]; hits == 0 {
+		t.Fatalf("expected %s.repo_lower index hits > 0 from ListTurnsAndSessions, got %+v", ColCoordTurns, stats.PerIndexHits)
 	}
 }
 
@@ -923,11 +927,210 @@ func TestPushBrokerTargetSessionIsolationAcrossSameAgentSubscriptions(t *testing
 		t.Fatalf("message addressed to S2 leaked to S1 subscription: %+v", leaked)
 	case <-time.After(60 * time.Millisecond):
 	}
-	if _, s1Marked := sent.DeliveredBy[sessionMarkerKey(sess1)]; s1Marked {
-		t.Fatalf("S1 must NOT be marked delivered in DeliveredBy: %+v", sent.DeliveredBy)
+	if _, s1Marked := sent.DeliveredBySession[sess1]; s1Marked {
+		t.Fatalf("S1 must NOT be marked delivered in DeliveredBySession: %+v", sent.DeliveredBySession)
 	}
-	if _, s2Marked := sent.DeliveredBy[sessionMarkerKey(sess2)]; !s2Marked {
-		t.Fatalf("expected S2 marked delivered in DeliveredBy: %+v", sent.DeliveredBy)
+	if _, s2Marked := sent.DeliveredBySession[sess2]; !s2Marked {
+		t.Fatalf("expected S2 marked delivered in DeliveredBySession: %+v", sent.DeliveredBySession)
+	}
+	if _, prefixed := sent.DeliveredBy[sessionMarkerKey(sess2)]; prefixed {
+		t.Fatalf("session marker must live in DeliveredBySession, not DeliveredBy: %+v", sent.DeliveredBy)
+	}
+}
+
+func TestAckAndDeliveredSessionNamespaceIsolationAndLegacyCompat(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const canonSess = "414b3b4d-e378-4651-8f1d-b31ba2f5380d"
+	literalSessionAgent := "session:" + canonSess
+
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "real-agent",
+		SessionID: canonSess,
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence: %v", err)
+	}
+
+	msg, err := svc.SendMessage(ctx, SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "*",
+		Repo:        "snissn/astra-work",
+		Body:        "namespace isolation test",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Ack by real-agent in canonSess records AckBy["real-agent"] and AckBySession[canonSess],
+	// keeping AckCount == 1 and NOT marking an unrelated agent literally named "session:<uuid>".
+	if _, err := svc.AckMessages(ctx, AckInput{
+		AgentID:   "real-agent",
+		SessionID: canonSess,
+		MessageID: msg.ID,
+	}); err != nil {
+		t.Fatalf("AckMessages: %v", err)
+	}
+	msgs := svc.ListMessages(ctx, MessageListOptions{Repo: "snissn/astra-work", Limit: 10})
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgs))
+	}
+	got := msgs[0]
+	if got.AckCount != 1 {
+		t.Fatalf("expected AckCount == 1, got %d (ack_by=%+v ack_by_session=%+v)", got.AckCount, got.AckBy, got.AckBySession)
+	}
+	if _, ok := got.AckBySession[canonSess]; !ok {
+		t.Fatalf("expected AckBySession[%s] set, got %+v", canonSess, got.AckBySession)
+	}
+	if _, ok := got.AckBy[literalSessionAgent]; ok {
+		t.Fatalf("AckBy must NOT contain prefixed session marker %q: %+v", literalSessionAgent, got.AckBy)
+	}
+	// Unrelated agent literally named "session:<canonSess>" still sees the broadcast as unread!
+	inbLiteral, err := svc.Inbox(ctx, InboxOptions{AgentID: literalSessionAgent})
+	if err != nil {
+		t.Fatalf("Inbox literalSessionAgent: %v", err)
+	}
+	if inbLiteral.UnreadCount != 1 {
+		t.Fatalf("expected unrelated agent %q to still see unread=1, got %d", literalSessionAgent, inbLiteral.UnreadCount)
+	}
+
+	// Legacy compatibility: records written with old "session:<id>" key inside AckBy/DeliveredBy
+	// are still recognized as acked/delivered for canonSess.
+	legacyRec := MessageRecord{
+		AckBy:       map[string]int64{sessionMarkerKey(canonSess): 123},
+		DeliveredBy: map[string]int64{sessionMarkerKey(canonSess): 123},
+	}
+	if isUnreadForIdentity(legacyRec, canonSess, map[string]struct{}{"real-agent": {}}) {
+		t.Fatal("expected legacy AckBy[\"session:\"+id] to remain recognized as read")
+	}
+	if !isDeliveredForIdentity(legacyRec, canonSess, map[string]struct{}{"real-agent": {}}) {
+		t.Fatal("expected legacy DeliveredBy[\"session:\"+id] to remain recognized as delivered")
+	}
+}
+
+func TestSessionlessLeaseCannotBeTakenOverAcrossSessionAliases(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const canonSess = "55555555-aaaa-4bbb-8ccc-555555555555"
+
+	// Agent A acquires a lease WITHOUT any session_id.
+	acq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/astra-work#PR-55",
+		Repo:       "snissn/astra-work",
+		AgentID:    "agent-a",
+		OwnedPaths: []string{"internal/sessionless"},
+		TTLSec:     600,
+	})
+	if err != nil || !acq.OK || acq.Lease == nil {
+		t.Fatalf("AcquireLease sessionless: err=%v res=%+v", err, acq)
+	}
+	leaseID := acq.Lease.LeaseID
+
+	// Later, A and B both report presence under canonical session S1.
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agent-a", SessionID: canonSess, Status: "working"})
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agent-b", SessionID: canonSess, Status: "working"})
+
+	// B MUST NOT be treated as co-holder of A's sessionless lease!
+	if res, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:  "snissn/astra-work#PR-55",
+		Repo:      "snissn/astra-work",
+		AgentID:   "agent-b",
+		SessionID: canonSess,
+		TTLSec:    600,
+	}); err != nil || res.OK || res.Conflict != "ACTIVE_LEASE_HELD" {
+		t.Fatalf("expected ACTIVE_LEASE_HELD for B on A's sessionless lease, got err=%v res=%+v", err, res)
+	}
+	if res, err := svc.HeartbeatLease(ctx, HeartbeatLeaseInput{
+		LeaseID:   leaseID,
+		AgentID:   "agent-b",
+		SessionID: canonSess,
+	}); err != nil || res.OK || res.Conflict != "NOT_LEASE_HOLDER" {
+		t.Fatalf("expected NOT_LEASE_HOLDER for B heartbeat on A's sessionless lease, got err=%v res=%+v", err, res)
+	}
+	if res, err := svc.ReleaseLease(ctx, ReleaseLeaseInput{
+		LeaseID:   leaseID,
+		AgentID:   "agent-b",
+		SessionID: canonSess,
+	}); err != nil || res.OK || res.Conflict != "NOT_LEASE_HOLDER" {
+		t.Fatalf("expected NOT_LEASE_HOLDER for B release on A's sessionless lease, got err=%v res=%+v", err, res)
+	}
+	if res, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource:   "snissn/astra-work#PR-56",
+		Repo:       "snissn/astra-work",
+		AgentID:    "agent-b",
+		SessionID:  canonSess,
+		OwnedPaths: []string{"internal/sessionless/x.go"},
+		TTLSec:     600,
+	}); err != nil || res.OK || res.Conflict != "OVERLAPPING_PATH_LEASE" {
+		t.Fatalf("expected OVERLAPPING_PATH_LEASE for B against A's sessionless lease, got err=%v res=%+v", err, res)
+	}
+}
+
+func TestConcurrentPopPiggybackAtomicClaimNoDuplicates(t *testing.T) {
+	ctx := context.Background()
+	svc, st := openTestCoordAt(t, t.TempDir())
+	defer func() {
+		svc.Close()
+		_ = st.Close()
+	}()
+
+	const canonSess = "66666666-aaaa-4bbb-8ccc-666666666666"
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "alias-1", SessionID: canonSess, Status: "working"})
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "alias-2", SessionID: canonSess, Status: "working"})
+
+	const totalMsgs = 10
+	for i := 0; i < totalMsgs; i++ {
+		if _, err := svc.SendMessage(ctx, SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   "alias-1",
+			Body:        fmt.Sprintf("concurrent piggyback msg #%d", i),
+		}); err != nil {
+			t.Fatalf("SendMessage #%d: %v", i, err)
+		}
+	}
+
+	var mu sync.Mutex
+	seen := make(map[string]int, totalMsgs)
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	aliases := []string{"alias-1", "alias-2", "alias-1", "alias-2"}
+	for _, al := range aliases {
+		wg.Add(1)
+		go func(agentID string) {
+			defer wg.Done()
+			<-startCh
+			for round := 0; round < 4; round++ {
+				msgs := svc.PopPiggybackMessagesForSession(ctx, agentID, canonSess, 10)
+				if len(msgs) > 0 {
+					mu.Lock()
+					for _, m := range msgs {
+						seen[m.ID]++
+					}
+					mu.Unlock()
+				}
+			}
+		}(al)
+	}
+	close(startCh)
+	wg.Wait()
+
+	if len(seen) != totalMsgs {
+		t.Fatalf("expected all %d messages claimed exactly once, got %d unique: %+v", totalMsgs, len(seen), seen)
+	}
+	for id, count := range seen {
+		if count != 1 {
+			t.Fatalf("message %s was piggyback-delivered %d times across concurrent aliases (want 1)", id, count)
+		}
 	}
 }
 

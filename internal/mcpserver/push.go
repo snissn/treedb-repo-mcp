@@ -171,56 +171,132 @@ type toolAgentPeek struct {
 	Action        string `json:"action"`
 }
 
+// resolveOrBindSessionAgent atomically reads and updates the bound agent/session
+// metadata for mcpSessionID under a single s.sessionMu.Lock(), ensuring an
+// implicit request (hasExplicitSession == false) never overwrites a newer
+// explicit canonical session bound concurrently by another request.
+func (s *Server) resolveOrBindSessionAgent(mcpSessionID string, explicit requestAgentMeta, hasExplicitSession bool) requestAgentMeta {
+	mcpSessionID = strings.TrimSpace(mcpSessionID)
+	if s == nil || mcpSessionID == "" {
+		return explicit
+	}
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.sessionAgents == nil {
+		s.sessionAgents = make(map[string]requestAgentMeta)
+	}
+	prev := s.sessionAgents[mcpSessionID]
+
+	resolved := prev
+	if explicit.AgentID != "" {
+		resolved.AgentID = explicit.AgentID
+	}
+	if explicit.Host != "" {
+		resolved.Host = explicit.Host
+	}
+	if hasExplicitSession && explicit.SessionID != "" {
+		resolved.SessionID = explicit.SessionID
+	} else if resolved.SessionID == "" {
+		if explicit.SessionID != "" {
+			resolved.SessionID = explicit.SessionID
+		} else {
+			resolved.SessionID = mcpSessionID
+		}
+	}
+	if resolved.TransportSessionID == "" {
+		resolved.TransportSessionID = mcpSessionID
+	}
+
+	if resolved.AgentID != "" {
+		if len(s.sessionAgents) > 2048 {
+			for k := range s.sessionAgents {
+				if k == mcpSessionID {
+					continue
+				}
+				delete(s.sessionAgents, k)
+				if len(s.sessionAgents) <= 1024 {
+					break
+				}
+			}
+		}
+		next := prev
+		if explicit.AgentID != "" {
+			next.AgentID = explicit.AgentID
+		}
+		if explicit.Host != "" {
+			next.Host = explicit.Host
+		}
+		if hasExplicitSession && explicit.SessionID != "" {
+			next.SessionID = explicit.SessionID
+		} else if next.SessionID == "" {
+			next.SessionID = resolved.SessionID
+		}
+		if next.TransportSessionID == "" {
+			next.TransportSessionID = mcpSessionID
+		}
+		s.sessionAgents[mcpSessionID] = next
+	}
+	return resolved
+}
+
 func (s *Server) resolveCallerAgent(ctx context.Context, args jsoncodec.RawMessage) (agentID, sessionID, host, repo, action string) {
 	meta := agentMetaFromContext(ctx)
 	mcpSess := mcpSessionIDFromContext(ctx)
-	if meta.AgentID == "" && mcpSess != "" {
-		bound := s.lookupSessionAgent(mcpSess)
-		if bound.AgentID != "" {
-			meta.AgentID = bound.AgentID
-		}
-		if meta.SessionID == "" {
-			meta.SessionID = bound.SessionID
-		}
-		if meta.Host == "" {
-			meta.Host = bound.Host
-		}
-	}
 	var peek toolAgentPeek
 	if len(args) > 0 {
 		_ = decodeToolAgentPeek(args, &peek)
 	}
-	agentID = strings.TrimSpace(meta.AgentID)
-	if agentID == "" {
-		agentID = strings.TrimSpace(peek.AgentID)
+	explicitAgent := strings.TrimSpace(meta.AgentID)
+	if explicitAgent == "" {
+		explicitAgent = strings.TrimSpace(peek.AgentID)
 	}
-	if agentID == "" {
-		agentID = strings.TrimSpace(peek.FromAgentID)
+	if explicitAgent == "" {
+		explicitAgent = strings.TrimSpace(peek.FromAgentID)
 	}
-	if agentID == "" {
-		agentID = strings.TrimSpace(peek.SourceAgentID)
+	if explicitAgent == "" {
+		explicitAgent = strings.TrimSpace(peek.SourceAgentID)
 	}
-	if agentID == "" {
-		agentID = strings.TrimSpace(peek.AddedBy)
+	if explicitAgent == "" {
+		explicitAgent = strings.TrimSpace(peek.AddedBy)
 	}
-	sessionID = s.resolveEffectiveSessionID(ctx, peek.SessionID)
-	host = strings.TrimSpace(meta.Host)
-	if host == "" {
-		host = strings.TrimSpace(peek.Host)
+	explicitSession := strings.TrimSpace(peek.SessionID)
+	hasExplicitSession := explicitSession != ""
+	if !hasExplicitSession {
+		metaSID := strings.TrimSpace(meta.SessionID)
+		if metaSID != "" && metaSID != mcpSess {
+			explicitSession = metaSID
+			hasExplicitSession = true
+		}
 	}
+	explicitHost := strings.TrimSpace(meta.Host)
+	if explicitHost == "" {
+		explicitHost = strings.TrimSpace(peek.Host)
+	}
+
+	if mcpSess != "" {
+		resolved := s.resolveOrBindSessionAgent(mcpSess, requestAgentMeta{
+			AgentID:   explicitAgent,
+			SessionID: explicitSession,
+			Host:      explicitHost,
+		}, hasExplicitSession)
+		agentID = resolved.AgentID
+		sessionID = resolved.SessionID
+		host = resolved.Host
+	} else {
+		agentID = explicitAgent
+		sessionID = explicitSession
+		if sessionID == "" {
+			sessionID = strings.TrimSpace(meta.SessionID)
+		}
+		host = explicitHost
+	}
+
 	repo = strings.TrimSpace(peek.Repo)
 	if repo == "" {
 		repo = strings.TrimSpace(peek.TargetRepo)
 	}
 	repo = s.canonicalRepoNameLocked(repo)
 	action = strings.ToLower(strings.TrimSpace(peek.Action))
-	if mcpSess != "" && agentID != "" {
-		s.bindSessionAgent(mcpSess, requestAgentMeta{
-			AgentID:   agentID,
-			SessionID: sessionID,
-			Host:      host,
-		})
-	}
 	return agentID, sessionID, host, repo, action
 }
 

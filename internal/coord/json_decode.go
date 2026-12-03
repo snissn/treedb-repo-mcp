@@ -57,12 +57,16 @@ func DecodeMessageRecord(data []byte, rec *MessageRecord) error {
 			rec.ExpiresAtISO, err = jsoncodec.String(val, dt, &scratch)
 		case "ack_by":
 			rec.AckBy, err = jsoncodec.Int64Map(val, dt)
+		case "ack_by_session":
+			rec.AckBySession, err = jsoncodec.Int64Map(val, dt)
 		case "ack_count":
 			rec.AckCount, err = jsoncodec.Int(val, dt)
 		case "unread":
 			rec.Unread, err = jsoncodec.Bool(val, dt)
 		case "delivered_by":
 			rec.DeliveredBy, err = jsoncodec.Int64Map(val, dt)
+		case "delivered_by_session":
+			rec.DeliveredBySession, err = jsoncodec.Int64Map(val, dt)
 		case "delivered_count":
 			rec.DeliveredCount, err = jsoncodec.Int(val, dt)
 		case "pushed_live_to":
@@ -206,6 +210,8 @@ func DecodeTurnRecord(data []byte, rec *TurnRecord) error {
 			rec.Host, err = jsoncodec.String(val, dt, &scratch)
 		case "repo":
 			rec.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "repo_lower":
+			rec.RepoLower, err = jsoncodec.String(val, dt, &scratch)
 		case "task_ref":
 			rec.TaskRef, err = jsoncodec.String(val, dt, &scratch)
 		case "branch":

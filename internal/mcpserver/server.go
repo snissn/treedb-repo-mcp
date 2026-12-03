@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -59,6 +60,7 @@ type Server struct {
 	codeOnly          bool
 	targets           []RepoTarget
 	byLower           map[string]int
+	repoEntries       atomic.Pointer[[]repoCanonicalEntry]
 	multiCtrl         MultiSyncController
 	dynCtrl           DynamicMultiController
 	sessionMu         sync.RWMutex
@@ -172,12 +174,14 @@ func New(st *store.Store, ctrl SyncController) *Server {
 	if memSvc == nil {
 		memSvc = memory.NewService(st)
 	}
-	return &Server{
+	srv := &Server{
 		store:  st,
 		engine: eng,
 		mem:    memSvc,
 		ctrl:   ctrl,
 	}
+	srv.refreshRepoEntriesLocked()
+	return srv
 }
 
 func (s *Server) activeStore() *store.Store {
@@ -232,16 +236,8 @@ func (s *Server) activeCoord() (*coord.Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries := snapshotRepoCanonicalEntries(s.allTargets())
-	if len(entries) > 0 {
-		svc.SetRepoCanonicalizer(func(raw string) string {
-			canon, _ := canonicalRepoFromEntries(entries, raw)
-			return canon
-		})
-		svc.SetRepoAliasesResolver(func(raw string) []string {
-			return repoAliasesFromEntries(entries, raw)
-		})
-	}
+	svc.SetRepoCanonicalizer(s.canonicalRepoName)
+	svc.SetRepoAliasesResolver(s.repoAliasesFor)
 	s.coord = svc
 	s.coordStore = st
 	return s.coord, nil
@@ -289,6 +285,7 @@ func (s *Server) SwapStore(newStore *store.Store) error {
 	s.store = newStore
 	s.engine = newEngine
 	s.mem = newMem
+	s.refreshRepoEntriesLocked()
 
 	s.coordMu.Lock()
 	oldCoord := s.coord

@@ -361,6 +361,47 @@ func (b *pushBroker) collectAliasesForSession(canonSessionLower string, dst map[
 	}
 }
 
+// identitySnapshot captures a single O(N) snapshot of canonical session <-> agent
+// bindings from active push subscriptions under one read lock.
+func (b *pushBroker) identitySnapshot() (bySess map[string][]string, byAgent map[string]string) {
+	if b == nil {
+		return nil, nil
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed || len(b.byAgent) == 0 {
+		return nil, nil
+	}
+	bySess = make(map[string][]string, len(b.byAgent))
+	byAgent = make(map[string]string, len(b.byAgent))
+	for low, subs := range b.byAgent {
+		var bestSess string
+		var bestConn int64 = -1
+		var seenSess map[string]struct{}
+		for _, sub := range subs {
+			if !isCanonicalSessionID(sub.SessionID) {
+				continue
+			}
+			sessLow := strings.ToLower(strings.TrimSpace(sub.SessionID))
+			if sub.ConnectedAt >= bestConn {
+				bestConn = sub.ConnectedAt
+				bestSess = sessLow
+			}
+			if seenSess == nil {
+				seenSess = make(map[string]struct{}, 2)
+			}
+			if _, dup := seenSess[sessLow]; !dup {
+				seenSess[sessLow] = struct{}{}
+				bySess[sessLow] = append(bySess[sessLow], low)
+			}
+		}
+		if bestSess != "" {
+			byAgent[low] = bestSess
+		}
+	}
+	return bySess, byAgent
+}
+
 // LiveTargetsFor returns the deduplicated agent IDs that currently have at
 // least one live push subscriber matching a message to toLower/broadcast/repoLower.
 func (b *pushBroker) LiveTargetsFor(toLower, fromLower, repoLower string, broadcast bool) []string {
@@ -1514,17 +1555,22 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	nowUnix := s.now().Unix()
 	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(aid, sessionID)
 	var candidates []MessageRecord
+	readComplete := true
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
-		candidates = s.loadMessagesByIDsLocked(ids)
+		candidates, readComplete = s.loadMessagesByIDsLocked(ids)
 	} else {
 		s.stats.recordFullScan()
-		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
+		if err := forEachDoc(s.msgCol, func(_, doc []byte) error {
 			var rec MessageRecord
-			if DecodeMessageRecord(doc, &rec) == nil {
-				candidates = append(candidates, rec)
+			if DecodeMessageRecord(doc, &rec) != nil {
+				readComplete = false
+				return nil
 			}
+			candidates = append(candidates, rec)
 			return nil
-		})
+		}); err != nil {
+			readComplete = false
+		}
 	}
 	s.mu.RUnlock()
 
@@ -1553,6 +1599,7 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 	if hasMore {
 		undelivered = undelivered[:limit]
 	}
+	claimComplete := true
 	if len(undelivered) > 0 && !s.readOnly {
 		ids := make([]string, 0, len(undelivered))
 		for _, m := range undelivered {
@@ -1562,10 +1609,21 @@ func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, s
 		if effSess == "" && canonSessionLower != "" {
 			effSess = canonSessionLower
 		}
-		s.MarkDeliveredForSession(ctx, aid, effSess, ids, "piggyback")
+		claimed, ok := s.markDeliveredForSessionInternal(aid, effSess, ids, "piggyback", true)
+		claimComplete = ok
+		if len(claimed) < len(undelivered) {
+			filtered := undelivered[:0]
+			for _, m := range undelivered {
+				if _, won := claimed[m.ID]; won {
+					filtered = append(filtered, m)
+				}
+			}
+			undelivered = filtered
+		}
 	}
-	// Advance bounded piggyLastSeq to curSeq only when no undelivered messages remain.
-	if !hasMore {
+	// Advance bounded piggyLastSeq to curSeq only when no undelivered messages
+	// remain AND the read + atomic delivery claim completed without errors.
+	if !hasMore && readComplete && claimComplete {
 		s.presence.piggyMu.Lock()
 		if canonSessionLower != "" {
 			s.presence.setPiggySeqLocked(sessionMarkerKey(canonSessionLower), curSeq)
@@ -1587,48 +1645,72 @@ func (s *Service) MarkDelivered(ctx context.Context, agentID string, messageIDs 
 // MarkDeliveredForSession records that messageIDs were pushed/delivered to
 // agentID (and its canonical session marker when bound), without marking them acked.
 func (s *Service) MarkDeliveredForSession(_ context.Context, agentID, sessionID string, messageIDs []string, mode string) {
+	_, _ = s.markDeliveredForSessionInternal(agentID, sessionID, messageIDs, mode, false)
+}
+
+func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
 	if s == nil || s.readOnly || s.msgCol == nil || len(messageIDs) == 0 {
-		return
+		return nil, true
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
 	if low == "" {
-		return
+		return nil, true
 	}
 	changed := false
+	complete := true
+	var claimed map[string]struct{}
+	if claimOnly {
+		claimed = make(map[string]struct{}, len(messageIDs))
+	}
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
 		if s.closed {
+			complete = false
 			return
 		}
 		nowUnix := s.now().Unix()
-		canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, sessionID)
-		sessMarker := sessionMarkerKey(canonSessionLower)
+		canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
 		for _, id := range messageIDs {
 			raw, err := doccodec.GetJSON(s.msgCol, []byte(id))
-			if err != nil || len(raw) == 0 {
+			if err != nil {
+				complete = false
+				continue
+			}
+			if len(raw) == 0 {
 				continue
 			}
 			var rec MessageRecord
 			if DecodeMessageRecord(raw, &rec) != nil {
+				complete = false
 				continue
 			}
+			if claimOnly {
+				// Atomic piggyback claim: skip any message already delivered or
+				// acked by another concurrent alias of this identity.
+				if isDeliveredForIdentity(rec, canonSessionLower, aliasLowers) || !isUnreadForIdentity(rec, canonSessionLower, aliasLowers) {
+					continue
+				}
+			}
 			if rec.DeliveredBy == nil {
-				rec.DeliveredBy = make(map[string]int64, 2)
+				rec.DeliveredBy = make(map[string]int64, 1)
 			}
 			recChanged := false
 			if _, already := rec.DeliveredBy[low]; !already {
 				rec.DeliveredBy[low] = nowUnix
 				recChanged = true
 			}
-			if sessMarker != "" {
-				if _, already := rec.DeliveredBy[sessMarker]; !already {
-					rec.DeliveredBy[sessMarker] = nowUnix
+			if canonSessionLower != "" {
+				if rec.DeliveredBySession == nil {
+					rec.DeliveredBySession = make(map[string]int64, 1)
+				}
+				if _, already := rec.DeliveredBySession[canonSessionLower]; !already {
+					rec.DeliveredBySession[canonSessionLower] = nowUnix
 					recChanged = true
 				}
 			}
 			if recChanged {
-				rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy)
+				rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
 				if rec.DeliveryMode == "" || rec.DeliveryMode == "queued" {
 					if mode != "" {
 						rec.DeliveryMode = mode
@@ -1636,10 +1718,18 @@ func (s *Service) MarkDeliveredForSession(_ context.Context, agentID, sessionID 
 						rec.DeliveryMode = "delivered"
 					}
 				}
-				if updated, err := jsoncodec.Marshal(rec); err == nil {
-					if s.putDoc(s.msgCol, []byte(id), updated) == nil {
-						changed = true
-					}
+				updated, mErr := jsoncodec.Marshal(rec)
+				if mErr != nil {
+					complete = false
+					continue
+				}
+				if pErr := s.putDoc(s.msgCol, []byte(id), updated); pErr != nil {
+					complete = false
+					continue
+				}
+				changed = true
+				if claimOnly {
+					claimed[id] = struct{}{}
 				}
 			}
 		}
@@ -1649,6 +1739,7 @@ func (s *Service) MarkDeliveredForSession(_ context.Context, agentID, sessionID 
 		// and without holding s.mu so readers are never stalled.
 		_ = s.flushManagerOnlyUnlocked()
 	}
+	return claimed, complete
 }
 
 func (s *Service) loadPresenceByIDsLocked(ids [][]byte) []AgentPresenceRecord {
@@ -2021,13 +2112,82 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			canonSessionLower string
 			aliasLowers       map[string]struct{}
 		}
+		// Build O(N) session -> aliases snapshots ONCE outside the per-agent loop
+		// so large fleets do not trigger O(N^2) broker/cache scans.
+		brokerBySess, brokerAgentSess := s.broker.identitySnapshot()
+		var cacheBySess map[string][]string
+		var cacheAgentSess map[string]string
+		if s.presence != nil {
+			s.presence.cacheMu.Lock()
+			if len(s.presence.cache) > 0 {
+				cacheBySess = make(map[string][]string, len(s.presence.cache))
+				cacheAgentSess = make(map[string]string, len(s.presence.cache))
+				for low, entry := range s.presence.cache {
+					if isCanonicalSessionID(entry.rec.SessionID) {
+						sessLow := strings.ToLower(strings.TrimSpace(entry.rec.SessionID))
+						cacheBySess[sessLow] = append(cacheBySess[sessLow], low)
+						cacheAgentSess[low] = sessLow
+					}
+				}
+			}
+			s.presence.cacheMu.Unlock()
+		}
+
 		identities := make([]coalescedIdentity, len(coalesced))
+		dbSessAliases := make(map[string][]string)
 		s.mu.RLock()
+		canUseSessIdx := !s.closed && s.presenceCol != nil && (!s.readOnly || collectionHasIndex(s.presenceCol, "session_lower"))
 		for i, a := range coalesced {
-			canonSess, aliasLowers := s.resolveSessionIdentityLocked(a.AgentID, a.SessionID)
+			agentLow := strings.ToLower(strings.TrimSpace(a.AgentID))
+			aliasLowers := make(map[string]struct{}, 2+len(a.AliasIDs))
+			if agentLow != "" {
+				aliasLowers[agentLow] = struct{}{}
+			}
 			for _, al := range a.AliasIDs {
 				if low := strings.ToLower(strings.TrimSpace(al)); low != "" {
 					aliasLowers[low] = struct{}{}
+				}
+			}
+			canonSess := ""
+			if isCanonicalSessionID(a.SessionID) {
+				canonSess = strings.ToLower(strings.TrimSpace(a.SessionID))
+			} else if agentLow != "" {
+				if cs := cacheAgentSess[agentLow]; cs != "" {
+					canonSess = cs
+				} else if cs := brokerAgentSess[agentLow]; cs != "" {
+					canonSess = cs
+				} else if !s.closed && s.presenceCol != nil {
+					if raw, err := doccodec.GetJSON(s.presenceCol, []byte(agentLow)); err == nil && len(raw) > 0 {
+						var rec AgentPresenceRecord
+						if DecodeAgentPresenceRecord(raw, &rec) == nil && isCanonicalSessionID(rec.SessionID) {
+							canonSess = strings.ToLower(strings.TrimSpace(rec.SessionID))
+						}
+					}
+				}
+			}
+			if canonSess != "" {
+				for _, low := range cacheBySess[canonSess] {
+					aliasLowers[low] = struct{}{}
+				}
+				for _, low := range brokerBySess[canonSess] {
+					aliasLowers[low] = struct{}{}
+				}
+				if canUseSessIdx {
+					cached, seen := dbSessAliases[canonSess]
+					if !seen {
+						if ids, err := s.presenceCol.FindByIndexValue("session_lower", canonSess); err == nil {
+							s.stats.recordIndexed(ColAgentPresence, "session_lower")
+							for _, id := range ids {
+								if low := strings.ToLower(strings.TrimSpace(string(id))); low != "" {
+									cached = append(cached, low)
+								}
+							}
+						}
+						dbSessAliases[canonSess] = cached
+					}
+					for _, low := range cached {
+						aliasLowers[low] = struct{}{}
+					}
 				}
 			}
 			identities[i] = coalescedIdentity{

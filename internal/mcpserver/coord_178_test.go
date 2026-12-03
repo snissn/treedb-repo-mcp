@@ -647,3 +647,100 @@ func TestNewMultiWithoutDynCtrlExcludesCollidingRepoAliases(t *testing.T) {
 		t.Fatalf("expected 1 org/repo-a lease via unambiguous alias suffix legacy-a, got %s", listLegacy)
 	}
 }
+
+func TestResolveOrBindSessionAgentPreservesExplicitSessionUnderConcurrency(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		RepoDir:       tmp,
+		DataDir:       filepath.Join(tmp, "db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.New(st, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	const mcpSess = "mcp-concurrent-sess-1"
+	const canonSess1 = "11111111-aaaa-4bbb-8ccc-111111111111"
+	const canonSess2 = "22222222-dddd-4eee-8fff-222222222222"
+
+	post := func(args map[string]any) {
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "agent_activity", "arguments": args},
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Mcp-Session-Id", mcpSess)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}
+
+	// Bind initial canonical session S1.
+	post(map[string]any{"agent_id": "agy-race", "session_id": canonSess1, "heartbeat": true})
+
+	// Race implicit calls (no session_id) against an explicit switch to canonSess2.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				post(map[string]any{"agent_id": "agy-race"})
+			}
+		}()
+	}
+	post(map[string]any{"agent_id": "agy-race", "session_id": canonSess2, "heartbeat": true})
+	wg.Wait()
+
+	// Final implicit call must observe canonSess2 (NOT reverted back to canonSess1!).
+	// Verify by checking active_agents presence updated to canonSess2.
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "agent_activity", "arguments": map[string]any{"agent_id": "agy-race"}},
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Mcp-Session-Id", mcpSess)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("final agent_activity: %v", err)
+	}
+	defer resp.Body.Close()
+	var env struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode final agent_activity: %v", err)
+	}
+	var actResp struct {
+		ActiveAgents []coord.AgentSummary `json:"active_agents"`
+	}
+	if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &actResp); err != nil {
+		t.Fatalf("decode active_agents: %v", err)
+	}
+	foundS2 := false
+	for _, a := range actResp.ActiveAgents {
+		if a.AgentID == "agy-race" && a.SessionID == canonSess2 {
+			foundS2 = true
+		}
+	}
+	if !foundS2 {
+		t.Fatalf("expected agy-race bound to %s after concurrent implicit calls, got %+v", canonSess2, actResp.ActiveAgents)
+	}
+}

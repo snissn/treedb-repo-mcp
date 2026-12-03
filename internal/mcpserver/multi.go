@@ -34,6 +34,7 @@ type DynamicMultiController interface {
 	DefaultRepo() string
 	AllowRepoAdmin() bool
 	CanonicalRepoName(raw string) string
+	RepoAliasesFor(raw string) []string
 	RegisterRepo(ctx context.Context, req daemon.RegisterRepoRequest) (daemon.RegisterRepoResult, error)
 	RemoveRepo(ctx context.Context, name string, force, deleteData bool) error
 	ControlStore() *telemetry.ControlStore
@@ -104,6 +105,7 @@ func NewMulti(targets []RepoTarget, multiCtrl MultiSyncController) (*Server, err
 	if dyn, ok := multiCtrl.(DynamicMultiController); ok {
 		srv.dynCtrl = dyn
 	}
+	srv.refreshRepoEntriesLocked()
 	return srv, nil
 }
 
@@ -264,6 +266,8 @@ func canonicalRepoFromEntries(entries []repoCanonicalEntry, raw string) (string,
 	ghAmbig := false
 	var suffixMatch *repoCanonicalEntry
 	suffixAmbig := false
+	var ghSuffixMatch *repoCanonicalEntry
+	ghSuffixAmbig := false
 	for i := range entries {
 		e := &entries[i]
 		nameLow := strings.ToLower(e.Name)
@@ -291,6 +295,13 @@ func canonicalRepoFromEntries(entries []repoCanonicalEntry, raw string) (string,
 				aliasMatch = e
 			}
 		}
+		if suffixHit {
+			if suffixMatch != nil && suffixMatch != e {
+				suffixAmbig = true
+			} else {
+				suffixMatch = e
+			}
+		}
 		ghLow := strings.ToLower(e.GitHubRepo)
 		if ghLow != "" {
 			if ghLow == lower {
@@ -300,15 +311,12 @@ func canonicalRepoFromEntries(entries []repoCanonicalEntry, raw string) (string,
 					ghMatch = e
 				}
 			}
-			if !suffixHit && strings.HasSuffix(ghLow, suffix) {
-				suffixHit = true
-			}
-		}
-		if suffixHit {
-			if suffixMatch != nil && suffixMatch != e {
-				suffixAmbig = true
-			} else {
-				suffixMatch = e
+			if strings.HasSuffix(ghLow, suffix) {
+				if ghSuffixMatch != nil && ghSuffixMatch != e {
+					ghSuffixAmbig = true
+				} else {
+					ghSuffixMatch = e
+				}
 			}
 		}
 	}
@@ -327,11 +335,20 @@ func canonicalRepoFromEntries(entries []repoCanonicalEntry, raw string) (string,
 		}
 		return ghMatch.GitHubRepo, ghMatch
 	}
-	if suffixMatch != nil && !suffixAmbig {
+	if suffixMatch != nil {
+		if suffixAmbig {
+			return trimmed, nil
+		}
 		if suffixMatch.Name != "" {
 			return suffixMatch.Name, suffixMatch
 		}
 		return suffixMatch.GitHubRepo, suffixMatch
+	}
+	if ghSuffixMatch != nil && !ghSuffixAmbig {
+		if ghSuffixMatch.Name != "" {
+			return ghSuffixMatch.Name, ghSuffixMatch
+		}
+		return ghSuffixMatch.GitHubRepo, ghSuffixMatch
 	}
 	return trimmed, nil
 }
@@ -356,6 +373,11 @@ func repoAliasesFromEntries(entries []repoCanonicalEntry, raw string) []string {
 			return
 		}
 		k := strings.ToLower(v)
+		// Never allow a mounted repo (e.g. "team/global") to absorb the
+		// reserved cross-repo "global" namespace into its alias set.
+		if k == "global" {
+			return
+		}
 		if _, dup := seen[k]; dup {
 			return
 		}
@@ -387,6 +409,28 @@ func repoAliasesFromEntries(entries []repoCanonicalEntry, raw string) []string {
 	return out
 }
 
+// refreshRepoEntriesLocked atomically publishes the server's static/single-repo
+// canonical entry snapshot so canonicalRepoName and repoAliasesFor stay live
+// across SwapStore without acquiring s.runtimeMu. Caller must hold s.runtimeMu
+// (or be in a constructor before publication).
+func (s *Server) refreshRepoEntriesLocked() {
+	if s == nil || s.dynCtrl != nil {
+		return
+	}
+	entries := snapshotRepoCanonicalEntries(s.allTargets())
+	s.repoEntries.Store(&entries)
+}
+
+func (s *Server) loadStaticRepoEntries() []repoCanonicalEntry {
+	if s == nil {
+		return nil
+	}
+	if ptr := s.repoEntries.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
+}
+
 // canonicalRepoNameLocked resolves raw to its canonical mounted repo name without
 // substituting default_repo on empty input. Caller must hold s.runtimeMu.RLock().
 func (s *Server) canonicalRepoNameLocked(raw string) string {
@@ -403,14 +447,17 @@ func (s *Server) canonicalRepoNameLocked(raw string) string {
 	if s.dynCtrl != nil {
 		return s.dynCtrl.CanonicalRepoName(trimmed)
 	}
-	entries := snapshotRepoCanonicalEntries(s.allTargets())
+	entries := s.loadStaticRepoEntries()
+	if len(entries) == 0 {
+		entries = snapshotRepoCanonicalEntries(s.allTargets())
+	}
 	canon, _ := canonicalRepoFromEntries(entries, trimmed)
 	return canon
 }
 
 // canonicalRepoName resolves raw to its canonical mounted repo name safely from
-// callers NOT holding s.runtimeMu (e.g. recordToolTelemetry and serveMCPSSE).
-// Empty input always returns "" (never substitutes default_repo).
+// any context (with or without s.runtimeMu held, including coord callbacks,
+// recordToolTelemetry, and serveMCPSSE). Empty input always returns "".
 func (s *Server) canonicalRepoName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -425,11 +472,29 @@ func (s *Server) canonicalRepoName(raw string) string {
 	if s.dynCtrl != nil {
 		return s.dynCtrl.CanonicalRepoName(trimmed)
 	}
-	s.runtimeMu.RLock()
-	entries := snapshotRepoCanonicalEntries(s.allTargets())
-	s.runtimeMu.RUnlock()
+	entries := s.loadStaticRepoEntries()
 	canon, _ := canonicalRepoFromEntries(entries, trimmed)
 	return canon
+}
+
+// repoAliasesFor returns the deduplicated canonical + unambiguous alias keys for
+// raw safely from any context (with or without s.runtimeMu held).
+func (s *Server) repoAliasesFor(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.EqualFold(trimmed, "global") {
+		return []string{"global"}
+	}
+	if s == nil {
+		return []string{trimmed}
+	}
+	if s.dynCtrl != nil {
+		return s.dynCtrl.RepoAliasesFor(trimmed)
+	}
+	entries := s.loadStaticRepoEntries()
+	return repoAliasesFromEntries(entries, trimmed)
 }
 
 func (s *Server) resolveOneTarget(requested string) (RepoTarget, error) {

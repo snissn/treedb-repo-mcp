@@ -48,34 +48,36 @@ type SendMessageInput struct {
 
 // MessageRecord is a persisted agent-to-agent message stored in TreeDB.
 type MessageRecord struct {
-	ID               string           `json:"id"`
-	FromAgentID      string           `json:"from_agent_id"`
-	FromLower        string           `json:"from_lower,omitempty"`
-	FromSessionID    string           `json:"from_session_id,omitempty"`
-	FromSessionLower string           `json:"from_session_lower,omitempty"`
-	ToAgentID        string           `json:"to_agent_id"`
-	ToLower          string           `json:"to_lower,omitempty"`
-	Broadcast        bool             `json:"broadcast,omitempty"`
-	Subject          string           `json:"subject,omitempty"`
-	Body             string           `json:"body"`
-	Repo             string           `json:"repo,omitempty"`
-	RepoLower        string           `json:"repo_lower,omitempty"`
-	TaskRef          string           `json:"task_ref,omitempty"`
-	ThreadID         string           `json:"thread_id,omitempty"`
-	ThreadLower      string           `json:"thread_lower,omitempty"`
-	Priority         string           `json:"priority"`
-	CreatedAt        int64            `json:"created_at"`
-	CreatedAtISO     string           `json:"created_at_iso"`
-	ExpiresAt        int64            `json:"expires_at"`
-	ExpiresAtISO     string           `json:"expires_at_iso"`
-	AckBy            map[string]int64 `json:"ack_by,omitempty"`
-	AckCount         int              `json:"ack_count"`
-	Unread           bool             `json:"unread,omitempty"`
-	DeliveredBy      map[string]int64 `json:"delivered_by,omitempty"`
-	DeliveredCount   int              `json:"delivered_count,omitempty"`
-	PushedLiveTo     []string         `json:"pushed_live_to,omitempty"`
-	PushedLiveCount  int              `json:"pushed_live_count,omitempty"`
-	DeliveryMode     string           `json:"delivery_mode,omitempty"` // live_push | piggyback | queued
+	ID                 string           `json:"id"`
+	FromAgentID        string           `json:"from_agent_id"`
+	FromLower          string           `json:"from_lower,omitempty"`
+	FromSessionID      string           `json:"from_session_id,omitempty"`
+	FromSessionLower   string           `json:"from_session_lower,omitempty"`
+	ToAgentID          string           `json:"to_agent_id"`
+	ToLower            string           `json:"to_lower,omitempty"`
+	Broadcast          bool             `json:"broadcast,omitempty"`
+	Subject            string           `json:"subject,omitempty"`
+	Body               string           `json:"body"`
+	Repo               string           `json:"repo,omitempty"`
+	RepoLower          string           `json:"repo_lower,omitempty"`
+	TaskRef            string           `json:"task_ref,omitempty"`
+	ThreadID           string           `json:"thread_id,omitempty"`
+	ThreadLower        string           `json:"thread_lower,omitempty"`
+	Priority           string           `json:"priority"`
+	CreatedAt          int64            `json:"created_at"`
+	CreatedAtISO       string           `json:"created_at_iso"`
+	ExpiresAt          int64            `json:"expires_at"`
+	ExpiresAtISO       string           `json:"expires_at_iso"`
+	AckBy              map[string]int64 `json:"ack_by,omitempty"`
+	AckBySession       map[string]int64 `json:"ack_by_session,omitempty"`
+	AckCount           int              `json:"ack_count"`
+	Unread             bool             `json:"unread,omitempty"`
+	DeliveredBy        map[string]int64 `json:"delivered_by,omitempty"`
+	DeliveredBySession map[string]int64 `json:"delivered_by_session,omitempty"`
+	DeliveredCount     int              `json:"delivered_count,omitempty"`
+	PushedLiveTo       []string         `json:"pushed_live_to,omitempty"`
+	PushedLiveCount    int              `json:"pushed_live_count,omitempty"`
+	DeliveryMode       string           `json:"delivery_mode,omitempty"` // live_push | piggyback | queued
 }
 
 // InboxOptions filters agent_message(action="inbox").
@@ -275,6 +277,7 @@ type TurnRecord struct {
 	SessionID    string   `json:"session_id"`
 	Host         string   `json:"host,omitempty"`
 	Repo         string   `json:"repo,omitempty"`
+	RepoLower    string   `json:"repo_lower,omitempty"`
 	TaskRef      string   `json:"task_ref,omitempty"`
 	Branch       string   `json:"branch,omitempty"`
 	HeadSHA      string   `json:"head_sha,omitempty"`
@@ -566,6 +569,7 @@ func (s *Service) ensureCollections() error {
 			Indexes: []collections.IndexDefinition{
 				{Name: "agent_id", Field: "agent_id", ValueType: collections.IndexValueString},
 				{Name: "repo", Field: "repo", ValueType: collections.IndexValueString},
+				{Name: "repo_lower", Field: "repo_lower", ValueType: collections.IndexValueString},
 				{Name: "status", Field: "status", ValueType: collections.IndexValueString},
 				{Name: "created_at", Field: "created_at", ValueType: collections.IndexValueInt64},
 			},
@@ -1006,16 +1010,19 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 			rec.PushedLiveTo = accepted
 			rec.PushedLiveCount = len(accepted)
 			rec.DeliveryMode = "live_push"
-			rec.DeliveredBy = make(map[string]int64, len(accepted)+len(acceptedSessions))
+			rec.DeliveredBy = make(map[string]int64, len(accepted))
 			for _, target := range accepted {
 				rec.DeliveredBy[strings.ToLower(target)] = now.Unix()
 			}
-			for _, sessLow := range acceptedSessions {
-				if marker := sessionMarkerKey(sessLow); marker != "" {
-					rec.DeliveredBy[marker] = now.Unix()
+			if len(acceptedSessions) > 0 {
+				rec.DeliveredBySession = make(map[string]int64, len(acceptedSessions))
+				for _, sessLow := range acceptedSessions {
+					if sessLow != "" {
+						rec.DeliveredBySession[sessLow] = now.Unix()
+					}
 				}
 			}
-			rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy)
+			rec.DeliveredCount = countIdentityMarkers(rec.DeliveredBy, rec.DeliveredBySession)
 			if updated, mErr := jsoncodec.Marshal(rec); mErr == nil {
 				_ = s.putDoc(s.msgCol, []byte(rec.ID), updated)
 			}
@@ -1035,12 +1042,9 @@ func sessionMarkerKey(canonSessionLower string) string {
 	return "session:" + canonSessionLower
 }
 
-func countIdentityMarkers(markers map[string]int64) int {
-	if len(markers) == 0 {
-		return 0
-	}
+func countIdentityMarkers(agentMarkers, sessionMarkers map[string]int64) int {
 	agents := 0
-	for k := range markers {
+	for k := range agentMarkers {
 		if !strings.HasPrefix(k, "session:") {
 			agents++
 		}
@@ -1048,7 +1052,10 @@ func countIdentityMarkers(markers map[string]int64) int {
 	if agents > 0 {
 		return agents
 	}
-	return len(markers)
+	if len(sessionMarkers) > 0 {
+		return len(sessionMarkers)
+	}
+	return len(agentMarkers)
 }
 
 func isFromSameIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
@@ -1092,10 +1099,14 @@ func isUnreadForIdentity(rec MessageRecord, canonSessionLower string, aliasLower
 	if len(aliasLowers) == 0 && canonSessionLower == "" {
 		return rec.AckCount == 0
 	}
-	if len(rec.AckBy) == 0 {
+	if len(rec.AckBy) == 0 && len(rec.AckBySession) == 0 {
 		return true
 	}
 	if canonSessionLower != "" {
+		if _, acked := rec.AckBySession[canonSessionLower]; acked {
+			return false
+		}
+		// Backward-compatibility check for legacy records written with "session:" prefix in AckBy.
 		if _, acked := rec.AckBy[sessionMarkerKey(canonSessionLower)]; acked {
 			return false
 		}
@@ -1109,10 +1120,14 @@ func isUnreadForIdentity(rec MessageRecord, canonSessionLower string, aliasLower
 }
 
 func isDeliveredForIdentity(rec MessageRecord, canonSessionLower string, aliasLowers map[string]struct{}) bool {
-	if len(rec.DeliveredBy) == 0 {
+	if len(rec.DeliveredBy) == 0 && len(rec.DeliveredBySession) == 0 {
 		return false
 	}
 	if canonSessionLower != "" {
+		if _, ok := rec.DeliveredBySession[canonSessionLower]; ok {
+			return true
+		}
+		// Backward-compatibility check for legacy records written with "session:" prefix in DeliveredBy.
 		if _, ok := rec.DeliveredBy[sessionMarkerKey(canonSessionLower)]; ok {
 			return true
 		}
@@ -1176,7 +1191,7 @@ func (s *Service) Inbox(_ context.Context, opts InboxOptions) (InboxResponse, er
 	unreadTotal := 0
 	var candidates []MessageRecord
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
-		candidates = s.loadMessagesByIDsLocked(ids)
+		candidates, _ = s.loadMessagesByIDsLocked(ids)
 	} else {
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
@@ -1247,7 +1262,7 @@ func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix
 	count := 0
 	var candidates []MessageRecord
 	if ids, ok := s.findMessageIDsForIdentityLocked(aliasLowers, canonSessionLower); ok {
-		candidates = s.loadMessagesByIDsLocked(ids)
+		candidates, _ = s.loadMessagesByIDsLocked(ids)
 	} else {
 		s.stats.recordFullScan()
 		_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
@@ -1341,7 +1356,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	var candidates []MessageRecord
 	if len(idSets) > 0 {
 		s.stats.recordIndexed(ColAgentMessages, usedIdx...)
-		candidates = s.loadMessagesByIDsLocked(intersectIDSets(idSets))
+		candidates, _ = s.loadMessagesByIDsLocked(intersectIDSets(idSets))
 	} else {
 		// Unfiltered list: bound by recent 30d created_at range first via TreeDB index.
 		if ids, _, err := s.msgCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
@@ -1349,7 +1364,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 			Upper: collections.IndexRangeBound{Unbounded: true},
 		}); err == nil && (len(ids) > 0 || !opts.IncludeExpired) {
 			s.stats.recordIndexed(ColAgentMessages, "created_at")
-			candidates = s.loadMessagesByIDsLocked(ids)
+			candidates, _ = s.loadMessagesByIDsLocked(ids)
 		} else {
 			s.stats.recordFullScan()
 			_ = forEachDoc(s.msgCol, func(_, doc []byte) error {
@@ -1449,7 +1464,6 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 		}
 		nowUnix := s.now().Unix()
 		canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, in.SessionID)
-		sessMarker := sessionMarkerKey(canonSessionLower)
 
 		res = AckResult{AgentID: agentID}
 		for _, id := range ids {
@@ -1469,21 +1483,24 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 				continue
 			}
 			if rec.AckBy == nil {
-				rec.AckBy = make(map[string]int64, 2)
+				rec.AckBy = make(map[string]int64, 1)
 			}
 			recChanged := false
 			if _, already := rec.AckBy[agentLower]; !already {
 				rec.AckBy[agentLower] = nowUnix
 				recChanged = true
 			}
-			if sessMarker != "" {
-				if _, already := rec.AckBy[sessMarker]; !already {
-					rec.AckBy[sessMarker] = nowUnix
+			if canonSessionLower != "" {
+				if rec.AckBySession == nil {
+					rec.AckBySession = make(map[string]int64, 1)
+				}
+				if _, already := rec.AckBySession[canonSessionLower]; !already {
+					rec.AckBySession[canonSessionLower] = nowUnix
 					recChanged = true
 				}
 			}
 			if recChanged {
-				rec.AckCount = countIdentityMarkers(rec.AckBy)
+				rec.AckCount = countIdentityMarkers(rec.AckBy, rec.AckBySession)
 				updated, mErr := jsoncodec.Marshal(rec)
 				if mErr != nil {
 					err = mErr
@@ -1512,7 +1529,7 @@ func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error)
 	return res, nil
 }
 
-func leaseOwnedByIdentity(rec LeaseRecord, agentID, rawSessionID, callerSess string, callerAliases map[string]struct{}) bool {
+func leaseOwnedByIdentity(rec LeaseRecord, agentID, rawSessionID, callerSess string) bool {
 	holderSessTrim := strings.TrimSpace(rec.HolderSessionID)
 	holderCanon := ""
 	if isCanonicalSessionID(holderSessTrim) {
@@ -1529,33 +1546,15 @@ func leaseOwnedByIdentity(rec LeaseRecord, agentID, rawSessionID, callerSess str
 		}
 		return true
 	}
-	// Cross-alias ownership:
-	// 1. If the lease has a recorded HolderSessionID, require it to be canonical
-	//    and match the caller's resolved canonical session (never accept current
-	//    presence aliases from a different session after the original agent moved
-	//    to a new session).
-	if holderSessTrim != "" {
-		if holderCanon == "" {
-			return false
-		}
-		return callerSess != "" && callerSess == holderCanon
-	}
-	// 2. Legacy lease with no HolderSessionID recorded: allow co-holder only when
-	//    the caller has a canonical session whose alias set contains HolderAgentID.
-	if callerSess != "" {
-		holderLow := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
-		if holderLow != "" {
-			if _, ok := callerAliases[holderLow]; ok {
-				return true
-			}
-		}
-	}
-	return false
+	// Cross-alias ownership requires a canonical HolderSessionID on the lease
+	// matching the caller's resolved canonical session. Sessionless or
+	// non-canonical leases only match their exact HolderAgentID.
+	return holderCanon != "" && callerSess != "" && callerSess == holderCanon
 }
 
 func (s *Service) isLeaseHolderLocked(rec LeaseRecord, agentID, sessionID string) bool {
-	callerSess, callerAliases := s.resolveSessionIdentityLocked(agentID, sessionID)
-	return leaseOwnedByIdentity(rec, agentID, sessionID, callerSess, callerAliases)
+	callerSess, _ := s.resolveSessionIdentityLocked(agentID, sessionID)
+	return leaseOwnedByIdentity(rec, agentID, sessionID, callerSess)
 }
 
 func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID string, ownedPaths []string, now time.Time) []LeaseRecord {
@@ -1563,7 +1562,7 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID s
 	if len(ownedPaths) == 0 || len(repoKeys) == 0 {
 		return nil
 	}
-	canonSessionLower, aliasLowers := s.resolveSessionIdentityLocked(agentID, sessionID)
+	canonSessionLower, _ := s.resolveSessionIdentityLocked(agentID, sessionID)
 	var conflicts []LeaseRecord
 
 	// Use normalized TreeDB repo_lower (canonical + aliases union) ∩ state="active"
@@ -1601,7 +1600,7 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID s
 		if !s.repoMatchesKeys(other.Repo, repoKeys) {
 			continue
 		}
-		if leaseOwnedByIdentity(other, agentID, sessionID, canonSessionLower, aliasLowers) {
+		if leaseOwnedByIdentity(other, agentID, sessionID, canonSessionLower) {
 			continue
 		}
 		if pathSlicesOverlap(ownedPaths, other.OwnedPaths) {
@@ -2665,6 +2664,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 			CreatedAt:    now.Unix(),
 			CreatedAtISO: now.Format(time.RFC3339),
 		}
+		populateTurnLowerFields(&rec)
 		raw, mErr := jsoncodec.Marshal(rec)
 		if mErr != nil {
 			err = mErr
@@ -2723,24 +2723,53 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 		cutoff = s.now().Add(-time.Duration(sinceMinutes) * time.Minute).Unix()
 	}
 
+	var candidates []TurnRecord
+	var idSets [][][]byte
+	var usedIdx []string
+	if len(repoKeys) > 0 && (!s.readOnly || collectionHasIndex(s.turnCol, "repo_lower")) {
+		if ids, err := findByRepoLowerKeys(s.turnCol, repoKeys); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "repo_lower")
+		}
+	}
+	if cutoff > 0 && (!s.readOnly || collectionHasIndex(s.turnCol, "created_at")) {
+		if ids, _, err := s.turnCol.FindByIndexRange("created_at", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: cutoff, Inclusive: true},
+			Upper: collections.IndexRangeBound{Unbounded: true},
+		}); err == nil {
+			idSets = append(idSets, ids)
+			usedIdx = append(usedIdx, "created_at")
+		}
+	}
+	if len(idSets) > 0 {
+		s.stats.recordIndexed(ColCoordTurns, usedIdx...)
+		candidates = s.loadTurnsByIDsLocked(intersectIDSets(idSets))
+	} else {
+		s.stats.recordFullScan()
+		_ = forEachDoc(s.turnCol, func(_, doc []byte) error {
+			var rec TurnRecord
+			if DecodeTurnRecord(doc, &rec) == nil {
+				candidates = append(candidates, rec)
+			}
+			return nil
+		})
+	}
+	s.mu.RUnlock()
+
 	var turns []TurnRecord
 	sessMap := make(map[string]*SessionSummary)
-	_ = forEachDoc(s.turnCol, func(_, doc []byte) error {
-		var rec TurnRecord
-		if err := DecodeTurnRecord(doc, &rec); err != nil {
-			return nil
-		}
+	for _, rec := range candidates {
 		if cutoff > 0 && rec.CreatedAt < cutoff {
-			return nil
+			continue
 		}
 		if len(repoKeys) > 0 && !s.repoMatchesKeys(rec.Repo, repoKeys) {
-			return nil
+			continue
 		}
 		if agentLower != "" && strings.ToLower(rec.AgentID) != agentLower {
-			return nil
+			continue
 		}
 		if statusLower != "" && strings.ToLower(rec.Status) != statusLower {
-			return nil
+			continue
 		}
 		turns = append(turns, rec)
 
@@ -2766,9 +2795,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 			ss.NextAction = rec.NextAction
 			ss.FilesTouched = rec.FilesTouched
 		}
-		return nil
-	})
-	s.mu.RUnlock()
+	}
 
 	sort.Slice(turns, func(i, j int) bool {
 		if turns[i].CreatedAt != turns[j].CreatedAt {

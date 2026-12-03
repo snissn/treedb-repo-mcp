@@ -319,3 +319,60 @@ func TestRepoAliasesForExcludesCollidingAndAmbiguousAliases(t *testing.T) {
 		t.Fatalf("AcquireLease A was erroneously blocked by org/repo-b path lease: err=%v res=%+v", err, leaseA)
 	}
 }
+
+func TestGlobalReservedNamespaceExcludedAndPrimarySuffixBeatsGitHubSuffix(t *testing.T) {
+	tmp := t.TempDir()
+	makeNamedCfg := func(name, dirName, ghRepo string) config.NamedRepoConfig {
+		dir := filepath.Join(tmp, dirName)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc Main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfig(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = filepath.Join(tmp, "data", dirName)
+		cfg.GitHubRepo = ghRepo
+		cfg.DisableGitHub = true
+		cfg.DisableWatch = true
+		cfg.GitPollInterval = 0
+		return config.NamedRepoConfig{
+			Name:   name,
+			Config: cfg,
+			Pinned: true,
+		}
+	}
+
+	md, err := NewMulti([]config.NamedRepoConfig{
+		makeNamedCfg("team/global", "team-global", ""),
+		makeNamedCfg("team/project", "team-project", ""),
+		makeNamedCfg("workspace/a", "workspace-a", "org/project"),
+	}, filepath.Join(tmp, "multi.sock"), "", Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMulti: %v", err)
+	}
+	defer md.Close()
+
+	// 1. team/global must NEVER absorb reserved "global" into its alias set,
+	//    while RepoAliasesFor("global") still returns ["global"].
+	globalMountAliases := md.RepoAliasesFor("team/global")
+	if slices.Contains(globalMountAliases, "global") {
+		t.Fatalf("RepoAliasesFor(team/global) = %v, must NOT contain reserved \"global\"", globalMountAliases)
+	}
+	if got := md.RepoAliasesFor("global"); !slices.Equal(got, []string{"global"}) {
+		t.Fatalf("RepoAliasesFor(global) = %v, want [global]", got)
+	}
+
+	// 2. Primary suffix team/project takes precedence over workspace/a's github_repo="org/project",
+	//    matching GetRepo / resolveOneTarget routing precedence.
+	mr, err := md.GetRepo("project")
+	if err != nil || mr.Name != "team/project" {
+		t.Fatalf("GetRepo(project) = (%v, %v), want team/project", mr, err)
+	}
+	if got := md.CanonicalRepoName("project"); got != "team/project" {
+		t.Fatalf("CanonicalRepoName(project) = %q, want team/project", got)
+	}
+}

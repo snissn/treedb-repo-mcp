@@ -306,17 +306,26 @@ func populateLeaseLowerFields(rec *LeaseRecord) bool {
 	return changed
 }
 
+func populateTurnLowerFields(rec *TurnRecord) bool {
+	rl := strings.ToLower(strings.TrimSpace(rec.Repo))
+	if rec.RepoLower != rl {
+		rec.RepoLower = rl
+		return true
+	}
+	return false
+}
+
 // backfillNormalizedFieldsLocked upgrades legacy records on startup so exact
 // TreeDB string indexes on *_lower fields preserve full case-insensitivity.
 func (s *Service) backfillNormalizedFieldsLocked() error {
 	changed := false
+	type upd struct {
+		id  []byte
+		raw []byte
+	}
 	if s.msgCol != nil {
-		type upd struct {
-			id  []byte
-			raw []byte
-		}
 		var updates []upd
-		_ = forEachDoc(s.msgCol, func(id, doc []byte) error {
+		if err := forEachDoc(s.msgCol, func(id, doc []byte) error {
 			var rec MessageRecord
 			if DecodeMessageRecord(doc, &rec) == nil && populateMessageLowerFields(&rec) {
 				if raw, err := jsoncodec.Marshal(rec); err == nil {
@@ -324,7 +333,9 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			return fmt.Errorf("backfill %s: %w", ColAgentMessages, err)
+		}
 		for _, u := range updates {
 			if err := s.putDoc(s.msgCol, u.id, u.raw); err != nil {
 				return err
@@ -333,12 +344,8 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 		}
 	}
 	if s.leaseCol != nil {
-		type upd struct {
-			id  []byte
-			raw []byte
-		}
 		var updates []upd
-		_ = forEachDoc(s.leaseCol, func(id, doc []byte) error {
+		if err := forEachDoc(s.leaseCol, func(id, doc []byte) error {
 			var rec LeaseRecord
 			if DecodeLeaseRecord(doc, &rec) == nil && populateLeaseLowerFields(&rec) {
 				if raw, err := jsoncodec.Marshal(rec); err == nil {
@@ -346,7 +353,9 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			return fmt.Errorf("backfill %s: %w", ColAgentLeases, err)
+		}
 		for _, u := range updates {
 			if err := s.putDoc(s.leaseCol, u.id, u.raw); err != nil {
 				return err
@@ -354,13 +363,29 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 			changed = true
 		}
 	}
-	if s.presenceCol != nil {
-		type upd struct {
-			id  []byte
-			raw []byte
-		}
+	if s.turnCol != nil {
 		var updates []upd
-		_ = forEachDoc(s.presenceCol, func(id, doc []byte) error {
+		if err := forEachDoc(s.turnCol, func(id, doc []byte) error {
+			var rec TurnRecord
+			if DecodeTurnRecord(doc, &rec) == nil && populateTurnLowerFields(&rec) {
+				if raw, err := jsoncodec.Marshal(rec); err == nil {
+					updates = append(updates, upd{id: append([]byte(nil), id...), raw: raw})
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("backfill %s: %w", ColCoordTurns, err)
+		}
+		for _, u := range updates {
+			if err := s.putDoc(s.turnCol, u.id, u.raw); err != nil {
+				return err
+			}
+			changed = true
+		}
+	}
+	if s.presenceCol != nil {
+		var updates []upd
+		if err := forEachDoc(s.presenceCol, func(id, doc []byte) error {
 			var rec AgentPresenceRecord
 			if DecodeAgentPresenceRecord(doc, &rec) == nil && populatePresenceLowerFields(&rec) {
 				if raw, err := jsoncodec.Marshal(rec); err == nil {
@@ -368,7 +393,9 @@ func (s *Service) backfillNormalizedFieldsLocked() error {
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			return fmt.Errorf("backfill %s: %w", ColAgentPresence, err)
+		}
 		for _, u := range updates {
 			if err := s.putDoc(s.presenceCol, u.id, u.raw); err != nil {
 				return err
@@ -521,17 +548,53 @@ func (s *Service) findMessageIDsForAgentLocked(agentID string) ([][]byte, bool) 
 	return s.findMessageIDsForIdentityLocked(map[string]struct{}{low: {}}, "")
 }
 
-func (s *Service) loadMessagesByIDsLocked(ids [][]byte) []MessageRecord {
-	if len(ids) == 0 || s.msgCol == nil {
-		return nil
+func (s *Service) loadMessagesByIDsLocked(ids [][]byte) ([]MessageRecord, bool) {
+	if s.msgCol == nil {
+		return nil, false
+	}
+	if len(ids) == 0 {
+		return nil, true
 	}
 	reader, err := doccodec.NewReader(s.msgCol)
+	if err != nil {
+		return nil, false
+	}
+	defer reader.Close()
+
+	out := make([]MessageRecord, 0, len(ids))
+	complete := true
+	var buf []byte
+	for _, id := range ids {
+		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
+		buf = nextBuf
+		if err != nil {
+			complete = false
+			continue
+		}
+		if !found || len(raw) == 0 {
+			continue
+		}
+		var rec MessageRecord
+		if DecodeMessageRecord(raw, &rec) != nil {
+			complete = false
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, complete
+}
+
+func (s *Service) loadTurnsByIDsLocked(ids [][]byte) []TurnRecord {
+	if len(ids) == 0 || s.turnCol == nil {
+		return nil
+	}
+	reader, err := doccodec.NewReader(s.turnCol)
 	if err != nil {
 		return nil
 	}
 	defer reader.Close()
 
-	out := make([]MessageRecord, 0, len(ids))
+	out := make([]TurnRecord, 0, len(ids))
 	var buf []byte
 	for _, id := range ids {
 		raw, nextBuf, found, err := reader.GetIntoJSON(id, buf)
@@ -539,8 +602,8 @@ func (s *Service) loadMessagesByIDsLocked(ids [][]byte) []MessageRecord {
 		if err != nil || !found || len(raw) == 0 {
 			continue
 		}
-		var rec MessageRecord
-		if DecodeMessageRecord(raw, &rec) == nil {
+		var rec TurnRecord
+		if DecodeTurnRecord(raw, &rec) == nil {
 			out = append(out, rec)
 		}
 	}

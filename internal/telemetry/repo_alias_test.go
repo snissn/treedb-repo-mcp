@@ -43,6 +43,18 @@ func TestControlStoreCanonicalRepoAliasNormalizationAndLegacyMerge(t *testing.T)
 	}); err != nil {
 		t.Fatalf("legacy RecordEvent 2: %v", err)
 	}
+	// Seed a legacy mixed-case spelling ("Team/Old") that is NOT returned by
+	// RepoAliasesFor (only mapped by canonicalizer) to verify exact-case TreeDB
+	// repo index probing discovers all mixed-case repo_usage rows (U9S8).
+	if err := cs.RecordEvent(EventInput{
+		Tool:      "phrase_search",
+		Repo:      "Team/Old",
+		AgentID:   "agy-legacy",
+		SessionID: "414b3b4d-e378-4651-8f1d-b31ba2f5380d",
+		Hits:      1,
+	}); err != nil {
+		t.Fatalf("legacy RecordEvent mixed-case: %v", err)
+	}
 	cs.TouchRepo("snissn/kpx-work", "agy-legacy", "search_code")
 
 	// 2. Wire canonicalizer + aliases resolver (kpx-work, snissn/kpx-work -> snissn/astra-work).
@@ -53,7 +65,7 @@ func TestControlStoreCanonicalRepoAliasNormalizationAndLegacyMerge(t *testing.T)
 			return ""
 		case "global":
 			return "global"
-		case "snissn/astra-work", "astra-work", "snissn/kpx-work", "kpx-work":
+		case "snissn/astra-work", "astra-work", "snissn/kpx-work", "kpx-work", "team/old":
 			return "snissn/astra-work"
 		case "snissn/physics", "physics":
 			return "snissn/physics"
@@ -121,16 +133,17 @@ func TestControlStoreCanonicalRepoAliasNormalizationAndLegacyMerge(t *testing.T)
 	if _, legacyLeak := usage["snissn/kpx-work"]; legacyLeak {
 		t.Fatalf("expected legacy alias snissn/kpx-work to be merged into canonical key, got %+v", usage)
 	}
-	// 2 legacy events + 1 multi-repo event (deduped across snissn/kpx-work + kpx-work) = 3 total queries
+	// 3 legacy events (snissn/kpx-work + kpx-work + Snissn/KPX-Work) + 1 multi-repo event
+	// (deduped across snissn/kpx-work + kpx-work) = 4 total queries
 	// (TouchRepo updates LastUsedAt without incrementing TotalQueries).
-	if u.TotalQueries != 3 {
-		t.Fatalf("expected merged TotalQueries == 3 for snissn/astra-work, got %d (%+v)", u.TotalQueries, u)
+	if u.TotalQueries != 4 {
+		t.Fatalf("expected merged TotalQueries == 4 for snissn/astra-work, got %d (%+v)", u.TotalQueries, u)
 	}
 
 	// 5. RepoQueries24h unifies legacy + canonical events under canonical lowercase key.
 	q24 := cs.RepoQueries24h(now)
-	if q24["snissn/astra-work"] != 3 {
-		t.Fatalf("expected RepoQueries24h[snissn/astra-work] == 3, got %+v", q24)
+	if q24["snissn/astra-work"] != 4 {
+		t.Fatalf("expected RepoQueries24h[snissn/astra-work] == 4, got %+v", q24)
 	}
 	if q24["snissn/physics"] != 1 {
 		t.Fatalf("expected RepoQueries24h[snissn/physics] == 1, got %+v", q24)
@@ -150,8 +163,8 @@ func TestControlStoreCanonicalRepoAliasNormalizationAndLegacyMerge(t *testing.T)
 		if err != nil {
 			t.Fatalf("ListEvents(%q): %v", filterRepo, err)
 		}
-		if len(events) != 3 {
-			t.Fatalf("ListEvents(%q): expected 3 unified events, got %d", filterRepo, len(events))
+		if len(events) != 4 {
+			t.Fatalf("ListEvents(%q): expected 4 unified events (including mixed-case legacy), got %d", filterRepo, len(events))
 		}
 		// Check that multi-repo event has canonical deduplicated Repos.
 		for _, ev := range events {
@@ -178,7 +191,7 @@ func TestControlStoreCanonicalRepoAliasNormalizationAndLegacyMerge(t *testing.T)
 		}
 
 		ov, _, snapSess, snapTurns, snapEvents := cs.DashboardSnapshotFiltered(now, 24*time.Hour, filterRepo, 20, 20)
-		if ov.Queries24h != 3 || len(snapSess) != 2 || len(snapTurns) != 2 || len(snapEvents) != 3 {
+		if ov.Queries24h != 4 || len(snapSess) != 2 || len(snapTurns) != 2 || len(snapEvents) != 4 {
 			t.Fatalf("DashboardSnapshotFiltered(%q): unexpected counts q=%d sess=%d turns=%d events=%d",
 				filterRepo, ov.Queries24h, len(snapSess), len(snapTurns), len(snapEvents))
 		}

@@ -728,4 +728,21 @@ func TestRepoAliasesFromEntriesIncludesUnambiguousAliasAndGitHubSuffixes(t *test
 			t.Fatalf("repoAliasesFromEntries(org/new) = %v, must NOT contain colliding/ambiguous %q", got, forbid)
 		}
 	}
+
+	// Verify reserved "global" is excluded from mounted repo team/global, and
+	// primary suffix team/project beats workspace/a's github_repo="org/project"
+	// (matching resolveOneTarget precedence).
+	precEntries := []repoCanonicalEntry{
+		{Name: "team/global"},
+		{Name: "team/project"},
+		{Name: "workspace/a", GitHubRepo: "org/project"},
+	}
+	if canon, _ := canonicalRepoFromEntries(precEntries, "project"); canon != "team/project" {
+		t.Fatalf("canonicalRepoFromEntries(project) = %q, want team/project", canon)
+	}
+	for _, v := range repoAliasesFromEntries(precEntries, "team/global") {
+		if strings.EqualFold(v, "global") {
+			t.Fatalf("repoAliasesFromEntries(team/global) must NOT include reserved \"global\"")
+		}
+	}
 }

@@ -225,6 +225,32 @@ func (c *ControlStore) lookupRepoIndexIDsLocked(col *collections.Collection, raw
 			addCand(stored)
 		}
 	}
+	// Also probe any observed mixed-case legacy repo spellings persisted in
+	// repo_usage (tiny collection: 1 doc per repo) that map to the same canonical
+	// repo or match keys, ensuring exact-case TreeDB repo/repos indexes match
+	// legacy rows such as "Team/Old".
+	if c.usageCol != nil {
+		matchKeys := c.repoMatchKeys(rawRepo)
+		canonLow := strings.ToLower(strings.TrimSpace(canon))
+		c.usageMu.RLock()
+		_ = forEachDoc(c.usageCol, func(_, doc []byte) error {
+			var u RepoUsage
+			if DecodeRepoUsage(doc, &u) != nil {
+				return nil
+			}
+			rawStored := strings.TrimSpace(u.Repo)
+			if rawStored == "" {
+				return nil
+			}
+			if (canonLow != "" && strings.EqualFold(c.canonicalizeRepo(rawStored), canonLow)) ||
+				c.repoMatchesKeys(rawStored, matchKeys) {
+				addCand(rawStored)
+				addCand(strings.ToLower(rawStored))
+			}
+			return nil
+		})
+		c.usageMu.RUnlock()
+	}
 	if len(candidates) == 0 {
 		return nil, nil, false
 	}

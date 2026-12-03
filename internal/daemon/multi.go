@@ -766,8 +766,14 @@ func (m *MultiDaemon) resolveRepoForCanonicalLocked(lower string) *MountedRepo {
 	if ghMatch != nil {
 		return ghMatch
 	}
-	// 4. Unambiguous "/<suffix>" match across primary names, aliases, and github_repo.
+	// 4. Unambiguous "/<suffix>" match across primary names and aliases.
+	//    Keep github_repo suffix matching in tier 5 so primary/alias routing
+	//    and canonicalization never disagree (e.g. team/project vs workspace/a
+	//    with github_repo="org/project").
 	var suffixMatch *MountedRepo
+	suffixAmbig := false
+	var ghSuffixMatch *MountedRepo
+	ghSuffixAmbig := false
 	suffix := "/" + lower
 	for _, mr := range m.repos {
 		if mr == nil {
@@ -782,20 +788,32 @@ func (m *MultiDaemon) resolveRepoForCanonicalLocked(lower string) *MountedRepo {
 				}
 			}
 		}
-		if !matched {
-			gh := strings.ToLower(strings.TrimSpace(mr.ActiveConfig().GitHubRepo))
-			if gh != "" && strings.HasSuffix(gh, suffix) {
-				matched = true
-			}
-		}
 		if matched {
 			if suffixMatch != nil && suffixMatch != mr {
-				return nil
+				suffixAmbig = true
+			} else {
+				suffixMatch = mr
 			}
-			suffixMatch = mr
+		}
+		gh := strings.ToLower(strings.TrimSpace(mr.ActiveConfig().GitHubRepo))
+		if gh != "" && strings.HasSuffix(gh, suffix) {
+			if ghSuffixMatch != nil && ghSuffixMatch != mr {
+				ghSuffixAmbig = true
+			} else {
+				ghSuffixMatch = mr
+			}
 		}
 	}
-	return suffixMatch
+	if suffixMatch != nil {
+		if suffixAmbig {
+			return nil
+		}
+		return suffixMatch
+	}
+	if ghSuffixMatch != nil && !ghSuffixAmbig {
+		return ghSuffixMatch
+	}
+	return nil
 }
 
 // CanonicalRepoName maps a repository name or unambiguous alias to the mounted
@@ -855,6 +873,11 @@ func (m *MultiDaemon) RepoAliasesFor(raw string) []string {
 			return
 		}
 		k := strings.ToLower(v)
+		// Never allow a mounted repo (e.g. "team/global") to absorb the
+		// reserved cross-repo "global" namespace into its alias set.
+		if k == "global" {
+			return
+		}
 		if _, dup := seen[k]; dup {
 			return
 		}
