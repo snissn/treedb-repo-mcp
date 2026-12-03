@@ -578,3 +578,73 @@ func TestSessionRebindAndUnsubscribeConcurrentRace(t *testing.T) {
 		}
 	}
 }
+
+func TestTryDeliverToSubscriptionRejectsStaleBindGen(t *testing.T) {
+	svc, closeDB := openTestCoord(t)
+	defer closeDB()
+	defer svc.Close()
+
+	const mcpSess = "mcp_bindgen_001"
+	sub, unsub, err := svc.SubscribeSessionMessages(mcpSess, "", "mcp-sse", mcpSess, "host1", "")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages: %v", err)
+	}
+	defer unsub()
+
+	// Rebind 1: unbound -> agent-a (BindGen becomes 1).
+	r1 := svc.broker.RebindSession(mcpSess, "agent-a", mcpSess, "host1", "")
+	if len(r1) != 1 || r1[0].BindGen != 1 || r1[0].AgentLower != "agent-a" {
+		t.Fatalf("expected BindGen=1 for agent-a, got %+v", r1)
+	}
+
+	// Rebind 2 (concurrent rebind): agent-a -> agent-b (BindGen becomes 2).
+	r2 := svc.broker.RebindSession(mcpSess, "agent-b", mcpSess, "host1", "")
+	if len(r2) != 1 || r2[0].BindGen != 2 || r2[0].AgentLower != "agent-b" {
+		t.Fatalf("expected BindGen=2 for agent-b, got %+v", r2)
+	}
+
+	// Stale catch-up from Rebind 1 (expectedBindGen=1) MUST be rejected and NOT enqueued.
+	if ok := svc.broker.TryDeliverToSubscription(
+		r1[0].MCPSessionLower,
+		r1[0].AgentLower,
+		r1[0].ID,
+		r1[0].BindGen,
+		MessageRecord{ID: "msg_stale_a", Body: "for agent-a only"},
+	); ok {
+		t.Fatal("expected TryDeliverToSubscription to reject stale BindGen=1 after rebind to BindGen=2")
+	}
+	// Mismatched agentLower with current BindGen MUST also be rejected.
+	if ok := svc.broker.TryDeliverToSubscription(
+		r2[0].MCPSessionLower,
+		"agent-a",
+		r2[0].ID,
+		r2[0].BindGen,
+		MessageRecord{ID: "msg_wrong_agent", Body: "wrong agent"},
+	); ok {
+		t.Fatal("expected TryDeliverToSubscription to reject mismatched agentLower")
+	}
+	select {
+	case leaked := <-sub.Ch:
+		t.Fatalf("stale/mismatched message leaked onto rebound sub.Ch: %+v", leaked)
+	default:
+	}
+
+	// Current BindGen=2 + agent-b succeeds and delivers onto sub.Ch.
+	if ok := svc.broker.TryDeliverToSubscription(
+		r2[0].MCPSessionLower,
+		r2[0].AgentLower,
+		r2[0].ID,
+		r2[0].BindGen,
+		MessageRecord{ID: "msg_fresh_b", Body: "for agent-b"},
+	); !ok {
+		t.Fatal("expected TryDeliverToSubscription with matching BindGen=2 to succeed")
+	}
+	select {
+	case got := <-sub.Ch:
+		if got.ID != "msg_fresh_b" {
+			t.Fatalf("expected msg_fresh_b, got %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out reading msg_fresh_b from sub.Ch")
+	}
+}

@@ -460,6 +460,309 @@ func TestMCPStreamableHTTPGetSessionSSEAndDynamicRebind(t *testing.T) {
 	}
 }
 
+func TestMCPStreamableHTTPDeferredBindPreservesReplayControls(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	srv := mcpserver.NewMemoryOnly(st, memory.NewService(st))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	initSession := func() string {
+		t.Helper()
+		initBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"codex-rmcp","version":"1.0"}}}`)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(initBody))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp initialize: %v", err)
+		}
+		_ = resp.Body.Close()
+		sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
+		if resp.StatusCode != http.StatusOK || sid == "" {
+			t.Fatalf("initialize failed: status=%d sid=%q", resp.StatusCode, sid)
+		}
+		return sid
+	}
+
+	postMCP := func(headers map[string]string, name string, args map[string]any) string {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		if env.Result.IsError || len(env.Result.Content) == 0 {
+			t.Fatalf("tool %s failed: %+v", name, env.Result)
+		}
+		return env.Result.Content[0].Text
+	}
+
+	openSSE := func(ctx context.Context, rawURL string, headers map[string]string) (*http.Response, <-chan string, <-chan struct{}) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		req.Header.Set("Accept", "text/event-stream")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", rawURL, err)
+		}
+		if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+			_ = resp.Body.Close()
+			t.Fatalf("GET %s unexpected status=%d ct=%q", rawURL, resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+		connectedCh := make(chan string, 1)
+		dataCh := make(chan string, 8)
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			sc := bufio.NewScanner(resp.Body)
+			for sc.Scan() {
+				line := sc.Text()
+				if strings.HasPrefix(line, ": connected ") {
+					select {
+					case connectedCh <- line:
+					default:
+					}
+				} else if strings.HasPrefix(line, "data: ") {
+					dataCh <- strings.TrimPrefix(line, "data: ")
+				}
+			}
+		}()
+		select {
+		case <-connectedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for SSE connected line on %s", rawURL)
+		}
+		return resp, dataCh, doneCh
+	}
+
+	// 1. deliver_unread=false skips historical catch-up on deferred bind, does NOT mark
+	//    historical mail delivered, and still delivers subsequent live messages.
+	t.Run("deliver_unread_false", func(t *testing.T) {
+		const agentID = "codex-noreplay"
+		preTxt := postMCP(nil, "agent_message", map[string]any{
+			"action":        "send",
+			"from_agent_id": "owner",
+			"to_agent_id":   agentID,
+			"body":          "Historical unread must NOT replay when deliver_unread=false",
+		})
+		var preMsg coord.MessageRecord
+		if err := json.Unmarshal([]byte(preTxt), &preMsg); err != nil {
+			t.Fatalf("decode preMsg: %v", err)
+		}
+
+		mcpSess := initSession()
+		sseCtx, cancelSSE := context.WithTimeout(context.Background(), 10*time.Second)
+		sseResp, dataCh, doneCh := openSSE(sseCtx, ts.URL+"/mcp?deliver_unread=false", map[string]string{
+			"Mcp-Session-Id": mcpSess,
+		})
+		defer func() {
+			cancelSSE()
+			_ = sseResp.Body.Close()
+			<-doneCh
+		}()
+
+		// Deferred identity bind via POST /mcp agent_activity.
+		postMCP(map[string]string{"Mcp-Session-Id": mcpSess}, "agent_activity", map[string]any{
+			"heartbeat": true,
+			"agent_id":  agentID,
+		})
+
+		// Historical message MUST NOT be replayed onto SSE.
+		select {
+		case unexpected := <-dataCh:
+			t.Fatalf("deliver_unread=false replayed historical message on deferred bind: %s", unexpected)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		// Historical message MUST NOT be falsely marked delivered in inbox.
+		inboxTxt := postMCP(nil, "agent_message", map[string]any{
+			"action":   "inbox",
+			"agent_id": agentID,
+		})
+		var inbox struct {
+			Messages []coord.MessageRecord `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(inboxTxt), &inbox); err != nil {
+			t.Fatalf("decode inbox: %v", err)
+		}
+		foundPre := false
+		for _, m := range inbox.Messages {
+			if m.ID == preMsg.ID {
+				foundPre = true
+				if m.DeliveredCount != 0 {
+					t.Fatalf("expected historical message DeliveredCount=0 with deliver_unread=false, got %d", m.DeliveredCount)
+				}
+			}
+		}
+		if !foundPre {
+			t.Fatalf("expected historical message %s in inbox", preMsg.ID)
+		}
+
+		// Subsequent live message MUST still arrive in real time!
+		liveTxt := postMCP(nil, "agent_message", map[string]any{
+			"action":        "send",
+			"from_agent_id": "owner",
+			"to_agent_id":   agentID,
+			"body":          "Fresh live push after deliver_unread=false bind",
+		})
+		var liveMsg coord.MessageRecord
+		if err := json.Unmarshal([]byte(liveTxt), &liveMsg); err != nil || liveMsg.DeliveryMode != "live_push" {
+			t.Fatalf("expected live_push after bind, got: %s", liveTxt)
+		}
+		select {
+		case raw := <-dataCh:
+			if !strings.Contains(raw, "Fresh live push after deliver_unread=false bind") {
+				t.Fatalf("unexpected SSE live frame: %s", raw)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for live message after deliver_unread=false bind")
+		}
+	})
+
+	// 2. Last-Event-ID header and ?after_id= query param both replay ONLY messages
+	//    strictly newer than the cursor across deferred identity binding.
+	for _, tc := range []struct {
+		name      string
+		agentID   string
+		useHeader bool
+	}{
+		{name: "last_event_id_header", agentID: "codex-cursor-hdr", useHeader: true},
+		{name: "after_id_query", agentID: "codex-cursor-qry", useHeader: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m1Txt := postMCP(nil, "agent_message", map[string]any{
+				"action":        "send",
+				"from_agent_id": "owner",
+				"to_agent_id":   tc.agentID,
+				"body":          "Older message at cursor M1",
+			})
+			var m1 coord.MessageRecord
+			if err := json.Unmarshal([]byte(m1Txt), &m1); err != nil {
+				t.Fatalf("decode m1: %v", err)
+			}
+			time.Sleep(2 * time.Millisecond)
+			m2Txt := postMCP(nil, "agent_message", map[string]any{
+				"action":        "send",
+				"from_agent_id": "owner",
+				"to_agent_id":   tc.agentID,
+				"body":          "Newer message strictly after cursor M2",
+			})
+			var m2 coord.MessageRecord
+			if err := json.Unmarshal([]byte(m2Txt), &m2); err != nil {
+				t.Fatalf("decode m2: %v", err)
+			}
+			if m2.ID <= m1.ID {
+				t.Fatalf("expected m2.ID (%s) > m1.ID (%s)", m2.ID, m1.ID)
+			}
+
+			mcpSess := initSession()
+			sseCtx, cancelSSE := context.WithTimeout(context.Background(), 10*time.Second)
+			url := ts.URL + "/mcp"
+			hdrs := map[string]string{"Mcp-Session-Id": mcpSess}
+			if tc.useHeader {
+				hdrs["Last-Event-ID"] = m1.ID
+			} else {
+				url += "?after_id=" + m1.ID
+			}
+			sseResp, dataCh, doneCh := openSSE(sseCtx, url, hdrs)
+			defer func() {
+				cancelSSE()
+				_ = sseResp.Body.Close()
+				<-doneCh
+			}()
+
+			// Deferred bind -> replays ONLY M2, skips M1.
+			postMCP(map[string]string{"Mcp-Session-Id": mcpSess}, "agent_activity", map[string]any{
+				"heartbeat": true,
+				"agent_id":  tc.agentID,
+			})
+
+			select {
+			case raw := <-dataCh:
+				if !strings.Contains(raw, m2.ID) || strings.Contains(raw, m1.ID) {
+					t.Fatalf("expected ONLY m2 (%s) replayed, got: %s", m2.ID, raw)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for m2 replay after cursor")
+			}
+
+			select {
+			case extra := <-dataCh:
+				t.Fatalf("unexpected extra SSE frame (m1 must not replay): %s", extra)
+			case <-time.After(150 * time.Millisecond):
+			}
+
+			// Verify M1 remains undelivered (DeliveredCount==0) while M2 is marked delivered (DeliveredCount==1).
+			inboxTxt := postMCP(nil, "agent_message", map[string]any{
+				"action":   "inbox",
+				"agent_id": tc.agentID,
+			})
+			var inbox struct {
+				Messages []coord.MessageRecord `json:"messages"`
+			}
+			if err := json.Unmarshal([]byte(inboxTxt), &inbox); err != nil {
+				t.Fatalf("decode inbox: %v", err)
+			}
+			var gotM1, gotM2 *coord.MessageRecord
+			for i := range inbox.Messages {
+				switch inbox.Messages[i].ID {
+				case m1.ID:
+					m := inbox.Messages[i]
+					gotM1 = &m
+				case m2.ID:
+					m := inbox.Messages[i]
+					gotM2 = &m
+				}
+			}
+			if gotM1 == nil || gotM1.DeliveredCount != 0 {
+				t.Fatalf("expected skipped M1 DeliveredCount=0, got %+v", gotM1)
+			}
+			if gotM2 == nil || gotM2.DeliveredCount != 1 {
+				t.Fatalf("expected replayed M2 DeliveredCount=1, got %+v", gotM2)
+			}
+		})
+	}
+}
+
 func TestMCPAgentActivityCompactSubagentChildrenDefault(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(config.Config{

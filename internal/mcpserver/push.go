@@ -506,7 +506,21 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	if sessionKey == "" {
 		sessionKey = sessionID
 	}
-	sub, unsub, err := coordSvc.SubscribeSessionMessages(sessionKey, agentID, "mcp-sse", sessionID, host, repo)
+	deliverUnread := !strings.EqualFold(q.Get("deliver_unread"), "false")
+	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastEventID == "" {
+		lastEventID = strings.TrimSpace(q.Get("after_id"))
+	}
+	sub, unsub, err := coordSvc.SubscribeSessionWithOptions(coord.SubscribeSessionOptions{
+		MCPSessionID:  sessionKey,
+		AgentID:       agentID,
+		Transport:     "mcp-sse",
+		SessionID:     sessionID,
+		Host:          host,
+		Repo:          repo,
+		DeliverUnread: &deliverUnread,
+		AfterID:       lastEventID,
+	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -556,12 +570,8 @@ func (s *Server) serveMCPSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
-	if lastEventID == "" {
-		lastEventID = strings.TrimSpace(q.Get("after_id"))
-	}
 	if agentID != "" {
-		if !strings.EqualFold(q.Get("deliver_unread"), "false") {
+		if deliverUnread {
 			unreadOnly := true
 			if inbox, iErr := coordSvc.Inbox(r.Context(), coord.InboxOptions{
 				AgentID:    agentID,

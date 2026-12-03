@@ -214,7 +214,23 @@ type PushSubscription struct {
 	Host            string
 	Repo            string
 	ConnectedAt     int64
+	BindGen         uint64
+	DeliverUnread   bool
+	AfterID         string
 	Ch              chan MessageRecord
+}
+
+// SubscribeSessionOptions configures a session-bound live push subscription,
+// including SSE replay controls preserved across deferred identity binding.
+type SubscribeSessionOptions struct {
+	MCPSessionID  string
+	AgentID       string
+	Transport     string
+	SessionID     string
+	Host          string
+	Repo          string
+	DeliverUnread *bool  // nil defaults to true
+	AfterID       string // exclusive cursor (Last-Event-ID / after_id)
 }
 
 type reboundSubInfo struct {
@@ -228,6 +244,9 @@ type reboundSubInfo struct {
 	Transport       string
 	Host            string
 	Repo            string
+	BindGen         uint64
+	DeliverUnread   bool
+	AfterID         string
 	WasUnbound      bool
 	AgentChanged    bool
 	SessionChanged  bool
@@ -316,11 +335,16 @@ func (b *pushBroker) Subscribe(agentID, transport, sessionID, host, repo string,
 // under b.mu.Lock(), removes it from both indexes, closes sub.Ch once, and returns the
 // final (agentID, agentLower, sessionID).
 func (b *pushBroker) SubscribeSession(mcpSessionID, agentID, transport, sessionID, host, repo string, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
+	return b.SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo, true, "", nowUnix)
+}
+
+func (b *pushBroker) SubscribeSessionWithReplay(mcpSessionID, agentID, transport, sessionID, host, repo string, deliverUnread bool, afterID string, nowUnix int64) (*PushSubscription, func() (finalAgentID, finalAgentLower, finalSessionID string)) {
 	trimmedAgent := trimRunes(agentID, 120)
 	agentLow := strings.ToLower(trimmedAgent)
 	trimmedMCPSess := trimRunes(mcpSessionID, 120)
 	mcpSessLow := strings.ToLower(trimmedMCPSess)
 	trimmedSess := trimRunes(sessionID, 120)
+	trimmedAfter := strings.TrimSpace(afterID)
 	if transport == "" {
 		transport = "sse"
 	}
@@ -336,6 +360,8 @@ func (b *pushBroker) SubscribeSession(mcpSessionID, agentID, transport, sessionI
 			MCPSessionLower: mcpSessLow,
 			Transport:       transport,
 			SessionID:       trimmedSess,
+			DeliverUnread:   deliverUnread,
+			AfterID:         trimmedAfter,
 			Ch:              ch,
 		}, func() (string, string, string) { return trimmedAgent, agentLow, trimmedSess }
 	}
@@ -351,6 +377,8 @@ func (b *pushBroker) SubscribeSession(mcpSessionID, agentID, transport, sessionI
 		Host:            trimRunes(host, 120),
 		Repo:            trimRunes(repo, 160),
 		ConnectedAt:     nowUnix,
+		DeliverUnread:   deliverUnread,
+		AfterID:         trimmedAfter,
 		Ch:              make(chan MessageRecord, 32),
 	}
 	if agentLow != "" {
@@ -473,6 +501,10 @@ func (b *pushBroker) RebindSession(mcpSessionID, newAgentID, newSessionID, host,
 		if repoTrim != "" && sub.Repo == "" {
 			sub.Repo = repoTrim
 		}
+		sessionChanged := sub.SessionID != oldSess
+		if wasUnbound || agentChanged || sessionChanged {
+			sub.BindGen++
+		}
 		out = append(out, reboundSubInfo{
 			ID:              sub.ID,
 			AgentID:         sub.AgentID,
@@ -484,17 +516,22 @@ func (b *pushBroker) RebindSession(mcpSessionID, newAgentID, newSessionID, host,
 			Transport:       sub.Transport,
 			Host:            sub.Host,
 			Repo:            sub.Repo,
+			BindGen:         sub.BindGen,
+			DeliverUnread:   sub.DeliverUnread,
+			AfterID:         sub.AfterID,
 			WasUnbound:      wasUnbound,
 			AgentChanged:    agentChanged,
-			SessionChanged:  sub.SessionID != oldSess,
+			SessionChanged:  sessionChanged,
 		})
 	}
 	return out
 }
 
 // TryDeliverToSubscription performs a non-blocking send onto a live subscription
-// under b.mu.RLock() so catch-up replay can never race with unsub() or Close().
-func (b *pushBroker) TryDeliverToSubscription(mcpSessionLower, agentLower string, subID uint64, rec MessageRecord) bool {
+// under b.mu.RLock() only if the subscription still matches expectedBindGen (and
+// agentLower when provided), so catch-up replay can never race with unsub(),
+// Close(), or a concurrent RebindSession moving the stream to a new identity.
+func (b *pushBroker) TryDeliverToSubscription(mcpSessionLower, agentLower string, subID, expectedBindGen uint64, rec MessageRecord) bool {
 	if b == nil || subID == 0 {
 		return false
 	}
@@ -510,7 +547,10 @@ func (b *pushBroker) TryDeliverToSubscription(mcpSessionLower, agentLower string
 	if sub == nil && agentLower != "" {
 		sub = b.byAgent[agentLower][subID]
 	}
-	if sub == nil {
+	if sub == nil || sub.BindGen != expectedBindGen {
+		return false
+	}
+	if agentLower != "" && sub.AgentLower != agentLower {
 		return false
 	}
 	select {
@@ -1178,21 +1218,39 @@ func (s *Service) SubscribeMessages(agentID, transport, sessionID, host, repo st
 // SSE stream), ZERO presence records are written and no synthetic agent row is
 // inserted until RebindSessionPush binds a real agent identity.
 func (s *Service) SubscribeSessionMessages(mcpSessionID, agentID, transport, sessionID, host, repo string) (*PushSubscription, func(), error) {
+	return s.SubscribeSessionWithOptions(SubscribeSessionOptions{
+		MCPSessionID: mcpSessionID,
+		AgentID:      agentID,
+		Transport:    transport,
+		SessionID:    sessionID,
+		Host:         host,
+		Repo:         repo,
+	})
+}
+
+// SubscribeSessionWithOptions opens a session-bound live push subscription with
+// explicit replay controls (DeliverUnread, AfterID) preserved across deferred
+// RebindSessionPush calls.
+func (s *Service) SubscribeSessionWithOptions(opts SubscribeSessionOptions) (*PushSubscription, func(), error) {
 	if s == nil {
 		return nil, nil, errors.New("coord: service not initialized")
 	}
-	aid := trimRunes(agentID, 120)
-	mcpSess := trimRunes(mcpSessionID, 120)
-	sid := trimRunes(sessionID, 120)
+	aid := trimRunes(opts.AgentID, 120)
+	mcpSess := trimRunes(opts.MCPSessionID, 120)
+	sid := trimRunes(opts.SessionID, 120)
 	if mcpSess == "" && aid == "" {
 		mcpSess = sid
 	}
 	if aid == "" && mcpSess == "" {
 		return nil, nil, errors.New("agent_id or session_id is required to subscribe")
 	}
-	canonRepo := trimRunes(s.canonicalizeRepo(repo), 160)
+	deliverUnread := true
+	if opts.DeliverUnread != nil {
+		deliverUnread = *opts.DeliverUnread
+	}
+	canonRepo := trimRunes(s.canonicalizeRepo(opts.Repo), 160)
 	now := s.now()
-	sub, rawUnsub := s.broker.SubscribeSession(mcpSess, aid, transport, sid, host, canonRepo, now.Unix())
+	sub, rawUnsub := s.broker.SubscribeSessionWithReplay(mcpSess, aid, opts.Transport, sid, opts.Host, canonRepo, deliverUnread, opts.AfterID, now.Unix())
 	if aid != "" {
 		if s.presence != nil && isCanonicalSessionID(sid) {
 			s.presence.msgSeq.Add(1)
@@ -1201,11 +1259,11 @@ func (s *Service) SubscribeSessionMessages(mcpSessionID, agentID, transport, ses
 			s.TouchPresencePassive(TouchPresenceInput{
 				AgentID:      aid,
 				SessionID:    sid,
-				Host:         host,
+				Host:         opts.Host,
 				Repo:         canonRepo,
 				Status:       "online",
-				Client:       transport,
-				Capabilities: []string{transport},
+				Client:       opts.Transport,
+				Capabilities: []string{opts.Transport},
 			})
 		}
 	}
@@ -1334,6 +1392,9 @@ func (s *Service) RebindSessionPush(ctx context.Context, mcpSessionID, agentID, 
 	seenDelivered := make(map[string]struct{})
 	var deliveredIDs []string
 	for _, r := range transitioned {
+		if !r.DeliverUnread {
+			continue
+		}
 		inbox, err := s.Inbox(ctx, InboxOptions{
 			AgentID:    r.AgentID,
 			SessionID:  r.SessionID,
@@ -1347,13 +1408,17 @@ func (s *Service) RebindSessionPush(ctx context.Context, mcpSessionID, agentID, 
 		s.mu.RLock()
 		canonSess, aliasLowers := s.resolveSessionIdentityLocked(r.AgentID, r.SessionID)
 		s.mu.RUnlock()
-		// Replay oldest-first so the SSE client sees chronological order.
+		// Replay oldest-first so the SSE client sees chronological order,
+		// respecting per-subscription AfterID cursor and monotonic BindGen.
 		for i := len(inbox.Messages) - 1; i >= 0; i-- {
 			m := inbox.Messages[i]
+			if r.AfterID != "" && m.ID <= r.AfterID {
+				continue
+			}
 			if isDeliveredForIdentity(m, canonSess, aliasLowers) {
 				continue
 			}
-			if s.broker.TryDeliverToSubscription(r.MCPSessionLower, r.AgentLower, r.ID, m) {
+			if s.broker.TryDeliverToSubscription(r.MCPSessionLower, r.AgentLower, r.ID, r.BindGen, m) {
 				if _, dup := seenDelivered[m.ID]; !dup {
 					seenDelivered[m.ID] = struct{}{}
 					deliveredIDs = append(deliveredIDs, m.ID)
