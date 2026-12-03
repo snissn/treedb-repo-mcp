@@ -20,17 +20,17 @@ import (
 )
 
 type mockPDFExtractor struct {
-	version string
-	calls   atomic.Int64
-	byBase  map[string]func() (*extract.ExtractedDoc, error)
+	version   string
+	calls     atomic.Int64
+	extractFn func(pdfPath string) (*extract.ExtractedDoc, error)
 }
 
 func (m *mockPDFExtractor) Name() string    { return "mock-pdf" }
 func (m *mockPDFExtractor) Version() string { return m.version }
 func (m *mockPDFExtractor) Extract(_ context.Context, pdfPath string, _ extract.ExtractOptions) (*extract.ExtractedDoc, error) {
 	m.calls.Add(1)
-	if fn, ok := m.byBase[filepath.Base(pdfPath)]; ok {
-		return fn()
+	if m.extractFn != nil {
+		return m.extractFn(pdfPath)
 	}
 	return &extract.ExtractedDoc{
 		Title:            "Default Mock Doc",
@@ -222,15 +222,13 @@ func TestPDFIngestScannedNoTextRecordsMetaAndSkipsReextract(t *testing.T) {
 
 	ext := &mockPDFExtractor{
 		version: "lit-v1",
-		byBase: map[string]func() (*extract.ExtractedDoc, error){
-			"scanned.pdf": func() (*extract.ExtractedDoc, error) {
-				return &extract.ExtractedDoc{
-					PageCount:         5,
-					ExtractorVersion:  "lit-v1",
-					ExtractionQuality: "scanned_no_text",
-					Pages:             []extract.ExtractedPage{{PageNum: 1, Text: "   "}},
-				}, extract.ErrScannedNoText
-			},
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return &extract.ExtractedDoc{
+				PageCount:         5,
+				ExtractorVersion:  "lit-v1",
+				ExtractionQuality: "scanned_no_text",
+				Pages:             []extract.ExtractedPage{{PageNum: 1, Text: "   "}},
+			}, extract.ErrScannedNoText
 		},
 	}
 
@@ -361,10 +359,8 @@ func TestPDFIngestRetainsIndexedContentOnTransientAndUnavailableFailure(t *testi
 	// 2. Transient timeout/error on version bump must return error and NOT wipe existing chunks or doc_outlines.
 	extTransient := &mockPDFExtractor{
 		version: "lit-v2",
-		byBase: map[string]func() (*extract.ExtractedDoc, error){
-			"durable.pdf": func() (*extract.ExtractedDoc, error) {
-				return nil, context.DeadlineExceeded
-			},
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return nil, context.DeadlineExceeded
 		},
 	}
 	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extTransient}); !errors.Is(err, context.DeadlineExceeded) {
@@ -381,10 +377,8 @@ func TestPDFIngestRetainsIndexedContentOnTransientAndUnavailableFailure(t *testi
 	// 3. ErrExtractorUnavailable on an already-indexed PDF must ALSO preserve existing chunks/outlines.
 	extUnavail := &mockPDFExtractor{
 		version: "fallback-unavailable-v1",
-		byBase: map[string]func() (*extract.ExtractedDoc, error){
-			"durable.pdf": func() (*extract.ExtractedDoc, error) {
-				return nil, extract.ErrExtractorUnavailable
-			},
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return nil, extract.ErrExtractorUnavailable
 		},
 	}
 	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: extUnavail}); err != nil {
@@ -422,15 +416,13 @@ func TestPDFIngestSkippedPDFSkipsReextractWhenEmbeddingsEnabled(t *testing.T) {
 
 	ext := &mockPDFExtractor{
 		version: "lit-v1",
-		byBase: map[string]func() (*extract.ExtractedDoc, error){
-			"scanned.pdf": func() (*extract.ExtractedDoc, error) {
-				return &extract.ExtractedDoc{
-					PageCount:         2,
-					ExtractorVersion:  "lit-v1",
-					ExtractionQuality: "scanned_no_text",
-					Pages:             []extract.ExtractedPage{{PageNum: 1, Text: ""}},
-				}, extract.ErrScannedNoText
-			},
+		extractFn: func(string) (*extract.ExtractedDoc, error) {
+			return &extract.ExtractedDoc{
+				PageCount:         2,
+				ExtractorVersion:  "lit-v1",
+				ExtractionQuality: "scanned_no_text",
+				Pages:             []extract.ExtractedPage{{PageNum: 1, Text: ""}},
+			}, extract.ErrScannedNoText
 		},
 	}
 
@@ -448,5 +440,72 @@ func TestPDFIngestSkippedPDFSkipsReextractWhenEmbeddingsEnabled(t *testing.T) {
 	}
 	if s2.FilesUnchanged != 1 || ext.calls.Load() != 1 {
 		t.Fatalf("expected unchanged skip with embeddings enabled, got stats=%+v calls=%d", s2, ext.calls.Load())
+	}
+}
+
+func TestPDFIngestExtractsFromImmutableTempSnapshot(t *testing.T) {
+	corpusDir := t.TempDir()
+	pdfFull := filepath.Join(corpusDir, "snapshot.pdf")
+	wantBytes := []byte("%PDF-1.7\n\x00immutable-snapshot-bytes-42\n%%EOF\n")
+	if err := os.WriteFile(pdfFull, wantBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "db-snapshot")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var capturedPath string
+	var capturedBytes []byte
+	var capturedMode os.FileMode
+	ext := &mockPDFExtractor{
+		version: "lit-v1",
+		extractFn: func(pdfPath string) (*extract.ExtractedDoc, error) {
+			capturedPath = pdfPath
+			info, statErr := os.Stat(pdfPath)
+			if statErr != nil {
+				return nil, statErr
+			}
+			capturedMode = info.Mode().Perm()
+			raw, readErr := os.ReadFile(pdfPath)
+			if readErr != nil {
+				return nil, readErr
+			}
+			capturedBytes = raw
+			return &extract.ExtractedDoc{
+				Title:            "Snapshot Verified",
+				PageCount:        1,
+				ExtractorVersion: "lit-v1",
+				Pages:            []extract.ExtractedPage{{PageNum: 1, Text: "Verified immutable snapshot extraction."}},
+			}, nil
+		},
+	}
+
+	stats, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{PDFExtractor: ext})
+	if err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if stats.FilesIndexed != 1 {
+		t.Fatalf("expected 1 file indexed, got %+v", stats)
+	}
+	if capturedPath == "" || filepath.Clean(capturedPath) == filepath.Clean(pdfFull) {
+		t.Fatalf("expected extractor to receive temp snapshot path, got %q (workspace=%q)", capturedPath, pdfFull)
+	}
+	if string(capturedBytes) != string(wantBytes) {
+		t.Fatalf("snapshot bytes mismatch: got %q, want %q", string(capturedBytes), string(wantBytes))
+	}
+	if capturedMode&0o077 != 0 {
+		t.Fatalf("expected private 0600 snapshot permissions, got %#o", capturedMode)
+	}
+	if _, statErr := os.Stat(capturedPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp snapshot %q removed after SyncRepo, statErr=%v", capturedPath, statErr)
 	}
 }

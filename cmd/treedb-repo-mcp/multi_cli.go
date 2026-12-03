@@ -160,6 +160,11 @@ func runRepoAdd(args []string) error {
 				return err
 			}
 			if emb.Enabled() {
+				// Leave QueryPrefix unset in shared [defaults.embedding] so each
+				// resolved git_repo or corpus entry selects its source-kind prefix.
+				if strings.TrimSpace(emb.Preset) != "" {
+					emb.QueryPrefix = ""
+				}
 				reg.Defaults.Embedding = &emb
 				needSave = true
 			}

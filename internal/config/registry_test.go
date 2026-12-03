@@ -519,4 +519,57 @@ preset = "embeddinggemma-2"
 	if jRes[0].Config.MaxDocBytes != 33554432 || jRes[0].Config.PDFChunkSizeRunes != 1200 || jRes[0].Config.PDFChunkOverlapRunes != 180 {
 		t.Fatalf("JSON PDF settings mismatch: %+v", jRes[0].Config)
 	}
+
+	// Mixed registry where [defaults.embedding] persisted embeddinggemma-2's default code query_prefix:
+	// git_repo keeps the code prefix, corpus gets the document search prefix, and an explicit custom
+	// query_prefix override wins untouched.
+	mixedTOML := `
+[defaults.embedding]
+preset = "embeddinggemma-2"
+provider = "managed_llama"
+dimensions = 768
+query_prefix = "task: code retrieval | query: "
+
+[[repos]]
+name = "git-code"
+path = "` + gitDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-git") + `"
+
+[[sources]]
+name = "local-corpus"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-corpus") + `"
+
+[[sources]]
+name = "custom-corpus"
+path = "` + docsDir + `"
+data_dir = "` + filepath.Join(tmp, "data-mixed-custom") + `"
+[sources.embedding]
+preset = "embeddinggemma-2"
+query_prefix = "custom-doc-prefix: "
+`
+	mixedPath := filepath.Join(tmp, "mixed.toml")
+	if err := os.WriteFile(mixedPath, []byte(mixedTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mixedReg, err := LoadRegistry(mixedPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry mixed: %v", err)
+	}
+	mixedRes, _, _, err := ResolveRepoConfigs(mixedReg, mixedPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoConfigs mixed: %v", err)
+	}
+	if len(mixedRes) != 3 {
+		t.Fatalf("mixed resolved count = %d, want 3", len(mixedRes))
+	}
+	if got := mixedRes[0].Config.Embedding.QueryPrefix; got != "task: code retrieval | query: " {
+		t.Fatalf("mixed git_repo QueryPrefix = %q, want code retrieval prefix", got)
+	}
+	if got := mixedRes[1].Config.Embedding.QueryPrefix; got != "task: search result | query: " {
+		t.Fatalf("mixed corpus QueryPrefix = %q, want document search prefix", got)
+	}
+	if got := mixedRes[2].Config.Embedding.QueryPrefix; got != "custom-doc-prefix: " {
+		t.Fatalf("mixed custom QueryPrefix = %q, want custom override preserved", got)
+	}
 }

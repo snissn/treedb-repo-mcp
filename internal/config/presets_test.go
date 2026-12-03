@@ -98,4 +98,23 @@ func TestEmbedPresetsCorpusQueryPrefixVsGitRepo(t *testing.T) {
 	if explicit.QueryPrefix != "custom: " {
 		t.Fatalf("explicit QueryPrefix overwritten: got %q", explicit.QueryPrefix)
 	}
+
+	// 5. Persisted preset default code QueryPrefix still switches to CorpusQueryPrefix for corpus
+	// (and persisted CorpusQueryPrefix switches back to code QueryPrefix for git_repo).
+	persistedCodePrefix := config.EmbeddingConfig{
+		Preset:      "embeddinggemma-2",
+		QueryPrefix: "task: code retrieval | query: ",
+	}
+	if err := config.ApplyEmbedPresetForSourceKind(&persistedCodePrefix, "embeddinggemma-2", config.SourceKindCorpus); err != nil {
+		t.Fatalf("persisted code prefix -> corpus: %v", err)
+	}
+	if persistedCodePrefix.QueryPrefix != "task: search result | query: " {
+		t.Fatalf("expected persisted default code prefix to adapt to corpus, got %q", persistedCodePrefix.QueryPrefix)
+	}
+	if err := config.ApplyEmbedPresetForSourceKind(&persistedCodePrefix, "embeddinggemma-2", config.SourceKindGitRepo); err != nil {
+		t.Fatalf("persisted corpus prefix -> git_repo: %v", err)
+	}
+	if persistedCodePrefix.QueryPrefix != "task: code retrieval | query: " {
+		t.Fatalf("expected persisted default corpus prefix to adapt to git_repo, got %q", persistedCodePrefix.QueryPrefix)
+	}
 }

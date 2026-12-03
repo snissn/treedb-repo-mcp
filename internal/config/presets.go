@@ -333,8 +333,11 @@ func ApplyEmbedPresetForSourceKind(cfg *EmbeddingConfig, presetName, sourceKind 
 	if cfg.MaxContextTokens <= 0 && p.ContextTokens > 0 {
 		cfg.MaxContextTokens = p.ContextTokens
 	}
-	if strings.TrimSpace(cfg.QueryPrefix) == "" {
-		normKind, _ := NormalizeSourceKind(sourceKind)
+	normKind, _ := NormalizeSourceKind(sourceKind)
+	curPrefix := cfg.QueryPrefix
+	if strings.TrimSpace(curPrefix) == "" ||
+		(normKind == SourceKindCorpus && p.CorpusQueryPrefix != "" && curPrefix == p.QueryPrefix) ||
+		(normKind != SourceKindCorpus && p.QueryPrefix != "" && curPrefix == p.CorpusQueryPrefix) {
 		if normKind == SourceKindCorpus && p.CorpusQueryPrefix != "" {
 			cfg.QueryPrefix = p.CorpusQueryPrefix
 		} else if p.QueryPrefix != "" {

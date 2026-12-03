@@ -1169,13 +1169,18 @@ func syncFileList(
 			return processedRepoFile{norm: norm, err: pipeCtx.Err()}
 		}
 
-		absPath := filepath.Join(cfg.RepoDir, filepath.FromSlash(norm))
+		snapPath, snapErr := writePDFSnapshotTemp(raw)
+		if snapErr != nil {
+			return processedRepoFile{norm: norm, err: fmt.Errorf("create pdf snapshot %s: %w", norm, snapErr)}
+		}
+		defer func() { _ = os.Remove(snapPath) }()
+
 		extOpts := extract.ExtractOptions{
 			MaxPages:          cfg.EffectivePDFMaxPages(),
 			MaxExtractedBytes: cfg.EffectivePDFMaxExtractedBytes(),
 			OCRMode:           cfg.EffectivePDFOCR(),
 		}
-		doc, extErr := extract.SafeExtract(pipeCtx, pdfExtractor, absPath, extOpts)
+		doc, extErr := extract.SafeExtract(pipeCtx, pdfExtractor, snapPath, extOpts)
 		if pipeCtx.Err() != nil {
 			return processedRepoFile{norm: norm, err: pipeCtx.Err()}
 		}
@@ -2298,6 +2303,32 @@ func readSafeRepoFileWithDirCache(repoRoot *os.Root, norm string, maxBytes int64
 		return finfo, nil, true, true, nil
 	}
 	return finfo, raw, true, false, nil
+}
+
+// writePDFSnapshotTemp writes validated PDF bytes into a private 0600 temp file
+// so PDFExtractor.Extract always reads the exact SHA-256-verified snapshot
+// without a TOCTOU window against the live workspace path.
+func writePDFSnapshotTemp(raw []byte) (string, error) {
+	f, err := os.CreateTemp("", "treedb-pdf-snap-*.pdf")
+	if err != nil {
+		return "", err
+	}
+	snapPath := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(snapPath)
+		return "", err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(snapPath)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(snapPath)
+		return "", err
+	}
+	return snapPath, nil
 }
 
 // gitWorkingTreeClean reports true iff repoDir is a git working tree with zero
