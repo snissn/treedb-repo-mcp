@@ -1399,7 +1399,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			// never hide surviving files or leak into DuplicatePaths.
 			baseOpts.DedupeContent = boolPtr(false)
 			baseOpts.internalSkipArchivePenalty = true
-			overlayDeferRefCollapse := opts.PageMin <= 0 && opts.PageMax <= 0 && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0
+			overlayDeferRefCollapse := e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0
 			baseTopK := topK
 			if dedupeContent {
 				baseTopK = dedupeOverfetchTopK(topK)
@@ -1737,8 +1737,12 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			applyReferencesDownWeight(hits)
 			sortCodeHits(hits)
 		}
+		collapsePerFile := maxPerFile
+		if opts.internalDeferRefCollapse {
+			collapsePerFile = max(maxPerFile*3, 6)
+		}
 		var moreAfterCap bool
-		hits, omittedCapExtra, moreAfterCap = collapseCodeHitsDetailed(hits, reqTopK, maxPerFile)
+		hits, omittedCapExtra, moreAfterCap = collapseCodeHitsDetailed(hits, reqTopK, collapsePerFile)
 		if moreAfterCap {
 			moreAfterTopK = true
 		}
