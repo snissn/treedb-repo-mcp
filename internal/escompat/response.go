@@ -188,15 +188,41 @@ func filterNestedMap(prefix string, m map[string]any, includes, excludes []strin
 	out := make(map[string]any)
 	for k, v := range m {
 		full := prefix + "." + k
-		if len(includes) > 0 && !matchesAnyFieldPattern(full, includes) {
+		if len(excludes) > 0 && matchesAnyFieldPattern(full, excludes) {
 			continue
 		}
-		if len(excludes) > 0 && matchesAnyFieldPattern(full, excludes) {
+		if subMap, ok := v.(map[string]any); ok {
+			directInclude := len(includes) == 0 || matchesAnyFieldPattern(full, includes)
+			hasChildInclude := len(includes) > 0 && hasNestedFieldPattern(full, includes)
+			if !directInclude && !hasChildInclude {
+				continue
+			}
+			var subIncludes []string
+			if !directInclude {
+				subIncludes = includes
+			}
+			subOut := filterNestedMap(full, subMap, subIncludes, excludes)
+			if len(subOut) > 0 || (directInclude && len(subMap) == 0) {
+				out[k] = subOut
+			}
+			continue
+		}
+		if len(includes) > 0 && !matchesAnyFieldPattern(full, includes) {
 			continue
 		}
 		out[k] = v
 	}
 	return out
+}
+
+func hasNestedFieldPattern(prefix string, patterns []string) bool {
+	dotPrefix := prefix + "."
+	for _, p := range patterns {
+		if strings.HasPrefix(p, dotPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesAnyFieldPattern(field string, patterns []string) bool {

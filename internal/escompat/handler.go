@@ -542,6 +542,12 @@ func executeSearchAcrossTargets(
 	if req.KNN != nil && (req.Query == nil || req.Query.Kind == QueryMatchAll) {
 		return executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, minNeeded, respMode)
 	}
+	if req.KNN != nil {
+		return nil, false, &badRequestError{
+			errType: "parsing_exception",
+			msg:     "combining non-match_all query and top-level knn requires rank.rrf",
+		}
+	}
 
 	// Case 3: query.hybrid with fusion="rrf".
 	if req.Query != nil && req.Query.Kind == QueryHybrid && req.Query.Hybrid != nil {
@@ -915,19 +921,25 @@ func buildQueryPlan(c *QueryClause) queryPlan {
 				}
 			}
 		}
-		if textClauseCount == 1 && singlePhrase != nil && len(c.Bool.Should) == 0 {
+		shouldRequired := len(c.Bool.Must) == 0 && len(c.Bool.Filter) == 0 && len(c.Bool.MustNot) == 0
+		if c.Bool.HasMinimumShouldMatch {
+			shouldRequired = c.Bool.MinimumShouldMatch > 0
+		}
+		if textClauseCount == 1 && singlePhrase != nil && (!shouldRequired || len(c.Bool.Should) == 0) {
 			return queryPlan{isPhrase: true, phrase: singlePhrase.Query, slop: singlePhrase.Slop}
 		}
-		for _, s := range c.Bool.Should {
-			switch s.Kind {
-			case QueryMatch, QueryMultiMatch, QueryMatchPhrase:
-				textParts = append(textParts, s.Query)
-				op = "or"
-			case QuerySimpleQueryString:
-				if pq := strings.TrimSpace(s.SQS.PositiveQuery()); pq != "" {
-					textParts = append(textParts, pq)
+		if shouldRequired {
+			for _, s := range c.Bool.Should {
+				switch s.Kind {
+				case QueryMatch, QueryMultiMatch, QueryMatchPhrase:
+					textParts = append(textParts, s.Query)
+					op = "or"
+				case QuerySimpleQueryString:
+					if pq := strings.TrimSpace(s.SQS.PositiveQuery()); pq != "" {
+						textParts = append(textParts, pq)
+					}
+					op = "or"
 				}
-				op = "or"
 			}
 		}
 		q := strings.TrimSpace(strings.Join(textParts, " "))
