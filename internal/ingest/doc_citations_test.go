@@ -309,3 +309,52 @@ func TestDocCitationsIncrementalBackfillWithoutReEmbeddingAndSyncRepoPathsCleanu
 		t.Fatalf("stale doc_edges survived SyncRepoPaths delete: %d, %v", len(afterDel), err)
 	}
 }
+
+func TestExtractDocCitations_NumberedReadingListAndLaTeXImplicitExtensions(t *testing.T) {
+	// 1. Numbered/bulleted reading lists must NOT be promoted to self DocIDs.
+	readingList := "# Reading list\n1. Vaswani et al., arXiv:1706.03762\n2) Bohm, doi:10.1103/PhysRev.85.166\n- Fielding, RFC 9110\n"
+	selfIDs, edges := ingest.ExtractDocCitations("notes/reading.md", "Reading list", []ingest.DocCitationPage{
+		{PageNum: 1, Text: readingList},
+	})
+	if len(selfIDs) != 0 {
+		t.Fatalf("expected 0 selfIDs for reading list, got %v", selfIDs)
+	}
+	gotTargets := make(map[string]bool)
+	for _, e := range edges {
+		gotTargets[e.TargetKey] = true
+	}
+	for _, want := range []string{"arxiv:1706.03762", "doi:10.1103/physrev.85.166", "rfc:9110"} {
+		if !gotTargets[want] {
+			t.Fatalf("expected outgoing citation %q from reading list, got edges=%+v", want, edges)
+		}
+	}
+
+	// 2. LaTeX \input, \include, and \bibliography apply implicit .tex / .bib extensions.
+	tex := `\documentclass{article}
+\begin{document}
+\input{chapter}
+\include{sections/methods}
+\input{already.tex}
+\bibliography{refs,extra.bib}
+\end{document}`
+	_, texEdges := ingest.ExtractDocCitations("paper/main.tex", "", []ingest.DocCitationPage{
+		{PageNum: 1, Text: tex},
+	})
+	texTargets := make(map[string]bool)
+	for _, e := range texEdges {
+		if e.Kind == ingest.DocEdgeKindPath {
+			texTargets[e.TargetKey] = true
+		}
+	}
+	for _, want := range []string{
+		"paper/chapter.tex",
+		"paper/sections/methods.tex",
+		"paper/already.tex",
+		"paper/refs.bib",
+		"paper/extra.bib",
+	} {
+		if !texTargets[want] {
+			t.Fatalf("missing LaTeX include edge %q; got %+v", want, texEdges)
+		}
+	}
+}

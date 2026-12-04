@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"sort"
 	"strconv"
@@ -181,57 +182,77 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 		}
 	}
 
-	type targetAgg struct {
-		kind  string
-		count int
-	}
-	agg := make(map[string]*targetAgg)
-	totalEdges := 0
-	if err := doccodec.ForEachJSON(e.store.DocEdges, 4096, func(_, raw []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var edge storedDocEdge
-		if err := decodeStoredDocEdge(raw, &edge); err != nil {
-			return nil
-		}
-		if edge.TargetKey == "" {
-			return nil
-		}
-		totalEdges++
-		a, ok := agg[edge.TargetKey]
-		if !ok {
-			agg[edge.TargetKey] = &targetAgg{kind: edge.Kind, count: 1}
-		} else {
-			a.count++
-			if a.kind == "" && edge.Kind != "" {
-				a.kind = edge.Kind
-			}
-		}
-		return nil
-	}); err != nil {
+	// Stream doc_edges in native TreeDB B-Tree target_key order so each distinct
+	// target_key is counted contiguously and only the bounded top-K targets
+	// (<= maxDocGraphTopK) are retained in heap — zero corpus-wide aggregation
+	// maps or full-cardinality slices.
+	edgeReader, err := doccodec.NewReader(e.store.DocEdges)
+	if err != nil {
 		return nil, err
 	}
+	defer edgeReader.Close()
 
-	ranked := make([]DocGraphTargetSummary, 0, len(agg))
-	for tk, a := range agg {
-		ranked = append(ranked, DocGraphTargetSummary{
-			TargetKey: tk,
-			Kind:      a.kind,
-			Count:     a.count,
-		})
-	}
-	sort.Slice(ranked, func(i, j int) bool {
-		if ranked[i].Count != ranked[j].Count {
-			return ranked[i].Count > ranked[j].Count
+	ranked := make([]DocGraphTargetSummary, 0, topK)
+	totalEdges := 0
+	distinctTargets := 0
+	var curTarget, curKind string
+	curCount := 0
+	flushGroup := func() {
+		if curTarget == "" || curCount == 0 {
+			return
 		}
-		return ranked[i].TargetKey < ranked[j].TargetKey
-	})
-	truncated := false
-	if len(ranked) > topK {
-		ranked = ranked[:topK]
-		truncated = true
+		distinctTargets++
+		ranked = pushTopDocGraphTarget(ranked, DocGraphTargetSummary{
+			TargetKey: curTarget,
+			Kind:      curKind,
+			Count:     curCount,
+		}, topK)
+		curTarget = ""
+		curKind = ""
+		curCount = 0
 	}
+
+	_, err = e.store.DocEdges.ScanBorrowedDocumentsByIndexRange("target_key", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Unbounded: true},
+		Upper: collections.IndexRangeBound{Unbounded: true},
+		Limit: math.MaxInt,
+	}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+		if totalEdges&63 == 0 {
+			if cErr := ctx.Err(); cErr != nil {
+				return false, cErr
+			}
+		}
+		jsonDoc, mErr := edgeReader.JSON(doc.Document)
+		if mErr != nil || len(jsonDoc) == 0 {
+			return true, nil
+		}
+		var edge storedDocEdge
+		if decodeStoredDocEdge(jsonDoc, &edge) != nil || edge.TargetKey == "" {
+			return true, nil
+		}
+		totalEdges++
+		if edge.TargetKey == curTarget {
+			curCount++
+			if curKind == "" && edge.Kind != "" {
+				curKind = edge.Kind
+			}
+			return true, nil
+		}
+		flushGroup()
+		curTarget = edge.TargetKey
+		curKind = edge.Kind
+		curCount = 1
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	flushGroup()
+
+	sort.Slice(ranked, func(i, j int) bool {
+		return docGraphTargetBetter(ranked[i], ranked[j])
+	})
+	truncated := distinctTargets > topK
 	externalKeys := make([]string, 0, len(ranked))
 	for i := range ranked {
 		if ranked[i].Kind != "cites_path" && ranked[i].TargetKey != "" {
@@ -259,6 +280,32 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 		TotalEdges: totalEdges,
 		Truncated:  truncated,
 	}, nil
+}
+
+func docGraphTargetBetter(a, b DocGraphTargetSummary) bool {
+	if a.Count != b.Count {
+		return a.Count > b.Count
+	}
+	return a.TargetKey < b.TargetKey
+}
+
+func pushTopDocGraphTarget(top []DocGraphTargetSummary, cand DocGraphTargetSummary, topK int) []DocGraphTargetSummary {
+	if topK <= 0 {
+		return top
+	}
+	if len(top) < topK {
+		return append(top, cand)
+	}
+	worst := 0
+	for i := 1; i < len(top); i++ {
+		if docGraphTargetBetter(top[worst], top[i]) {
+			worst = i
+		}
+	}
+	if docGraphTargetBetter(cand, top[worst]) {
+		top[worst] = cand
+	}
+	return top
 }
 
 func (e *Engine) docGraphCitations(ctx context.Context, normPath string, topK int, resolver *docTargetResolver) (*DocGraphResponse, error) {

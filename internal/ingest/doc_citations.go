@@ -67,7 +67,7 @@ var (
 	reRFCHeader   = regexp.MustCompile(`(?i)(?:^\s*(?:#+\s*)?(?:request\s+for\s+comments\s*:\s*|rfc[\s\-:]+)|^\s*rfc\s*:\s*)0*([1-9]\d{0,4})\b`)
 	reRFCTitle    = regexp.MustCompile(`(?i)\b(?:request\s+for\s+comments\s*:\s*|rfc[\s\-]?)0*([1-9]\d{0,4})\b`)
 	reMarkdownLnk = regexp.MustCompile(`\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)`)
-	reLaTeXRef    = regexp.MustCompile(`\\(?:input|include|bibliography|href)\{([^}]+)\}`)
+	reLaTeXRef    = regexp.MustCompile(`\\(input|include|bibliography|href)\{([^}]+)\}`)
 	rePlainDocRef = regexp.MustCompile(`(?i)(?:^|[\s(\["'])(\.{0,2}/?(?:[a-zA-Z0-9_.\-]+/)*[a-zA-Z0-9_.\-]+\.(?:pdf|md|markdown|tex|docx|xlsx|pptx|html|htm|epub))`)
 )
 
@@ -227,8 +227,21 @@ func ExtractDocCitations(sourcePath, docTitle string, pages []DocCitationPage) (
 			}
 		}
 		for _, m := range reLaTeXRef.FindAllStringSubmatchIndex(text, -1) {
-			rawArg := text[m[2]:m[3]]
+			cmd := strings.ToLower(text[m[2]:m[3]])
+			rawArg := text[m[4]:m[5]]
 			for _, part := range strings.Split(rawArg, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				if path.Ext(part) == "" {
+					switch cmd {
+					case "input", "include":
+						part += ".tex"
+					case "bibliography":
+						part += ".bib"
+					}
+				}
 				if rel, ok := resolveCitedPath(normSource, part); ok {
 					addEdge(rel, DocEdgeKindPath, pageNum, text, m[0], m[1])
 				}
@@ -437,8 +450,13 @@ func looksLikeProseCitationLine(line string) bool {
 	if lower == "" {
 		return false
 	}
-	// Numbered bibliography entries like "[1] ..." or "1. Author ..."
-	if strings.HasPrefix(lower, "[") {
+	// Bracketed, numbered, or bulleted bibliography / reading-list entries like
+	// "[1] ...", "1. Author ...", "1) Author ...", "- Author ...", "* Author ...".
+	if strings.HasPrefix(lower, "[") ||
+		strings.HasPrefix(lower, "- ") ||
+		strings.HasPrefix(lower, "* ") ||
+		strings.HasPrefix(lower, "• ") ||
+		hasNumberedListPrefix(lower) {
 		return true
 	}
 	for _, cue := range []string{
@@ -452,6 +470,23 @@ func looksLikeProseCitationLine(line string) bool {
 		}
 	}
 	return false
+}
+
+// hasNumberedListPrefix reports whether s starts with one or more ASCII digits
+// followed by '.' or ')' and horizontal whitespace (e.g. "1. Vaswani et al.").
+// Bare DOIs such as "10.1000/xyz" have no whitespace after '.' so they return false.
+func hasNumberedListPrefix(s string) bool {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 || i+1 >= len(s) {
+		return false
+	}
+	if s[i] != '.' && s[i] != ')' {
+		return false
+	}
+	return s[i+1] == ' ' || s[i+1] == '\t'
 }
 
 func canonicalizeArXivID(raw string) (string, bool) {
