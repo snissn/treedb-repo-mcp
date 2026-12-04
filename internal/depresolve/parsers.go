@@ -826,6 +826,12 @@ func parseYarnLock(data []byte, path string) []rawDep {
 		if curName == "" {
 			continue
 		}
+		// Only parse top-level fields of the Yarn entry (2-space indent in both
+		// Yarn v1 and Berry), ignoring nested dependency blocks (indent >= 4)
+		// that may themselves contain a package named "version".
+		if indent != 2 {
+			continue
+		}
 		// Yarn v1: `  version "18.3.1"`
 		// Yarn Berry: `  version: 18.3.1`
 		if strings.HasPrefix(trimmed, "version:") {
@@ -1526,6 +1532,11 @@ func cleanSemverRange(raw string) string {
 	// If there is a space or comma separated range, take the first token.
 	if idx := strings.IndexAny(s, " ,|"); idx >= 0 {
 		s = strings.TrimSpace(s[:idx])
+	}
+	// Never turn an exclusion (!=2.32.0) or exclusive upper bound (<2.32.0)
+	// into an exact resolved version.
+	if strings.HasPrefix(s, "!=") || (strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "<=")) {
+		return ""
 	}
 	s = strings.TrimLeft(s, "^~>=<!=")
 	s = strings.TrimSpace(s)
