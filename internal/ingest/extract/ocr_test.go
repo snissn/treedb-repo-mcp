@@ -565,4 +565,21 @@ func TestLlamaPageOCRStripsEmptyThinkWrapper(t *testing.T) {
 	if got != want {
 		t.Fatalf("OCRPage = %q, want %q", got, want)
 	}
+
+	// Non-empty <think> containing characters whose UTF-8 lowercase expands (Ⱥ -> ⱥ)
+	// must be preserved verbatim without any slice-bounds panic.
+	nonEmpty := "<think>" + strings.Repeat("Ⱥ", 20) + "</think>\nBody"
+	srvUnicode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"` + strings.ReplaceAll(nonEmpty, "\n", `\n`) + `"}}]}`))
+	}))
+	defer srvUnicode.Close()
+	ocr2 := &extract.LlamaPageOCR{EndpointURL: srvUnicode.URL}
+	got2, err := ocr2.OCRPage(context.Background(), imgPath, 1)
+	if err != nil {
+		t.Fatalf("OCRPage unicode non-empty think: %v", err)
+	}
+	if got2 != nonEmpty {
+		t.Fatalf("OCRPage unicode non-empty think = %q, want %q", got2, nonEmpty)
+	}
 }

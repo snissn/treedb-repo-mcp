@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/buger/jsonparser"
 
@@ -248,18 +249,16 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 // llama-server chat templates can emit even when --reasoning-budget 0 is set.
 func stripEmptyThinkWrapper(s string) string {
 	trimmed := strings.TrimSpace(s)
-	lower := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lower, "<think>") {
+	const openTag = "<think>"
+	const closeTag = "</think>"
+	if len(trimmed) < len(openTag) || !strings.EqualFold(trimmed[:len(openTag)], openTag) {
 		return s
 	}
-	end := strings.Index(lower, "</think>")
-	if end < 0 {
+	rest := strings.TrimLeftFunc(trimmed[len(openTag):], unicode.IsSpace)
+	if len(rest) < len(closeTag) || !strings.EqualFold(rest[:len(closeTag)], closeTag) {
 		return s
 	}
-	if strings.TrimSpace(trimmed[len("<think>"):end]) != "" {
-		return s
-	}
-	return strings.TrimSpace(trimmed[end+len("</think>"):])
+	return strings.TrimSpace(rest[len(closeTag):])
 }
 
 // decodeChatCompletionContent extracts choices[0].message.content and
