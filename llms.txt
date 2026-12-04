@@ -162,7 +162,7 @@ treedb-repo-mcp mcp --dir /path/to/docs --data-dir ~/.local/share/treedb-docs --
 
 # 3. Export a portable physical pack + zero-server HTTP Range layout (meta archive + flat segments)
 treedb-repo-mcp pack --dir /path/to/docs --data-dir ~/.local/share/treedb-docs \
-  --out ./docs-pack/docs-pack.tar.zst --emit-remote-layout=true
+  --out ./docs-pack --emit-remote-layout=true
 
 # 4. Publish ./docs-pack/ to any HTTP Range-capable static host (S3, R2, or GitHub Releases),
 #    e.g.: aws s3 sync ./docs-pack/ s3://my-bucket/docs-pack/
