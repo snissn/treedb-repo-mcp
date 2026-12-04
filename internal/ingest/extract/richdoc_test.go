@@ -756,6 +756,37 @@ func TestRichDocExtractorDOCXDisabledPageBreakBefore(t *testing.T) {
 	}
 }
 
+func TestRichDocExtractorDOCXNestedTextboxPreservesOuterParagraph(t *testing.T) {
+	docXML := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Before textbox</w:t></w:r>
+      <w:r><w:pict><w:txbxContent><w:p><w:r><w:t>Inside textbox</w:t></w:r></w:p></w:txbxContent></w:pict></w:r>
+      <w:r><w:t>After textbox</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+	raw := buildTestZip(t, map[string]string{
+		"word/document.xml": docXML,
+	})
+	p := filepath.Join(t.TempDir(), "textbox.docx")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract textbox docx: %v", err)
+	}
+	got := doc.Pages[0].Text
+	for _, want := range []string{"Before textbox", "Inside textbox", "After textbox"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("textbox docx missing %q: %q", want, got)
+		}
+	}
+}
+
 func TestRichDocExtractorHTMLImplicitCellsBudgetAndBlockSeparators(t *testing.T) {
 	ext := NewRichDocExtractor()
 

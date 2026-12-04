@@ -221,6 +221,11 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 	inCell := false
 	var paraBuf strings.Builder
 	paraHeadingLevel := 0
+	type savedDOCXPara struct {
+		text         string
+		headingLevel int
+	}
+	var paraStack []savedDOCXPara
 
 	appendToPageForce := func(s string) {
 		if s == "" {
@@ -317,6 +322,12 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 					curCellParts = nil
 				}
 			case "p":
+				if inParagraph {
+					paraStack = append(paraStack, savedDOCXPara{
+						text:         paraBuf.String(),
+						headingLevel: paraHeadingLevel,
+					})
+				}
 				inParagraph = true
 				paraBuf.Reset()
 				paraHeadingLevel = 0
@@ -382,6 +393,23 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 			case "t":
 				inText = false
 			case "p":
+				if len(paraStack) > 0 {
+					nested := strings.TrimSpace(paraBuf.String())
+					outer := paraStack[len(paraStack)-1]
+					paraStack = paraStack[:len(paraStack)-1]
+					paraBuf.Reset()
+					paraBuf.WriteString(outer.text)
+					if nested != "" {
+						if paraBuf.Len() > 0 && !strings.HasSuffix(paraBuf.String(), " ") && !strings.HasSuffix(paraBuf.String(), "\n") {
+							paraBuf.WriteByte(' ')
+						}
+						paraBuf.WriteString(nested)
+						paraBuf.WriteByte(' ')
+					}
+					paraHeadingLevel = outer.headingLevel
+					inParagraph = true
+					break
+				}
 				if tableDepth > 0 && inCell {
 					cellLine := strings.TrimSpace(paraBuf.String())
 					paraBuf.Reset()
