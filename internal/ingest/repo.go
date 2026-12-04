@@ -211,13 +211,15 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		workingTreeClean = &cleanAfter
 	}
 	prevCaptionCount := 0
+	prevCaptionSet := false
 	if prevState, ok, pErr := st.GetSyncState("repo"); pErr == nil && ok {
 		prevCaptionCount = prevState.CaptionAnchorsCount
+		prevCaptionSet = prevState.CaptionAnchorsCountSet || prevState.CaptionAnchorsCount > 0
 	}
 	captionAnchorsCount := prevCaptionCount
 	if st.DocOutlines != nil {
 		if n, nErr := st.DocOutlines.EstimatedDocumentCount(); nErr == nil && n > 0 {
-			if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || prevCaptionCount == 0 {
+			if stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || !prevCaptionSet {
 				captionAnchorsCount = countDocOutlineCaptions(st)
 			}
 		} else {
@@ -231,6 +233,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		HeadSHA:                stats.HeadSHA,
 		WorkingTreeClean:       workingTreeClean,
 		CaptionAnchorsCount:    captionAnchorsCount,
+		CaptionAnchorsCountSet: true,
 		FilesIndexed:           totalIndexed,
 		ChunksIndexed:          totalChunks,
 		SymbolsIndexed:         totalSymbols,
@@ -456,8 +459,9 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 			prev.ChunksIndexed = totalChunks
 			prev.SymbolsIndexed = totalSymbols
 			prev.EdgesIndexed = totalEdges
-			if st.DocOutlines != nil && (stats.FilesIndexed > 0 || stats.FilesDeleted > 0) {
+			if st.DocOutlines != nil && (stats.FilesIndexed > 0 || stats.FilesDeleted > 0 || !prev.CaptionAnchorsCountSet) {
 				prev.CaptionAnchorsCount = countDocOutlineCaptions(st)
+				prev.CaptionAnchorsCountSet = true
 			}
 		}
 		if err := st.PutSyncState("repo", prev); err != nil {
