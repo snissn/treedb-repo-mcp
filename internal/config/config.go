@@ -730,7 +730,7 @@ func (c Config) ChunkConfigFingerprint() string {
 	if !c.EffectiveIndexPDFs() {
 		return base
 	}
-	return fmt.Sprintf("%s|pdf:v2:%d:%d", base, c.EffectivePDFChunkSizeRunes(), c.EffectivePDFChunkOverlapRunes())
+	return fmt.Sprintf("%s|pdf:v3:%d:%d", base, c.EffectivePDFChunkSizeRunes(), c.EffectivePDFChunkOverlapRunes())
 }
 
 func (c Config) IsBotLogin(login string) bool {

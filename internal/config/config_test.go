@@ -235,8 +235,8 @@ func TestSourceKindAutoDetectAndPDFClassification(t *testing.T) {
 	if ext, lang, ok, reason := gitCfg.ClassifyRepoFile("papers/test.pdf"); !ok || ext != "pdf" || lang != "pdf" || reason != "" {
 		t.Fatalf("expected .pdf included when IndexPDFs=true, got ext=%q lang=%q ok=%v reason=%q", ext, lang, ok, reason)
 	}
-	if got := gitCfg.ChunkConfigFingerprint(); got != "v2|start|snap:3000:300|pdf:v2:1500:220" {
-		t.Fatalf("PDF-enabled ChunkConfigFingerprint = %q, want v2|start|snap:3000:300|pdf:v2:1500:220", got)
+	if got := gitCfg.ChunkConfigFingerprint(); got != "v2|start|snap:3000:300|pdf:v3:1500:220" {
+		t.Fatalf("PDF-enabled ChunkConfigFingerprint = %q, want v2|start|snap:3000:300|pdf:v3:1500:220", got)
 	}
 
 	// Non-git corpus dir auto-detects "corpus" and enables PDFs by default.
