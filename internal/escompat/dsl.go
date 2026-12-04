@@ -3,6 +3,7 @@ package escompat
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -1417,17 +1418,60 @@ func valueEquals(actual, want any) bool {
 }
 
 func scalarEquals(a, b any) bool {
-	if af, aok := toFloat64(a); aok {
-		if bf, bok := toFloat64(b); bok {
-			return math.Abs(af-bf) < 1e-9
+	if as, aok := a.(string); aok {
+		if bs, bok := b.(string); bok {
+			return as == bs
 		}
+		return false
+	}
+	if _, bok := b.(string); bok {
+		return false
 	}
 	if ab, aok := a.(bool); aok {
 		if bb, bok := b.(bool); bok {
 			return ab == bb
 		}
+		return false
+	}
+	if _, bok := b.(bool); bok {
+		return false
+	}
+	if ar, aok := toBigRat(a); aok {
+		if br, bok := toBigRat(b); bok {
+			return ar.Cmp(br) == 0
+		}
+		return false
 	}
 	return stringifyValue(a) == stringifyValue(b)
+}
+
+func toBigRat(v any) (*big.Rat, bool) {
+	switch x := v.(type) {
+	case jsoncodec.RawMessage:
+		if r, ok := new(big.Rat).SetString(strings.TrimSpace(string(x))); ok {
+			return r, true
+		}
+	case int:
+		return new(big.Rat).SetInt64(int64(x)), true
+	case int64:
+		return new(big.Rat).SetInt64(x), true
+	case int32:
+		return new(big.Rat).SetInt64(int64(x)), true
+	case uint64:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(x)), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, false
+		}
+		return new(big.Rat).SetFloat64(x), true
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		return new(big.Rat).SetFloat64(f), true
+	}
+	return nil, false
 }
 
 func valueHasPrefix(actual any, prefix string) bool {

@@ -382,7 +382,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 	start := time.Now()
 	wantPassage := slicesContain(req.Fields, "_passage")
 	respMode := "chunk"
-	if wantPassage {
+	if wantPassage && !clauseNeedsPostFilter(req.Query) {
 		respMode = "passage"
 	}
 
@@ -692,6 +692,18 @@ func executeKNNAcrossTargets(
 			}
 			curK = nextK
 		}
+	}
+	if knn.K > 0 && len(all) > knn.K {
+		sort.SliceStable(all, func(i, j int) bool {
+			if all[i].Score != all[j].Score {
+				return all[i].Score > all[j].Score
+			}
+			if all[i].Index != all[j].Index {
+				return all[i].Index < all[j].Index
+			}
+			return all[i].ID < all[j].ID
+		})
+		all = all[:knn.K]
 	}
 	return all, anyTruncated, nil
 }
@@ -1072,12 +1084,17 @@ func executeClauseOnTarget(
 			return nil, false, err
 		}
 		var filtered []internalHit
-		if clause == nil || clause.Kind == QueryMatchAll {
+		skipLexicalRecheck := mode == "hybrid" && isPureHybridTextClause(clause)
+		if clause == nil || clause.Kind == QueryMatchAll || skipLexicalRecheck {
 			filtered = candidates
 		} else {
 			filtered = make([]internalHit, 0, len(candidates))
 			for _, h := range candidates {
-				if matchesFilterClause(h.Source, clause) {
+				if mode == "hybrid" {
+					if matchesHybridPostFilter(h.Source, clause) {
+						filtered = append(filtered, h)
+					}
+				} else if matchesFilterClause(h.Source, clause) {
 					filtered = append(filtered, h)
 				}
 			}
@@ -1570,4 +1587,47 @@ func slicesContain(ss []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func isPureHybridTextClause(c *QueryClause) bool {
+	if c == nil {
+		return true
+	}
+	switch c.Kind {
+	case QueryMatch, QueryMultiMatch, QueryHybrid:
+		return true
+	default:
+		return false
+	}
+}
+
+// matchesHybridPostFilter evaluates non-text filter constraints (filter,
+// must_not, and non-text must/should predicates) while allowing vector-only
+// candidates to survive lexical text clauses during hybrid retrieval.
+func matchesHybridPostFilter(src map[string]any, c *QueryClause) bool {
+	if c == nil || c.Kind == QueryMatchAll || isPureHybridTextClause(c) {
+		return true
+	}
+	if c.Kind != QueryBool || c.Bool == nil {
+		return matchesFilterClause(src, c)
+	}
+	for _, f := range c.Bool.Filter {
+		if !matchesFilterClause(src, f) {
+			return false
+		}
+	}
+	for _, mn := range c.Bool.MustNot {
+		if matchesFilterClause(src, mn) {
+			return false
+		}
+	}
+	for _, m := range c.Bool.Must {
+		if isPureHybridTextClause(m) {
+			continue
+		}
+		if !matchesFilterClause(src, m) {
+			return false
+		}
+	}
+	return true
 }
