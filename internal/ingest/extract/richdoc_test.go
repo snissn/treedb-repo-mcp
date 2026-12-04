@@ -853,6 +853,52 @@ func TestRichDocExtractorDOCXCarriageReturnPreservesSeparation(t *testing.T) {
 	}
 }
 
+func TestRichDocExtractorOOXMLAlternateContentSelectsSingleBranch(t *testing.T) {
+	docXML := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <w:body>
+    <w:p>
+      <w:r>
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps">
+            <w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>Searchable textbox</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing>
+          </mc:Choice>
+          <mc:Fallback>
+            <w:pict><w:txbxContent><w:p><w:r><w:t>Searchable textbox</w:t></w:r></w:p></w:txbxContent></w:pict>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <mc:AlternateContent>
+          <mc:Fallback>
+            <w:pict><w:txbxContent><w:p><w:r><w:t>Fallback only box</w:t></w:r></w:p></w:txbxContent></w:pict>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+	p := filepath.Join(t.TempDir(), "altcontent.docx")
+	if err := os.WriteFile(p, buildTestZip(t, map[string]string{"word/document.xml": docXML}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := SafeExtract(context.Background(), NewRichDocExtractor(), p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract altcontent docx: %v", err)
+	}
+	got := doc.Pages[0].Text
+	if cnt := strings.Count(got, "Searchable textbox"); cnt != 1 {
+		t.Fatalf("expected exactly 1 occurrence of Searchable textbox, got %d in %q", cnt, got)
+	}
+	if cnt := strings.Count(got, "Fallback only box"); cnt != 1 {
+		t.Fatalf("expected Fallback only box to be extracted when no Choice exists, got %d in %q", cnt, got)
+	}
+}
+
 func TestRichDocExtractorHTMLImplicitCellsBudgetAndBlockSeparators(t *testing.T) {
 	ext := NewRichDocExtractor()
 

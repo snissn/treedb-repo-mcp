@@ -302,6 +302,7 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, f *os.File, size int
 		}
 	}
 
+	var altStack []bool
 	for !truncated {
 		tok, tErr := dec.Token()
 		if errors.Is(tErr, io.EOF) {
@@ -318,6 +319,18 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, f *os.File, size int
 				continue
 			}
 			switch local {
+			case "AlternateContent":
+				altStack = append(altStack, false)
+				continue
+			case "Choice", "Fallback":
+				if len(altStack) > 0 {
+					if altStack[len(altStack)-1] {
+						skipDepth = 1
+						continue
+					}
+					altStack[len(altStack)-1] = true
+				}
+				continue
 			case "delText", "instrText", "del":
 				skipDepth = 1
 				continue
@@ -413,6 +426,10 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, f *os.File, size int
 				continue
 			}
 			switch local {
+			case "AlternateContent":
+				if len(altStack) > 0 {
+					altStack = altStack[:len(altStack)-1]
+				}
 			case "t":
 				inText = false
 			case "p":
@@ -1191,6 +1208,8 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitl
 	inPara := false
 	inText := false
 	var paraBuf strings.Builder
+	skipDepth := 0
+	var altStack []bool
 
 	flushPendingTable := func() {
 		if len(curCellParts) > 0 {
@@ -1233,7 +1252,23 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitl
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if skipDepth > 0 {
+				skipDepth++
+				continue
+			}
 			switch t.Name.Local {
+			case "AlternateContent":
+				altStack = append(altStack, false)
+				continue
+			case "Choice", "Fallback":
+				if len(altStack) > 0 {
+					if altStack[len(altStack)-1] {
+						skipDepth = 1
+						continue
+					}
+					altStack[len(altStack)-1] = true
+				}
+				continue
 			case "sp":
 				inShape = true
 				shapePHType = ""
@@ -1271,11 +1306,19 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitl
 				}
 			}
 		case xml.CharData:
-			if inText {
+			if skipDepth == 0 && inText {
 				paraBuf.Write(t)
 			}
 		case xml.EndElement:
+			if skipDepth > 0 {
+				skipDepth--
+				continue
+			}
 			switch t.Name.Local {
+			case "AlternateContent":
+				if len(altStack) > 0 {
+					altStack = altStack[:len(altStack)-1]
+				}
 			case "t":
 				inText = false
 			case "p":
