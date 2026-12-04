@@ -6,13 +6,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/depresolve"
+	"github.com/snissn/treedb-repo-mcp/internal/hub"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/releasepack"
 )
@@ -52,17 +55,19 @@ func (m *mapOverrideFlag) Set(val string) error {
 
 type resolveItemOutput struct {
 	depresolve.Dependency
-	Cached       bool   `json:"cached"`
-	CachedTag    string `json:"cached_tag,omitempty"`
-	PackDir      string `json:"pack_dir,omitempty"`
-	Fetched      bool   `json:"fetched,omitempty"`
-	CacheHit     bool   `json:"cache_hit,omitempty"`
-	ResolvedTag  string `json:"resolved_tag,omitempty"`
-	IndexedSHA   string `json:"indexed_sha,omitempty"`
-	RemoteRange  bool   `json:"remote_range,omitempty"`
-	MCPCommand   string `json:"mcp_command,omitempty"`
-	QueryCommand string `json:"query_command,omitempty"`
-	FetchError   string `json:"fetch_error,omitempty"`
+	ProvenanceMode      string `json:"provenance_mode,omitempty"`
+	AttestationRequired bool   `json:"attestation_required,omitempty"`
+	Cached              bool   `json:"cached"`
+	CachedTag           string `json:"cached_tag,omitempty"`
+	PackDir             string `json:"pack_dir,omitempty"`
+	Fetched             bool   `json:"fetched,omitempty"`
+	CacheHit            bool   `json:"cache_hit,omitempty"`
+	ResolvedTag         string `json:"resolved_tag,omitempty"`
+	IndexedSHA          string `json:"indexed_sha,omitempty"`
+	RemoteRange         bool   `json:"remote_range,omitempty"`
+	MCPCommand          string `json:"mcp_command,omitempty"`
+	QueryCommand        string `json:"query_command,omitempty"`
+	FetchError          string `json:"fetch_error,omitempty"`
 }
 
 type resolveCLIOutput struct {
@@ -92,6 +97,11 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 	remoteRange := fs.Bool("remote-range", false, "Use HTTP Range on-demand mode when fetching packs (index.db + metadata only)")
 	cacheDir := fs.String("cache-dir", envString("TREEDB_MCP_PACK_CACHE_DIR", config.DefaultPackCacheDir()), "Pack cache root directory")
 	apiBase := fs.String("api-base", os.Getenv("TREEDB_MCP_RELEASEPACK_API_BASE"), "Optional GitHub API base URL override")
+	registryURL := envString("TREEDB_MCP_REGISTRY_URL", hub.DefaultRegistryURL)
+	fs.StringVar(&registryURL, "registry", registryURL, "Federated hub registry URL or local JSON path (env TREEDB_MCP_REGISTRY_URL)")
+	fs.StringVar(&registryURL, "registry-url", registryURL, "Alias for --registry")
+	noRegistry := fs.Bool("no-registry", false, "Disable federated hub registry lookup (never make registry network calls)")
+	upstreamOnly := fs.Bool("upstream-only", false, "Reject community_mirror entries from the federated registry")
 	asJSON := fs.Bool("json", false, "Emit structured JSON output")
 
 	posArgs, err := parseFlagsInterspersed(fs, args)
@@ -101,6 +111,13 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 	if len(posArgs) > 0 {
 		return fmt.Errorf("resolve does not accept positional arguments: %s", strings.Join(posArgs, " "))
 	}
+
+	explicitRegistry := strings.TrimSpace(os.Getenv("TREEDB_MCP_REGISTRY_URL")) != ""
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "registry" || f.Name == "registry-url" {
+			explicitRegistry = true
+		}
+	})
 
 	res, err := depresolve.Resolve(depresolve.ResolveOptions{
 		Dir:          strings.TrimSpace(*dir),
@@ -117,12 +134,64 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 	}
 
 	cacheRoot := releasepack.ResolveCacheDir(strings.TrimSpace(*cacheDir))
+
+	var (
+		catalog    hub.Catalog
+		hasCatalog bool
+	)
+	needsRegistry := false
+	for _, dep := range res.Dependencies {
+		if dep.ResolvedBy != "override" {
+			needsRegistry = true
+			break
+		}
+	}
+	if !*noRegistry && strings.TrimSpace(registryURL) != "" && needsRegistry {
+		timeout := 5 * time.Second
+		if explicitRegistry {
+			timeout = 15 * time.Second
+		}
+		hubClient := &hub.Client{
+			HTTPClient: &http.Client{Timeout: timeout},
+		}
+		fetchRes, regErr := hubClient.FetchCatalog(ctx, strings.TrimSpace(registryURL), filepath.Join(cacheRoot, "hub-registry"))
+		if regErr != nil {
+			if explicitRegistry {
+				return fmt.Errorf("resolve: fetch registry %q: %w", strings.TrimSpace(registryURL), regErr)
+			}
+			// Gracefully fall back to direct resolution when the default remote registry is unreachable.
+		} else {
+			catalog = fetchRes.Catalog
+			hasCatalog = true
+		}
+	}
+
 	items := make([]resolveItemOutput, 0, len(res.Dependencies))
 
 	var firstTargetedFetchErr error
 	for _, dep := range res.Dependencies {
+		var (
+			provMode       string
+			attestRequired bool
+			mirrorRejected bool
+		)
+		if hasCatalog && dep.ResolvedBy != "override" {
+			srcRepo, tag, prov, rErr := hub.ResolvePackage(catalog, dep.Ecosystem, dep.Name, dep.Version, *upstreamOnly)
+			if rErr == nil {
+				dep.GitHubRepo = srcRepo
+				dep.CandidateTags = prependUniqueTag(dep.CandidateTags, tag)
+				dep.ResolvedBy = "registry"
+				provMode = prov.Mode
+				attestRequired = prov.AttestationRequired
+			} else if errors.Is(rErr, hub.ErrMirrorDisallowed) {
+				mirrorRejected = true
+			}
+		}
+
 		item := resolveItemOutput{
-			Dependency: dep,
+			Dependency:          dep,
+			ProvenanceMode:      provMode,
+			AttestationRequired: attestRequired,
 		}
 		if dep.GitHubRepo != "" {
 			cached, cTag, cPackDir := checkLocalPackCache(cacheRoot, dep)
@@ -133,7 +202,11 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 
 		if *doFetch {
 			if dep.GitHubRepo == "" {
-				item.FetchError = "no GitHub repo mapping (pass --map " + dep.Name + "=<owner>/<repo>)"
+				if mirrorRejected {
+					item.FetchError = "community_mirror entry rejected by --upstream-only"
+				} else {
+					item.FetchError = "no GitHub repo mapping (pass --map " + dep.Name + "=<owner>/<repo>)"
+				}
 				if strings.TrimSpace(*pkgFilter) != "" && firstTargetedFetchErr == nil {
 					firstTargetedFetchErr = fmt.Errorf("resolve: %s: %s", dep.Name, item.FetchError)
 				}
@@ -347,4 +420,19 @@ func fetchResolvedDependency(ctx context.Context, dep depresolve.Dependency, cac
 		}
 	}
 	return releasepack.FetchResult{}, lastErr
+}
+
+func prependUniqueTag(existing []string, tag string) []string {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return existing
+	}
+	out := make([]string, 0, len(existing)+1)
+	out = append(out, tag)
+	for _, t := range existing {
+		if t != tag {
+			out = append(out, t)
+		}
+	}
+	return out
 }
