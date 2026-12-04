@@ -20,11 +20,9 @@ const ManagedSkillMarker = "<!-- treedb-managed-skill:"
 // BundledSkills returns the canonical portable skills embedded in the binary.
 func BundledSkills() map[string]string {
 	return map[string]string{
-		"treedb-repo-mcp-search": SearchSkillMD,
-		"treedb-agent-memory":    MemorySkillMD,
-		"treedb-doc-corpus":      DocCorpusSkillMD,
 		"treedb-repo-mcp-search":   SearchSkillMD,
 		"treedb-agent-memory":      MemorySkillMD,
+		"treedb-doc-corpus":        DocCorpusSkillMD,
 		"treedb-dependency-search": DependencySearchSkillMD,
 	}
 }
