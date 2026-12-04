@@ -375,7 +375,7 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 		switch {
 		case chunkStartsWithReferencesHeading(ch.Text):
 			isRefs = true
-		case chunkStartsWithExplicitNonRefHeading(ch.Text):
+		case chunkStartsWithExplicitNonRefHeading(ch.Text) && !isReferencesBreadcrumb(mdCrumb):
 			isRefs = false
 		case looksLikeBibliographyChunk(ch.Text):
 			isRefs = true

@@ -794,4 +794,62 @@ func TestPDFPlainTextHeadingAndBibliographyGuards(t *testing.T) {
 	if isLikelyPDFAuthorLine("Notes on AdS5") {
 		t.Fatalf("expected 'Notes on AdS5' NOT to be misclassified as author line")
 	}
+
+	// 3. Subheadings nested under # References (e.g. ## Primary Sources -> "References > Primary Sources")
+	// must stay tagged IsReferences=true, while a sibling # Appendix A exits references cleanly.
+	nestedRefDoc := &extract.ExtractedDoc{
+		Title:            "Nested Bibliography Paper",
+		PageCount:        3,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "# Introduction\n\nMain body prose before references.",
+			},
+			{
+				PageNum: 2,
+				Text: "# References\n\n" +
+					"General reference preamble.\n\n" +
+					"## Primary Sources\n\n" +
+					"Archival primary source citation entry A (1985).\n\n" +
+					"## Secondary Literature\n\n" +
+					"Secondary literature monograph entry B (2019).\n",
+			},
+			{
+				PageNum: 3,
+				Text:    "# Appendix A\n\nProof details after bibliography.",
+			},
+		},
+	}
+	nestedRes, err := ChunkExtractedPDF("nested_refs.pdf", "nested_refs.pdf", nestedRefDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF nested_refs: %v", err)
+	}
+	var primaryCh, secondaryCh, appendixCh *PDFChunk
+	for i := range nestedRes.Chunks {
+		ch := &nestedRes.Chunks[i]
+		switch {
+		case strings.Contains(ch.Chunk.Text, "Archival primary source"):
+			primaryCh = ch
+		case strings.Contains(ch.Chunk.Text, "Secondary literature monograph"):
+			secondaryCh = ch
+		case strings.Contains(ch.Chunk.Text, "Proof details after bibliography"):
+			appendixCh = ch
+		}
+	}
+	if primaryCh == nil || secondaryCh == nil || appendixCh == nil {
+		t.Fatalf("missing expected nested reference chunks (got %d)", len(nestedRes.Chunks))
+	}
+	if !primaryCh.IsReferences || primaryCh.Heading != "References > Primary Sources" {
+		t.Fatalf("primary sources chunk: heading=%q isRefs=%v, want References > Primary Sources + true", primaryCh.Heading, primaryCh.IsReferences)
+	}
+	if !secondaryCh.IsReferences || secondaryCh.Heading != "References > Secondary Literature" {
+		t.Fatalf("secondary literature chunk: heading=%q isRefs=%v, want References > Secondary Literature + true", secondaryCh.Heading, secondaryCh.IsReferences)
+	}
+	if appendixCh.IsReferences || appendixCh.Heading != "Appendix A" {
+		t.Fatalf("sibling # Appendix A must exit references: heading=%q isRefs=%v", appendixCh.Heading, appendixCh.IsReferences)
+	}
 }

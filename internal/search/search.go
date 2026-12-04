@@ -1518,8 +1518,14 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			reqTopK = dedupeOverfetchTopK(topK)
 		}
 		explainFetchTopK := reqTopK * maxPerFile
-		if !opts.internalSkipArchivePenalty && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0 {
-			explainFetchTopK = max(explainFetchTopK, deferredRefOverfetchTopK(topK, maxPerFile, max(maxPerFile*3, 6)))
+		explainExpandForRefs := e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0 && (!opts.internalSkipArchivePenalty || opts.internalDeferRefCollapse)
+		explainCollapsePerFile := maxPerFile
+		if explainExpandForRefs {
+			expandedPerParent := max(maxPerFile*3, 6)
+			explainFetchTopK = max(explainFetchTopK, deferredRefOverfetchTopK(topK, maxPerFile, expandedPerParent))
+			if opts.internalDeferRefCollapse {
+				explainCollapsePerFile = expandedPerParent
+			}
 		}
 		candLimit, maxPostings := defaultDirectTextCandidateBudget(max(reqTopK, explainFetchTopK))
 		tResp, notes, err := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
@@ -1546,8 +1552,8 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			applyReferencesDownWeight(decoded)
 			sortCodeHits(decoded)
 		}
-		collapsed, omittedCap, moreAfterCollapse := collapseCodeHitsDetailed(decoded, reqTopK, maxPerFile)
-		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, max(reqTopK, len(collapsed)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
+		collapsed, omittedCap, moreAfterCollapse := collapseCodeHitsDetailed(decoded, reqTopK, explainCollapsePerFile)
+		collapsed = e.boostSingleIdentifierDefs(ctx, opts, collapsed, max(reqTopK, len(collapsed)+maxSingleIdentBoost), explainCollapsePerFile, repoSpec, df)
 		collapsed, _, omittedDedup, moreAfterFinal := finalizeCodeHits(collapsed, topK, 0, dedupeContent, df.mode == ResponseModePassage, opts.internalSkipArchivePenalty, "")
 		resp.Hits = collapsed
 		projectResponseForMode(&resp, df)

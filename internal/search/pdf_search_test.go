@@ -1201,18 +1201,21 @@ func TestPDFSearchDeferredRefCollapseNoStarvationAndOverlayParity(t *testing.T) 
 	runGit("commit", "-m", "update notes")
 
 	gitEng := search.NewEngine(gitSt)
-	ovResp, err := gitEng.SearchCode(ctx, search.CodeOptions{
-		Query:            "starvation_guard_token",
-		Ref:              "HEAD",
-		TopK:             3,
-		MaxChunksPerFile: 1,
-		DedupeContent:    &noDedupe,
-	})
-	if err != nil {
-		t.Fatalf("overlay SearchCode(Ref=HEAD): %v", err)
-	}
-	if len(ovResp.Hits) == 0 || ovResp.Hits[0].IsReferences || ovResp.Hits[0].StartPage != 1 {
-		t.Fatalf("overlay SearchCode(Ref=HEAD): expected main-body page 1 at rank 1, got %+v", ovResp.Hits)
+	for _, explain := range []bool{false, true} {
+		ovResp, err := gitEng.SearchCode(ctx, search.CodeOptions{
+			Query:            "starvation_guard_token",
+			Ref:              "HEAD",
+			TopK:             3,
+			MaxChunksPerFile: 1,
+			DedupeContent:    &noDedupe,
+			Explain:          explain,
+		})
+		if err != nil {
+			t.Fatalf("overlay SearchCode(Ref=HEAD, explain=%v): %v", explain, err)
+		}
+		if len(ovResp.Hits) == 0 || ovResp.Hits[0].IsReferences || ovResp.Hits[0].StartPage != 1 {
+			t.Fatalf("overlay SearchCode(Ref=HEAD, explain=%v): expected main-body page 1 at rank 1, got %+v", explain, ovResp.Hits)
+		}
 	}
 }
 
