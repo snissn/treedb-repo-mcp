@@ -357,13 +357,6 @@ func extractSelfDocIDs(normSource, docTitle, page1 string) []string {
 				continue
 			}
 
-			// Classic arXiv stamp with category bracket is always a self-ID on page 1.
-			if m := reArXivStamp.FindStringSubmatch(line); len(m) == 2 {
-				if canon, ok := canonicalizeArXivID(m[1]); ok {
-					add(canon)
-				}
-			}
-
 			isMetaLine := isSelfIDMetadataLine(lower)
 			if inBody && !isMetaLine {
 				// Once inside Abstract/Introduction/Body, only accept explicit
@@ -372,6 +365,13 @@ func extractSelfDocIDs(normSource, docTitle, page1 string) []string {
 			}
 			if looksLikeProseCitationLine(line) {
 				continue
+			}
+
+			// Classic arXiv stamp with category bracket (guarded by body & prose checks).
+			if m := reArXivStamp.FindStringSubmatch(line); len(m) == 2 {
+				if canon, ok := canonicalizeArXivID(m[1]); ok {
+					add(canon)
+				}
 			}
 
 			// arXiv ID in header or metadata line.

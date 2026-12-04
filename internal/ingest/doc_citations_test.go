@@ -311,19 +311,19 @@ func TestDocCitationsIncrementalBackfillWithoutReEmbeddingAndSyncRepoPathsCleanu
 }
 
 func TestExtractDocCitations_NumberedReadingListAndLaTeXImplicitExtensions(t *testing.T) {
-	// 1. Numbered/bulleted reading lists must NOT be promoted to self DocIDs.
-	readingList := "# Reading list\n1. Vaswani et al., arXiv:1706.03762\n2) Bohm, doi:10.1103/PhysRev.85.166\n- Fielding, RFC 9110\n"
+	// 1. Numbered/bulleted reading lists and arXiv stamps in body/prose must NOT be promoted to self DocIDs.
+	readingList := "# Reading list\n1. Vaswani et al., arXiv:1706.03762 [cs.CL]\n2) Bohm, doi:10.1103/PhysRev.85.166\n- Fielding, RFC 9110\nAbstract\nWe compare arXiv:2305.99999 [cs.AI].\n"
 	selfIDs, edges := ingest.ExtractDocCitations("notes/reading.md", "Reading list", []ingest.DocCitationPage{
 		{PageNum: 1, Text: readingList},
 	})
 	if len(selfIDs) != 0 {
-		t.Fatalf("expected 0 selfIDs for reading list, got %v", selfIDs)
+		t.Fatalf("expected 0 selfIDs for reading list/body stamp, got %v", selfIDs)
 	}
 	gotTargets := make(map[string]bool)
 	for _, e := range edges {
 		gotTargets[e.TargetKey] = true
 	}
-	for _, want := range []string{"arxiv:1706.03762", "doi:10.1103/physrev.85.166", "rfc:9110"} {
+	for _, want := range []string{"arxiv:1706.03762", "arxiv:2305.99999", "doi:10.1103/physrev.85.166", "rfc:9110"} {
 		if !gotTargets[want] {
 			t.Fatalf("expected outgoing citation %q from reading list, got edges=%+v", want, edges)
 		}

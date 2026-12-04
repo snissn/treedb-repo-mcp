@@ -314,31 +314,51 @@ func (e *Engine) docGraphCitations(ctx context.Context, normPath string, topK in
 	}
 	selfIDs := resolver.docIDsForPath(normPath)
 
-	ids, err := e.store.DocEdges.FindByIndexValue("source_path", normPath)
-	if err != nil {
-		return nil, fmt.Errorf("query doc_edges by source_path: %w", err)
-	}
-	edges, err := readDocEdgesByIDs(ctx, e.store.DocEdges, ids)
+	edgeReader, err := doccodec.NewReader(e.store.DocEdges)
 	if err != nil {
 		return nil, err
 	}
+	defer edgeReader.Close()
+
+	edges := make([]DocGraphEdge, 0, topK)
+	total := 0
+	_, err = e.store.DocEdges.ScanBorrowedDocumentsByIndexRange("source_path", collections.IndexRangeOptions{
+		Lower: collections.IndexRangeBound{Value: normPath, Inclusive: true},
+		Upper: collections.IndexRangeBound{Value: normPath, Inclusive: true},
+		Limit: math.MaxInt,
+	}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+		if total&63 == 0 {
+			if cErr := ctx.Err(); cErr != nil {
+				return false, cErr
+			}
+		}
+		jsonDoc, mErr := edgeReader.JSON(doc.Document)
+		if mErr != nil || len(jsonDoc) == 0 {
+			return true, nil
+		}
+		var stored storedDocEdge
+		if decodeStoredDocEdge(jsonDoc, &stored) != nil {
+			return true, nil
+		}
+		total++
+		edges = pushTopDocGraphEdge(edges, DocGraphEdge{
+			SourcePath: stored.SourcePath,
+			TargetKey:  stored.TargetKey,
+			Kind:       stored.Kind,
+			Page:       stored.Page,
+			Excerpt:    stored.Excerpt,
+		}, topK, docGraphCitationEdgeBetter)
+		return true, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("query doc_edges by source_path: %w", err)
+	}
 
 	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].Page != edges[j].Page {
-			return edges[i].Page < edges[j].Page
-		}
-		if edges[i].Kind != edges[j].Kind {
-			return edges[i].Kind < edges[j].Kind
-		}
-		return edges[i].TargetKey < edges[j].TargetKey
+		return docGraphCitationEdgeBetter(edges[i], edges[j])
 	})
+	truncated := total > topK
 
-	total := len(edges)
-	truncated := false
-	if len(edges) > topK {
-		edges = edges[:topK]
-		truncated = true
-	}
 	externalKeys := make([]string, 0, len(edges))
 	for i := range edges {
 		if edges[i].Kind != "cites_path" && edges[i].TargetKey != "" {
@@ -394,52 +414,59 @@ func (e *Engine) docGraphCitedBy(ctx context.Context, normPath, canonTarget stri
 		addKey(canonTarget)
 	}
 
-	seenDocIDs := make(map[string]struct{})
-	var edgeIDs [][]byte
+	// Stream each distinct target_key directly from TreeDB's native target_key
+	// index, counting matches and retaining only bounded top-K edges in heap.
+	// Because each doc_edges row holds one scalar target_key and targetKeys is
+	// deduplicated, scans across distinct targetKeys are strictly disjoint.
+	edgeReader, err := doccodec.NewReader(e.store.DocEdges)
+	if err != nil {
+		return nil, err
+	}
+	defer edgeReader.Close()
+
+	edges := make([]DocGraphEdge, 0, topK)
+	total := 0
 	for _, tk := range targetKeys {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ids, err := e.store.DocEdges.FindByIndexValue("target_key", tk)
+		_, err := e.store.DocEdges.ScanBorrowedDocumentsByIndexRange("target_key", collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: tk, Inclusive: true},
+			Upper: collections.IndexRangeBound{Value: tk, Inclusive: true},
+			Limit: math.MaxInt,
+		}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+			if total&63 == 0 {
+				if cErr := ctx.Err(); cErr != nil {
+					return false, cErr
+				}
+			}
+			jsonDoc, mErr := edgeReader.JSON(doc.Document)
+			if mErr != nil || len(jsonDoc) == 0 {
+				return true, nil
+			}
+			var stored storedDocEdge
+			if decodeStoredDocEdge(jsonDoc, &stored) != nil {
+				return true, nil
+			}
+			total++
+			edges = pushTopDocGraphEdge(edges, DocGraphEdge{
+				SourcePath: stored.SourcePath,
+				TargetKey:  stored.TargetKey,
+				Kind:       stored.Kind,
+				Page:       stored.Page,
+				Excerpt:    stored.Excerpt,
+			}, topK, docGraphCitedByEdgeBetter)
+			return true, nil
+		})
 		if err != nil {
 			return nil, fmt.Errorf("query doc_edges by target_key %q: %w", tk, err)
 		}
-		for _, id := range ids {
-			key := string(id)
-			if _, dup := seenDocIDs[key]; dup {
-				continue
-			}
-			seenDocIDs[key] = struct{}{}
-			cp := make([]byte, len(id))
-			copy(cp, id)
-			edgeIDs = append(edgeIDs, cp)
-		}
-	}
-
-	edges, err := readDocEdgesByIDs(ctx, e.store.DocEdges, edgeIDs)
-	if err != nil {
-		return nil, err
 	}
 
 	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].SourcePath != edges[j].SourcePath {
-			return edges[i].SourcePath < edges[j].SourcePath
-		}
-		if edges[i].Page != edges[j].Page {
-			return edges[i].Page < edges[j].Page
-		}
-		if edges[i].Kind != edges[j].Kind {
-			return edges[i].Kind < edges[j].Kind
-		}
-		return edges[i].TargetKey < edges[j].TargetKey
+		return docGraphCitedByEdgeBetter(edges[i], edges[j])
 	})
-
-	total := len(edges)
-	truncated := false
-	if len(edges) > topK {
-		edges = edges[:topK]
-		truncated = true
-	}
+	truncated := total > topK
 
 	selfKeySet := make(map[string]struct{}, len(selfIDs)+1)
 	if normPath != "" {
@@ -497,7 +524,6 @@ func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, dept
 		return nil, err
 	}
 	defer edgeReader.Close()
-	var rawBuf []byte
 
 	visited := map[string]bool{srcPath: true}
 	parentEdge := make(map[string]DocGraphEdge)
@@ -520,20 +546,19 @@ func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, dept
 					Note:       fmt.Sprintf("path search exceeded expansion cap (%d nodes) within %d hops", maxDocGraphBFSNodes, depth),
 				}, nil
 			}
-			ids, err := e.store.DocEdges.FindByIndexValue("source_path", cur)
-			if err != nil {
-				return nil, fmt.Errorf("query doc_edges during path BFS for %q: %w", cur, err)
-			}
 			var outEdges []DocGraphEdge
-			for _, id := range ids {
-				docJSON, nextBuf, found, rErr := edgeReader.GetIntoJSON(id, rawBuf)
-				rawBuf = nextBuf
-				if rErr != nil || !found || len(docJSON) == 0 {
-					continue
+			_, err := e.store.DocEdges.ScanBorrowedDocumentsByIndexRange("source_path", collections.IndexRangeOptions{
+				Lower: collections.IndexRangeBound{Value: cur, Inclusive: true},
+				Upper: collections.IndexRangeBound{Value: cur, Inclusive: true},
+				Limit: maxDocGraphBFSNodes,
+			}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+				jsonDoc, mErr := edgeReader.JSON(doc.Document)
+				if mErr != nil || len(jsonDoc) == 0 {
+					return true, nil
 				}
 				var stored storedDocEdge
-				if decodeStoredDocEdge(docJSON, &stored) != nil {
-					continue
+				if decodeStoredDocEdge(jsonDoc, &stored) != nil {
+					return true, nil
 				}
 				outEdges = append(outEdges, DocGraphEdge{
 					SourcePath: stored.SourcePath,
@@ -542,6 +567,10 @@ func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, dept
 					Page:       stored.Page,
 					Excerpt:    stored.Excerpt,
 				})
+				return true, nil
+			})
+			if err != nil {
+				return nil, fmt.Errorf("query doc_edges during path BFS for %q: %w", cur, err)
 			}
 			sort.Slice(outEdges, func(i, j int) bool {
 				if outEdges[i].Page != outEdges[j].Page {
@@ -600,43 +629,46 @@ func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, dept
 	}, nil
 }
 
-func readDocEdgesByIDs(ctx context.Context, col *collections.Collection, ids [][]byte) ([]DocGraphEdge, error) {
-	if col == nil || len(ids) == 0 {
-		return nil, nil
+func docGraphCitationEdgeBetter(a, b DocGraphEdge) bool {
+	if a.Page != b.Page {
+		return a.Page < b.Page
 	}
-	reader, err := doccodec.NewReader(col)
-	if err != nil {
-		return nil, err
+	if a.Kind != b.Kind {
+		return a.Kind < b.Kind
 	}
-	defer reader.Close()
+	return a.TargetKey < b.TargetKey
+}
 
-	edges := make([]DocGraphEdge, 0, len(ids))
-	var rawBuf []byte
-	for _, id := range ids {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		docJSON, nextBuf, found, rErr := reader.GetIntoJSON(id, rawBuf)
-		rawBuf = nextBuf
-		if rErr != nil {
-			return nil, rErr
-		}
-		if !found || len(docJSON) == 0 {
-			continue
-		}
-		var stored storedDocEdge
-		if err := decodeStoredDocEdge(docJSON, &stored); err != nil {
-			continue
-		}
-		edges = append(edges, DocGraphEdge{
-			SourcePath: stored.SourcePath,
-			TargetKey:  stored.TargetKey,
-			Kind:       stored.Kind,
-			Page:       stored.Page,
-			Excerpt:    stored.Excerpt,
-		})
+func docGraphCitedByEdgeBetter(a, b DocGraphEdge) bool {
+	if a.SourcePath != b.SourcePath {
+		return a.SourcePath < b.SourcePath
 	}
-	return edges, nil
+	if a.Page != b.Page {
+		return a.Page < b.Page
+	}
+	if a.Kind != b.Kind {
+		return a.Kind < b.Kind
+	}
+	return a.TargetKey < b.TargetKey
+}
+
+func pushTopDocGraphEdge(top []DocGraphEdge, cand DocGraphEdge, topK int, better func(a, b DocGraphEdge) bool) []DocGraphEdge {
+	if topK <= 0 {
+		return top
+	}
+	if len(top) < topK {
+		return append(top, cand)
+	}
+	worst := 0
+	for i := 1; i < len(top); i++ {
+		if better(top[worst], top[i]) {
+			worst = i
+		}
+	}
+	if better(cand, top[worst]) {
+		top[worst] = cand
+	}
+	return top
 }
 
 // docTargetResolver resolves target_key <-> local corpus path dynamically using
