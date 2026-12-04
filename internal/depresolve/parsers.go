@@ -1822,7 +1822,7 @@ func isExplicitDependencySource(rd rawDep) bool {
 	if src == "" {
 		return false
 	}
-	if rd.Ecosystem == EcosystemGo {
+	if rd.Ecosystem == EcosystemGo || rd.Ecosystem == EcosystemPyPI {
 		return true
 	}
 	if strings.HasPrefix(src, ".") || strings.HasPrefix(src, "/") || strings.HasPrefix(src, "file:") {
