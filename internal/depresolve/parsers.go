@@ -936,6 +936,7 @@ func parseTOMLPackageLock(data []byte, ecosystem, path string) []rawDep {
 	var deps []rawDep
 	inPkg := false
 	inPkgSource := false
+	inPkgNested := false
 	var curName, curVer, curSrc, curGitRef, curGitTag string
 	var curIsGit bool
 
@@ -981,24 +982,28 @@ func parseTOMLPackageLock(data []byte, ecosystem, path string) []rawDep {
 			flush()
 			inPkg = true
 			inPkgSource = false
+			inPkgNested = false
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
 			if line == "[package.source]" && inPkg {
 				inPkgSource = true
+				inPkgNested = false
 				continue
 			}
-			// Nested table under [[package]] like [package.extras] or [[package.wheels]]:
+			// Nested table under [[package]] like [package.dependencies], [package.extras], or [[package.wheels]]:
 			if strings.HasPrefix(line, "[package.") || strings.HasPrefix(line, "[[package.") {
 				inPkgSource = false
+				inPkgNested = true
 				continue
 			}
 			flush()
 			inPkg = false
 			inPkgSource = false
+			inPkgNested = false
 			continue
 		}
-		if !inPkg {
+		if !inPkg || inPkgNested {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
@@ -1143,23 +1148,36 @@ func ParseCargoTomlFile(path string) ([]rawDep, error) {
 				subDep.Version = cleanSemverRange(rawV)
 			case "git":
 				subDep.SourceURL = unquoteSimple(val)
+				subDep.GitSource = true
 			case "tag":
+				t := unquoteSimple(val)
+				subDep.GitTag = t
 				if subDep.Version == "" {
-					t := unquoteSimple(val)
 					subDep.RawVersion = t
 					subDep.Version = t
 				}
+			case "branch", "rev":
+				subDep.GitRef = unquoteSimple(val)
 			}
 			continue
 		}
 
 		if section == "dependencies" || section == "dev-dependencies" || section == "build-dependencies" || section == "workspace.dependencies" {
-			var rawVer, srcURL string
+			var rawVer, srcURL, gitTag, gitRef string
+			isGit := false
 			if strings.HasPrefix(val, "{") {
 				rawVer = extractInlineTOMLField(val, "version")
 				srcURL = extractInlineTOMLField(val, "git")
-				if rawVer == "" {
-					rawVer = extractInlineTOMLField(val, "tag")
+				gitTag = extractInlineTOMLField(val, "tag")
+				gitRef = extractInlineTOMLField(val, "rev")
+				if gitRef == "" {
+					gitRef = extractInlineTOMLField(val, "branch")
+				}
+				if srcURL != "" {
+					isGit = true
+				}
+				if rawVer == "" && gitTag != "" {
+					rawVer = gitTag
 				}
 			} else {
 				rawVer = unquoteSimple(val)
@@ -1170,6 +1188,9 @@ func ParseCargoTomlFile(path string) ([]rawDep, error) {
 				Version:      cleanSemverRange(rawVer),
 				RawVersion:   rawVer,
 				SourceURL:    srcURL,
+				GitSource:    isGit,
+				GitTag:       gitTag,
+				GitRef:       gitRef,
 				LockfilePath: path,
 				Direct:       true,
 			})
