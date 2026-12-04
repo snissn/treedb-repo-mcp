@@ -600,6 +600,118 @@ func TestRichDocExtractorXLSXSharedStringExpansionBounded(t *testing.T) {
 	}
 }
 
+func TestRichDocExtractorXLSXSparseColumnPaddingBounded(t *testing.T) {
+	// 5,000 sparse rows each placing a 1-char value in column IV (col 255)
+	// would allocate ~5000*256 padded cells if empty column padding were not
+	// charged against MaxExtractedBytes before extending curRow.
+	var sb strings.Builder
+	sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`)
+	for r := 1; r <= 5000; r++ {
+		fmt.Fprintf(&sb, `<row r="%d"><c r="IV%d" t="inlineStr"><is><t>x</t></is></c></row>`, r, r)
+	}
+	sb.WriteString(`</sheetData></worksheet>`)
+
+	xlsxBytes := buildTestZip(t, map[string]string{
+		"xl/workbook.xml":            `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sparse" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+		"xl/_rels/workbook.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`,
+		"xl/worksheets/sheet1.xml":   sb.String(),
+	})
+
+	p := filepath.Join(t.TempDir(), "sparse_iv.xlsx")
+	if err := os.WriteFile(p, xlsxBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{MaxExtractedBytes: 4096})
+	if err != nil {
+		t.Fatalf("Extract sparse XLSX (4096): %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatalf("expected doc.Truncated=true for sparse IV sheet")
+	}
+	if len(doc.Pages) != 1 || len(doc.Pages[0].Text) == 0 || len(doc.Pages[0].Text) > 4096 {
+		t.Fatalf("expected bounded non-empty page (<=4096 bytes), got pages=%d len=%d", len(doc.Pages), len(doc.Pages[0].Text))
+	}
+
+	// Even when budget (100 bytes) is smaller than 255 padded columns (765 bytes),
+	// extraction stays strictly bounded and emits non-empty truncated text.
+	docTiny, err := SafeExtract(context.Background(), ext, p, ExtractOptions{MaxExtractedBytes: 100})
+	if err != nil {
+		t.Fatalf("Extract sparse XLSX (100): %v", err)
+	}
+	if !docTiny.Truncated || len(docTiny.Pages) != 1 || len(docTiny.Pages[0].Text) == 0 || len(docTiny.Pages[0].Text) > 100 {
+		t.Fatalf("unexpected tiny sparse XLSX result: trunc=%v pages=%d len=%d", docTiny.Truncated, len(docTiny.Pages), len(docTiny.Pages[0].Text))
+	}
+}
+
+func TestRichDocExtractorTruncatedSingleLargeTableFlushesPrefix(t *testing.T) {
+	dir := t.TempDir()
+	ext := NewRichDocExtractor()
+
+	// 1. HTML single large table (20 ten-char cells) under MaxExtractedBytes=100.
+	var htmlTbl strings.Builder
+	htmlTbl.WriteString(`<html><body><table>`)
+	for r := 0; r < 10; r++ {
+		htmlTbl.WriteString(`<tr><td>0123456789</td><td>abcdefghij</td></tr>`)
+	}
+	htmlTbl.WriteString(`</table></body></html>`)
+	htmlPath := filepath.Join(dir, "big_table.html")
+	if err := os.WriteFile(htmlPath, []byte(htmlTbl.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. DOCX single large table (20 ten-char cells) under MaxExtractedBytes=100.
+	var docxTbl strings.Builder
+	docxTbl.WriteString(`<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>`)
+	for r := 0; r < 10; r++ {
+		docxTbl.WriteString(`<w:tr><w:tc><w:p><w:r><w:t>0123456789</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>abcdefghij</w:t></w:r></w:p></w:tc></w:tr>`)
+	}
+	docxTbl.WriteString(`</w:tbl></w:body></w:document>`)
+	docxPath := filepath.Join(dir, "big_table.docx")
+	if err := os.WriteFile(docxPath, buildTestZip(t, map[string]string{
+		"word/document.xml": docxTbl.String(),
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. PPTX single large table (20 ten-char cells) under MaxExtractedBytes=100.
+	var pptxTbl strings.Builder
+	pptxTbl.WriteString(`<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:graphicFrame><a:graphic><a:graphicData><a:tbl>`)
+	for r := 0; r < 10; r++ {
+		pptxTbl.WriteString(`<a:tr><a:tc><a:txBody><a:p><a:r><a:t>0123456789</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>abcdefghij</a:t></a:r></a:p></a:txBody></a:tc></a:tr>`)
+	}
+	pptxTbl.WriteString(`</a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>`)
+	pptxPath := filepath.Join(dir, "big_table.pptx")
+	if err := os.WriteFile(pptxPath, buildTestZip(t, map[string]string{
+		"ppt/presentation.xml":            `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`,
+		"ppt/_rels/presentation.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>`,
+		"ppt/slides/slide1.xml":           pptxTbl.String(),
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, p := range map[string]string{
+		"HTML": htmlPath,
+		"DOCX": docxPath,
+		"PPTX": pptxPath,
+	} {
+		doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{MaxExtractedBytes: 100})
+		if err != nil {
+			t.Fatalf("%s truncated table should flush bounded prefix (no ErrEmptyRichDoc): %v", name, err)
+		}
+		if !doc.Truncated {
+			t.Fatalf("%s expected doc.Truncated=true", name)
+		}
+		if len(doc.Pages) != 1 || len(doc.Pages[0].Text) == 0 || len(doc.Pages[0].Text) > 100 {
+			t.Fatalf("%s expected non-empty bounded page (<=100 bytes), got pages=%d len=%d text=%q", name, len(doc.Pages), len(doc.Pages[0].Text), doc.Pages[0].Text)
+		}
+		if !strings.Contains(doc.Pages[0].Text, "0123456789") {
+			t.Fatalf("%s expected flushed table prefix to contain first cell, got %q", name, doc.Pages[0].Text)
+		}
+	}
+}
+
 type panicTestRichDocExtractor struct{}
 
 func (panicTestRichDocExtractor) Name() string    { return "panic-richdoc" }

@@ -353,9 +353,9 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 	var cellBuf strings.Builder
 	inCell := false
 
-	appendBlock := func(s string) {
+	appendBlockForce := func(s string) {
 		s = strings.TrimSpace(s)
-		if s == "" || res.Truncated {
+		if s == "" {
 			return
 		}
 		if out.Len() > 0 {
@@ -365,6 +365,51 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		if int64(out.Len()) >= maxBytes {
 			res.Truncated = true
 		}
+	}
+
+	appendBlock := func(s string) {
+		if res.Truncated {
+			return
+		}
+		appendBlockForce(s)
+	}
+
+	flushPendingTable := func() {
+		if inCell {
+			cellText := collapseInlineSpaces(cellBuf.String())
+			cellBuf.Reset()
+			inCell = false
+			if cellText != "" && (int64(out.Len())+tableBytes < maxBytes || (len(tableRows) == 0 && len(curRow) == 0)) {
+				curRow = append(curRow, cellText)
+				tableBytes += int64(len(cellText)) + 3
+			}
+		}
+		if len(curRow) > 0 {
+			tableRows = append(tableRows, curRow)
+			curRow = nil
+		}
+		if tableCaption != "" {
+			if int64(out.Len()) < maxBytes {
+				appendBlockForce(tableCaption)
+			}
+			tableCaption = ""
+		}
+		if len(tableRows) > 0 {
+			rem := maxBytes - int64(out.Len())
+			if rem > 0 {
+				md, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
+				if md != "" {
+					appendBlockForce(md)
+				}
+				if tblTrunc {
+					res.Truncated = true
+				}
+			} else {
+				res.Truncated = true
+			}
+			tableRows = nil
+		}
+		tableBytes = 0
 	}
 
 	var paraBuf strings.Builder
@@ -554,39 +599,7 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 				}
 			case "table":
 				if tableDepth == 1 {
-					if inCell {
-						cellText := collapseInlineSpaces(cellBuf.String())
-						cellBuf.Reset()
-						inCell = false
-						if int64(out.Len())+tableBytes < maxBytes {
-							curRow = append(curRow, cellText)
-							tableBytes += int64(len(cellText)) + 3
-						} else {
-							res.Truncated = true
-						}
-					}
-					if len(curRow) > 0 {
-						tableRows = append(tableRows, curRow)
-						curRow = nil
-					}
-					if tableCaption != "" {
-						appendBlock(tableCaption)
-						tableCaption = ""
-					}
-					rem := maxBytes - int64(out.Len())
-					if rem > 0 {
-						md, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
-						if md != "" {
-							appendBlock(md)
-						}
-						if tblTrunc {
-							res.Truncated = true
-						}
-					} else {
-						res.Truncated = true
-					}
-					tableRows = nil
-					tableBytes = 0
+					flushPendingTable()
 				}
 				if tableDepth > 0 {
 					tableDepth--
@@ -690,6 +703,9 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		}
 	}
 
+	if tableDepth > 0 || len(tableRows) > 0 || len(curRow) > 0 || inCell {
+		flushPendingTable()
+	}
 	flushPara()
 	res.Text = strings.TrimSpace(out.String())
 	return res

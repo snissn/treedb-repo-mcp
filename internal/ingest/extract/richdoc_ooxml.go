@@ -222,6 +222,47 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 	var paraBuf strings.Builder
 	paraHeadingLevel := 0
 
+	appendToPageForce := func(s string) {
+		if s == "" {
+			return
+		}
+		if curPage.Len() > 0 && !strings.HasSuffix(curPage.String(), "\n") {
+			curPage.WriteString("\n\n")
+			totalBytes += 2
+		}
+		curPage.WriteString(s)
+		totalBytes += int64(len(s))
+		if totalBytes >= maxBytes {
+			truncated = true
+		}
+	}
+
+	flushPendingTable := func() {
+		if len(curCellParts) > 0 {
+			curRow = append(curRow, strings.Join(curCellParts, " "))
+			curCellParts = nil
+		}
+		if len(curRow) > 0 {
+			tableRows = append(tableRows, curRow)
+			curRow = nil
+		}
+		if len(tableRows) > 0 {
+			rem := maxBytes - totalBytes
+			if rem > 0 {
+				mdTbl, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
+				if mdTbl != "" {
+					appendToPageForce(mdTbl)
+				}
+				if tblTrunc {
+					truncated = true
+				}
+			} else {
+				truncated = true
+			}
+			tableRows = nil
+		}
+		tableBytes = 0
+	}
 	flushParagraphOutsideTable := func() {
 		txt := strings.TrimSpace(paraBuf.String())
 		paraBuf.Reset()
@@ -373,26 +414,17 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 				}
 			case "tbl":
 				if tableDepth == 1 {
-					rem := maxBytes - totalBytes
-					if rem > 0 {
-						mdTbl, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
-						if mdTbl != "" {
-							appendToPage(mdTbl)
-						}
-						if tblTrunc {
-							truncated = true
-						}
-					} else {
-						truncated = true
-					}
-					tableRows = nil
-					tableBytes = 0
+					flushPendingTable()
 				}
 				if tableDepth > 0 {
 					tableDepth--
 				}
 			}
 		}
+	}
+
+	if tableDepth > 0 || len(tableRows) > 0 || len(curRow) > 0 {
+		flushPendingTable()
 	}
 
 	if rem := strings.TrimSpace(curPage.String()); rem != "" && len(pages) < maxPages {
@@ -649,6 +681,7 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 	var curRow []string
 	var rowBytes int64
 	var estBytes int64
+	maxCols := 0
 	truncated := false
 	cellType := ""
 	cellCol := -1
@@ -730,12 +763,17 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 					inCell = false
 					valBuf.Reset()
 					if cellCol >= 0 && cellCol < maxXLSXRowCols {
-						cellCost := int64(len(val)) + 3
+						pad := 0
+						if cellCol >= len(curRow) {
+							pad = cellCol - len(curRow)
+						}
+						cellCost := int64(pad)*3 + int64(len(val)) + 3
 						if maxBytes > 0 && estBytes+rowBytes+cellCost > maxBytes {
 							// If no rows/cells have been collected yet, keep a bounded prefix
-							// of the first cell so single huge cells still yield truncated text.
+							// of the first cell so single huge or sparse cells still yield
+							// bounded non-empty truncated text without allocating empty padding.
 							if len(rows) == 0 && !rowHasNonEmptyCell(curRow) && val != "" {
-								avail := maxBytes - estBytes - rowBytes - 3
+								avail := maxBytes - estBytes - rowBytes - int64(pad)*3 - 3
 								if avail > 0 {
 									if int64(len(val)) > avail {
 										val = string(truncateValidUTF8([]byte(val[:avail])))
@@ -745,6 +783,11 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 									}
 									curRow[cellCol] = val
 									rows = append(rows, curRow)
+								} else if noPadAvail := maxBytes - estBytes - rowBytes - 3; noPadAvail > 0 {
+									if int64(len(val)) > noPadAvail {
+										val = string(truncateValidUTF8([]byte(val[:noPadAvail])))
+									}
+									rows = append(rows, []string{val})
 								}
 							} else if rowHasNonEmptyCell(curRow) && estBytes+rowBytes <= maxBytes {
 								rows = append(rows, curRow)
@@ -763,6 +806,15 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 			case "row":
 				if inRow {
 					if rowHasNonEmptyCell(curRow) {
+						if len(curRow) > maxCols {
+							// Retroactively charge column-alignment width added to existing rows.
+							addedCols := len(curRow) - maxCols
+							estBytes += int64(len(rows)) * int64(addedCols) * 3
+							maxCols = len(curRow)
+						} else if len(curRow) < maxCols {
+							// Charge Markdown table right-padding for narrower rows.
+							rowBytes += int64(maxCols-len(curRow)) * 3
+						}
 						if maxBytes > 0 && len(rows) > 0 && estBytes+rowBytes > maxBytes {
 							truncated = true
 							curRow = nil
@@ -1047,6 +1099,37 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitl
 	inText := false
 	var paraBuf strings.Builder
 
+	flushPendingTable := func() {
+		if len(curCellParts) > 0 {
+			curRow = append(curRow, strings.Join(curCellParts, " "))
+			curCellParts = nil
+		}
+		if len(curRow) > 0 {
+			tableRows = append(tableRows, curRow)
+			curRow = nil
+		}
+		if len(tableRows) > 0 {
+			rem := int64(0)
+			if maxBytes > 0 {
+				rem = maxBytes - usedBytes
+			}
+			if maxBytes <= 0 || rem > 0 {
+				md, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
+				if md != "" {
+					bodyParts = append(bodyParts, md)
+					usedBytes += int64(len(md)) + 2
+				}
+				if tblTrunc {
+					truncated = true
+				}
+			} else {
+				truncated = true
+			}
+			tableRows = nil
+		}
+		tableBytes = 0
+	}
+
 	for !truncated {
 		tok, tErr := dec.Token()
 		if errors.Is(tErr, io.EOF) {
@@ -1148,24 +1231,7 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitl
 				}
 			case "tbl":
 				if inTable {
-					rem := int64(0)
-					if maxBytes > 0 {
-						rem = maxBytes - usedBytes
-					}
-					if maxBytes <= 0 || rem > 0 {
-						md, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
-						if md != "" {
-							bodyParts = append(bodyParts, md)
-							usedBytes += int64(len(md)) + 2
-						}
-						if tblTrunc {
-							truncated = true
-						}
-					} else {
-						truncated = true
-					}
-					tableRows = nil
-					tableBytes = 0
+					flushPendingTable()
 					inTable = false
 				}
 			case "sp":
@@ -1173,6 +1239,9 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitl
 				shapePHType = ""
 			}
 		}
+	}
+	if inTable || len(tableRows) > 0 || len(curRow) > 0 {
+		flushPendingTable()
 	}
 	return slideTitle, strings.Join(bodyParts, "\n\n"), truncated, nil
 }
