@@ -134,13 +134,13 @@ Streamable HTTP transport details:
 
 ## 7. Local PDF & Document Corpora (`--profile=docs` & `--pack`)
 
-Use `--profile=docs` to expose a lean `< 4 KB` document-focused MCP tool surface (`search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with PDF page/outline/image reads and `author` / `page_min` / `page_max` filters.
+Use `--profile=docs` to expose a lean document-focused MCP tool surface (`< 4 KB` single-repo / `< 6 KB` multi-repo `tools/list`: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with PDF page/outline/image reads and `author` / `page_min` / `page_max` filters.
 
 ### Index or Pack a Local PDF Directory
 
 ```sh
 # Index a non-git PDF directory (auto-detects source_kind=corpus, index_pdfs=true)
-treedb-repo-mcp sync --dir /path/to/pdfs --data-dir ~/.local/share/treedb-repo-mcp/papers
+treedb-repo-mcp sync --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data
 
 # Or build and verify a zero-clone portable PDF pack (serve without raw PDFs)
 treedb-repo-mcp pack --dir /path/to/pdfs --sync --out /tmp/papers-pack
@@ -150,16 +150,16 @@ treedb-repo-mcp verify-pack --dir /tmp/papers-pack --smoke-query "scaled dot-pro
 ### Claude Code (Local PDF Corpus & Zero-Clone Pack)
 
 ```sh
-# Local PDF corpus (stdio, lean docs profile)
+# Local PDF corpus (stdio, lean docs profile; use an absolute --data-dir path)
 claude mcp add --transport stdio papers -- \
-  treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir ~/.local/share/treedb-repo-mcp/papers --profile=docs
+  treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data --profile=docs
 
 # Zero-clone portable PDF pack (local unpacked pack dir or published owner/repo)
 claude mcp add --transport stdio papers-pack -- \
   treedb-repo-mcp mcp --pack /path/to/unpacked-pack --profile=docs
 ```
 
-Or in `.mcp.json` (also works in Cursor `.cursor/mcp.json`):
+Or in `.mcp.json` (also works in Cursor `.cursor/mcp.json`; use absolute paths because JSON/TOML MCP launchers do not shell-expand `~`):
 
 ```json
 {
@@ -169,7 +169,7 @@ Or in `.mcp.json` (also works in Cursor `.cursor/mcp.json`):
       "args": [
         "mcp",
         "--dir", "/path/to/pdfs",
-        "--data-dir", "~/.local/share/treedb-repo-mcp/papers",
+        "--data-dir", "/path/to/treedb-papers-data",
         "--profile=docs"
       ]
     },
@@ -190,7 +190,7 @@ Or in `.mcp.json` (also works in Cursor `.cursor/mcp.json`):
 ```toml
 [mcp_servers.papers]
 command = "treedb-repo-mcp"
-args = ["mcp", "--dir", "/path/to/pdfs", "--data-dir", "~/.local/share/treedb-repo-mcp/papers", "--profile=docs"]
+args = ["mcp", "--dir", "/path/to/pdfs", "--data-dir", "/path/to/treedb-papers-data", "--profile=docs"]
 
 [mcp_servers.papers_pack]
 command = "treedb-repo-mcp"

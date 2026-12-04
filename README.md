@@ -119,15 +119,15 @@ By default the daemon polls the checked-out branch's upstream remote every `60s`
 Index any local folder of PDFs (research papers, RFCs, manuals) without a `.git` repository — passing `--dir /path/to/pdfs` automatically detects `source_kind=corpus`, enables PDF indexing (`1500/220` Small-to-Big page-aware chunks + `is_references` down-weighting; see [`benchmarks/pdf-retrieval/RESULTS.md`](benchmarks/pdf-retrieval/RESULTS.md)), and skips GitHub polling. On git repositories, pass `--index-pdfs` to opt in, or declare corpora in `repos.toml` using the `[[sources]]` alias:
 
 - **Minimal 2-piece extraction stack:** Auto-provisions pinned LiteParse (`lit` `crates-v2.21.5`, SHA-256 verified, windowed 32-page `--no-ocr` extraction + `is-complex` triage) and routes only flagged complex/scanned pages to selective local GPU OCR (**`LightOnOCR-3-0.8B`** via managed `llama-server`, auto-sleeping to `0 MB` after `5m` idle). Control OCR with `--pdf-ocr=auto|all|off|cmd` or plug in a zero-VRAM external CLI via `--pdf-ocr-cmd` (local CLI flags or local `repos.toml` only — blocked on remote MCP / Dashboard `register_repo` for security; supports `{{image}}`/`{image}` and `{{page}}`/`{page}` placeholders inside an isolated temp dir with `TREEDB_PDF_OCR_CHILD=1` recursion guard).
-- **Lean MCP doc surface (`--profile=docs`):** Exposes a `< 4 KB` `tools/list` (`search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with `author` / `page_min` / `page_max` filters, O(1) outline & page-range reads (`get_file_context` `outline=true`, `start_page`, `end_page`), on-demand page PNG rendering (`include_image=true`, failing closed to text + diagnostic note when raw PDFs are absent), and non-git SHA-256 `[STALE_DOC_DRIFT]` memory anchors (`paper.pdf#p4` / `paper.pdf#page=12`).
+- **Lean MCP doc surface (`--profile=docs`):** Exposes a compact `tools/list` (`< 4 KB` single-repo / `< 6 KB` multi-repo: `search`, `phrase_search`, `get_file_context`, `list_repos`, `status`, plus `register_repo` in multi-repo mode) with `author` / `page_min` / `page_max` filters, O(1) outline & page-range reads (`get_file_context` `outline=true`, `start_page`, `end_page`), on-demand page PNG rendering (`include_image=true`, failing closed to text + diagnostic note when raw PDFs are absent), and non-git SHA-256 `[STALE_DOC_DRIFT]` memory anchors (`paper.pdf#p4` / `paper.pdf#page=12`).
 - **Zero-clone portable PDF packs:** Pack a PDF corpus into a single verified `.tar.zst` physical TreeDB snapshot and serve it anywhere without the raw PDFs:
 
 ```bash
 # 1. Index a local PDF directory (auto-detects source_kind=corpus, index_pdfs=true)
-treedb-repo-mcp sync --dir /path/to/pdfs --data-dir ~/.local/share/treedb-repo-mcp/papers
+treedb-repo-mcp sync --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data
 
-# 2. Serve with the lean < 4 KB docs MCP profile (stdio or --http 127.0.0.1:7337)
-treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir ~/.local/share/treedb-repo-mcp/papers --profile=docs
+# 2. Serve with the lean docs MCP profile (stdio, or `daemon --dir ... --http 127.0.0.1:7337 --profile=docs`)
+treedb-repo-mcp mcp --dir /path/to/pdfs --data-dir /path/to/treedb-papers-data --profile=docs
 
 # 3. Optional: override OCR mode (auto | all | off | cmd) or opt into PDFs on a git repo
 treedb-repo-mcp sync --dir /path/to/pdfs --pdf-ocr off
