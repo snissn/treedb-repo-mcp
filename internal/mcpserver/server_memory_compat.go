@@ -9,10 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/buger/jsonparser"
-	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
@@ -403,6 +401,7 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 	if len(created) > 0 {
 		if !hasVectors {
 			if _, err := doccodec.InsertBatchJSON(s.store.AgentMemories, ids, docs); err != nil {
+				s.smIndex = nil
 				return errToolResult("insert entities: " + err.Error())
 			}
 		} else {
@@ -411,14 +410,22 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 				return errToolResult("embed entities: " + err.Error())
 			}
 			if err := s.store.InsertBatchWithVectors(s.store.AgentMemories, ids, docs, vecs); err != nil {
+				s.smIndex = nil
 				return errToolResult("insert vector entities: " + err.Error())
 			}
 			if err := s.store.RebuildVectorIndexesContext(ctx, s.store.AgentMemories); err != nil {
+				s.smIndex = nil
 				return errToolResult("rebuild vector index: " + err.Error())
 			}
 		}
 		if err := s.flushSMWritesLocked(); err != nil {
+			s.smIndex = nil
 			return errToolResult("flush writes: " + err.Error())
+		}
+		if s.smIndex != nil {
+			for _, ent := range created {
+				s.smIndex.upsert(ent)
+			}
 		}
 	}
 	return jsonToolResult(created)
@@ -572,6 +579,7 @@ func (s *Server) handleSMAddObservations(ctx context.Context, args jsoncodec.Raw
 			version = 1
 		}
 		if err := s.persistSMEntityLocked(ctx, le.id, le.ent, version, createdAt, nowUnix, true); err != nil {
+			s.smIndex = nil
 			return errToolResult("update entity observations: " + err.Error())
 		}
 		modified = true
@@ -583,11 +591,18 @@ func (s *Server) handleSMAddObservations(ctx context.Context, args jsoncodec.Raw
 	if modified {
 		if vectorsTouched {
 			if err := s.store.RebuildVectorIndexesContext(ctx, s.store.AgentMemories); err != nil {
+				s.smIndex = nil
 				return errToolResult("rebuild vector index: " + err.Error())
 			}
 		}
 		if err := s.flushSMWritesLocked(); err != nil {
+			s.smIndex = nil
 			return errToolResult("flush writes: " + err.Error())
+		}
+		if s.smIndex != nil {
+			for name := range dirty {
+				s.smIndex.upsert(loaded[name].ent)
+			}
 		}
 	}
 	return jsonToolResult(results)
@@ -618,6 +633,7 @@ func (s *Server) handleSMDeleteEntities(ctx context.Context, args jsoncodec.RawM
 		id := serverMemoryEntityID(n)
 		if _, found, err := s.loadSMEntityByIDLocked(id); err == nil && found {
 			if err := s.store.AgentMemories.Delete([]byte(id)); err != nil {
+				s.smIndex = nil
 				return errToolResult("delete entity: " + err.Error())
 			}
 			deletedEntities = true
@@ -656,12 +672,19 @@ func (s *Server) handleSMDeleteEntities(ctx context.Context, args jsoncodec.RawM
 
 	if deletedEntities && s.store.HasMemoryVectors() {
 		if err := s.store.RebuildVectorIndexesContext(ctx, s.store.AgentMemories); err != nil {
+			s.smIndex = nil
 			return errToolResult("rebuild vector index: " + err.Error())
 		}
 	}
 	if deletedEntities || deletedEdges {
 		if err := s.flushSMWritesLocked(); err != nil {
+			s.smIndex = nil
 			return errToolResult("flush writes: " + err.Error())
+		}
+		if deletedEntities && s.smIndex != nil {
+			for n := range nameSet {
+				s.smIndex.remove(n)
+			}
 		}
 	}
 	return textToolResult("Entities deleted successfully")
@@ -721,7 +744,11 @@ func (s *Server) handleSMDeleteObservations(ctx context.Context, args jsoncodec.
 			version = 1
 		}
 		if err := s.persistSMEntityLocked(ctx, id, ent, version, createdAt, nowUnix, true); err != nil {
+			s.smIndex = nil
 			return errToolResult("update entity: " + err.Error())
+		}
+		if s.smIndex != nil {
+			s.smIndex.upsert(ent)
 		}
 		modified = true
 		if s.store.HasMemoryVectors() {
@@ -736,6 +763,7 @@ func (s *Server) handleSMDeleteObservations(ctx context.Context, args jsoncodec.
 			}
 		}
 		if err := s.flushSMWritesLocked(); err != nil {
+			s.smIndex = nil
 			return errToolResult("flush writes: " + err.Error())
 		}
 	}
@@ -799,55 +827,16 @@ func (s *Server) handleSMSearchNodes(args jsoncodec.RawMessage) toolCallResult {
 	var matchedEntities []serverMemoryEntity
 	matchedNames := make(map[string]struct{})
 
-	// Fast path: use TreeDB's lexical BM25 text index when query has an indexable
-	// alphanumeric token, then verify exact case-insensitive substring parity.
-	usedFastPath := false
-	if q != "" && smQueryHasAlnumToken(q) {
-		tResp, tErr := s.store.AgentMemories.SearchText(collections.TextSearchOptions{
-			IndexName:          store.TextIndexName,
-			Query:              query,
-			QueryMode:          collections.TextSearchQueryModeLiteral,
-			Operator:           collections.TextSearchOperatorAND,
-			TopK:               10000,
-			CandidateLimit:     10000,
-			MaxPostingsScanned: 262144,
-			IncludeDocuments:   true,
-		})
-		if tErr == nil && len(tResp.Results) > 0 {
-			if mErr := doccodec.MaterializeTextResults(s.store.AgentMemories, tResp.Results); mErr == nil {
-				candidates := make([]serverMemoryEntity, 0, len(tResp.Results))
-				candNames := make(map[string]struct{}, len(tResp.Results))
-				for _, r := range tResp.Results {
-					if len(r.Document) == 0 {
-						continue
-					}
-					var rec memory.MemoryRecord
-					if memory.DecodeMemoryRecord(r.Document, &rec) != nil || !rec.Active || rec.Namespace != serverMemoryNamespace {
-						continue
-					}
-					ent, ok := decodeSMEntityPayload(rec)
-					if !ok || !smEntityMatchesQuery(ent, q) {
-						continue
-					}
-					if _, dup := candNames[ent.Name]; dup {
-						continue
-					}
-					candidates = append(candidates, ent)
-					candNames[ent.Name] = struct{}{}
-				}
-				if len(candidates) > 0 {
-					sort.Slice(candidates, func(i, j int) bool {
-						return candidates[i].Name < candidates[j].Name
-					})
-					matchedEntities = candidates
-					matchedNames = candNames
-					usedFastPath = true
-				}
-			}
+	if !s.store.ReadOnly() {
+		idx, err := s.ensureSMSearchIndexLocked()
+		if err != nil {
+			return errToolResult("search nodes: " + err.Error())
 		}
-	}
-
-	if !usedFastPath {
+		matchedEntities = idx.search(q)
+		for _, ent := range matchedEntities {
+			matchedNames[ent.Name] = struct{}{}
+		}
+	} else {
 		allEntities, err := s.loadAllSMEntitiesLocked()
 		if err != nil {
 			return errToolResult("search nodes: " + err.Error())
@@ -910,19 +899,156 @@ func (s *Server) handleSMOpenNodes(args jsoncodec.RawMessage) toolCallResult {
 	})
 }
 
-func smQueryHasAlnumToken(q string) bool {
-	run := 0
-	for _, r := range q {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			run++
-			if run >= 2 {
-				return true
-			}
-		} else {
-			run = 0
+// smSearchIndex maintains an in-memory lowercase UTF-8 byte-trigram inverted
+// index over server-memory entities for exact, non-truncating, sub-millisecond
+// case-insensitive substring search. All access is serialized under s.compatMu.
+type smSearchIndex struct {
+	entities map[string]serverMemoryEntity
+	trigrams map[[3]byte]map[string]struct{}
+	entGrams map[string][][3]byte
+}
+
+func newSMSearchIndex(capHint int) *smSearchIndex {
+	return &smSearchIndex{
+		entities: make(map[string]serverMemoryEntity, capHint),
+		trigrams: make(map[[3]byte]map[string]struct{}, capHint*4),
+		entGrams: make(map[string][][3]byte, capHint),
+	}
+}
+
+func cloneSMEntity(ent serverMemoryEntity) serverMemoryEntity {
+	obs := make([]string, len(ent.Observations))
+	copy(obs, ent.Observations)
+	ent.Observations = obs
+	return ent
+}
+
+func extractSMEntityTrigrams(ent serverMemoryEntity) [][3]byte {
+	seen := make(map[[3]byte]struct{}, 32)
+	addField := func(s string) {
+		low := strings.ToLower(s)
+		for i := 0; i+3 <= len(low); i++ {
+			g := [3]byte{low[i], low[i+1], low[i+2]}
+			seen[g] = struct{}{}
 		}
 	}
-	return false
+	addField(ent.Name)
+	addField(ent.EntityType)
+	for _, obs := range ent.Observations {
+		addField(obs)
+	}
+	out := make([][3]byte, 0, len(seen))
+	for g := range seen {
+		out = append(out, g)
+	}
+	return out
+}
+
+func (idx *smSearchIndex) remove(name string) {
+	if oldGrams, ok := idx.entGrams[name]; ok {
+		for _, g := range oldGrams {
+			if post := idx.trigrams[g]; post != nil {
+				delete(post, name)
+				if len(post) == 0 {
+					delete(idx.trigrams, g)
+				}
+			}
+		}
+		delete(idx.entGrams, name)
+	}
+	delete(idx.entities, name)
+}
+
+func (idx *smSearchIndex) upsert(ent serverMemoryEntity) {
+	idx.remove(ent.Name)
+	cp := cloneSMEntity(ent)
+	idx.entities[cp.Name] = cp
+	grams := extractSMEntityTrigrams(cp)
+	idx.entGrams[cp.Name] = grams
+	for _, g := range grams {
+		post := idx.trigrams[g]
+		if post == nil {
+			post = make(map[string]struct{}, 4)
+			idx.trigrams[g] = post
+		}
+		post[cp.Name] = struct{}{}
+	}
+}
+
+func (idx *smSearchIndex) search(lowerQuery string) []serverMemoryEntity {
+	out := make([]serverMemoryEntity, 0)
+	if len(lowerQuery) < 3 {
+		for _, ent := range idx.entities {
+			if smEntityMatchesQuery(ent, lowerQuery) {
+				out = append(out, cloneSMEntity(ent))
+			}
+		}
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].Name < out[j].Name
+		})
+		return out
+	}
+
+	// Extract unique query trigrams and start from the smallest posting list.
+	seen := make(map[[3]byte]struct{}, len(lowerQuery))
+	var lists []map[string]struct{}
+	for i := 0; i+3 <= len(lowerQuery); i++ {
+		g := [3]byte{lowerQuery[i], lowerQuery[i+1], lowerQuery[i+2]}
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		post := idx.trigrams[g]
+		if len(post) == 0 {
+			return out
+		}
+		lists = append(lists, post)
+	}
+	if len(lists) == 0 {
+		return out
+	}
+	sort.Slice(lists, func(i, j int) bool {
+		return len(lists[i]) < len(lists[j])
+	})
+
+	smallest := lists[0]
+	rest := lists[1:]
+	for name := range smallest {
+		ok := true
+		for _, post := range rest {
+			if _, exists := post[name]; !exists {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		ent := idx.entities[name]
+		if smEntityMatchesQuery(ent, lowerQuery) {
+			out = append(out, cloneSMEntity(ent))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func (s *Server) ensureSMSearchIndexLocked() (*smSearchIndex, error) {
+	if s.smIndex != nil {
+		return s.smIndex, nil
+	}
+	allEntities, err := s.loadAllSMEntitiesLocked()
+	if err != nil {
+		return nil, err
+	}
+	idx := newSMSearchIndex(len(allEntities))
+	for _, ent := range allEntities {
+		idx.upsert(ent)
+	}
+	s.smIndex = idx
+	return idx, nil
 }
 
 func smEntityMatchesQuery(ent serverMemoryEntity, lowerQuery string) bool {
@@ -945,10 +1071,7 @@ func (s *Server) flushSMWritesLocked() error {
 	if s.store.ReadOnly() {
 		return nil
 	}
-	if mgr := s.store.Manager(); mgr != nil {
-		return mgr.FlushAll()
-	}
-	return nil
+	return s.store.SyncDurable()
 }
 
 func (s *Server) loadAllSMEntitiesLocked() ([]serverMemoryEntity, error) {

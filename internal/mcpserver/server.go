@@ -88,6 +88,7 @@ type Server struct {
 	memoryOnly        bool
 	memoryCompat      string
 	compatMu          sync.Mutex
+	smIndex           *smSearchIndex
 	codeOnly          bool
 	profile           string
 	targets           []RepoTarget
