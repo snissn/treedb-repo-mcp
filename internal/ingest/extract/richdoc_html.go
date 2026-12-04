@@ -1,0 +1,885 @@
+package extract
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net/url"
+	"os"
+	"path"
+	"strings"
+	"unicode/utf8"
+)
+
+type htmlExtractResult struct {
+	Title     string
+	Author    string
+	Text      string
+	Outline   []OutlineNode
+	Truncated bool
+}
+
+func (e *RichDocExtractor) extractHTMLFile(ctx context.Context, docPath string, opts ExtractOptions) (*ExtractedDoc, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, ErrEmptyRichDoc
+	}
+	res := extractHTMLContent(raw, 1, opts.EffectiveMaxExtractedBytes())
+	if strings.TrimSpace(res.Text) == "" {
+		return nil, ErrEmptyRichDoc
+	}
+	return &ExtractedDoc{
+		Title:     res.Title,
+		Author:    res.Author,
+		PageCount: 1,
+		Pages: []ExtractedPage{{
+			PageNum:   1,
+			PageLabel: "1",
+			Text:      res.Text,
+		}},
+		Outline:   res.Outline,
+		Truncated: res.Truncated,
+	}, nil
+}
+
+func (e *RichDocExtractor) extractEPUB(ctx context.Context, docPath string, opts ExtractOptions) (*ExtractedDoc, error) {
+	zr, err := openBoundedZip(docPath, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = zr.Close() }()
+
+	if encXML, hasEnc, rErr := zr.readEntry(ctx, "META-INF/encryption.xml"); rErr != nil {
+		return nil, rErr
+	} else if hasEnc && isEPUBContentEncrypted(encXML) {
+		return nil, fmt.Errorf("%w: epub contains DRM-encrypted content", ErrEncryptedRichDoc)
+	}
+
+	containerXML, ok, err := zr.readEntry(ctx, "META-INF/container.xml")
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(containerXML) == 0 {
+		return nil, fmt.Errorf("%w: epub missing META-INF/container.xml", ErrCorruptRichDoc)
+	}
+
+	opfPath, err := parseEPUBContainerOPFPath(containerXML)
+	if err != nil {
+		return nil, err
+	}
+	opfXML, ok, err := zr.readEntry(ctx, opfPath)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(opfXML) == 0 {
+		return nil, fmt.Errorf("%w: epub missing OPF package %q", ErrCorruptRichDoc, opfPath)
+	}
+
+	title, author, spinePaths, err := parseEPUBPackageOPF(opfXML, path.Dir(opfPath))
+	if err != nil {
+		return nil, err
+	}
+	if len(spinePaths) == 0 {
+		return nil, ErrEmptyRichDoc
+	}
+
+	maxPages := opts.EffectiveMaxPages()
+	maxBytes := opts.EffectiveMaxExtractedBytes()
+
+	var pages []ExtractedPage
+	var outline []OutlineNode
+	var totalBytes int64
+	truncated := false
+
+	for _, chPath := range spinePaths {
+		if len(pages) >= maxPages || totalBytes >= maxBytes {
+			truncated = true
+			break
+		}
+		chBytes, found, rErr := zr.readEntry(ctx, chPath)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if !found || len(chBytes) == 0 {
+			continue
+		}
+		pageNum := len(pages) + 1
+		remBudget := maxBytes - totalBytes
+		res := extractHTMLContent(chBytes, pageNum, remBudget)
+		if res.Truncated {
+			truncated = true
+		}
+
+		chapterTitle := ""
+		if len(res.Outline) > 0 && strings.TrimSpace(res.Outline[0].Title) != "" {
+			chapterTitle = strings.TrimSpace(res.Outline[0].Title)
+		} else if strings.TrimSpace(res.Title) != "" {
+			chapterTitle = strings.TrimSpace(res.Title)
+		} else {
+			chapterTitle = fmt.Sprintf("Chapter %d", pageNum)
+		}
+
+		pageLabel := chapterTitle
+		if utf8.RuneCountInString(pageLabel) > 80 {
+			pageLabel = fmt.Sprintf("Chapter %d", pageNum)
+		}
+
+		pages = append(pages, ExtractedPage{
+			PageNum:   pageNum,
+			PageLabel: pageLabel,
+			Text:      res.Text,
+		})
+		outline = append(outline, OutlineNode{
+			Title: chapterTitle,
+			Level: 1,
+			Page:  pageNum,
+		})
+		for _, node := range res.Outline {
+			if strings.EqualFold(strings.TrimSpace(node.Title), chapterTitle) && node.Level == 1 {
+				continue
+			}
+			lvl := node.Level + 1
+			if lvl > 3 {
+				lvl = 3
+			}
+			outline = append(outline, OutlineNode{
+				Title: node.Title,
+				Level: lvl,
+				Page:  pageNum,
+			})
+		}
+		totalBytes += int64(len(res.Text))
+	}
+
+	return &ExtractedDoc{
+		Title:     title,
+		Author:    author,
+		PageCount: len(pages),
+		Pages:     pages,
+		Outline:   outline,
+		Truncated: truncated,
+	}, nil
+}
+
+// isEPUBContentEncrypted inspects META-INF/encryption.xml and returns true if
+// any EncryptedData entry encrypts non-font content (font obfuscation via IDPF
+// or Adobe font-mangling URIs is benign and ignored).
+func isEPUBContentEncrypted(encXML []byte) bool {
+	dec := newSafeXMLDecoder(encXML)
+	inEncData := false
+	alg := ""
+	uri := ""
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "EncryptedData":
+				inEncData = true
+				alg = ""
+				uri = ""
+			case "EncryptionMethod":
+				if inEncData {
+					for _, a := range t.Attr {
+						if a.Name.Local == "Algorithm" {
+							alg = strings.ToLower(strings.TrimSpace(a.Value))
+						}
+					}
+				}
+			case "CipherReference":
+				if inEncData {
+					for _, a := range t.Attr {
+						if a.Name.Local == "URI" {
+							uri = strings.ToLower(strings.TrimSpace(a.Value))
+						}
+					}
+				}
+			}
+		case xml.EndElement:
+			if t.Name.Local == "EncryptedData" && inEncData {
+				inEncData = false
+				isFontObfuscation := strings.Contains(alg, "embedding") || strings.Contains(alg, "font")
+				isFontFile := strings.HasSuffix(uri, ".otf") || strings.HasSuffix(uri, ".ttf") || strings.HasSuffix(uri, ".woff") || strings.HasSuffix(uri, ".woff2")
+				if !isFontObfuscation && !isFontFile {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parseEPUBContainerOPFPath(containerXML []byte) (string, error) {
+	dec := newSafeXMLDecoder(containerXML)
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("%w: parse META-INF/container.xml: %v", ErrCorruptRichDoc, err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || !strings.EqualFold(se.Name.Local, "rootfile") {
+			continue
+		}
+		for _, a := range se.Attr {
+			if strings.EqualFold(a.Name.Local, "full-path") && strings.TrimSpace(a.Value) != "" {
+				return cleanZipEntryName(a.Value), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%w: META-INF/container.xml missing rootfile full-path", ErrCorruptRichDoc)
+}
+
+func parseEPUBPackageOPF(opfXML []byte, opfDir string) (title, author string, spinePaths []string, err error) {
+	dec := newSafeXMLDecoder(opfXML)
+	manifest := make(map[string]string)
+	var spineIDs []string
+	curMeta := ""
+	var metaBuf strings.Builder
+
+	for {
+		tok, tErr := dec.Token()
+		if errors.Is(tErr, io.EOF) {
+			break
+		}
+		if tErr != nil {
+			return "", "", nil, fmt.Errorf("%w: parse epub OPF: %v", ErrCorruptRichDoc, tErr)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch strings.ToLower(t.Name.Local) {
+			case "title", "creator":
+				curMeta = strings.ToLower(t.Name.Local)
+				metaBuf.Reset()
+			case "item":
+				var id, href string
+				for _, a := range t.Attr {
+					switch strings.ToLower(a.Name.Local) {
+					case "id":
+						id = a.Value
+					case "href":
+						href = a.Value
+					}
+				}
+				if id != "" && href != "" {
+					manifest[id] = href
+				}
+			case "itemref":
+				for _, a := range t.Attr {
+					if strings.EqualFold(a.Name.Local, "idref") && strings.TrimSpace(a.Value) != "" {
+						spineIDs = append(spineIDs, strings.TrimSpace(a.Value))
+					}
+				}
+			}
+		case xml.CharData:
+			if curMeta != "" {
+				metaBuf.Write(t)
+			}
+		case xml.EndElement:
+			local := strings.ToLower(t.Name.Local)
+			if local == curMeta {
+				val := strings.TrimSpace(metaBuf.String())
+				if curMeta == "title" && title == "" {
+					title = val
+				} else if curMeta == "creator" && author == "" {
+					author = val
+				}
+				curMeta = ""
+				metaBuf.Reset()
+			}
+		}
+	}
+
+	if opfDir == "." {
+		opfDir = ""
+	}
+	for _, idref := range spineIDs {
+		href, ok := manifest[idref]
+		if !ok {
+			continue
+		}
+		if u, uErr := url.PathUnescape(href); uErr == nil {
+			href = u
+		}
+		spinePaths = append(spinePaths, resolveZipRelativePath(opfDir, href))
+	}
+	return title, author, spinePaths, nil
+}
+
+// extractHTMLContent implements a pure-Go streaming HTML tokenizer and
+// structured extractor (no external HTML parser deps). It strips script/style/
+// noscript/svg/template blocks, decodes HTML entities via html.UnescapeString,
+// extracts <title> and <meta name="author">, promotes <h1>..<h3> to OutlineNode,
+// converts <table> to Markdown pipe tables, and emits <caption>/<figcaption> as
+// clean line-start Table:/Figure: lines for downstream caption indexing.
+func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResult {
+	var res htmlExtractResult
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxExtractedBytes
+	}
+
+	var out strings.Builder
+	var titleBuf strings.Builder
+	var headingBuf strings.Builder
+	var captionBuf strings.Builder
+	var preBuf strings.Builder
+
+	inTitle := false
+	headingLevel := 0
+	inCaption := false
+	inFigCaption := false
+	inPre := false
+
+	tableDepth := 0
+	var tableCaption string
+	var tableRows [][]string
+	var curRow []string
+	var cellBuf strings.Builder
+	inCell := false
+
+	appendBlock := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || res.Truncated {
+			return
+		}
+		if out.Len() > 0 {
+			out.WriteString("\n\n")
+		}
+		out.WriteString(s)
+		if int64(out.Len()) >= maxBytes {
+			res.Truncated = true
+		}
+	}
+
+	var paraBuf strings.Builder
+	flushPara := func() {
+		txt := collapseInlineSpaces(paraBuf.String())
+		paraBuf.Reset()
+		if txt != "" {
+			appendBlock(txt)
+		}
+	}
+
+	appendText := func(rawText string) {
+		if rawText == "" || res.Truncated {
+			return
+		}
+		decoded := html.UnescapeString(rawText)
+		switch {
+		case inTitle:
+			titleBuf.WriteString(decoded)
+		case headingLevel > 0:
+			headingBuf.WriteString(decoded)
+		case inCaption || inFigCaption:
+			captionBuf.WriteString(decoded)
+		case inPre:
+			preBuf.WriteString(decoded)
+		case tableDepth == 1 && inCell:
+			cellBuf.WriteString(decoded)
+		default:
+			paraBuf.WriteString(decoded)
+			if int64(out.Len()+paraBuf.Len()) >= maxBytes {
+				flushPara()
+				res.Truncated = true
+			}
+		}
+	}
+
+	n := len(raw)
+	for i := 0; i < n && !res.Truncated; {
+		lt := bytes.IndexByte(raw[i:], '<')
+		if lt < 0 {
+			appendText(string(raw[i:]))
+			break
+		}
+		if lt > 0 {
+			appendText(string(raw[i : i+lt]))
+		}
+		i += lt
+
+		// Comment <!-- ... -->
+		if i+4 <= n && bytes.Equal(raw[i:i+4], []byte("<!--")) {
+			end := bytes.Index(raw[i+4:], []byte("-->"))
+			if end < 0 {
+				break
+			}
+			i = i + 4 + end + 3
+			continue
+		}
+		// CDATA <![CDATA[ ... ]]>
+		if i+9 <= n && bytes.Equal(raw[i:i+9], []byte("<![CDATA[")) {
+			end := bytes.Index(raw[i+9:], []byte("]]>"))
+			if end < 0 {
+				appendText(string(raw[i+9:]))
+				break
+			}
+			appendText(string(raw[i+9 : i+9+end]))
+			i = i + 9 + end + 3
+			continue
+		}
+		// Declaration or processing instruction <!...> / <?...>
+		if i+1 < n && (raw[i+1] == '!' || raw[i+1] == '?') {
+			gt := bytes.IndexByte(raw[i:], '>')
+			if gt < 0 {
+				break
+			}
+			i += gt + 1
+			continue
+		}
+
+		// Parse start or end tag safely (respecting quoted attribute values).
+		tagEnd := findHTMLTagEnd(raw, i)
+		if tagEnd < 0 {
+			appendText(string(raw[i:]))
+			break
+		}
+		tagContent := raw[i+1 : tagEnd]
+		i = tagEnd + 1
+
+		tagName, isEnd, isSelfClosing, attrBytes := parseHTMLTag(tagContent)
+		if tagName == "" {
+			continue
+		}
+
+		// Raw-text skip elements: consume until matching </tagName>.
+		if !isEnd && !isSelfClosing && isHTMLSkipTag(tagName) {
+			i = skipHTMLRawElement(raw, i, tagName)
+			continue
+		}
+
+		if isEnd {
+			switch tagName {
+			case "title":
+				if inTitle {
+					if res.Title == "" {
+						res.Title = collapseInlineSpaces(titleBuf.String())
+					}
+					titleBuf.Reset()
+					inTitle = false
+				}
+			case "h1", "h2", "h3", "h4", "h5", "h6":
+				if headingLevel > 0 {
+					hText := collapseInlineSpaces(headingBuf.String())
+					headingBuf.Reset()
+					if hText != "" {
+						appendBlock(strings.Repeat("#", headingLevel) + " " + hText)
+						if headingLevel <= 3 {
+							res.Outline = append(res.Outline, OutlineNode{
+								Title: hText,
+								Level: headingLevel,
+								Page:  pageNum,
+							})
+						}
+					}
+					headingLevel = 0
+				}
+			case "caption":
+				if inCaption {
+					capText := collapseInlineSpaces(captionBuf.String())
+					captionBuf.Reset()
+					inCaption = false
+					if capText != "" {
+						formatted := formatCaptionLine("Table", capText)
+						if tableDepth == 1 {
+							tableCaption = formatted
+						} else {
+							appendBlock(formatted)
+						}
+					}
+				}
+			case "figcaption":
+				if inFigCaption {
+					capText := collapseInlineSpaces(captionBuf.String())
+					captionBuf.Reset()
+					inFigCaption = false
+					if capText != "" {
+						flushPara()
+						appendBlock(formatCaptionLine("Figure", capText))
+					}
+				}
+			case "pre":
+				if inPre {
+					code := strings.Trim(preBuf.String(), "\r\n")
+					preBuf.Reset()
+					inPre = false
+					if code != "" {
+						appendBlock("```\n" + code + "\n```")
+					}
+				}
+			case "td", "th":
+				if tableDepth == 1 && inCell {
+					curRow = append(curRow, collapseInlineSpaces(cellBuf.String()))
+					cellBuf.Reset()
+					inCell = false
+				}
+			case "tr":
+				if tableDepth == 1 {
+					if inCell {
+						curRow = append(curRow, collapseInlineSpaces(cellBuf.String()))
+						cellBuf.Reset()
+						inCell = false
+					}
+					if len(curRow) > 0 {
+						tableRows = append(tableRows, curRow)
+						curRow = nil
+					}
+				}
+			case "table":
+				if tableDepth == 1 {
+					if inCell {
+						curRow = append(curRow, collapseInlineSpaces(cellBuf.String()))
+						cellBuf.Reset()
+						inCell = false
+					}
+					if len(curRow) > 0 {
+						tableRows = append(tableRows, curRow)
+						curRow = nil
+					}
+					if tableCaption != "" {
+						appendBlock(tableCaption)
+						tableCaption = ""
+					}
+					if md := formatMarkdownTable(tableRows); md != "" {
+						appendBlock(md)
+					}
+					tableRows = nil
+				}
+				if tableDepth > 0 {
+					tableDepth--
+				}
+			case "p", "div", "section", "article", "header", "footer", "main", "aside", "blockquote", "li", "dt", "dd", "figure":
+				if tableDepth == 0 {
+					flushPara()
+				}
+			}
+			continue
+		}
+
+		// Start tag handling.
+		switch tagName {
+		case "title":
+			if !isSelfClosing {
+				inTitle = true
+				titleBuf.Reset()
+			}
+		case "meta":
+			if res.Author == "" && len(attrBytes) > 0 {
+				nameAttr, contentAttr := extractHTMLMetaAuthor(attrBytes)
+				if nameAttr != "" && contentAttr != "" {
+					res.Author = collapseInlineSpaces(contentAttr)
+				}
+			}
+		case "h1", "h2", "h3", "h4", "h5", "h6":
+			if tableDepth == 0 {
+				flushPara()
+				headingLevel = int(tagName[1] - '0')
+				headingBuf.Reset()
+			}
+		case "caption":
+			if !isSelfClosing {
+				inCaption = true
+				captionBuf.Reset()
+			}
+		case "figcaption":
+			if !isSelfClosing {
+				flushPara()
+				inFigCaption = true
+				captionBuf.Reset()
+			}
+		case "pre":
+			if !isSelfClosing && tableDepth == 0 {
+				flushPara()
+				inPre = true
+				preBuf.Reset()
+			}
+		case "table":
+			if tableDepth == 0 {
+				flushPara()
+				tableRows = nil
+				tableCaption = ""
+			}
+			if !isSelfClosing {
+				tableDepth++
+			}
+		case "tr":
+			if tableDepth == 1 {
+				if inCell {
+					curRow = append(curRow, collapseInlineSpaces(cellBuf.String()))
+					cellBuf.Reset()
+					inCell = false
+				}
+				if len(curRow) > 0 {
+					tableRows = append(tableRows, curRow)
+				}
+				curRow = nil
+			}
+		case "td", "th":
+			if tableDepth == 1 {
+				if inCell {
+					curRow = append(curRow, collapseInlineSpaces(cellBuf.String()))
+					cellBuf.Reset()
+				}
+				inCell = true
+			}
+		case "br":
+			if tableDepth == 1 && inCell {
+				cellBuf.WriteByte(' ')
+			} else if inPre {
+				preBuf.WriteByte('\n')
+			} else {
+				paraBuf.WriteByte('\n')
+			}
+		case "hr":
+			if tableDepth == 0 {
+				flushPara()
+			}
+		case "li":
+			if tableDepth == 0 {
+				flushPara()
+				paraBuf.WriteString("- ")
+			}
+		case "p", "div", "section", "article", "header", "footer", "main", "aside", "blockquote", "dt", "dd", "figure":
+			if tableDepth == 0 {
+				flushPara()
+			}
+		}
+	}
+
+	flushPara()
+	res.Text = strings.TrimSpace(out.String())
+	return res
+}
+
+func formatCaptionLine(kind, text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	lowerKind := strings.ToLower(kind)
+	if strings.HasPrefix(lower, lowerKind+":") || strings.HasPrefix(lower, lowerKind+" ") {
+		return trimmed
+	}
+	if lowerKind == "figure" && (strings.HasPrefix(lower, "fig.") || strings.HasPrefix(lower, "fig ")) {
+		return trimmed
+	}
+	return kind + ": " + trimmed
+}
+
+func isHTMLSkipTag(tag string) bool {
+	switch tag {
+	case "script", "style", "noscript", "svg", "template":
+		return true
+	default:
+		return false
+	}
+}
+
+func findHTMLTagEnd(raw []byte, start int) int {
+	var quote byte
+	for i := start + 1; i < len(raw); i++ {
+		c := raw[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '>' {
+			return i
+		}
+	}
+	return -1
+}
+
+func parseHTMLTag(content []byte) (name string, isEnd bool, isSelfClosing bool, attrs []byte) {
+	c := bytes.TrimSpace(content)
+	if len(c) == 0 {
+		return "", false, false, nil
+	}
+	if c[0] == '/' {
+		isEnd = true
+		c = bytes.TrimSpace(c[1:])
+	}
+	if !isEnd && len(c) > 0 && c[len(c)-1] == '/' {
+		isSelfClosing = true
+		c = bytes.TrimSpace(c[:len(c)-1])
+	}
+	endName := 0
+	for endName < len(c) {
+		ch := c[endName]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '/' {
+			break
+		}
+		endName++
+	}
+	if endName == 0 {
+		return "", false, false, nil
+	}
+	name = strings.ToLower(string(c[:endName]))
+	attrs = bytes.TrimSpace(c[endName:])
+	return name, isEnd, isSelfClosing, attrs
+}
+
+// skipHTMLRawElement scans forward from pos past the matching </tagName>,
+// supporting nested tags for <svg>/<template>/<noscript> and raw-text scanning
+// for <script>/<style>.
+func skipHTMLRawElement(raw []byte, pos int, tagName string) int {
+	nestable := tagName == "svg" || tagName == "template" || tagName == "noscript"
+	depth := 1
+	n := len(raw)
+	for i := pos; i < n; {
+		lt := bytes.IndexByte(raw[i:], '<')
+		if lt < 0 {
+			return n
+		}
+		i += lt
+		if i+2 >= n {
+			return n
+		}
+		if raw[i+1] == '/' {
+			// Candidate closing tag </tagName ...>
+			j := i + 2
+			for j < n && isASCIITagNameChar(raw[j]) {
+				j++
+			}
+			if strings.EqualFold(string(raw[i+2:j]), tagName) {
+				gt := bytes.IndexByte(raw[j:], '>')
+				if gt < 0 {
+					return n
+				}
+				i = j + gt + 1
+				depth--
+				if depth == 0 {
+					return i
+				}
+				continue
+			}
+			i = j
+			continue
+		}
+		if nestable && isASCIITagNameChar(raw[i+1]) {
+			j := i + 1
+			for j < n && isASCIITagNameChar(raw[j]) {
+				j++
+			}
+			if strings.EqualFold(string(raw[i+1:j]), tagName) {
+				tagEnd := findHTMLTagEnd(raw, i)
+				if tagEnd < 0 {
+					return n
+				}
+				trimmed := bytes.TrimSpace(raw[i+1 : tagEnd])
+				if len(trimmed) > 0 && trimmed[len(trimmed)-1] != '/' {
+					depth++
+				}
+				i = tagEnd + 1
+				continue
+			}
+		}
+		i++
+	}
+	return n
+}
+
+func isASCIITagNameChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+func extractHTMLMetaAuthor(attrs []byte) (nameVal, contentVal string) {
+	var isAuthor bool
+	var content string
+	i := 0
+	n := len(attrs)
+	for i < n {
+		for i < n && (attrs[i] == ' ' || attrs[i] == '\t' || attrs[i] == '\n' || attrs[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		kStart := i
+		for i < n && attrs[i] != '=' && attrs[i] != ' ' && attrs[i] != '\t' && attrs[i] != '\n' && attrs[i] != '\r' {
+			i++
+		}
+		key := strings.ToLower(string(attrs[kStart:i]))
+		for i < n && (attrs[i] == ' ' || attrs[i] == '\t' || attrs[i] == '\n' || attrs[i] == '\r') {
+			i++
+		}
+		if i >= n || attrs[i] != '=' {
+			continue
+		}
+		i++ // skip '='
+		for i < n && (attrs[i] == ' ' || attrs[i] == '\t' || attrs[i] == '\n' || attrs[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		var val string
+		if attrs[i] == '"' || attrs[i] == '\'' {
+			q := attrs[i]
+			i++
+			vStart := i
+			for i < n && attrs[i] != q {
+				i++
+			}
+			val = html.UnescapeString(string(attrs[vStart:i]))
+			if i < n {
+				i++
+			}
+		} else {
+			vStart := i
+			for i < n && attrs[i] != ' ' && attrs[i] != '\t' && attrs[i] != '\n' && attrs[i] != '\r' {
+				i++
+			}
+			val = html.UnescapeString(string(attrs[vStart:i]))
+		}
+		switch key {
+		case "name", "property":
+			vLow := strings.ToLower(strings.TrimSpace(val))
+			if vLow == "author" || vLow == "article:author" || vLow == "dc.creator" {
+				isAuthor = true
+			}
+		case "content":
+			content = strings.TrimSpace(val)
+		}
+	}
+	if isAuthor && content != "" {
+		return "author", content
+	}
+	return "", ""
+}
+
+func collapseInlineSpaces(s string) string {
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	var kept []string
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) > 0 {
+			kept = append(kept, strings.Join(fields, " "))
+		}
+	}
+	return strings.Join(kept, "\n")
+}

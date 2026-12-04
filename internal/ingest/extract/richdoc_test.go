@@ -1,0 +1,604 @@
+package extract
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func buildTestZip(t testing.TB, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeSampleDOCX(t testing.TB) []byte {
+	t.Helper()
+	return buildTestZip(t, map[string]string{
+		"docProps/core.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:title>Architecture Spec</dc:title>
+  <dc:creator>Ada Lovelace</dc:creator>
+</cp:coreProperties>`,
+		"word/document.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Introduction</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>TreeDB uses copy-on-write B+Trees for deterministic snapshots.</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Throughput</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>1.2M ops/s</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/></w:pPr>
+      <w:r><w:t>Storage Layout</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Value-log segments persist large payloads independently.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:lastRenderedPageBreak/><w:t>Final appendix note on page three.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`,
+	})
+}
+
+func makeSampleXLSX(t testing.TB) []byte {
+	t.Helper()
+	return buildTestZip(t, map[string]string{
+		"docProps/core.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:title>Quarterly Metrics</dc:title>
+  <dc:creator>Grace Hopper</dc:creator>
+</cp:coreProperties>`,
+		"xl/workbook.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Revenue" sheetId="1" r:id="rId1"/>
+    <sheet name="Latency" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`,
+		"xl/_rels/workbook.xml.rels": `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>`,
+		"xl/sharedStrings.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="5" uniqueCount="5">
+  <si><t>Quarter</t></si>
+  <si><t>ARR</t></si>
+  <si><r><t>Q1 </t></r><r><t>2026</t></r></si>
+  <si><t>Endpoint</t></si>
+  <si><t>p99_ms</t></si>
+</sst>`,
+		"xl/worksheets/sheet1.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s"><v>0</v></c>
+      <c r="B1" t="s"><v>1</v></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="s"><v></v></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="s"><v>2</v></c>
+      <c r="B3"><v>425000</v></c>
+    </row>
+  </sheetData>
+</worksheet>`,
+		"xl/worksheets/sheet2.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s"><v>3</v></c>
+      <c r="B1" t="s"><v>4</v></c>
+      <c r="C1" t="inlineStr"><is><t>Healthy</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="str"><v>/mcp/search</v></c>
+      <c r="B2"><v>4.2</v></c>
+      <c r="C2" t="b"><v>1</v></c>
+    </row>
+  </sheetData>
+</worksheet>`,
+	})
+}
+
+func makeSamplePPTX(t testing.TB) []byte {
+	t.Helper()
+	return buildTestZip(t, map[string]string{
+		"docProps/core.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:title>Q3 Systems Deck</dc:title>
+  <dc:creator>Alan Turing</dc:creator>
+</cp:coreProperties>`,
+		"ppt/presentation.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId1"/>
+    <p:sldId id="257" r:id="rId2"/>
+  </p:sldIdLst>
+</p:presentation>`,
+		"ppt/_rels/presentation.xml.rels": `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>`,
+		"ppt/slides/slide1.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Zero-Copy Storage</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:nvPr/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Sub-millisecond B+Tree lookup latency.</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>`,
+		"ppt/slides/_rels/slide1.xml.rels": `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdN1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+</Relationships>`,
+		"ppt/notesSlides/notesSlide1.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Mention benchmark_notes_alpha during Q&amp;A.</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:notes>`,
+		"ppt/slides/slide2.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Next Milestones</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:nvPr/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Ship pure-Go rich document extractors.</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>`,
+	})
+}
+
+func makeSampleHTML() []byte {
+	return []byte(`<!DOCTYPE html>
+<html>
+<head>
+  <title>TreeDB Design &amp; Benchmarks</title>
+  <meta name="author" content="Barbara Liskov">
+  <style>.hidden { display: none; } .secret_css_token { color: red; }</style>
+  <script>var secret_js_token = "a < b && c > d";</script>
+</head>
+<body>
+  <noscript>secret_noscript_token</noscript>
+  <svg><text>secret_svg_token</text></svg>
+  <template><p>secret_template_token</p></template>
+  <h1>System Overview</h1>
+  <p>Hybrid BM25F &amp; vector search with zero external deps &mdash; fast &amp; compact.</p>
+  <h2>Benchmark Summary</h2>
+  <table>
+    <caption>Latency comparison across storage engines</caption>
+    <thead><tr><th>Engine</th><th>P99</th></tr></thead>
+    <tbody><tr><td>TreeDB</td><td>2.1ms</td></tr></tbody>
+  </table>
+  <figure>
+    <img src="arch.png" alt="Diagram"/>
+    <figcaption>Copy-on-write page allocation pipeline</figcaption>
+  </figure>
+  <h3>Conclusion</h3>
+  <p>Deterministic recovery holds across crashes.</p>
+</body>
+</html>`)
+}
+
+func makeSampleEPUB(t testing.TB) []byte {
+	t.Helper()
+	return buildTestZip(t, map[string]string{
+		"mimetype": "application/epub+zip",
+		"META-INF/container.xml": `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`,
+		"OEBPS/content.opf": `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Distributed Storage Handbook</dc:title>
+    <dc:creator>Leslie Lamport</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="chap1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="chap2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>`,
+		"OEBPS/chap1.xhtml": `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Consensus Basics</title><script>epub_hidden_script()</script></head>
+<body>
+  <h1>Chapter 1: Consensus Basics</h1>
+  <p>State machine replication guarantees linearizability.</p>
+  <figure><figcaption>Paxos message flow</figcaption></figure>
+</body></html>`,
+		"OEBPS/chap2.xhtml": `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Durability</title></head>
+<body>
+  <h1>Chapter 2: Durability</h1>
+  <table><caption>WAL sync modes</caption><tr><th>Mode</th><th>Safety</th></tr><tr><td>Strict</td><td>fsync</td></tr></table>
+</body></html>`,
+	})
+}
+
+func TestRichDocExtractorDOCX(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "spec.docx")
+	if err := os.WriteFile(p, makeSampleDOCX(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract DOCX: %v", err)
+	}
+	if doc.Title != "Architecture Spec" || doc.Author != "Ada Lovelace" {
+		t.Fatalf("unexpected DOCX meta: title=%q author=%q", doc.Title, doc.Author)
+	}
+	if doc.ExtractionQuality != "richdoc_ok" || doc.ExtractorVersion != RichDocExtractorVersion {
+		t.Fatalf("unexpected DOCX quality/version: quality=%q ver=%q", doc.ExtractionQuality, doc.ExtractorVersion)
+	}
+	if len(doc.Pages) != 3 || doc.PageCount != 3 {
+		t.Fatalf("expected 3 logical DOCX pages, got %d (PageCount=%d): %+v", len(doc.Pages), doc.PageCount, doc.Pages)
+	}
+	if !strings.Contains(doc.Pages[0].Text, "# Introduction") || !strings.Contains(doc.Pages[0].Text, "| Metric | Value |") || !strings.Contains(doc.Pages[0].Text, "| Throughput | 1.2M ops/s |") {
+		t.Fatalf("DOCX page 1 missing heading or markdown table:\n%s", doc.Pages[0].Text)
+	}
+	if !strings.Contains(doc.Pages[1].Text, "## Storage Layout") || !strings.Contains(doc.Pages[2].Text, "page three") {
+		t.Fatalf("unexpected DOCX pages 2..3:\np2=%s\np3=%s", doc.Pages[1].Text, doc.Pages[2].Text)
+	}
+	if len(doc.Outline) != 2 || doc.Outline[0].Title != "Introduction" || doc.Outline[0].Level != 1 || doc.Outline[0].Page != 1 ||
+		doc.Outline[1].Title != "Storage Layout" || doc.Outline[1].Level != 2 || doc.Outline[1].Page != 2 {
+		t.Fatalf("unexpected DOCX outline: %+v", doc.Outline)
+	}
+}
+
+func TestRichDocExtractorXLSX(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "metrics.xlsx")
+	if err := os.WriteFile(p, makeSampleXLSX(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract XLSX: %v", err)
+	}
+	if doc.Title != "Quarterly Metrics" || doc.Author != "Grace Hopper" {
+		t.Fatalf("unexpected XLSX meta: title=%q author=%q", doc.Title, doc.Author)
+	}
+	if len(doc.Pages) != 2 {
+		t.Fatalf("expected 2 XLSX sheets, got %d", len(doc.Pages))
+	}
+	if doc.Pages[0].PageLabel != "Revenue" || !strings.Contains(doc.Pages[0].Text, "| Quarter | ARR |") || !strings.Contains(doc.Pages[0].Text, "| Q1 2026 | 425000 |") {
+		t.Fatalf("unexpected sheet 1: %+v", doc.Pages[0])
+	}
+	// Empty row 2 must be pruned (no empty `|  |  |` row).
+	if strings.Contains(doc.Pages[0].Text, "|  |") {
+		t.Fatalf("expected empty row pruned in sheet 1:\n%s", doc.Pages[0].Text)
+	}
+	if doc.Pages[1].PageLabel != "Latency" || !strings.Contains(doc.Pages[1].Text, "| /mcp/search | 4.2 | TRUE |") {
+		t.Fatalf("unexpected sheet 2: %+v", doc.Pages[1])
+	}
+	if len(doc.Outline) != 2 || doc.Outline[0].Title != "Revenue" || doc.Outline[1].Title != "Latency" || doc.Outline[1].Page != 2 {
+		t.Fatalf("unexpected XLSX outline: %+v", doc.Outline)
+	}
+}
+
+func TestRichDocExtractorPPTX(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "deck.pptx")
+	if err := os.WriteFile(p, makeSamplePPTX(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract PPTX: %v", err)
+	}
+	if doc.Title != "Q3 Systems Deck" || doc.Author != "Alan Turing" {
+		t.Fatalf("unexpected PPTX meta: title=%q author=%q", doc.Title, doc.Author)
+	}
+	if len(doc.Pages) != 2 {
+		t.Fatalf("expected 2 slides, got %d", len(doc.Pages))
+	}
+	if doc.Pages[0].PageLabel != "Slide 1" || !strings.Contains(doc.Pages[0].Text, "Zero-Copy Storage") || !strings.Contains(doc.Pages[0].Text, "benchmark_notes_alpha during Q&A.") {
+		t.Fatalf("unexpected slide 1: %+v", doc.Pages[0])
+	}
+	if doc.Pages[1].PageLabel != "Slide 2" || !strings.Contains(doc.Pages[1].Text, "Next Milestones") {
+		t.Fatalf("unexpected slide 2: %+v", doc.Pages[1])
+	}
+	if len(doc.Outline) != 2 || doc.Outline[0].Title != "Zero-Copy Storage" || doc.Outline[1].Title != "Next Milestones" {
+		t.Fatalf("unexpected PPTX outline: %+v", doc.Outline)
+	}
+}
+
+func TestRichDocExtractorHTMLAndCaptions(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "design.html")
+	if err := os.WriteFile(p, makeSampleHTML(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract HTML: %v", err)
+	}
+	if doc.Title != "TreeDB Design & Benchmarks" || doc.Author != "Barbara Liskov" {
+		t.Fatalf("unexpected HTML meta: title=%q author=%q", doc.Title, doc.Author)
+	}
+	if len(doc.Pages) != 1 {
+		t.Fatalf("expected 1 HTML page, got %d", len(doc.Pages))
+	}
+	txt := doc.Pages[0].Text
+	for _, forbidden := range []string{"secret_css_token", "secret_js_token", "secret_noscript_token", "secret_svg_token", "secret_template_token"} {
+		if strings.Contains(txt, forbidden) {
+			t.Fatalf("HTML extractor leaked stripped element %q:\n%s", forbidden, txt)
+		}
+	}
+	if !strings.Contains(txt, "| Engine | P99 |") || !strings.Contains(txt, "| TreeDB | 2.1ms |") {
+		t.Fatalf("HTML extractor missing markdown table:\n%s", txt)
+	}
+	// Caption handoff for B2 (#219): clean line-start Table: ... and Figure: ... lines.
+	hasTableCaption := false
+	hasFigureCaption := false
+	for _, line := range strings.Split(txt, "\n") {
+		if strings.HasPrefix(line, "Table: Latency comparison across storage engines") {
+			hasTableCaption = true
+		}
+		if strings.HasPrefix(line, "Figure: Copy-on-write page allocation pipeline") {
+			hasFigureCaption = true
+		}
+	}
+	if !hasTableCaption || !hasFigureCaption {
+		t.Fatalf("HTML extractor missing line-start Table:/Figure: captions (table=%v figure=%v):\n%s", hasTableCaption, hasFigureCaption, txt)
+	}
+	if len(doc.Outline) != 3 || doc.Outline[0].Title != "System Overview" || doc.Outline[0].Level != 1 ||
+		doc.Outline[1].Title != "Benchmark Summary" || doc.Outline[1].Level != 2 ||
+		doc.Outline[2].Title != "Conclusion" || doc.Outline[2].Level != 3 {
+		t.Fatalf("unexpected HTML outline: %+v", doc.Outline)
+	}
+}
+
+func TestRichDocExtractorEPUB(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "handbook.epub")
+	if err := os.WriteFile(p, makeSampleEPUB(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract EPUB: %v", err)
+	}
+	if doc.Title != "Distributed Storage Handbook" || doc.Author != "Leslie Lamport" {
+		t.Fatalf("unexpected EPUB meta: title=%q author=%q", doc.Title, doc.Author)
+	}
+	if len(doc.Pages) != 2 {
+		t.Fatalf("expected 2 EPUB chapters, got %d", len(doc.Pages))
+	}
+	if strings.Contains(doc.Pages[0].Text, "epub_hidden_script") {
+		t.Fatalf("EPUB chapter 1 leaked script:\n%s", doc.Pages[0].Text)
+	}
+	if !strings.Contains(doc.Pages[0].Text, "Figure: Paxos message flow") {
+		t.Fatalf("EPUB chapter 1 missing Figure: caption:\n%s", doc.Pages[0].Text)
+	}
+	if !strings.Contains(doc.Pages[1].Text, "Table: WAL sync modes") || !strings.Contains(doc.Pages[1].Text, "| Strict | fsync |") {
+		t.Fatalf("EPUB chapter 2 missing Table: caption or table:\n%s", doc.Pages[1].Text)
+	}
+	if len(doc.Outline) < 2 || doc.Outline[0].Page != 1 || doc.Outline[1].Page != 2 {
+		t.Fatalf("unexpected EPUB outline: %+v", doc.Outline)
+	}
+}
+
+func TestRichDocExtractorSecurityCapsCorruptEncryptedEmptyAndPanic(t *testing.T) {
+	dir := t.TempDir()
+	ext := NewRichDocExtractor()
+
+	// 1. Corrupt ZIP / non-ZIP .docx -> ErrCorruptRichDoc
+	corruptPath := filepath.Join(dir, "bad.docx")
+	if err := os.WriteFile(corruptPath, []byte("not a valid zip archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SafeExtract(context.Background(), ext, corruptPath, ExtractOptions{}); !errors.Is(err, ErrCorruptRichDoc) {
+		t.Fatalf("corrupt docx err = %v, want ErrCorruptRichDoc", err)
+	}
+
+	// 2. Malformed XML inside DOCX -> ErrCorruptRichDoc
+	badXMLPath := filepath.Join(dir, "badxml.docx")
+	if err := os.WriteFile(badXMLPath, buildTestZip(t, map[string]string{
+		"word/document.xml": `<w:document><w:body><w:p><w:r><w:t>truncated`,
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SafeExtract(context.Background(), ext, badXMLPath, ExtractOptions{}); !errors.Is(err, ErrCorruptRichDoc) {
+		t.Fatalf("bad XML docx err = %v, want ErrCorruptRichDoc", err)
+	}
+
+	// 3. Encrypted OLE2 Office container -> ErrEncryptedRichDoc
+	ole2Enc := append([]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, []byte("E\x00n\x00c\x00r\x00y\x00p\x00t\x00e\x00d\x00P\x00a\x00c\x00k\x00a\x00g\x00e\x00")...)
+	encPath := filepath.Join(dir, "secret.docx")
+	if err := os.WriteFile(encPath, ole2Enc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SafeExtract(context.Background(), ext, encPath, ExtractOptions{}); !errors.Is(err, ErrEncryptedRichDoc) {
+		t.Fatalf("encrypted OLE2 docx err = %v, want ErrEncryptedRichDoc", err)
+	}
+
+	// 4. Encrypted ZIP entry flag bit 0 -> ErrEncryptedRichDoc
+	encZipBytes := makeSampleDOCX(t)
+	// Set general purpose bit flag bit 0 on the first local file header AND central directory header.
+	for i := 0; i+8 < len(encZipBytes); i++ {
+		if binary.LittleEndian.Uint32(encZipBytes[i:i+4]) == 0x04034b50 {
+			encZipBytes[i+6] |= 0x01
+		}
+		if binary.LittleEndian.Uint32(encZipBytes[i:i+4]) == 0x02014b50 {
+			encZipBytes[i+8] |= 0x01
+		}
+	}
+	encZipPath := filepath.Join(dir, "enczip.docx")
+	if err := os.WriteFile(encZipPath, encZipBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SafeExtract(context.Background(), ext, encZipPath, ExtractOptions{}); !errors.Is(err, ErrEncryptedRichDoc) {
+		t.Fatalf("encrypted zip docx err = %v, want ErrEncryptedRichDoc", err)
+	}
+
+	// 5. Encrypted EPUB (META-INF/encryption.xml encrypting XHTML) -> ErrEncryptedRichDoc
+	drmEpubPath := filepath.Join(dir, "drm.epub")
+	if err := os.WriteFile(drmEpubPath, buildTestZip(t, map[string]string{
+		"META-INF/encryption.xml": `<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#"><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/><CipherData><CipherReference URI="OEBPS/chap1.xhtml"/></CipherData></EncryptedData></encryption>`,
+		"META-INF/container.xml":  `<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`,
+		"OEBPS/content.opf":       `<package><manifest><item id="c1" href="chap1.xhtml"/></manifest><spine><itemref idref="c1"/></spine></package>`,
+		"OEBPS/chap1.xhtml":       `<html><body>ciphertext</body></html>`,
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SafeExtract(context.Background(), ext, drmEpubPath, ExtractOptions{}); !errors.Is(err, ErrEncryptedRichDoc) {
+		t.Fatalf("DRM epub err = %v, want ErrEncryptedRichDoc", err)
+	}
+
+	// 6. Empty rich doc (script-only HTML) -> ErrEmptyRichDoc
+	emptyHTMLPath := filepath.Join(dir, "empty.html")
+	if err := os.WriteFile(emptyHTMLPath, []byte(`<html><head><script>console.log("x")</script></head><body>   </body></html>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SafeExtract(context.Background(), ext, emptyHTMLPath, ExtractOptions{}); !errors.Is(err, ErrEmptyRichDoc) {
+		t.Fatalf("empty html err = %v, want ErrEmptyRichDoc", err)
+	}
+
+	// 7. Zip-bomb: entry count exceeded -> ErrRichDocLimitExceeded
+	manyFiles := make(map[string]string, 10)
+	manyFiles["word/document.xml"] = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>`
+	for i := 0; i < 8; i++ {
+		manyFiles[fmt.Sprintf("extra/f%d.txt", i)] = "x"
+	}
+	manyPath := filepath.Join(dir, "many.docx")
+	if err := os.WriteFile(manyPath, buildTestZip(t, manyFiles), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cappedCountExt := &RichDocExtractor{MaxZipEntries: 5}
+	if _, err := SafeExtract(context.Background(), cappedCountExt, manyPath, ExtractOptions{}); !errors.Is(err, ErrRichDocLimitExceeded) {
+		t.Fatalf("zip entry count cap err = %v, want ErrRichDocLimitExceeded", err)
+	}
+
+	// 8. Zip-bomb: decompressed single-entry byte cap exceeded -> ErrRichDocLimitExceeded
+	bigBody := strings.Repeat("A", 64*1024)
+	bombPath := filepath.Join(dir, "bomb.docx")
+	if err := os.WriteFile(bombPath, buildTestZip(t, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>` + bigBody + `</w:t></w:r></w:p></w:body></w:document>`,
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cappedBytesExt := &RichDocExtractor{MaxZipEntryBytes: 4096}
+	if _, err := SafeExtract(context.Background(), cappedBytesExt, bombPath, ExtractOptions{}); !errors.Is(err, ErrRichDocLimitExceeded) {
+		t.Fatalf("zip decompressed entry cap err = %v, want ErrRichDocLimitExceeded", err)
+	}
+
+	// 9. Input file size cap exceeded -> ErrRichDocLimitExceeded
+	cappedInputExt := &RichDocExtractor{MaxInputBytes: 16}
+	if _, err := SafeExtract(context.Background(), cappedInputExt, emptyHTMLPath, ExtractOptions{}); !errors.Is(err, ErrRichDocLimitExceeded) {
+		t.Fatalf("input byte cap err = %v, want ErrRichDocLimitExceeded", err)
+	}
+
+	// 10. Panic safety through SafeExtract
+	panicExt := panicTestRichDocExtractor{}
+	if _, err := SafeExtract(context.Background(), panicExt, emptyHTMLPath, ExtractOptions{}); err == nil {
+		t.Fatalf("expected SafeExtract to recover panic into error")
+	}
+}
+
+type panicTestRichDocExtractor struct{}
+
+func (panicTestRichDocExtractor) Name() string    { return "panic-richdoc" }
+func (panicTestRichDocExtractor) Version() string { return "panic-v1" }
+func (panicTestRichDocExtractor) Extract(context.Context, string, ExtractOptions) (*ExtractedDoc, error) {
+	panic("simulated parser panic")
+}
+
+func BenchmarkExtractRichDocs(b *testing.B) {
+	dir := b.TempDir()
+	fixtures := []struct {
+		name string
+		ext  string
+		data []byte
+	}{
+		{name: "DOCX", ext: ".docx", data: makeSampleDOCX(b)},
+		{name: "XLSX", ext: ".xlsx", data: makeSampleXLSX(b)},
+		{name: "PPTX", ext: ".pptx", data: makeSamplePPTX(b)},
+		{name: "HTML", ext: ".html", data: makeSampleHTML()},
+		{name: "EPUB", ext: ".epub", data: makeSampleEPUB(b)},
+	}
+	ext := NewRichDocExtractor()
+	ctx := context.Background()
+	for _, fx := range fixtures {
+		p := filepath.Join(dir, "bench"+fx.ext)
+		if err := os.WriteFile(p, fx.data, 0o600); err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fx.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(fx.data)))
+			for i := 0; i < b.N; i++ {
+				doc, err := SafeExtract(ctx, ext, p, ExtractOptions{})
+				if err != nil {
+					b.Fatalf("Extract %s: %v", fx.name, err)
+				}
+				if doc == nil || len(doc.Pages) == 0 {
+					b.Fatalf("Extract %s returned empty doc", fx.name)
+				}
+			}
+		})
+	}
+}

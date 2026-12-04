@@ -3560,6 +3560,36 @@ func isPDFPath(p string) bool {
 	return strings.EqualFold(filepath.Ext(strings.TrimSpace(p)), ".pdf")
 }
 
+// isRichDocBinaryPath reports whether path has a binary non-PDF rich document
+// extension (.docx, .xlsx, .pptx, .epub) that requires structured extraction.
+func isRichDocBinaryPath(p string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
+	case ".docx", ".xlsx", ".pptx", ".epub":
+		return true
+	default:
+		return false
+	}
+}
+
+// HasDocOutline reports whether path has a persisted doc_outlines record in
+// TreeDB (O(1) key lookup), allowing MCP callers to bypass code-line clamps
+// for both PDFs and extracted non-PDF rich documents.
+func (e *Engine) HasDocOutline(path string) bool {
+	if e == nil || e.store == nil || e.store.DocOutlines == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	lookupPath := trimmed
+	if norm, ok := normalizeSafeRelPath(trimmed); ok {
+		lookupPath = norm
+	}
+	_, rec, ok, err := e.lookupDocOutline(lookupPath, trimmed)
+	return err == nil && ok && rec != nil
+}
+
 func (e *Engine) lookupDocOutline(lookupPath, trimmed string) (string, *storedDocOutline, bool, error) {
 	if e == nil || e.store == nil || e.store.DocOutlines == nil {
 		return lookupPath, nil, false, nil
@@ -3746,10 +3776,13 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 	hasExplicitPage := opts.StartPage > 0 || opts.EndPage > 0
 	hasExplicitOrdinal := opts.ChunkOrdinal != nil
 	pdfPath := isPDFPath(lookupPath)
+	richBinaryPath := isRichDocBinaryPath(lookupPath)
+	structuredBinaryPath := pdfPath || richBinaryPath
 	trimmedRef := strings.TrimSpace(opts.Ref)
 
-	// If commit-pinned ref is requested and no PDF-only feature is requested, delegate directly.
-	if trimmedRef != "" && !opts.Outline && !hasExplicitPage && !pdfPath {
+	// If commit-pinned ref is requested and no outline/page/binary-doc feature is requested, delegate directly
+	// (allowing text files such as .html to fall back to git raw text at ref when modified).
+	if trimmedRef != "" && !opts.Outline && !hasExplicitPage && !structuredBinaryPath {
 		ord := -1
 		if opts.ChunkOrdinal != nil {
 			ord = *opts.ChunkOrdinal
@@ -3757,8 +3790,8 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		return e.GetFileContextAtRef(ctx, opts.Path, opts.Ref, ord, opts.StartLine, opts.EndLine)
 	}
 
-	// Honor commit-pinned ref BEFORE any PDF outline/page fast path: validate ref,
-	// fail closed if the PDF differs from indexed HEAD, and verify base stability.
+	// Honor commit-pinned ref BEFORE any doc_outlines fast path: validate ref,
+	// fail closed if the document differs from indexed HEAD, and verify base stability.
 	var pinnedOv *commitOverlay
 	if trimmedRef != "" {
 		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
@@ -3768,7 +3801,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		if !ov.isFastPath() {
 			if _, changed := ov.Files[lookupPath]; changed {
 				return FileContextResponse{}, fmt.Errorf(
-					"commit-pinned ref %q failed closed: PDF outline/page context is unavailable because %q differs from indexed HEAD %s",
+					"commit-pinned ref %q failed closed: document outline/page context is unavailable because %q differs from indexed HEAD %s",
 					trimmedRef, lookupPath, ov.BaseSHA,
 				)
 			}
@@ -3784,7 +3817,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		if pinnedOv == nil {
 			return resp, nil
 		}
-		if resp.Status == "indexed" && (pdfPath || isPDFPath(resp.Path) || savedOutline != nil || resp.Outline != nil) {
+		if resp.Status == "indexed" && (structuredBinaryPath || isPDFPath(resp.Path) || isRichDocBinaryPath(resp.Path) || savedOutline != nil || resp.Outline != nil) {
 			verifyPath := resp.Path
 			if norm, ok := normalizeSafeRelPath(verifyPath); ok {
 				verifyPath = norm
@@ -3800,8 +3833,9 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		return resp, nil
 	}
 
-	// Fast O(1) doc_outlines path for PDFs, outline requests, or page-range slices.
-	if opts.Outline || hasExplicitPage || (pdfPath && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full) {
+	// Fast O(1) doc_outlines path for any indexed document with a doc_outlines
+	// record (PDF, DOCX, XLSX, PPTX, HTML, EPUB), outline requests, or page slices.
+	if opts.Outline || hasExplicitPage || (!hasExplicitLine && !hasExplicitOrdinal && !opts.Full) {
 		resolvedPath, rec, hasOutline, err := e.lookupDocOutline(lookupPath, trimmed)
 		if err != nil {
 			return FileContextResponse{}, err
@@ -3828,8 +3862,8 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 				return finalizeRef(resp)
 			}
 
-			// Smart PDF default (no explicit line/page/chunk/full): return outline + pages 1..2.
-			smartDefault := pdfPath && !opts.Outline && !hasExplicitPage && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full
+			// Smart document default (no explicit line/page/chunk/full): return outline + pages 1..2.
+			smartDefault := !opts.Outline && !hasExplicitPage && !hasExplicitLine && !hasExplicitOrdinal && !opts.Full
 			if opts.Outline || smartDefault {
 				resp.Outline = outlineView
 			}
