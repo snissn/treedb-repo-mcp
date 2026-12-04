@@ -373,7 +373,11 @@ func ChunkExtractedPDF(parentID, normPath string, doc *extract.ExtractedDoc, cfg
 		heading := mergePDFBreadcrumbs(tocCrumb, mdCrumb)
 		var isRefs bool
 		switch {
-		case chunkStartsWithReferencesHeading(ch.Text) || looksLikeBibliographyChunk(ch.Text):
+		case chunkStartsWithReferencesHeading(ch.Text):
+			isRefs = true
+		case chunkStartsWithExplicitNonRefHeading(ch.Text):
+			isRefs = false
+		case looksLikeBibliographyChunk(ch.Text):
 			isRefs = true
 		case chunkIsPostRefFigureAppendix(ch.Text):
 			isRefs = false
@@ -1074,9 +1078,6 @@ func inferPlainTextPDFTitle(page1Text string) string {
 			break
 		}
 		if isLikelyPDFAuthorLine(norm) {
-			if len(titleLines) > 0 {
-				break
-			}
 			continue
 		}
 		if utf8.RuneCountInString(norm) < 4 {
@@ -1148,11 +1149,17 @@ func isLikelyPDFAuthorLine(s string) bool {
 		}
 	}
 	// Single-author line ending with affiliation footnote digit (e.g. "Juan Maldacena1").
+	// Require a lowercase letter immediately before the digit so titles like
+	// "Scaling Laws for GPT4" or "Notes on AdS5" are never skipped as authors.
 	words := strings.Fields(s)
 	if len(words) >= 2 && len(words) <= 5 {
 		last := words[len(words)-1]
-		if len(last) >= 2 && last[len(last)-1] >= '1' && last[len(last)-1] <= '9' && unicode.IsLetter(rune(last[0])) {
-			return true
+		if len(last) >= 2 && last[len(last)-1] >= '1' && last[len(last)-1] <= '9' {
+			firstR, _ := utf8.DecodeRuneInString(last)
+			prevR, _ := utf8.DecodeLastRuneInString(last[:len(last)-1])
+			if unicode.IsLetter(firstR) && unicode.IsLower(prevR) {
+				return true
+			}
 		}
 	}
 	// Author initials pattern like "C. Itzykson and J.-B. Zuber" or "B. P. Abbott".
@@ -1208,8 +1215,8 @@ func parsePDFHeadingLine(line string) (int, string, bool) {
 		"discussion", "acknowledgments", "acknowledgements", "appendix", "attention visualizations":
 		return 1, strings.TrimRight(strings.Join(strings.Fields(trimmed), " "), ".: "), true
 	}
-	if strings.HasPrefix(normNoPunct, "appendix ") && utf8.RuneCountInString(trimmed) <= 80 && !strings.HasSuffix(trimmed, ",") {
-		return 1, strings.Join(strings.Fields(trimmed), " "), true
+	if title, ok := parseAppendixHeadingLine(trimmed); ok {
+		return 1, title, true
 	}
 
 	// Numbered section headings: "1 Introduction", "1. Introduction", "3.2.1 Scaled Dot-Product Attention",
@@ -1217,21 +1224,104 @@ func parsePDFHeadingLine(line string) (int, string, bool) {
 	return parseNumberedPDFHeading(trimmed)
 }
 
+func parseAppendixHeadingLine(trimmed string) (string, bool) {
+	if utf8.RuneCountInString(trimmed) > 80 {
+		return "", false
+	}
+	if strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, ",") || strings.HasSuffix(trimmed, ";") {
+		return "", false
+	}
+	words := strings.Fields(trimmed)
+	if len(words) < 2 || len(words) > 10 {
+		return "", false
+	}
+	firstLow := strings.ToLower(words[0])
+	if firstLow == "appendix:" {
+		if len(words[1]) > 0 && words[1][0] >= 'A' && words[1][0] <= 'Z' {
+			return strings.Join(words, " "), true
+		}
+		return "", false
+	}
+	if firstLow != "appendix" {
+		return "", false
+	}
+	idTok := strings.TrimRight(words[1], ".:")
+	if !isAppendixIDToken(idTok) {
+		return "", false
+	}
+	if len(words) == 2 {
+		return strings.Join(words, " "), true
+	}
+	// If followed by title text (e.g. "Appendix A: Proofs" or "Appendix A Proofs"),
+	// require the first title token (skipping optional dash separator) to start uppercase
+	// so prose sentences like "Appendix A proves the convergence bound" are rejected.
+	titleIdx := 2
+	if words[titleIdx] == "-" || words[titleIdx] == "—" || words[titleIdx] == "–" || words[titleIdx] == ":" {
+		titleIdx++
+	}
+	if titleIdx >= len(words) {
+		return "", false
+	}
+	r, _ := utf8.DecodeRuneInString(words[titleIdx])
+	if !unicode.IsUpper(r) {
+		return "", false
+	}
+	return strings.Join(words, " "), true
+}
+
+func isAppendixIDToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if len(tok) == 1 && tok[0] >= 'A' && tok[0] <= 'H' {
+		return true
+	}
+	switch tok {
+	case "I", "II", "III", "IV", "V", "VI":
+		return true
+	}
+	if len(tok) <= 2 {
+		val := 0
+		for i := 0; i < len(tok); i++ {
+			if tok[i] < '0' || tok[i] > '9' {
+				return false
+			}
+			val = val*10 + int(tok[i]-'0')
+		}
+		return val >= 1 && val <= 20
+	}
+	return false
+}
+
 func hasTrailingTOCPageNumber(s string) bool {
-	idx := strings.LastIndex(s, "   ")
-	if idx < 0 {
+	// Trim trailing 1..4 digit page number.
+	end := len(s)
+	digits := 0
+	for end > 0 && s[end-1] >= '0' && s[end-1] <= '9' && digits < 5 {
+		end--
+		digits++
+	}
+	if digits == 0 || digits > 4 || end == 0 {
 		return false
 	}
-	tail := strings.TrimSpace(s[idx:])
-	if tail == "" || len(tail) > 4 {
-		return false
+	prefix := s[:end]
+	// Case 1: wide spacing before trailing page number (e.g. "1. Introduction      4").
+	if strings.HasSuffix(prefix, "   ") {
+		return true
 	}
-	for i := 0; i < len(tail); i++ {
-		if tail[i] < '0' || tail[i] > '9' {
-			return false
+	// Case 2: dot-leader TOC line (e.g. "1. Introduction ....... 4" or "1. Intro . . . 4").
+	trimPrefix := strings.TrimRight(prefix, " \t")
+	dots := 0
+	for i := len(trimPrefix) - 1; i >= 0; i-- {
+		switch trimPrefix[i] {
+		case '.':
+			dots++
+		case ' ', '\t':
+		default:
+			return dots >= 3
 		}
 	}
-	return true
+	return dots >= 3
 }
 
 func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
@@ -1258,7 +1348,9 @@ func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
 	if rest[0] < 'A' || rest[0] > 'Z' {
 		return 0, "", false
 	}
-	if strings.HasSuffix(rest, ",") || strings.HasSuffix(rest, ";") {
+	// Reject sentence-ending punctuation so numbered lists, footnotes, and metric sentences
+	// (e.g. "1. First we normalize the activations.", "1.5 Million parameters.") are never split.
+	if strings.HasSuffix(rest, ".") || strings.HasSuffix(rest, ",") || strings.HasSuffix(rest, ";") {
 		return 0, "", false
 	}
 
@@ -1281,6 +1373,10 @@ func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
 		if len(p) > 2 {
 			return 0, "", false
 		}
+		if i >= 1 && p[0] == '0' {
+			// Reject decimal metrics such as "1.05 ..." or "1.0 ...".
+			return 0, "", false
+		}
 		val := 0
 		for j := 0; j < len(p); j++ {
 			if p[j] < '0' || p[j] > '9' {
@@ -1291,6 +1387,11 @@ func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
 		if val > 30 {
 			return 0, "", false
 		}
+	}
+
+	// Reject decimal-leading metrics like "0.12 Average latency" or "0.95 Precision".
+	if !isAppendixPrefix && len(parts) >= 2 && parts[0] == "0" {
+		return 0, "", false
 	}
 
 	if isAppendixPrefix {
@@ -1307,19 +1408,23 @@ func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
 	if len(words) > 12 {
 		return 0, "", false
 	}
+	// Reject decimal/numeric quantities (e.g. "1.5 Million parameters", "2.4 GB RAM").
+	switch strings.ToLower(strings.TrimRight(words[0], ".,:;")) {
+	case "million", "billion", "trillion", "thousand", "percent",
+		"ms", "kb", "mb", "gb", "tb", "hz", "khz", "mhz", "ghz",
+		"sec", "seconds", "minutes", "hours", "times":
+		return 0, "", false
+	}
 
-	// Guard against footnotes like "1 By convention (-1)!! = 1." or "3 We choose conventions...".
+	// Guard against footnotes or short prose list items without a dot.
 	if len(parts) == 1 && !isAppendixPrefix {
-		if !hasTrailingDot {
-			if len(words) > 8 || strings.HasSuffix(rest, ".") {
+		if !hasTrailingDot && len(words) > 8 {
+			return 0, "", false
+		}
+		lowRest := strings.ToLower(rest)
+		for _, fnPref := range []string{"we ", "this ", "see ", "i thank ", "in our ", "by convention", "here ", "for "} {
+			if strings.HasPrefix(lowRest, fnPref) && len(words) > 6 {
 				return 0, "", false
-			}
-		} else {
-			lowRest := strings.ToLower(rest)
-			for _, fnPref := range []string{"we ", "this ", "see ", "i thank ", "in our ", "by convention", "here ", "for "} {
-				if strings.HasPrefix(lowRest, fnPref) && len(words) > 6 {
-					return 0, "", false
-				}
 			}
 		}
 	}
@@ -1331,14 +1436,32 @@ func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
 	return level, numTok + " " + rest, true
 }
 
-func buildPDFHeadingIndex(fullText string) *markdownHeadingIndex {
-	var states []mdLineState
+type pdfHeadingLineState struct {
+	byteOff       int
+	inFence       bool
+	fenceChar     byte
+	fenceLen      int
+	inHTMLTable   bool
+	inDollarMath  bool
+	inBracketMath bool
+	stack         []mdHeading
+}
+
+type pdfHeadingIndex struct {
+	states []pdfHeadingLineState
+}
+
+func buildPDFHeadingIndex(fullText string) *pdfHeadingIndex {
+	var states []pdfHeadingLineState
 	var stack []mdHeading
 	inFence := false
 	var fenceChar byte
 	fenceLen := 0
+	inHTMLTable := false
+	inDollarMath := false
+	inBracketMath := false
 
-	states = append(states, mdLineState{byteOff: 0})
+	states = append(states, pdfHeadingLineState{byteOff: 0})
 
 	for i := 0; i < len(fullText); {
 		nl := strings.IndexByte(fullText[i:], '\n')
@@ -1351,6 +1474,7 @@ func buildPDFHeadingIndex(fullText string) *markdownHeadingIndex {
 			line = fullText[i : i+nl]
 			nextOff = i + nl + 1
 		}
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		changed := false
 		if inFence {
 			if isFenceCloseLine(line, fenceChar, fenceLen) {
@@ -1359,11 +1483,41 @@ func buildPDFHeadingIndex(fullText string) *markdownHeadingIndex {
 				fenceLen = 0
 				changed = true
 			}
+		} else if inHTMLTable {
+			if containsHTMLTableClose(line) {
+				inHTMLTable = false
+				changed = true
+			}
+		} else if inDollarMath {
+			if strings.Contains(trimmed, "$$") {
+				inDollarMath = false
+				changed = true
+			}
+		} else if inBracketMath {
+			if strings.Contains(trimmed, `\]`) {
+				inBracketMath = false
+				changed = true
+			}
 		} else if ch, n, ok := isFenceOpenLine(line); ok {
 			inFence = true
 			fenceChar = ch
 			fenceLen = n
 			changed = true
+		} else if containsHTMLTableOpen(line) {
+			if !containsHTMLTableClose(line) {
+				inHTMLTable = true
+				changed = true
+			}
+		} else if strings.HasPrefix(trimmed, "$$") {
+			if !strings.Contains(trimmed[2:], "$$") {
+				inDollarMath = true
+				changed = true
+			}
+		} else if strings.HasPrefix(trimmed, `\[`) {
+			if !strings.Contains(trimmed[2:], `\]`) {
+				inBracketMath = true
+				changed = true
+			}
 		} else if lvl, title, ok := parsePDFHeadingLine(line); ok {
 			pushMDHeading(&stack, lvl, title)
 			changed = true
@@ -1371,20 +1525,23 @@ func buildPDFHeadingIndex(fullText string) *markdownHeadingIndex {
 		if changed {
 			cp := make([]mdHeading, len(stack))
 			copy(cp, stack)
-			states = append(states, mdLineState{
-				byteOff:   nextOff,
-				inFence:   inFence,
-				fenceChar: fenceChar,
-				fenceLen:  fenceLen,
-				stack:     cp,
+			states = append(states, pdfHeadingLineState{
+				byteOff:       nextOff,
+				inFence:       inFence,
+				fenceChar:     fenceChar,
+				fenceLen:      fenceLen,
+				inHTMLTable:   inHTMLTable,
+				inDollarMath:  inDollarMath,
+				inBracketMath: inBracketMath,
+				stack:         cp,
 			})
 		}
 		i = nextOff
 	}
-	return &markdownHeadingIndex{states: states}
+	return &pdfHeadingIndex{states: states}
 }
 
-func (idx *markdownHeadingIndex) headingAtPDF(startByte int, chunkText string) string {
+func (idx *pdfHeadingIndex) headingAtPDF(startByte int, chunkText string) string {
 	lo, hi := 0, len(idx.states)-1
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
@@ -1400,6 +1557,9 @@ func (idx *markdownHeadingIndex) headingAtPDF(startByte int, chunkText string) s
 	inFence := st.inFence
 	fenceChar := st.fenceChar
 	fenceLen := st.fenceLen
+	inHTMLTable := st.inHTMLTable
+	inDollarMath := st.inDollarMath
+	inBracketMath := st.inBracketMath
 
 	lines := strings.SplitN(chunkText, "\n", 5)
 	limit := min(4, len(lines))
@@ -1407,6 +1567,7 @@ func (idx *markdownHeadingIndex) headingAtPDF(startByte int, chunkText string) s
 	lastLevel := 0
 	for i := 0; i < limit; i++ {
 		line := lines[i]
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if inFence {
 			if isFenceCloseLine(line, fenceChar, fenceLen) {
 				inFence = false
@@ -1415,10 +1576,46 @@ func (idx *markdownHeadingIndex) headingAtPDF(startByte int, chunkText string) s
 			}
 			continue
 		}
+		if inHTMLTable {
+			if containsHTMLTableClose(line) {
+				inHTMLTable = false
+			}
+			continue
+		}
+		if inDollarMath {
+			if strings.Contains(trimmed, "$$") {
+				inDollarMath = false
+			}
+			continue
+		}
+		if inBracketMath {
+			if strings.Contains(trimmed, `\]`) {
+				inBracketMath = false
+			}
+			continue
+		}
 		if ch, n, ok := isFenceOpenLine(line); ok {
 			inFence = true
 			fenceChar = ch
 			fenceLen = n
+			continue
+		}
+		if containsHTMLTableOpen(line) {
+			if !containsHTMLTableClose(line) {
+				inHTMLTable = true
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "$$") {
+			if !strings.Contains(trimmed[2:], "$$") {
+				inDollarMath = true
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, `\[`) {
+			if !strings.Contains(trimmed[2:], `\]`) {
+				inBracketMath = true
+			}
 			continue
 		}
 		if lvl, title, ok := parsePDFHeadingLine(line); ok {
@@ -1430,11 +1627,27 @@ func (idx *markdownHeadingIndex) headingAtPDF(startByte int, chunkText string) s
 			lastLevel = lvl
 			continue
 		}
-		if foundHeading && strings.TrimSpace(line) != "" {
+		if foundHeading && trimmed != "" {
 			break
 		}
 	}
 	return formatHeadingBreadcrumb(stack)
+}
+
+func chunkStartsWithExplicitNonRefHeading(chunkText string) bool {
+	lines := strings.SplitN(chunkText, "\n", 5)
+	limit := min(4, len(lines))
+	for i := 0; i < limit; i++ {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))
+		if trimmed == "" {
+			continue
+		}
+		if _, title, ok := parsePDFHeadingLine(lines[i]); ok {
+			return !IsReferencesHeading(title)
+		}
+		return false
+	}
+	return false
 }
 
 func chunkIsPostRefFigureAppendix(chunkText string) bool {
@@ -1446,24 +1659,83 @@ func chunkIsPostRefFigureAppendix(chunkText string) bool {
 }
 
 // looksLikeBibliographyChunk detects dense numbered bibliography chunks even in
-// journals (e.g. Physical Review Letters) that omit an explicit "References" heading.
+// journals (e.g. Physical Review Letters) that omit an explicit "References" heading,
+// requiring both >=3 bracketed [N] entry starts AND >=2 entries with bibliographic
+// evidence (year, author initials + comma, or venue/identifier token) so ordinary
+// numbered lists are never misclassified as references.
 func looksLikeBibliographyChunk(chunkText string) bool {
-	entries := 0
-	for _, rawLine := range strings.Split(chunkText, "\n") {
+	lines := strings.Split(chunkText, "\n")
+	var entries []string
+	var cur strings.Builder
+	inEntry := false
+
+	flushCur := func() {
+		if inEntry && cur.Len() > 0 {
+			entries = append(entries, cur.String())
+			cur.Reset()
+		}
+		inEntry = false
+	}
+
+	for _, rawLine := range lines {
 		line := strings.TrimSuffix(rawLine, "\r")
 		if strings.TrimSpace(line) == "" {
+			flushCur()
 			continue
 		}
-		entries += countBracketCitationStarts(line)
-		if entries >= 3 {
-			return true
+		starts := findBracketCitationStartOffsets(line)
+		if len(starts) == 0 {
+			if inEntry {
+				cur.WriteByte(' ')
+				cur.WriteString(strings.TrimSpace(line))
+			}
+			continue
+		}
+		if len(starts) == 1 && starts[0] == 0 {
+			flushCur()
+			cur.WriteString(strings.TrimSpace(line))
+			inEntry = true
+			continue
+		}
+		// Multiple [N] entries on one line (2-column PRL layout) or right-column start.
+		if starts[0] > 0 && inEntry {
+			cur.WriteByte(' ')
+			cur.WriteString(strings.TrimSpace(line[:starts[0]]))
+		}
+		flushCur()
+		for idx, off := range starts {
+			end := len(line)
+			if idx+1 < len(starts) {
+				end = starts[idx+1]
+			}
+			seg := strings.TrimSpace(line[off:end])
+			if idx == len(starts)-1 {
+				cur.WriteString(seg)
+				inEntry = true
+			} else if seg != "" {
+				entries = append(entries, seg)
+			}
+		}
+	}
+	flushCur()
+
+	if len(entries) < 3 {
+		return false
+	}
+	bibSignals := 0
+	for _, entry := range entries {
+		if entryHasBibliographicSignal(entry) {
+			bibSignals++
+			if bibSignals >= 2 {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func countBracketCitationStarts(line string) int {
-	count := 0
+func findBracketCitationStartOffsets(line string) []int {
+	var offsets []int
 	n := len(line)
 	for i := 0; i < n; i++ {
 		if line[i] != '[' {
@@ -1496,8 +1768,69 @@ func countBracketCitationStarts(line string) int {
 			k++
 		}
 		if k < n && (line[k] >= 'A' && line[k] <= 'Z') {
-			count++
+			offsets = append(offsets, i)
 		}
 	}
-	return count
+	return offsets
+}
+
+func entryHasBibliographicSignal(entry string) bool {
+	if containsFourDigitPublicationYear(entry) {
+		return true
+	}
+	low := strings.ToLower(entry)
+	for _, tok := range []string{
+		"et al.", "et al,", "arxiv", "doi:", "http://", "https://",
+		"phys. rev.", "phys rev", "nucl. phys.", "proc.", "proceedings",
+		"pp.", "pages ", "vol.", "lett.", "journal", "report", "preprint",
+		"corr", "j. math.", "astrophys", "classical quantum", "mod. phys.", "ann. phys.",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	if strings.ContainsRune(entry, ',') && hasAuthorInitialPattern(entry) {
+		return true
+	}
+	return false
+}
+
+func containsFourDigitPublicationYear(s string) bool {
+	n := len(s)
+	for i := 0; i+4 <= n; i++ {
+		if !((s[i] == '1' && s[i+1] == '9') || (s[i] == '2' && s[i+1] == '0')) {
+			continue
+		}
+		if s[i+2] < '0' || s[i+2] > '9' || s[i+3] < '0' || s[i+3] > '9' {
+			continue
+		}
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		if i+4 < n && s[i+4] >= '0' && s[i+4] <= '9' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func hasAuthorInitialPattern(s string) bool {
+	// Matches patterns like "R. W. P. Drever", "J. Hough", "E. Witten".
+	n := len(s)
+	for i := 0; i+3 < n; i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' && s[i+1] == '.' && (s[i+2] == ' ' || s[i+2] == '\t') {
+			if i > 0 && ((s[i-1] >= 'A' && s[i-1] <= 'Z') || (s[i-1] >= 'a' && s[i-1] <= 'z')) {
+				continue
+			}
+			k := i + 2
+			for k < n && (s[k] == ' ' || s[k] == '\t') {
+				k++
+			}
+			if k < n && s[k] >= 'A' && s[k] <= 'Z' {
+				return true
+			}
+		}
+	}
+	return false
 }

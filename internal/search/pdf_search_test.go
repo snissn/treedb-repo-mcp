@@ -1050,6 +1050,172 @@ func TestPDFSearchIsReferencesDownWeightingAndExplicitBypass(t *testing.T) {
 	}
 }
 
+func TestPDFSearchDeferredRefCollapseNoStarvationAndOverlayParity(t *testing.T) {
+	ctx := context.Background()
+	corpusDir := t.TempDir()
+
+	// Create 8 PDFs: 3 PDFs each have 6 high-TF bibliography chunks + 1 main-body chunk,
+	// and 5 PDFs each have 1 main-body chunk. With TopK=6, MaxChunksPerFile=1, DedupeContent=false,
+	// proportional overfetch must prevent the 3x6=18 bibliography hits from starving surviving files.
+	docs := make(map[string]*extract.ExtractedDoc, 8)
+	for i := 1; i <= 8; i++ {
+		name := fmt.Sprintf("doc%d.pdf", i)
+		if err := os.WriteFile(filepath.Join(corpusDir, name), []byte("%PDF-1.7\n%"+name+"\n%%EOF\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pages := []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    fmt.Sprintf("1. Main Result\n\nDocument %d establishes starvation_guard_token for distributed consensus.", i),
+			},
+		}
+		if i <= 3 {
+			// 5 distinct bibliography chunks per PDF (each <= PDFChunkSizeRunes) that all score
+			// higher raw BM25F than page 1, leaving room in expanded hybridMaxPerParent=6 for page 1.
+			for r := 1; r <= 5; r++ {
+				hdr := ""
+				if r == 1 {
+					hdr = "References\n\n"
+				}
+				pages = append(pages, extract.ExtractedPage{
+					PageNum: r + 1,
+					Text: fmt.Sprintf("%s[%d] A. Author et al., starvation_guard_token starvation_guard_token, Proc. %d.\n[%d] B. Author et al., starvation_guard_token starvation_guard_token, 202%d.\n[%d] C. Author et al., starvation_guard_token, 202%d.",
+						hdr, r*3-2, 2010+r, r*3-1, r%5, r*3, r%5),
+				})
+			}
+		}
+		docs[name] = &extract.ExtractedDoc{
+			Title:            fmt.Sprintf("Consensus Paper %d", i),
+			PageCount:        len(pages),
+			ExtractorVersion: "liteparse-mock-v1",
+			Pages:            pages,
+		}
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "pdf-starvation-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.PDFChunkSizeRunes = 300
+	cfg.PDFChunkOverlapRunes = 1
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: multiPDFMockExtractor{docs: docs}}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+	noDedupe := false
+
+	// 1. TopK=6, MaxChunksPerFile=1, DedupeContent=false must return 6 distinct non-reference PDFs.
+	resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "starvation_guard_token",
+		TopK:             6,
+		MaxChunksPerFile: 1,
+		DedupeContent:    &noDedupe,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(TopK=6, MaxChunksPerFile=1): %v", err)
+	}
+	if len(resp.Hits) != 6 {
+		t.Fatalf("expected 6 distinct PDFs without starvation, got %d: %+v", len(resp.Hits), resp.Hits)
+	}
+	seenPaths := make(map[string]bool, 6)
+	for _, h := range resp.Hits {
+		if h.IsReferences {
+			t.Fatalf("expected non-reference main-body hit, got bibliography hit: %+v", h)
+		}
+		if seenPaths[h.Path] {
+			t.Fatalf("duplicate path %q under MaxChunksPerFile=1: %+v", h.Path, resp.Hits)
+		}
+		seenPaths[h.Path] = true
+	}
+
+	// 2. Tiny TopK=1, MaxChunksPerFile=1, DedupeContent=false must still rank main-body prose #1.
+	resp1, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "starvation_guard_token",
+		TopK:             1,
+		MaxChunksPerFile: 1,
+		DedupeContent:    &noDedupe,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode(TopK=1, MaxChunksPerFile=1): %v", err)
+	}
+	if len(resp1.Hits) != 1 || resp1.Hits[0].IsReferences || resp1.Hits[0].StartPage != 1 {
+		t.Fatalf("expected non-reference page 1 at rank 1 for TopK=1, got %+v", resp1.Hits)
+	}
+
+	// 3. Non-fast-path commit-overlay search (dirty non-PDF file on HEAD) preserves
+	// is_references down-weighting & deferred parent collapse for indexed PDFs.
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester", "GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester", "GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(gitDir, "doc1.pdf"), []byte("%PDF-1.7\n%doc1.pdf\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "notes.txt"), []byte("baseline note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	gitCfg, err := config.DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitCfg.DataDir = filepath.Join(t.TempDir(), "pdf-overlay-refs-db")
+	gitCfg.DisableGitHub = true
+	gitCfg.SetIndexPDFs(true)
+	gitCfg.PDFChunkSizeRunes = 300
+	gitCfg.PDFChunkOverlapRunes = 1
+	gitSt, err := store.Open(gitCfg, false)
+	if err != nil {
+		t.Fatalf("store.Open git: %v", err)
+	}
+	defer gitSt.Close()
+	if _, err := ingest.SyncRepo(ctx, gitSt, ingest.RepoSyncOptions{PDFExtractor: multiPDFMockExtractor{docs: map[string]*extract.ExtractedDoc{"doc1.pdf": docs["doc1.pdf"]}}}); err != nil {
+		t.Fatalf("SyncRepo git: %v", err)
+	}
+	// Make a second commit modifying only notes.txt so Ref="HEAD" triggers non-fast-path overlay search.
+	if err := os.WriteFile(filepath.Join(gitDir, "notes.txt"), []byte("updated unrelated note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "notes.txt")
+	runGit("commit", "-m", "update notes")
+
+	gitEng := search.NewEngine(gitSt)
+	ovResp, err := gitEng.SearchCode(ctx, search.CodeOptions{
+		Query:            "starvation_guard_token",
+		Ref:              "HEAD",
+		TopK:             3,
+		MaxChunksPerFile: 1,
+		DedupeContent:    &noDedupe,
+	})
+	if err != nil {
+		t.Fatalf("overlay SearchCode(Ref=HEAD): %v", err)
+	}
+	if len(ovResp.Hits) == 0 || ovResp.Hits[0].IsReferences || ovResp.Hits[0].StartPage != 1 {
+		t.Fatalf("overlay SearchCode(Ref=HEAD): expected main-body page 1 at rank 1, got %+v", ovResp.Hits)
+	}
+}
+
 func BenchmarkPDFGetFileContextPageSliceVsFull(b *testing.B) {
 	ctx := context.Background()
 	corpusDir := b.TempDir()

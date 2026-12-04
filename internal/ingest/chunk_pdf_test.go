@@ -702,3 +702,96 @@ func TestChunkExtractedPDFPlainTextAcademicHeadingsTitleAndReferences(t *testing
 		t.Fatalf("PRL chunks missing: foundBody=%v foundPRLRef=%v", foundBody, foundPRLRef)
 	}
 }
+
+func TestPDFPlainTextHeadingAndBibliographyGuards(t *testing.T) {
+	// 1. Plain-text heading parser rejects numbered sentences, decimal metrics,
+	// prose "Appendix ..." sentences, and dot-leader TOC entries, while keeping real headings.
+	rejectLines := []string{
+		"1. First we normalize the activations.",
+		"1.5 Million parameters.",
+		"1.5 Million parameters",
+		"0.12 Average latency",
+		"0.95 Precision",
+		"1.05 Average score",
+		"Appendix A proves the convergence bound.",
+		"Appendix A proves the convergence bound",
+		"1. Introduction ........ 4",
+		"2.3 Methods . . . . 12",
+		"3.1 Results...15",
+	}
+	for _, line := range rejectLines {
+		if lvl, title, ok := parsePDFHeadingLine(line); ok {
+			t.Fatalf("parsePDFHeadingLine(%q) = (%d, %q, true), want false", line, lvl, title)
+		}
+	}
+
+	acceptLines := []struct {
+		line string
+		lvl  int
+	}{
+		{"1 Introduction", 1},
+		{"1. Introduction", 1},
+		{"3.2.1 Scaled Dot-Product Attention", 3},
+		{"Appendix A", 1},
+		{"Appendix A: Convergence Proofs", 1},
+		{"Appendix: Additional Results", 1},
+		{"A. Appendix", 1},
+		{"A.1. Analysis of Reinforcement Learning", 2},
+	}
+	for _, tc := range acceptLines {
+		if lvl, _, ok := parsePDFHeadingLine(tc.line); !ok || lvl != tc.lvl {
+			t.Fatalf("parsePDFHeadingLine(%q) = (%d, _, %v), want lvl=%d ok=true", tc.line, lvl, ok, tc.lvl)
+		}
+	}
+
+	// 2. Normal [1]/[2]/[3] numbered lists under an explicit non-reference heading (and standalone)
+	// MUST NOT be tagged IsReferences=true, while real PRL-style references MUST be tagged IsReferences=true.
+	guaranteesDoc := &extract.ExtractedDoc{
+		PageCount:        2,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text: "Scaling Laws for GPT4\n" +
+					"Łukasz Kowalski1\n\n" +
+					"## 2. Protocol Guarantees\n\n" +
+					"[1] Linearizability of single-key reads and writes across replicas.\n" +
+					"[2] Crash durability with atomic WAL segment recovery.\n" +
+					"[3] Bounded memory usage under concurrent compaction.\n\n" +
+					"$$\n1 Introduction\n$$\n\n" +
+					"<table><tr><td>2 Methods</td></tr></table>\n",
+			},
+			{
+				PageNum: 2,
+				Text: "Notes on AdS5\n\n" +
+					"[1] Checksum verification on every page load.\n" +
+					"[2] Snapshot isolation for long-running scans.\n" +
+					"[3] Deterministic key ordering across epochs.\n",
+			},
+		},
+	}
+	res, err := ChunkExtractedPDF("guarantees.pdf", "guarantees.pdf", guaranteesDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 0,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF guarantees: %v", err)
+	}
+	if res.Title != "Scaling Laws for GPT4" {
+		t.Fatalf("Title = %q, want %q (uppercase+digit must not be skipped as author)", res.Title, "Scaling Laws for GPT4")
+	}
+	for _, ch := range res.Chunks {
+		if ch.IsReferences {
+			t.Fatalf("normal numbered list chunk falsely tagged IsReferences=true: heading=%q text=%q", ch.Heading, ch.Chunk.Text)
+		}
+		if strings.Contains(ch.Heading, "1 Introduction") || strings.Contains(ch.Heading, "2 Methods") {
+			t.Fatalf("heading leaked from inside math/HTML table block: %q", ch.Heading)
+		}
+	}
+	if !isLikelyPDFAuthorLine("Łukasz Kowalski1") {
+		t.Fatalf("expected non-ASCII author line 'Łukasz Kowalski1' to be detected as author")
+	}
+	if isLikelyPDFAuthorLine("Notes on AdS5") {
+		t.Fatalf("expected 'Notes on AdS5' NOT to be misclassified as author line")
+	}
+}

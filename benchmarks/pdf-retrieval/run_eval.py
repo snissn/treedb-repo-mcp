@@ -15,7 +15,7 @@ Ablation suites:
   1. chunk_size: 1200/180 vs 1500/220 vs 2200/250 vs 3000/300 runes (Lexical / Vector / Hybrid)
   2. query_prefix: "task: code retrieval | query: " vs "task: search result | query: "
   3. embed_text: raw body vs contextual header (Title | Section | Pages) + HTML table flattening
-  4. ranking: Lexical BM25F vs Vector-only vs Hybrid RRF + is_references penalty sweep
+  4. ranking modes: Lexical BM25F vs Vector-only vs Hybrid RRF (with top-5 is_references pollution counts)
 """
 
 import argparse
@@ -101,6 +101,28 @@ def find_cached_llama_assets():
     return llama_bin, gguf
 
 
+def embed_texts_http(base_url: str, model_name: str, texts: list, batch_size: int = 16):
+    vecs = []
+    url = f"{base_url.rstrip('/')}/embeddings"
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i : i + batch_size]
+        payload = json.dumps({"model": model_name, "input": batch}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        items = sorted(data["data"], key=lambda x: x["index"])
+        for item in items:
+            v = item["embedding"]
+            norm = math.sqrt(sum(x * x for x in v)) or 1.0
+            vecs.append([x / norm for x in v])
+    return vecs
+
+
 class LocalLlamaServer:
     """Manages one shared llama-server --embedding instance across ablations."""
 
@@ -150,25 +172,7 @@ class LocalLlamaServer:
         raise RuntimeError("timed out waiting for llama-server /health")
 
     def embed_texts(self, texts, batch_size=16):
-        vecs = []
-        url = f"{self.base_url}/embeddings"
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            payload = json.dumps({"model": self.gguf_path.name, "input": batch}).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            items = sorted(data["data"], key=lambda x: x["index"])
-            for item in items:
-                v = item["embedding"]
-                norm = math.sqrt(sum(x * x for x in v)) or 1.0
-                vecs.append([x / norm for x in v])
-        return vecs
+        return embed_texts_http(self.base_url, self.gguf_path.name, texts, batch_size=batch_size)
 
     def stop(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -528,7 +532,7 @@ def format_contextual_header(doc: dict) -> str:
 
 
 def run_embed_text_ablation(
-    llama: LocalLlamaServer,
+    embed_fn,
     chunks: list,
     queries: list,
     query_prefix: str,
@@ -537,11 +541,11 @@ def run_embed_text_ablation(
     """Compares raw chunk body vs contextual header (Title | Section | Pages) embeddings
     on the exact exported PDF chunks + LightOnOCR-style HTML table flattening check."""
     q_texts = [query_prefix + q["query"] for q in queries]
-    q_vecs = llama.embed_texts(q_texts, batch_size=16)
+    q_vecs = embed_fn(q_texts, batch_size=16)
 
     def eval_corpus_texts(texts):
         t0 = time.perf_counter()
-        c_vecs = llama.embed_texts(texts, batch_size=16)
+        c_vecs = embed_fn(texts, batch_size=16)
         embed_s = time.perf_counter() - t0
         per_q_hits = []
         for qv in q_vecs:
@@ -612,7 +616,7 @@ def run_embed_text_ablation(
     ]
     tbl_deltas = []
     for q_str, raw_html, flat_ctx in html_table_pairs:
-        vecs = llama.embed_texts([query_prefix + q_str, raw_html, flat_ctx], batch_size=4)
+        vecs = embed_fn([query_prefix + q_str, raw_html, flat_ctx], batch_size=4)
         sim_raw = sum(a * b for a, b in zip(vecs[0], vecs[1]))
         sim_flat = sum(a * b for a, b in zip(vecs[0], vecs[2]))
         tbl_deltas.append(
@@ -864,11 +868,17 @@ def main():
             results["ablations"]["query_prefix"] = prefix_runs
 
         # 3. embedText ablation (raw body vs contextual header + HTML table flattening)
-        if args.suite in ("all", "embed_text") and llama is not None:
+        if args.suite in ("all", "embed_text") and (llama is not None or embed_url):
             print("[ablation:embed_text] running raw body vs contextual header + HTML table probe ...", file=sys.stderr)
             jsonl_path = work_dir / "exported_chunks.jsonl"
             chunks = export_chunks(args.binary, default_db, jsonl_path)
-            et_res = run_embed_text_ablation(llama, chunks, queries, query_prefix=corpus_prefix)
+            if llama is not None:
+                embed_fn = llama.embed_texts
+            else:
+                embed_fn = lambda texts, batch_size=16: embed_texts_http(
+                    embed_url, "embeddinggemma-2-UD-Q4_K_XL.gguf", texts, batch_size=batch_size
+                )
+            et_res = run_embed_text_ablation(embed_fn, chunks, queries, query_prefix=corpus_prefix)
             results["ablations"]["embed_text"] = et_res
             print(
                 f"  -> raw_body vec_mrr={et_res['raw_body_vector']['mrr_at_10']:.4f} "

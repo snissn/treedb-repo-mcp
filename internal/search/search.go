@@ -143,6 +143,7 @@ type CodeOptions struct {
 	Explain                    bool   `json:"explain,omitempty"`
 	internalFetchTopK          int
 	internalSkipArchivePenalty bool
+	internalDeferRefCollapse   bool
 }
 
 // GitHubOptions filters gh_items and/or gh_comments search.
@@ -1393,16 +1394,24 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			}
 			baseOpts := opts
 			baseOpts.Ref = ""
-			// Defer content deduplication and archive down-weighting until after
+			// Defer content deduplication and archive/references down-weighting until after
 			// masking ov.MaskedPaths and merging overlay hits so deleted duplicates
 			// never hide surviving files or leak into DuplicatePaths.
 			baseOpts.DedupeContent = boolPtr(false)
 			baseOpts.internalSkipArchivePenalty = true
+			overlayDeferRefCollapse := opts.PageMin <= 0 && opts.PageMax <= 0 && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0
 			baseTopK := topK
 			if dedupeContent {
 				baseTopK = dedupeOverfetchTopK(topK)
 			}
-			overfetch := min(baseTopK+len(ov.MaskedPaths)*maxPerFile+16, 2000)
+			outerMaxPerFile := 0
+			if overlayDeferRefCollapse {
+				expandedPerParent := max(maxPerFile*3, 6)
+				baseOpts.internalDeferRefCollapse = true
+				baseTopK = max(baseTopK, deferredRefOverfetchTopK(topK, maxPerFile, expandedPerParent))
+				outerMaxPerFile = maxPerFile
+			}
+			overfetch := min(baseTopK+len(ov.MaskedPaths)*max(maxPerFile, 1)+16, 2000)
 			baseOpts.internalFetchTopK = overfetch
 			baseRes, err := e.searchCodeWithVec(ctx, baseOpts, precomputedVec, scopeVerified, nil)
 			if err != nil {
@@ -1442,7 +1451,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				}
 			}
 			merged := append(filtered, ovHits...)
-			merged, _, omittedDedup, hasMore := finalizeCodeHits(merged, topK, 0, dedupeContent, df.mode == ResponseModePassage, false, opts.Query)
+			merged, omittedCapOverlay, omittedDedup, hasMore := finalizeCodeHits(merged, topK, outerMaxPerFile, dedupeContent, df.mode == ResponseModePassage, false, opts.Query)
 			baseRes.Hits = merged
 			projectResponseForMode(&baseRes, df)
 			baseRes.Snapshot = ov.stampSnapshot(baseRes.Snapshot)
@@ -1456,6 +1465,7 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				omitCap = baseRes.Stats.OmittedByParentCap
 				omitPost = baseRes.Stats.OmittedByPostFilter
 			}
+			omitCap += omittedCapOverlay
 			omitPost += omittedDedup
 			baseRes.Stats = buildResultStats(merged, cands+len(ovHits), omitCap, omitPost, hasMore || baseTruncated, budgetHit)
 			projectResponseForMode(&baseRes, df)
@@ -1507,14 +1517,18 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		if dedupeContent {
 			reqTopK = dedupeOverfetchTopK(topK)
 		}
-		candLimit, maxPostings := defaultDirectTextCandidateBudget(reqTopK)
+		explainFetchTopK := reqTopK * maxPerFile
+		if !opts.internalSkipArchivePenalty && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0 {
+			explainFetchTopK = max(explainFetchTopK, deferredRefOverfetchTopK(topK, maxPerFile, max(maxPerFile*3, 6)))
+		}
+		candLimit, maxPostings := defaultDirectTextCandidateBudget(max(reqTopK, explainFetchTopK))
 		tResp, notes, err := searchTextWithBudgetRetry(e.store.RepoChunks, collections.TextSearchOptions{
 			IndexName:            store.TextIndexName,
 			Query:                opts.Query,
 			QueryMode:            qMode,
 			Operator:             op,
 			Fuzzy:                fuzzyMode,
-			TopK:                 reqTopK * maxPerFile,
+			TopK:                 explainFetchTopK,
 			CandidateLimit:       candLimit,
 			MaxPostingsScanned:   maxPostings,
 			IncludeDocuments:     true,
@@ -1573,19 +1587,20 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		reqTopK = max(reqTopK, min(topK*8, 200))
 	}
 	hasPageFilter := opts.PageMin > 0 || opts.PageMax > 0
-	deferParentCollapseForRefs := !hasPageFilter && !opts.internalSkipArchivePenalty && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0
+	expandParentForRefs := !hasPageFilter && e.hasIndexedPDFs() && !queryRequestsReferences(opts.Query) && maxPerFile > 0 && (!opts.internalSkipArchivePenalty || opts.internalDeferRefCollapse)
+	deferParentCollapseForRefs := expandParentForRefs && !opts.internalSkipArchivePenalty
 	hybridMaxPerParent := maxPerFile
 	if hasPageFilter {
 		// Defer per-file collapse until after page-range post-filtering so
 		// higher-scoring chunks on other pages cannot shadow chunks in [PageMin, PageMax].
 		hybridMaxPerParent = 0
 		reqTopK = max(reqTopK, min(topK*16, 400))
-	} else if deferParentCollapseForRefs {
+	} else if expandParentForRefs {
 		// Allow extra per-PDF candidates before doc fetch so high-scoring
 		// bibliography chunks cannot evict main-body chunks prior to
 		// is_references down-weighting and final per-file collapse.
 		hybridMaxPerParent = max(maxPerFile*3, 6)
-		reqTopK = max(reqTopK, min(topK*3, 120))
+		reqTopK = max(reqTopK, deferredRefOverfetchTopK(topK, maxPerFile, hybridMaxPerParent))
 	}
 	if filter != nil && (mode == "vector" || mode == "hybrid") {
 		// Ordinary filtered vector hybrid is not yet supported in TreeDB; fetch larger
@@ -5137,17 +5152,30 @@ const (
 	minPassageDedupRunes           = 80
 )
 
+var errStopPDFProbe = errors.New("stop pdf probe")
+
 func (e *Engine) hasIndexedPDFs() bool {
-	if e == nil || e.store == nil {
+	if e == nil || e.store == nil || e.store.RepoChunks == nil {
 		return false
 	}
-	if e.store.Config().EffectiveIndexPDFs() {
-		return true
-	}
+	syncStateHasPDF := false
 	if rec, ok, err := e.store.GetSyncState("repo"); err == nil && ok && strings.Contains(rec.ChunkConfigFingerprint, "|pdf:") {
-		return true
+		syncStateHasPDF = true
 	}
-	return false
+	if !e.store.Config().EffectiveIndexPDFs() && !syncStateHasPDF {
+		return false
+	}
+	view, err := e.store.RepoChunks.OpenCollectionReadView()
+	if err != nil {
+		return syncStateHasPDF
+	}
+	defer view.Close()
+	found := false
+	_ = view.VisitIndexValueIDs("ext", "pdf", func(_ []byte) error {
+		found = true
+		return errStopPDFProbe
+	})
+	return found
 }
 
 // queryRequestsReferences reports whether the caller explicitly asks for
@@ -5197,6 +5225,32 @@ func applyReferencesDownWeight(hits []Hit) {
 			}
 		}
 	}
+}
+
+// deferredRefOverfetchTopK scales the pre-collapse candidate pool proportionally
+// to the temporary per-file cap expansion so down-weighted bibliography chunks
+// cannot starve surviving documents after final collapse back to maxPerFile.
+func deferredRefOverfetchTopK(topK, maxPerFile, expandedMaxPerParent int) int {
+	if expandedMaxPerParent < 1 {
+		expandedMaxPerParent = 1
+	}
+	if maxPerFile < 1 {
+		maxPerFile = 1
+	}
+	scale := (expandedMaxPerParent + maxPerFile - 1) / maxPerFile
+	if scale < 3 {
+		scale = 3
+	}
+	need := topK * scale
+	minFloor := max(expandedMaxPerParent*4, 24)
+	if need < minFloor {
+		need = minFloor
+	}
+	const maxOverfetch = 600
+	if need > maxOverfetch {
+		need = maxOverfetch
+	}
+	return need
 }
 
 func boolPtr(v bool) *bool {
