@@ -160,12 +160,14 @@ treedb-repo-mcp sync --dir /path/to/docs --data-dir ~/.local/share/treedb-docs
 # 2. Serve with the lean --profile=docs MCP surface (< 6 KB tools/list)
 treedb-repo-mcp mcp --dir /path/to/docs --data-dir ~/.local/share/treedb-docs --profile=docs
 
-# 3. Export a portable physical pack OR zero-server HTTP Range layout (S3/R2/GitHub Releases)
+# 3. Export a portable physical pack + zero-server HTTP Range layout (meta archive + flat segments)
 treedb-repo-mcp pack --dir /path/to/docs --data-dir ~/.local/share/treedb-docs \
-  --out ./docs-pack.tar.zst --emit-remote-layout=true
+  --out ./docs-pack/docs-pack.tar.zst --emit-remote-layout=true
 
-# 4. Query a remote pack with zero clone & zero full segment download
-treedb-repo-mcp mcp --pack https://example.com/docs-pack/ --remote-range --profile=docs
+# 4. Publish ./docs-pack/ to any HTTP Range-capable static host (S3, R2, or GitHub Releases),
+#    e.g.: aws s3 sync ./docs-pack/ s3://my-bucket/docs-pack/
+#    Then query directly with zero clone & zero full segment download:
+treedb-repo-mcp mcp --pack https://my-bucket.s3.amazonaws.com/docs-pack/ --remote-range --profile=docs
 ```
 
 ## Recommended Agent Directive (`AGENTS.md` / `CLAUDE.md` / `GEMINI.md`)
@@ -209,7 +211,7 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 | `search` | Unified search across repo code/docs, PDFs/rich docs, issues, PRs, and comments | `query`, `repo`/`repos`, `ref`, `sources`, `mode`, `operator`, `fuzzy`, `response_mode`, `max_passage_runes`, `author`, `page_min`/`max`, `exclude_bots`, `top_k`, `explain` |
 | `search_code` | Search chunked repository files with per-file collapse | `query`, `repo`/`repos`, `ref`, `top_dir`, `sub_dir`, `ext`, `lang`, `path`, `path_prefix`, `mode`, `response_mode`, `max_chunks_per_file`, `top_k` |
 | `search_github` | Search GitHub issues, PRs, reviews, and comments | `query`, `repo`/`repos`, `scope`, `state`, `author`, `exclude_bots`, `label`, `comment_kind`, `number_min`/`max`, `updated_after`/`before`, `top_k` |
-| `list_github_open` | List currently open GitHub issues/PRs directly from TreeDB | `repo`/`repos`, `kind`, `label`, `author`, `exclude_bots`, `limit` |
+| `list_github_open` | List GitHub issues/PRs directly from TreeDB secondary indexes | `repo`/`repos`, `scope`, `state`, `label`, `author`, `exclude_bots`, `limit`, `max_age_sec` |
 | `phrase_search` | Native Block-Max WAND exact phrase and proximity (`slop`) search | `phrase`, `repo`/`repos`, `ref`, `slop`, `collection`, `top_dir`, `ext`, `author`, `page_min`/`max`, `exclude_bots`, `state`, `top_k` |
 | `find_symbol` | Pure-Go AST symbol-definition lookup (`go/parser` + `gotreesitter`) | `name`, `repo`/`repos`, `ref`, `kind`, `lang`, `top_dir`, `defs_only`, `include_body`, `top_k` |
 | `code_graph` | AST call-graph traversal: callers, callees, blast-radius/impact, call paths, one-shot summary | `symbol`, `target`, `repo`, `ref`, `path`, `mode`, `depth`, `include_body`, `include_tests`, `top_k` |
@@ -224,9 +226,9 @@ Persistent, namespace-scoped memory stored in TreeDB with automatic git drift de
 | `memory_graph` | Traverse 1-2 hop embedded `memory_edges` graph (<1ms) | `repo`, `seed`, `hops`, `relation`, `direction`, `limit` |
 | `memory_consolidate` | Deterministic duplicate cleanup, stale decay, and turn promotion preview | `repo`, `dry_run`, `promote_turns` |
 | `memory_invalidate` | Soft-invalidate an outdated or superseded agent memory | `id`, `repo`, `reason`, `superseded_by` |
-| `agent_activity` | Inspect recent multi-agent turns, active claims, and touched paths | `repo`, `branch`, `limit` |
-| `agent_message` | Send/poll scoped peer-agent coordination messages | `action`, `repo`, `to_agent`, `from_agent`, `topic`, `body` |
-| `agent_lease` | Acquire/renew/release advisory path or task heartbeat leases | `action`, `repo`, `holder`, `resource`, `ttl_seconds` |
+| `agent_activity` | Publish heartbeat or inspect active multi-agent claims and recent turns | `agent_id`, `session_id`, `repo`, `branch`, `task_ref`, `status`, `since_minutes`, `heartbeat` |
+| `agent_message` | Send/poll scoped peer-agent coordination messages | `action`, `from_agent_id`, `to_agent_id`, `subject`, `body`, `repo`, `task_ref`, `thread_id`, `ttl_sec` |
+| `agent_lease` | Acquire/renew/release advisory path or task heartbeat leases | `action`, `resource`, `repo`, `agent_id`, `session_id`, `lease_id`, `owned_paths`, `ttl_sec` |
 | `sync_now` | Trigger immediate incremental repo sync, GitHub sync, or maintenance | `target_repo`, `repo`, `github`, `maintain` |
 | `status` | Report HEAD vs indexed HEAD, lag, watcher telemetry, and TreeDB stats | `repo` |
 
