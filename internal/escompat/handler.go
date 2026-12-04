@@ -349,9 +349,8 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		}
 		req.From = n
 	}
-	if req.From+req.Size > maxResultWindow {
-		writeESError(w, http.StatusBadRequest, "parsing_exception",
-			fmt.Sprintf("Result window is too large, from + size must be less than or equal to: [%d] but was [%d]", maxResultWindow, req.From+req.Size))
+	if err := validateResultWindow(req.From, req.Size, maxResultWindow); err != nil {
+		writeESError(w, http.StatusBadRequest, "parsing_exception", err.Error())
 		return
 	}
 
@@ -371,6 +370,20 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		}
 		writeESError(w, http.StatusInternalServerError, "internal_server_error", err.Error())
 		return
+	}
+
+	// Built-in search engine indices clamp native TopK to 100; reject larger
+	// result windows explicitly rather than returning empty pages past hit 100.
+	const maxBuiltinResultWindow = 100
+	for _, t := range targets {
+		if t.Kind != "es_custom" {
+			if err := validateResultWindow(req.From, req.Size, maxBuiltinResultWindow); err != nil {
+				writeESError(w, http.StatusBadRequest, "parsing_exception",
+					fmt.Sprintf("Result window is too large for built-in index %q: from + size must be <= %d (es_* indices support up to %d)", t.Name, maxBuiltinResultWindow, maxResultWindow))
+				return
+			}
+			break
+		}
 	}
 
 	// Reject knn queries cleanly with HTTP 400 when embeddings are disabled.

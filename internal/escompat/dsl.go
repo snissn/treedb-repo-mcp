@@ -231,13 +231,24 @@ func parseSearchRequest(body []byte) (*SearchRequest, error) {
 		return nil, err
 	}
 
-	if req.From+req.Size > maxResultWindow {
-		return nil, fmt.Errorf("Result window is too large, from + size must be less than or equal to: [%d] but was [%d]", maxResultWindow, req.From+req.Size)
+	if err := validateResultWindow(req.From, req.Size, maxResultWindow); err != nil {
+		return nil, err
 	}
 	if req.Query == nil && req.KNN == nil {
 		req.Query = &QueryClause{Kind: QueryMatchAll}
 	}
 	return req, nil
+}
+
+// validateResultWindow checks pagination bounds without integer overflow.
+func validateResultWindow(from, size, limit int) error {
+	if from < 0 || size < 0 {
+		return fmt.Errorf("from and size must be non-negative")
+	}
+	if from > limit || size > limit || from > limit-size {
+		return fmt.Errorf("Result window is too large, from + size must be less than or equal to: [%d]", limit)
+	}
+	return nil
 }
 
 func parseSourceFilter(val []byte, dt jsonparser.ValueType) (SourceFilter, error) {
