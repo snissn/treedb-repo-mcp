@@ -775,8 +775,9 @@ func TestActionYMLCacheVersioningAndValidateStepContract(t *testing.T) {
 	if !strings.Contains(cacheStep, wantCacheKey) {
 		t.Errorf("cache step missing versioned key %q:\n%s", wantCacheKey, cacheStep)
 	}
-	if !strings.Contains(cacheStep, wantRestoreKey) {
-		t.Errorf("cache step missing versioned restore-key %q:\n%s", wantRestoreKey, cacheStep)
+	wantRestoreRe := regexp.MustCompile(`(?m)^\s+restore-keys:\s*\|\s*\n\s+` + regexp.QuoteMeta(wantRestoreKey) + `\s*$`)
+	if !wantRestoreRe.MatchString(cacheStep) {
+		t.Errorf("cache step missing standalone versioned restore-key %q:\n%s", wantRestoreKey, cacheStep)
 	}
 	if regexp.MustCompile(legacyCacheKeyRe).MatchString(cacheStep) {
 		t.Errorf("cache step still references unversioned treedb-index- key:\n%s", cacheStep)
