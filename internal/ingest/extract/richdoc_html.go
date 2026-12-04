@@ -441,27 +441,110 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		}
 	}
 
+	sliceUTF8Prefix := func(s string, maxLen int64) string {
+		if maxLen <= 0 {
+			return ""
+		}
+		if int64(len(s)) <= maxLen {
+			return s
+		}
+		cut := int(maxLen)
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+
+	writeBoundedText := func(dst *strings.Builder, rawText string, rem int64, markTruncated bool) {
+		if rem <= 0 {
+			if markTruncated {
+				res.Truncated = true
+			}
+			return
+		}
+		// Bound raw input before html.UnescapeString so multi-MiB text nodes
+		// cannot allocate huge intermediate buffers under small maxBytes caps.
+		// Allow a modest headroom for entities (&amp;, &#1234;) & collapsed spaces
+		// while still strictly capping memory to O(rem).
+		rawLimit := rem*6 + 64
+		if rawLimit > maxBytes*2+256 {
+			rawLimit = maxBytes*2 + 256
+		}
+		clippedRaw := false
+		chunk := rawText
+		if int64(len(chunk)) > rawLimit {
+			chunk = sliceUTF8Prefix(chunk, rawLimit)
+			clippedRaw = true
+		}
+		decoded := html.UnescapeString(chunk)
+		// Normalize inline whitespace on bounded chunks for non-pre buffers
+		// before checking remaining byte capacity, so repeated spaces don't
+		// prematurely exhaust rem or bloat memory.
+		if dst != &preBuf {
+			leadingSpace := len(decoded) > 0 && isASCIIOrUnicodeSpace(decoded[0])
+			trailingSpace := len(decoded) > 0 && isASCIIOrUnicodeSpace(decoded[len(decoded)-1])
+			collapsed := collapseInlineSpaces(decoded)
+			if collapsed == "" {
+				if leadingSpace && dst.Len() > 0 {
+					decoded = " "
+				} else {
+					decoded = ""
+				}
+			} else {
+				var sb strings.Builder
+				if leadingSpace && dst.Len() > 0 {
+					sb.WriteByte(' ')
+				}
+				sb.WriteString(collapsed)
+				if trailingSpace {
+					sb.WriteByte(' ')
+				}
+				decoded = sb.String()
+			}
+		}
+		if int64(len(decoded)) > rem {
+			decoded = sliceUTF8Prefix(decoded, rem)
+			dst.WriteString(decoded)
+			if markTruncated {
+				res.Truncated = true
+			}
+			return
+		}
+		dst.WriteString(decoded)
+		if clippedRaw && markTruncated {
+			res.Truncated = true
+		}
+	}
+
 	appendText := func(rawText string) {
 		if rawText == "" || res.Truncated {
 			return
 		}
-		decoded := html.UnescapeString(rawText)
 		switch {
 		case inTitle:
-			titleBuf.WriteString(decoded)
+			const maxTitleBuf = 4096
+			writeBoundedText(&titleBuf, rawText, maxTitleBuf-int64(titleBuf.Len()), false)
 		case headingLevel > 0:
-			headingBuf.WriteString(decoded)
+			rem := maxBytes - int64(out.Len()+headingBuf.Len())
+			writeBoundedText(&headingBuf, rawText, rem, true)
 		case inCaption || inFigCaption:
-			captionBuf.WriteString(decoded)
+			const maxCapBuf = 4096
+			writeBoundedText(&captionBuf, rawText, maxCapBuf-int64(captionBuf.Len()), false)
 		case inPre:
-			preBuf.WriteString(decoded)
+			rem := maxBytes - int64(out.Len()+preBuf.Len())
+			writeBoundedText(&preBuf, rawText, rem, true)
 		case tableDepth == 1 && inCell:
-			cellBuf.WriteString(decoded)
+			rem := maxBytes - (int64(out.Len()) + tableBytes + int64(cellBuf.Len()))
+			writeBoundedText(&cellBuf, rawText, rem, true)
 		default:
-			paraBuf.WriteString(decoded)
-			if int64(out.Len()+paraBuf.Len()) >= maxBytes {
-				flushPara()
-				res.Truncated = true
+			rem := maxBytes - int64(out.Len()+paraBuf.Len())
+			writeBoundedText(&paraBuf, rawText, rem, true)
+			if res.Truncated && paraBuf.Len() > 0 {
+				txt := collapseInlineSpaces(paraBuf.String())
+				paraBuf.Reset()
+				if txt != "" {
+					appendBlockForce(txt)
+				}
 			}
 		}
 	}
@@ -505,6 +588,14 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 				break
 			}
 			i += gt + 1
+			continue
+		}
+
+		// Literal '<' in text (e.g. "2 < 3") does not start an HTML tag; emit it
+		// as text instead of consuming content up to a later '>'.
+		if !isHTMLTagStart(raw, i) {
+			appendText("<")
+			i++
 			continue
 		}
 
@@ -716,6 +807,29 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		}
 	}
 
+	if headingLevel > 0 && headingBuf.Len() > 0 {
+		hText := collapseInlineSpaces(headingBuf.String())
+		headingBuf.Reset()
+		if hText != "" {
+			appendBlockForce(strings.Repeat("#", headingLevel) + " " + hText)
+			if headingLevel <= 3 {
+				res.Outline = append(res.Outline, OutlineNode{
+					Title: hText,
+					Level: headingLevel,
+					Page:  pageNum,
+				})
+			}
+		}
+		headingLevel = 0
+	}
+	if inPre && preBuf.Len() > 0 {
+		code := strings.Trim(preBuf.String(), "\r\n")
+		preBuf.Reset()
+		inPre = false
+		if code != "" {
+			appendBlockForce("```\n" + code + "\n```")
+		}
+	}
 	if tableDepth > 0 || len(tableRows) > 0 || len(curRow) > 0 || inCell {
 		flushPendingTable()
 	}
@@ -926,6 +1040,25 @@ func extractHTMLMetaAuthor(attrs []byte) (nameVal, contentVal string) {
 		return "author", content
 	}
 	return "", ""
+}
+
+func isHTMLTagStart(raw []byte, pos int) bool {
+	if pos+1 >= len(raw) {
+		return false
+	}
+	c := raw[pos+1]
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+		return true
+	}
+	if c == '/' && pos+2 < len(raw) {
+		c2 := raw[pos+2]
+		return (c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z')
+	}
+	return false
+}
+
+func isASCIIOrUnicodeSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
 }
 
 func collapseInlineSpaces(s string) string {

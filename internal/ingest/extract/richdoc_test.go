@@ -800,6 +800,45 @@ func TestRichDocExtractorHTMLImplicitCellsBudgetAndBlockSeparators(t *testing.T)
 	}
 }
 
+func TestRichDocExtractorHTMLBoundedLongParagraphAndLiteralLessThan(t *testing.T) {
+	ext := NewRichDocExtractor()
+
+	// 1. Huge paragraph under tiny 100B budget must stay bounded and fast without buffering megabytes.
+	bigPara := "<html><body><p>" + strings.Repeat("a ", 500_000) + "</p></body></html>"
+	p1 := filepath.Join(t.TempDir(), "bigpara.html")
+	if err := os.WriteFile(p1, []byte(bigPara), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc1, err := SafeExtract(context.Background(), ext, p1, ExtractOptions{MaxExtractedBytes: 100})
+	if err != nil {
+		t.Fatalf("Extract big paragraph: %v", err)
+	}
+	if !doc1.Truncated {
+		t.Fatalf("expected Truncated=true on 1MB paragraph under 100B budget")
+	}
+	if len(doc1.Pages) == 0 || len(doc1.Pages[0].Text) == 0 || len(doc1.Pages[0].Text) > 100 {
+		t.Fatalf("expected non-empty output <= 100B, got len=%d", len(doc1.Pages[0].Text))
+	}
+
+	// 2. Literal '<' in prose (e.g. "2 < 3") must be preserved verbatim, not eaten as a tag.
+	p2 := filepath.Join(t.TempDir(), "lessthan.html")
+	htmlLT := "<html><body><p>For 2 < 3, keep the smaller value. Also x<5 holds.</p></body></html>"
+	if err := os.WriteFile(p2, []byte(htmlLT), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := SafeExtract(context.Background(), ext, p2, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract literal <: %v", err)
+	}
+	if doc2.Truncated {
+		t.Fatalf("expected Truncated=false")
+	}
+	got := doc2.Pages[0].Text
+	if !strings.Contains(got, "For 2 < 3, keep the smaller value.") || !strings.Contains(got, "x<5 holds.") {
+		t.Fatalf("literal '<' lost or mangled: %q", got)
+	}
+}
+
 func BenchmarkExtractRichDocs(b *testing.B) {
 	dir := b.TempDir()
 	fixtures := []struct {
