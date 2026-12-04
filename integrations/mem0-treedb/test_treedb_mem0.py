@@ -265,6 +265,22 @@ class TestTreeDBMem0Adapters(unittest.TestCase):
         bulk_vs.delete_col()
         self.assertEqual(bulk_vs.list(limit=100), [])
 
+        # Case-sensitive external IDs & collection switching isolation
+        col_vs = TreeDBVectorStore(collection_name="col_a", url=self.url)
+        col_vs.insert(vectors=[[0.1]], payloads=[{"data": "from A"}], ids=["Pref-A"])
+        got_a = col_vs.get("Pref-A")
+        self.assertIsNotNone(got_a)
+        assert got_a is not None
+        self.assertEqual(got_a.id, "Pref-A")
+        col_vs.create_col("col_b")
+        self.assertIsNone(col_vs.get("Pref-A"))
+        col_vs.insert(vectors=[[0.2]], payloads=[{"data": "from B"}], ids=["Pref-A"])
+        col_vs.create_col("col_a")
+        got_a_after = col_vs.get("Pref-A")
+        self.assertIsNotNone(got_a_after)
+        assert got_a_after is not None
+        self.assertEqual(got_a_after.payload["data"], "from A")
+
     def test_graph_store_add_search_get_all_delete_all(self) -> None:
         gs = TreeDBGraphStore(url=self.url, namespace="team_graph")
 

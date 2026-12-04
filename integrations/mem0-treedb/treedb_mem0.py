@@ -176,7 +176,7 @@ _PAYLOAD_MARKER = "\n<!-- mem0_payload:"
 _PAYLOAD_MARKER_END = " -->"
 
 
-def _payload_to_body(payload: Dict[str, Any]) -> str:
+def _payload_to_body(payload: Dict[str, Any], external_id: Optional[str] = None) -> str:
     text = ""
     for key in ("data", "memory", "text", "body", "content"):
         val = payload.get(key)
@@ -190,6 +190,8 @@ def _payload_to_body(payload: Dict[str, Any]) -> str:
         for k, v in payload.items()
         if k not in ("treedb_id", "namespace")
     }
+    if external_id:
+        meta_copy["_mem0_id"] = external_id
     if meta_copy:
         encoded = json.dumps(meta_copy, sort_keys=True, separators=(",", ":"))
         return f"{text}{_PAYLOAD_MARKER}{encoded}{_PAYLOAD_MARKER_END}"
@@ -199,7 +201,7 @@ def _payload_to_body(payload: Dict[str, Any]) -> str:
 def _payload_to_tags(payload: Dict[str, Any], external_id: Optional[str] = None) -> List[str]:
     tags: List[str] = []
     if external_id:
-        tags.append(f"mem0_id:{external_id}")
+        tags.append(f"mem0_id:{external_id.lower()}")
     for key in ("user_id", "agent_id", "run_id", "category"):
         val = payload.get(key)
         if val is not None and str(val).strip():
@@ -251,6 +253,10 @@ def _memory_view_to_output(mem: Dict[str, Any]) -> OutputData:
                 body_text = raw_body[:marker_idx]
         except json.JSONDecodeError:
             pass
+
+    exact_ext_id = embedded_payload.pop("_mem0_id", None)
+    if isinstance(exact_ext_id, str) and exact_ext_id:
+        ext_id = exact_ext_id
 
     payload: Dict[str, Any] = dict(embedded_payload)
     payload["data"] = embedded_payload.get("data", body_text)
@@ -323,7 +329,6 @@ class TreeDBVectorStore:
         self.namespace = namespace or collection_name
         self.repo = repo
         self.client = client or TreeDBMCPClient(url=url, timeout=timeout, api_key=api_key)
-        self._id_map: Dict[str, str] = {}
 
     def _base_args(self) -> Dict[str, Any]:
         args: Dict[str, Any] = {"namespace": self.namespace}
@@ -350,7 +355,7 @@ class TreeDBVectorStore:
             ext_id = str(ids[idx]) if ids and idx < len(ids) and ids[idx] else None
             args = self._base_args()
             args["kind"] = str(payload.get("kind") or "fact")
-            args["body"] = _payload_to_body(payload)
+            args["body"] = _payload_to_body(payload, external_id=ext_id)
             title = payload.get("title") or ext_id
             if title:
                 args["title"] = str(title)
@@ -364,9 +369,6 @@ class TreeDBVectorStore:
             res = self.client.call_tool("memory_retain", args)
             treedb_id = str(res.get("id", "")) if isinstance(res, dict) else ""
             public_id = ext_id or treedb_id
-            if public_id and treedb_id:
-                self._id_map[public_id] = treedb_id
-                self._id_map[treedb_id] = treedb_id
             inserted_ids.append(public_id)
         return inserted_ids
 
@@ -399,8 +401,6 @@ class TreeDBVectorStore:
                 continue
             item = _memory_view_to_output(mem)
             if _matches_filters(item.payload, filters):
-                if item.payload and item.payload.get("treedb_id"):
-                    self._id_map[item.id] = str(item.payload["treedb_id"])
                 out.append(item)
                 if len(out) >= limit:
                     break
@@ -409,8 +409,8 @@ class TreeDBVectorStore:
     def get(self, vector_id: str) -> Optional[OutputData]:
         """Fetch a single memory by external Mem0 ID or native TreeDB ID."""
         args = self._base_args()
-        args["tag"] = f"mem0_id:{vector_id}"
-        args["top_k"] = 5
+        args["tag"] = f"mem0_id:{vector_id.lower()}"
+        args["top_k"] = 20
         res = self.client.call_tool("memory_recall", args)
         memories = res.get("memories", []) if isinstance(res, dict) else []
         for mem in memories:
@@ -418,8 +418,6 @@ class TreeDBVectorStore:
                 continue
             item = _memory_view_to_output(mem)
             if item.id == vector_id or mem.get("id") == vector_id:
-                if mem.get("id"):
-                    self._id_map[vector_id] = str(mem["id"])
                 return item
 
         # Fallback: scan namespace without tag filter for native TreeDB IDs.
@@ -432,8 +430,6 @@ class TreeDBVectorStore:
                 continue
             item = _memory_view_to_output(mem)
             if item.id == vector_id or mem.get("id") == vector_id:
-                if mem.get("id"):
-                    self._id_map[vector_id] = str(mem["id"])
                 return item
         return None
 
@@ -445,15 +441,14 @@ class TreeDBVectorStore:
     ) -> OutputData:
         """Update a memory by creating a superseding version via ``memory_retain``."""
         payload_dict = dict(payload or {})
-        treedb_id = self._id_map.get(vector_id)
-        if not treedb_id:
-            existing = self.get(vector_id)
-            if existing and existing.payload:
-                treedb_id = str(existing.payload.get("treedb_id") or "")
+        treedb_id = ""
+        existing = self.get(vector_id)
+        if existing and existing.payload:
+            treedb_id = str(existing.payload.get("treedb_id") or "")
 
         args = self._base_args()
         args["kind"] = str(payload_dict.get("kind") or "fact")
-        args["body"] = _payload_to_body(payload_dict)
+        args["body"] = _payload_to_body(payload_dict, external_id=vector_id)
         args["title"] = str(payload_dict.get("title") or vector_id)
         args["tags"] = _payload_to_tags(payload_dict, external_id=vector_id)
         if treedb_id:
@@ -461,19 +456,15 @@ class TreeDBVectorStore:
 
         res = self.client.call_tool("memory_retain", args)
         if isinstance(res, dict):
-            item = _memory_view_to_output(res)
-            if res.get("id"):
-                self._id_map[vector_id] = str(res["id"])
-            return item
+            return _memory_view_to_output(res)
         return OutputData(id=vector_id, payload=payload_dict)
 
     def delete(self, vector_id: str) -> bool:
         """Soft-delete (invalidate) a memory via ``memory_invalidate``."""
-        treedb_id = self._id_map.get(vector_id)
-        if not treedb_id:
-            existing = self.get(vector_id)
-            if existing and existing.payload:
-                treedb_id = str(existing.payload.get("treedb_id") or "")
+        treedb_id = ""
+        existing = self.get(vector_id)
+        if existing and existing.payload:
+            treedb_id = str(existing.payload.get("treedb_id") or "")
         target_id = treedb_id or vector_id
         args: Dict[str, Any] = {
             "id": target_id,
@@ -482,8 +473,6 @@ class TreeDBVectorStore:
         if self.repo:
             args["repo"] = self.repo
         self.client.call_tool("memory_invalidate", args)
-        self._id_map.pop(vector_id, None)
-        self._id_map.pop(target_id, None)
         return True
 
     def list(
@@ -510,8 +499,6 @@ class TreeDBVectorStore:
                 continue
             item = _memory_view_to_output(mem)
             if _matches_filters(item.payload, filters):
-                if item.payload and item.payload.get("treedb_id"):
-                    self._id_map[item.id] = str(item.payload["treedb_id"])
                 out.append(item)
                 if len(out) >= limit:
                     break

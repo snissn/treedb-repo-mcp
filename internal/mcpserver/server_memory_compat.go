@@ -423,6 +423,9 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 		if rel.From == "" || rel.To == "" || rel.RelationType == "" {
 			continue
 		}
+		if err := memory.ScanSecrets(rel.From, rel.To, rel.RelationType); err != nil {
+			return errToolResult(err.Error())
+		}
 		id := serverMemoryRelationID(rel.From, rel.RelationType, rel.To)
 		if _, dup := seen[id]; dup {
 			continue
@@ -967,6 +970,12 @@ func (s *Server) loadSMEntityRecordByIDLocked(id string) (memory.MemoryRecord, s
 func (s *Server) persistSMEntityLocked(ctx context.Context, id string, ent serverMemoryEntity, version int, createdAt, updatedAt int64, isReplace bool) error {
 	if ent.Observations == nil {
 		ent.Observations = []string{}
+	}
+	scanFields := make([]string, 0, 2+len(ent.Observations))
+	scanFields = append(scanFields, ent.Name, ent.EntityType)
+	scanFields = append(scanFields, ent.Observations...)
+	if err := memory.ScanSecrets(scanFields...); err != nil {
+		return err
 	}
 	bodyBytes, err := jsoncodec.Marshal(ent)
 	if err != nil {
