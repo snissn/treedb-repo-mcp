@@ -168,6 +168,16 @@ class TreeDBMCPClient:
             raise TreeDBMCPError(f"MCP tool {name!r} failed: {joined}", raw=result)
         if not joined:
             return {}
+        # Decode the primary JSON content block separately so piggybacked
+        # coordination notices in subsequent text blocks do not break JSON parsing.
+        for part in text_parts:
+            part_stripped = part.strip()
+            if not part_stripped:
+                continue
+            try:
+                return json.loads(part_stripped)
+            except json.JSONDecodeError:
+                continue
         try:
             return json.loads(joined)
         except json.JSONDecodeError:
