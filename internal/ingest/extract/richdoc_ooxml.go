@@ -108,7 +108,7 @@ func ExtractXLSXSheets(ctx context.Context, path string, maxBytes int64) ([]XLSX
 			return nil, err
 		}
 		if totalBytes >= maxBytes {
-			break
+			return nil, fmt.Errorf("%w: xlsx workbook exceeded %d byte extraction limit", ErrRichDocLimitExceeded, maxBytes)
 		}
 		sheetXML, found, rErr := zr.readEntry(ctx, sh.target)
 		if rErr != nil {
@@ -282,6 +282,9 @@ func parseXLSXWorksheetAlignedRows(ctx context.Context, sheetXML []byte, sharedS
 		}
 	}
 
+	if truncated {
+		return nil, usedBytes, fmt.Errorf("%w: xlsx worksheet exceeded extraction row/byte limit", ErrRichDocLimitExceeded)
+	}
 	if len(sparseRows) == 0 || maxCol < 0 {
 		return nil, usedBytes, nil
 	}

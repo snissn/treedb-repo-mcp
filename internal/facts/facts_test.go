@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -390,5 +391,89 @@ func TestSyncFacts_SQLiteStubError(t *testing.T) {
 	_, err := facts.SyncFacts(ctx, st, facts.SyncOptions{Path: dbPath})
 	if err == nil || !strings.Contains(err.Error(), "-tags facts_sqlite") {
 		t.Fatalf("expected actionable -tags facts_sqlite error, got %v", err)
+	}
+}
+
+func TestSyncFacts_FailedParsePreservesExistingFacts(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	p := filepath.Join(t.TempDir(), "items.jsonl")
+	orig := `{"id":"row1","name":"alpha","score":10}
+{"id":"row2","name":"beta","score":20}
+`
+	if err := os.WriteFile(p, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := facts.SyncFacts(ctx, st, facts.SyncOptions{Path: p, Namespace: "ns1", Source: "items.jsonl", KeyColumn: "id"}); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	// Modify row1 and append malformed JSONL on line 2; SyncFacts must fail
+	// without withdrawing row1 or corrupting stored facts.
+	broken := `{"id":"row1","name":"alpha-modified","score":99}
+{"id":"row2", broken_json
+`
+	if err := os.WriteFile(p, []byte(broken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := facts.SyncFacts(ctx, st, facts.SyncOptions{Path: p, Namespace: "ns1", Source: "items.jsonl", KeyColumn: "id"}); err == nil {
+		t.Fatalf("expected parse error for malformed JSONL")
+	}
+
+	// Verify row1 still has its original value and was not withdrawn.
+	eng := search.NewEngine(st)
+	resp, err := eng.QueryFacts(ctx, search.FactQueryOptions{
+		Namespace: "ns1",
+		Source:    "items.jsonl",
+		SubjectID: "row1",
+		Attr:      "name",
+	})
+	if err != nil {
+		t.Fatalf("QueryFacts: %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Value != "alpha" {
+		t.Fatalf("expected preserved original row1 fact alpha, got %+v", resp.Hits)
+	}
+}
+
+func TestQueryFacts_FilteredLexicalFallback(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Write 250 rows in ns_noise containing "latency" plus 1 row in ns_target
+	// containing "latency" so global lexical top-K oversampling is exceeded.
+	var sb strings.Builder
+	sb.WriteString("id,note,ms\n")
+	for i := 0; i < 250; i++ {
+		sb.WriteString(fmt.Sprintf("n%03d,latency spike latency spike,%d\n", i, 100+i))
+	}
+	pNoise := filepath.Join(t.TempDir(), "noise.csv")
+	if err := os.WriteFile(pNoise, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := facts.SyncFacts(ctx, st, facts.SyncOptions{Path: pNoise, Namespace: "ns_noise", KeyColumn: "id"}); err != nil {
+		t.Fatalf("sync noise: %v", err)
+	}
+
+	pTarget := filepath.Join(t.TempDir(), "target.csv")
+	if err := os.WriteFile(pTarget, []byte("id,note,ms\nt1,rare latency reading,42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := facts.SyncFacts(ctx, st, facts.SyncOptions{Path: pTarget, Namespace: "ns_target", KeyColumn: "id"}); err != nil {
+		t.Fatalf("sync target: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	resp, err := eng.QueryFacts(ctx, search.FactQueryOptions{
+		Query:     "latency",
+		Namespace: "ns_target",
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("QueryFacts filtered lexical: %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].SubjectID != "t1" {
+		t.Fatalf("expected 1 hit t1 in ns_target, got %+v", resp.Hits)
 	}
 }

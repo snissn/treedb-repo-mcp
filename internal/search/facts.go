@@ -226,13 +226,28 @@ func (e *Engine) QueryFacts(ctx context.Context, opts FactQueryOptions) (FactQue
 				Score:     r.Score,
 			})
 		}
-		return FactQueryResponse{
-			Mode:      "lexical",
-			Total:     len(hits),
-			Truncated: truncated,
-			ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
-			Hits:      hits,
-		}, nil
+		// If selective scalar/numeric filters pruned the global lexical top-K
+		// before filling topK and the lexical index still had more candidates,
+		// fall through to the streaming secondary-index scan with query-term
+		// filtering so selective filtered queries never miss matching facts.
+		if !hasScalarOrNumFilter || len(tResp.Results) < fetchK || len(hits) >= topK {
+			return FactQueryResponse{
+				Mode:      "lexical",
+				Total:     len(hits),
+				Truncated: truncated,
+				ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
+				Hits:      hits,
+			}, nil
+		}
+	}
+
+	var queryTerms []string
+	if query != "" {
+		for _, tok := range strings.Fields(strings.ToLower(query)) {
+			if tok != "" {
+				queryTerms = append(queryTerms, tok)
+			}
+		}
 	}
 
 	// 2. Streaming secondary-index range or point scan (zero unbounded RAM).
@@ -314,6 +329,9 @@ func (e *Engine) QueryFacts(ctx context.Context, opts FactQueryOptions) (FactQue
 		if !matchesFactFilters(&doc, ns, source, subjectID, attr, val, opts.MinNum, opts.MaxNum) {
 			return true, nil
 		}
+		if len(queryTerms) > 0 && !matchesFactQueryTerms(&doc, queryTerms) {
+			return true, nil
+		}
 		if len(hits) >= topK {
 			truncated = true
 			return false, nil
@@ -340,4 +358,14 @@ func (e *Engine) QueryFacts(ctx context.Context, opts FactQueryOptions) (FactQue
 		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
 		Hits:      hits,
 	}, nil
+}
+
+func matchesFactQueryTerms(doc *storedFactDoc, terms []string) bool {
+	haystack := strings.ToLower(doc.Namespace + " " + doc.Source + " " + doc.SubjectID + " " + doc.Attr + " " + doc.Value)
+	for _, t := range terms {
+		if !strings.Contains(haystack, t) {
+			return false
+		}
+	}
+	return true
 }

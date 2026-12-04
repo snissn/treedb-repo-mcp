@@ -252,23 +252,41 @@ func SyncFacts(ctx context.Context, st *store.Store, opts SyncOptions) (SyncStat
 		return nil
 	}
 
+	// Parse and validate the entire input source before performing any
+	// destructive withdrawals or inserts so a malformed row or rejected SQL
+	// statement mid-file can never leave facts inconsistent with prevMeta.
+	var parsedRows []Row
+	collectRow := func(row Row) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		parsedRows = append(parsedRows, row)
+		return nil
+	}
+
 	var readErr error
 	switch format {
 	case FormatCSV:
-		readErr = readDelimited(ctx, rawData, ',', opts.KeyColumn, emitRow)
+		readErr = readDelimited(ctx, rawData, ',', opts.KeyColumn, collectRow)
 	case FormatTSV:
-		readErr = readDelimited(ctx, rawData, '\t', opts.KeyColumn, emitRow)
+		readErr = readDelimited(ctx, rawData, '\t', opts.KeyColumn, collectRow)
 	case FormatJSONL:
-		readErr = readJSONL(ctx, rawData, opts.KeyColumn, emitRow)
+		readErr = readJSONL(ctx, rawData, opts.KeyColumn, collectRow)
 	case FormatXLSX:
-		readErr = readXLSX(ctx, rawPath, opts.MaxBytes, opts.Table, opts.KeyColumn, emitRow)
+		readErr = readXLSX(ctx, rawPath, opts.MaxBytes, opts.Table, opts.KeyColumn, collectRow)
 	case FormatSQL:
-		readErr = readSQLDump(ctx, rawData, opts.Table, opts.KeyColumn, emitRow)
+		readErr = readSQLDump(ctx, rawData, opts.Table, opts.KeyColumn, collectRow)
 	default:
 		readErr = fmt.Errorf("%w: %s", ErrUnsupportedFormat, format)
 	}
 	if readErr != nil {
 		return stats, readErr
+	}
+
+	for _, row := range parsedRows {
+		if err := emitRow(row); err != nil {
+			return stats, err
+		}
 	}
 
 	if err := flushInserts(); err != nil {
