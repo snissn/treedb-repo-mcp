@@ -102,6 +102,7 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 	fs.StringVar(&registryURL, "registry-url", registryURL, "Alias for --registry")
 	noRegistry := fs.Bool("no-registry", false, "Disable federated hub registry lookup (never make registry network calls)")
 	upstreamOnly := fs.Bool("upstream-only", false, "Reject community_mirror entries from the federated registry")
+	allowUnattested := fs.Bool("allow-unattested", false, "Allow unattested packs even when registry provenance sets attestation_required=true")
 	asJSON := fs.Bool("json", false, "Emit structured JSON output")
 
 	posArgs, err := parseFlagsInterspersed(fs, args)
@@ -141,7 +142,7 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 	)
 	needsRegistry := false
 	for _, dep := range res.Dependencies {
-		if dep.ResolvedBy != "override" {
+		if dep.ResolvedBy != "override" && !dep.HasExplicitSource {
 			needsRegistry = true
 			break
 		}
@@ -169,20 +170,23 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 	items := make([]resolveItemOutput, 0, len(res.Dependencies))
 
 	var firstTargetedFetchErr error
+	attestVerifier := &hub.GHAttestationVerifier{}
 	for _, dep := range res.Dependencies {
 		var (
+			prov           hub.Provenance
 			provMode       string
 			attestRequired bool
 			mirrorRejected bool
 		)
-		if hasCatalog && dep.ResolvedBy != "override" {
-			srcRepo, tag, prov, rErr := hub.ResolvePackage(catalog, dep.Ecosystem, dep.Name, dep.Version, *upstreamOnly)
+		if hasCatalog && dep.ResolvedBy != "override" && !dep.HasExplicitSource {
+			srcRepo, tag, p, rErr := hub.ResolvePackage(catalog, dep.Ecosystem, dep.Name, dep.Version, *upstreamOnly)
 			if rErr == nil {
 				dep.GitHubRepo = srcRepo
-				dep.CandidateTags = prependUniqueTag(dep.CandidateTags, tag)
+				dep.CandidateTags = []string{tag}
 				dep.ResolvedBy = "registry"
-				provMode = prov.Mode
-				attestRequired = prov.AttestationRequired
+				prov = p
+				provMode = p.Mode
+				attestRequired = p.AttestationRequired
 			} else if errors.Is(rErr, hub.ErrMirrorDisallowed) {
 				mirrorRejected = true
 			}
@@ -195,6 +199,20 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 		}
 		if dep.GitHubRepo != "" {
 			cached, cTag, cPackDir := checkLocalPackCache(cacheRoot, dep)
+			if cached && attestRequired {
+				artifactPath := filepath.Join(cPackDir, releasepack.ManifestFileName)
+				if aErr := attestVerifier.Verify(ctx, hub.AttestationRequest{
+					ArtifactPath:    artifactPath,
+					Repo:            dep.GitHubRepo,
+					Provenance:      prov,
+					AllowUnattested: *allowUnattested,
+				}); aErr != nil {
+					cached = false
+					cTag = ""
+					cPackDir = ""
+					item.FetchError = aErr.Error()
+				}
+			}
 			item.Cached = cached
 			item.CachedTag = cTag
 			item.PackDir = cPackDir
@@ -216,6 +234,33 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 					item.FetchError = fErr.Error()
 					if strings.TrimSpace(*pkgFilter) != "" && firstTargetedFetchErr == nil {
 						firstTargetedFetchErr = fmt.Errorf("resolve: fetch %s (%s): %w", dep.Name, dep.GitHubRepo, fErr)
+					}
+				} else if attestRequired {
+					artifactPath := filepath.Join(fetched.PackDir, releasepack.ManifestFileName)
+					if aErr := attestVerifier.Verify(ctx, hub.AttestationRequest{
+						ArtifactPath:    artifactPath,
+						Repo:            dep.GitHubRepo,
+						Provenance:      prov,
+						AllowUnattested: *allowUnattested,
+					}); aErr != nil {
+						item.FetchError = aErr.Error()
+						item.Fetched = false
+						item.Cached = false
+						item.CachedTag = ""
+						item.PackDir = ""
+						if strings.TrimSpace(*pkgFilter) != "" && firstTargetedFetchErr == nil {
+							firstTargetedFetchErr = fmt.Errorf("resolve: attestation verify %s (%s): %w", dep.Name, dep.GitHubRepo, aErr)
+						}
+					} else {
+						item.Fetched = true
+						item.Cached = true
+						item.CacheHit = fetched.CacheHit
+						item.ResolvedTag = fetched.Tag
+						item.CachedTag = fetched.Tag
+						item.PackDir = fetched.PackDir
+						item.IndexedSHA = fetched.IndexedSHA
+						item.RemoteRange = *remoteRange
+						item.MCPCommand, item.QueryCommand = formatPackCommands(dep.GitHubRepo, fetched.Tag, *remoteRange)
 					}
 				} else {
 					item.Fetched = true

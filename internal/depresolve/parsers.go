@@ -300,9 +300,10 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 			RawVersion:    rawVer,
 			GitHubRepo:    ghRepo,
 			CandidateTags: tags,
-			LockfilePath:  rd.LockfilePath,
-			Direct:        rd.Direct,
-			ResolvedBy:    resolvedBy,
+			LockfilePath:      rd.LockfilePath,
+			Direct:            rd.Direct,
+			ResolvedBy:        resolvedBy,
+			HasExplicitSource: strings.TrimSpace(rd.SourceURL) != "" || rd.GitSource,
 		})
 	}
 
