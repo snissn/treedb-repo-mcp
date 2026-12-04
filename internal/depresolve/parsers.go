@@ -517,8 +517,14 @@ func parseGoMod(data []byte, path string) []rawDep {
 		if matched == nil {
 			continue
 		}
-		// Local filesystem replacement (e.g. ./foo or ../foo): keep original module name.
+		// Local filesystem replacement (e.g. ./foo or ../foo): preserve local
+		// replacement path and mark as non-release so Resolve never advertises
+		// the unpatched upstream release as an exact match.
 		if strings.HasPrefix(matched.newMod, ".") || strings.HasPrefix(matched.newMod, "/") {
+			deps[i].SourceURL = matched.newMod
+			deps[i].GitSource = true
+			deps[i].GitTag = ""
+			deps[i].GitRef = matched.newMod
 			continue
 		}
 		if matched.newVer != "" {
@@ -583,12 +589,21 @@ func parsePackageLock(data []byte, path string) ([]rawDep, error) {
 				name = k
 			}
 			resolvedURL, _ := jsonparser.GetString(value, "resolved")
+			srcURL := strings.TrimSpace(resolvedURL)
+			isGit := strings.HasPrefix(srcURL, "git+") || strings.HasPrefix(srcURL, "git://") || strings.HasPrefix(srcURL, "github:")
+			var gTag, gRef string
+			if isGit {
+				gTag, gRef = parseGitSourceRef(srcURL)
+			}
 			deps = append(deps, rawDep{
 				Ecosystem:    EcosystemNPM,
 				Name:         name,
 				Version:      strings.TrimSpace(ver),
 				RawVersion:   strings.TrimSpace(ver),
-				SourceURL:    strings.TrimSpace(resolvedURL),
+				SourceURL:    srcURL,
+				GitSource:    isGit,
+				GitTag:       gTag,
+				GitRef:       gRef,
 				LockfilePath: path,
 				Direct:       directNames[name],
 			})
@@ -616,13 +631,22 @@ func parsePackageLock(data []byte, path string) ([]rawDep, error) {
 				name := string(key)
 				ver, _ := jsonparser.GetString(value, "version")
 				resolvedURL, _ := jsonparser.GetString(value, "resolved")
+				srcURL := strings.TrimSpace(resolvedURL)
+				isGit := strings.HasPrefix(srcURL, "git+") || strings.HasPrefix(srcURL, "git://") || strings.HasPrefix(srcURL, "github:")
+				var gTag, gRef string
+				if isGit {
+					gTag, gRef = parseGitSourceRef(srcURL)
+				}
 				if strings.TrimSpace(ver) != "" {
 					deps = append(deps, rawDep{
 						Ecosystem:    EcosystemNPM,
 						Name:         name,
 						Version:      strings.TrimSpace(ver),
 						RawVersion:   strings.TrimSpace(ver),
-						SourceURL:    strings.TrimSpace(resolvedURL),
+						SourceURL:    srcURL,
+						GitSource:    isGit,
+						GitTag:       gTag,
+						GitRef:       gRef,
 						LockfilePath: path,
 						Direct:       depth == 0,
 					})
