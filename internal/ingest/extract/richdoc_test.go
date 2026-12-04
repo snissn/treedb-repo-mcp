@@ -756,6 +756,50 @@ func TestRichDocExtractorDOCXDisabledPageBreakBefore(t *testing.T) {
 	}
 }
 
+func TestRichDocExtractorHTMLImplicitCellsBudgetAndBlockSeparators(t *testing.T) {
+	ext := NewRichDocExtractor()
+
+	// 1. Implicitly closed <td> cells must charge tableBytes and stop cleanly at MaxExtractedBytes.
+	var sb strings.Builder
+	sb.WriteString("<html><body><table><tr>")
+	for i := 0; i < 10000; i++ {
+		sb.WriteString("<td>0123456789")
+	}
+	sb.WriteString("</table></body></html>")
+	p1 := filepath.Join(t.TempDir(), "implicit.html")
+	if err := os.WriteFile(p1, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc1, err := SafeExtract(context.Background(), ext, p1, ExtractOptions{MaxExtractedBytes: 100})
+	if err != nil {
+		t.Fatalf("Extract implicit cells: %v", err)
+	}
+	if !doc1.Truncated {
+		t.Fatalf("expected Truncated=true on 10000 implicit cells under 100B budget")
+	}
+	if len(doc1.Pages) == 0 || len(doc1.Pages[0].Text) == 0 || len(doc1.Pages[0].Text) > 100 {
+		t.Fatalf("expected non-empty bounded output <= 100B, got len=%d", len(doc1.Pages[0].Text))
+	}
+
+	// 2. Adjacent block elements inside table cells must preserve word separation.
+	p2 := filepath.Join(t.TempDir(), "cellblocks.html")
+	htmlCells := "<html><body><table><tr><td><p>Revenue</p><p>Forecast</p></td><td><div>Alpha</div><div>Beta</div></td></tr></table></body></html>"
+	if err := os.WriteFile(p2, []byte(htmlCells), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := SafeExtract(context.Background(), ext, p2, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract cell blocks: %v", err)
+	}
+	got := doc2.Pages[0].Text
+	if !strings.Contains(got, "Revenue Forecast") || !strings.Contains(got, "Alpha Beta") {
+		t.Fatalf("expected block boundaries inside cells to separate words, got: %q", got)
+	}
+	if strings.Contains(got, "RevenueForecast") || strings.Contains(got, "AlphaBeta") {
+		t.Fatalf("unexpected concatenated cell words: %q", got)
+	}
+}
+
 func BenchmarkExtractRichDocs(b *testing.B) {
 	dir := b.TempDir()
 	fixtures := []struct {

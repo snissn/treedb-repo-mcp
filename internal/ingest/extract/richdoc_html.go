@@ -412,6 +412,26 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		tableBytes = 0
 	}
 
+	flushCell := func() {
+		if !inCell {
+			return
+		}
+		cellText := collapseInlineSpaces(cellBuf.String())
+		cellBuf.Reset()
+		inCell = false
+		if int64(out.Len())+tableBytes < maxBytes {
+			curRow = append(curRow, cellText)
+			tableBytes += int64(len(cellText)) + 3
+		} else {
+			res.Truncated = true
+		}
+	}
+	separateCellBlock := func() {
+		if inCell && cellBuf.Len() > 0 {
+			cellBuf.WriteByte(' ')
+		}
+	}
+
 	var paraBuf strings.Builder
 	flushPara := func() {
 		txt := collapseInlineSpaces(paraBuf.String())
@@ -533,6 +553,8 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 						}
 					}
 					headingLevel = 0
+				} else if tableDepth == 1 {
+					separateCellBlock()
 				}
 			case "caption":
 				if inCaption {
@@ -566,32 +588,16 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 					if code != "" {
 						appendBlock("```\n" + code + "\n```")
 					}
+				} else if tableDepth == 1 {
+					separateCellBlock()
 				}
 			case "td", "th":
-				if tableDepth == 1 && inCell {
-					cellText := collapseInlineSpaces(cellBuf.String())
-					cellBuf.Reset()
-					inCell = false
-					if int64(out.Len())+tableBytes < maxBytes {
-						curRow = append(curRow, cellText)
-						tableBytes += int64(len(cellText)) + 3
-					} else {
-						res.Truncated = true
-					}
+				if tableDepth == 1 {
+					flushCell()
 				}
 			case "tr":
 				if tableDepth == 1 {
-					if inCell {
-						cellText := collapseInlineSpaces(cellBuf.String())
-						cellBuf.Reset()
-						inCell = false
-						if int64(out.Len())+tableBytes < maxBytes {
-							curRow = append(curRow, cellText)
-							tableBytes += int64(len(cellText)) + 3
-						} else {
-							res.Truncated = true
-						}
-					}
+					flushCell()
 					if len(curRow) > 0 {
 						tableRows = append(tableRows, curRow)
 						curRow = nil
@@ -607,6 +613,8 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 			case "p", "div", "section", "article", "header", "footer", "main", "aside", "blockquote", "li", "dt", "dd", "figure":
 				if tableDepth == 0 {
 					flushPara()
+				} else if tableDepth == 1 {
+					separateCellBlock()
 				}
 			}
 			continue
@@ -631,6 +639,8 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 				flushPara()
 				headingLevel = int(tagName[1] - '0')
 				headingBuf.Reset()
+			} else if tableDepth == 1 {
+				separateCellBlock()
 			}
 		case "caption":
 			if !isSelfClosing {
@@ -648,6 +658,8 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 				flushPara()
 				inPre = true
 				preBuf.Reset()
+			} else if tableDepth == 1 {
+				separateCellBlock()
 			}
 		case "table":
 			if tableDepth == 0 {
@@ -661,11 +673,7 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 			}
 		case "tr":
 			if tableDepth == 1 {
-				if inCell {
-					curRow = append(curRow, collapseInlineSpaces(cellBuf.String()))
-					cellBuf.Reset()
-					inCell = false
-				}
+				flushCell()
 				if len(curRow) > 0 {
 					tableRows = append(tableRows, curRow)
 				}
@@ -673,11 +681,10 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 			}
 		case "td", "th":
 			if tableDepth == 1 {
-				if inCell {
-					curRow = append(curRow, collapseInlineSpaces(cellBuf.String()))
-					cellBuf.Reset()
+				flushCell()
+				if !res.Truncated {
+					inCell = true
 				}
-				inCell = true
 			}
 		case "br":
 			if tableDepth == 1 && inCell {
@@ -690,15 +697,21 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		case "hr":
 			if tableDepth == 0 {
 				flushPara()
+			} else if tableDepth == 1 {
+				separateCellBlock()
 			}
 		case "li":
 			if tableDepth == 0 {
 				flushPara()
 				paraBuf.WriteString("- ")
+			} else if tableDepth == 1 {
+				separateCellBlock()
 			}
 		case "p", "div", "section", "article", "header", "footer", "main", "aside", "blockquote", "dt", "dd", "figure":
 			if tableDepth == 0 {
 				flushPara()
+			} else if tableDepth == 1 {
+				separateCellBlock()
 			}
 		}
 	}
