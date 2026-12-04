@@ -1381,14 +1381,15 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 			}
 			hasPDFMetaFilter := strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0
 			if hasPDFMetaFilter {
-				if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+				includeHTML := e.store != nil && e.store.Config().EffectiveIndexRichDocs()
+				if docPath, hasChangedDoc := ov.firstChangedStructuredDoc(includeHTML); hasChangedDoc {
 					refLabel := strings.TrimSpace(opts.Ref)
 					if refLabel == "" {
 						refLabel = ov.TargetSHA
 					}
 					return Response{}, fmt.Errorf(
-						"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
-						refLabel, pdfPath, ov.BaseSHA,
+						"commit-pinned ref failed closed: page/author filters cannot be served for ref %q because document %q changed relative to indexed commit %s",
+						refLabel, docPath, ov.BaseSHA,
 					)
 				}
 			}
@@ -2604,10 +2605,11 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 			return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
 		}
 		if !ov.isFastPath() && (strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0) {
-			if pdfPath, hasChangedPDF := ov.firstChangedPDF(); hasChangedPDF {
+			includeHTML := e.store != nil && e.store.Config().EffectiveIndexRichDocs()
+			if docPath, hasChangedDoc := ov.firstChangedStructuredDoc(includeHTML); hasChangedDoc {
 				return Response{}, fmt.Errorf(
-					"commit-pinned ref failed closed: pdf page/author filters cannot be served for ref %q because PDF %q changed relative to indexed commit %s",
-					strings.TrimSpace(opts.Ref), pdfPath, ov.BaseSHA,
+					"commit-pinned ref failed closed: page/author filters cannot be served for ref %q because document %q changed relative to indexed commit %s",
+					strings.TrimSpace(opts.Ref), docPath, ov.BaseSHA,
 				)
 			}
 		}
@@ -3565,6 +3567,16 @@ func isPDFPath(p string) bool {
 func isRichDocBinaryPath(p string) bool {
 	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
 	case ".docx", ".xlsx", ".pptx", ".epub":
+		return true
+	default:
+		return false
+	}
+}
+
+// isHTMLDocPath reports whether path has an .html or .htm extension.
+func isHTMLDocPath(p string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(p))) {
+	case ".html", ".htm":
 		return true
 	default:
 		return false
