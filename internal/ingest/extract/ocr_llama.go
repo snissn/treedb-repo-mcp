@@ -211,7 +211,7 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
 			return fmt.Errorf("%w: page %d: truncated OCR completion (finish_reason=length)", ErrOCRTransient, pageNum)
 		}
-		decoded = strings.TrimSpace(decoded)
+		decoded = strings.TrimSpace(stripEmptyThinkWrapper(decoded))
 		if decoded == "" {
 			return fmt.Errorf("%w: page %d: empty transcription from /v1/chat/completions", ErrOCRTransient, pageNum)
 		}
@@ -242,6 +242,24 @@ func (o *LlamaPageOCR) OCRPage(ctx context.Context, imagePath string, pageNum in
 		return "", fmt.Errorf("%w: page %d: %v", ErrOCRTransient, pageNum, err)
 	}
 	return text, nil
+}
+
+// stripEmptyThinkWrapper removes a leading empty <think>...</think> block that
+// llama-server chat templates can emit even when --reasoning-budget 0 is set.
+func stripEmptyThinkWrapper(s string) string {
+	trimmed := strings.TrimSpace(s)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "<think>") {
+		return s
+	}
+	end := strings.Index(lower, "</think>")
+	if end < 0 {
+		return s
+	}
+	if strings.TrimSpace(trimmed[len("<think>"):end]) != "" {
+		return s
+	}
+	return strings.TrimSpace(trimmed[end+len("</think>"):])
 }
 
 // decodeChatCompletionContent extracts choices[0].message.content and
