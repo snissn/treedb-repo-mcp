@@ -9,8 +9,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/buger/jsonparser"
+	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
@@ -358,8 +360,14 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 
 	nowUnix := time.Now().UTC().Unix()
 	created := make([]serverMemoryEntity, 0, len(entities))
+	ids := make([][]byte, 0, len(entities))
+	docs := make([][]byte, 0, len(entities))
+	var embedTexts [][]byte
+	hasVectors := s.store.HasMemoryVectors()
+	if hasVectors {
+		embedTexts = make([][]byte, 0, len(entities))
+	}
 	seen := make(map[string]struct{}, len(entities))
-	vectorsTouched := false
 
 	for _, ent := range entities {
 		if ent.Name == "" {
@@ -379,23 +387,38 @@ func (s *Server) handleSMCreateEntities(ctx context.Context, args jsoncodec.RawM
 		}
 
 		ent.Observations = dedupeStringsPreserveOrder(ent.Observations)
-		if err := s.persistSMEntityLocked(ctx, id, ent, 1, nowUnix, nowUnix, false); err != nil {
+		raw, err := encodeSMEntityRecord(id, ent, 1, nowUnix, nowUnix)
+		if err != nil {
 			return errToolResult("create entity: " + err.Error())
 		}
-		if s.store.HasMemoryVectors() {
-			vectorsTouched = true
+		ids = append(ids, []byte(id))
+		docs = append(docs, raw)
+		if hasVectors {
+			embedText := ent.Name + " " + ent.EntityType + "\n" + strings.Join(ent.Observations, "\n")
+			embedTexts = append(embedTexts, []byte(embedText))
 		}
 		created = append(created, ent)
 	}
 
 	if len(created) > 0 {
-		if vectorsTouched {
+		if !hasVectors {
+			if _, err := doccodec.InsertBatchJSON(s.store.AgentMemories, ids, docs); err != nil {
+				return errToolResult("insert entities: " + err.Error())
+			}
+		} else {
+			vecs, err := s.store.EmbedTexts(ctx, embedTexts)
+			if err != nil {
+				return errToolResult("embed entities: " + err.Error())
+			}
+			if err := s.store.InsertBatchWithVectors(s.store.AgentMemories, ids, docs, vecs); err != nil {
+				return errToolResult("insert vector entities: " + err.Error())
+			}
 			if err := s.store.RebuildVectorIndexesContext(ctx, s.store.AgentMemories); err != nil {
 				return errToolResult("rebuild vector index: " + err.Error())
 			}
 		}
-		if err := s.store.SyncDurable(); err != nil {
-			return errToolResult("sync durable: " + err.Error())
+		if err := s.flushSMWritesLocked(); err != nil {
+			return errToolResult("flush writes: " + err.Error())
 		}
 	}
 	return jsonToolResult(created)
@@ -467,8 +490,8 @@ func (s *Server) handleSMCreateRelations(_ context.Context, args jsoncodec.RawMe
 		if _, err := doccodec.InsertBatchJSON(s.store.MemoryEdges, ids, docs); err != nil {
 			return errToolResult("insert relations: " + err.Error())
 		}
-		if err := s.store.SyncDurable(); err != nil {
-			return errToolResult("sync durable: " + err.Error())
+		if err := s.flushSMWritesLocked(); err != nil {
+			return errToolResult("flush writes: " + err.Error())
 		}
 	}
 	return jsonToolResult(created)
@@ -563,8 +586,8 @@ func (s *Server) handleSMAddObservations(ctx context.Context, args jsoncodec.Raw
 				return errToolResult("rebuild vector index: " + err.Error())
 			}
 		}
-		if err := s.store.SyncDurable(); err != nil {
-			return errToolResult("sync durable: " + err.Error())
+		if err := s.flushSMWritesLocked(); err != nil {
+			return errToolResult("flush writes: " + err.Error())
 		}
 	}
 	return jsonToolResult(results)
@@ -637,8 +660,8 @@ func (s *Server) handleSMDeleteEntities(ctx context.Context, args jsoncodec.RawM
 		}
 	}
 	if deletedEntities || deletedEdges {
-		if err := s.store.SyncDurable(); err != nil {
-			return errToolResult("sync durable: " + err.Error())
+		if err := s.flushSMWritesLocked(); err != nil {
+			return errToolResult("flush writes: " + err.Error())
 		}
 	}
 	return textToolResult("Entities deleted successfully")
@@ -712,8 +735,8 @@ func (s *Server) handleSMDeleteObservations(ctx context.Context, args jsoncodec.
 				return errToolResult("rebuild vector index: " + err.Error())
 			}
 		}
-		if err := s.store.SyncDurable(); err != nil {
-			return errToolResult("sync durable: " + err.Error())
+		if err := s.flushSMWritesLocked(); err != nil {
+			return errToolResult("flush writes: " + err.Error())
 		}
 	}
 	return textToolResult("Observations deleted successfully")
@@ -745,8 +768,8 @@ func (s *Server) handleSMDeleteRelations(_ context.Context, args jsoncodec.RawMe
 		}
 	}
 	if deleted {
-		if err := s.store.SyncDurable(); err != nil {
-			return errToolResult("sync durable: " + err.Error())
+		if err := s.flushSMWritesLocked(); err != nil {
+			return errToolResult("flush writes: " + err.Error())
 		}
 	}
 	return textToolResult("Relations deleted successfully")
@@ -772,30 +795,76 @@ func (s *Server) handleSMSearchNodes(args jsoncodec.RawMessage) toolCallResult {
 	s.compatMu.Lock()
 	defer s.compatMu.Unlock()
 
-	graph, err := s.loadFullSMGraphLocked()
-	if err != nil {
-		return errToolResult("search nodes: " + err.Error())
-	}
 	q := strings.ToLower(query)
-	matchedEntities := make([]serverMemoryEntity, 0)
+	var matchedEntities []serverMemoryEntity
 	matchedNames := make(map[string]struct{})
-	for _, ent := range graph.Entities {
-		hit := strings.Contains(strings.ToLower(ent.Name), q) ||
-			strings.Contains(strings.ToLower(ent.EntityType), q)
-		if !hit {
-			for _, obs := range ent.Observations {
-				if strings.Contains(strings.ToLower(obs), q) {
-					hit = true
-					break
+
+	// Fast path: use TreeDB's lexical BM25 text index when query has an indexable
+	// alphanumeric token, then verify exact case-insensitive substring parity.
+	usedFastPath := false
+	if q != "" && smQueryHasAlnumToken(q) {
+		tResp, tErr := s.store.AgentMemories.SearchText(collections.TextSearchOptions{
+			IndexName:          store.TextIndexName,
+			Query:              query,
+			QueryMode:          collections.TextSearchQueryModeLiteral,
+			Operator:           collections.TextSearchOperatorAND,
+			TopK:               10000,
+			CandidateLimit:     10000,
+			MaxPostingsScanned: 262144,
+			IncludeDocuments:   true,
+		})
+		if tErr == nil && len(tResp.Results) > 0 {
+			if mErr := doccodec.MaterializeTextResults(s.store.AgentMemories, tResp.Results); mErr == nil {
+				candidates := make([]serverMemoryEntity, 0, len(tResp.Results))
+				candNames := make(map[string]struct{}, len(tResp.Results))
+				for _, r := range tResp.Results {
+					if len(r.Document) == 0 {
+						continue
+					}
+					var rec memory.MemoryRecord
+					if memory.DecodeMemoryRecord(r.Document, &rec) != nil || !rec.Active || rec.Namespace != serverMemoryNamespace {
+						continue
+					}
+					ent, ok := decodeSMEntityPayload(rec)
+					if !ok || !smEntityMatchesQuery(ent, q) {
+						continue
+					}
+					if _, dup := candNames[ent.Name]; dup {
+						continue
+					}
+					candidates = append(candidates, ent)
+					candNames[ent.Name] = struct{}{}
+				}
+				if len(candidates) > 0 {
+					sort.Slice(candidates, func(i, j int) bool {
+						return candidates[i].Name < candidates[j].Name
+					})
+					matchedEntities = candidates
+					matchedNames = candNames
+					usedFastPath = true
 				}
 			}
 		}
-		if hit {
-			matchedEntities = append(matchedEntities, ent)
-			matchedNames[ent.Name] = struct{}{}
+	}
+
+	if !usedFastPath {
+		allEntities, err := s.loadAllSMEntitiesLocked()
+		if err != nil {
+			return errToolResult("search nodes: " + err.Error())
+		}
+		matchedEntities = make([]serverMemoryEntity, 0)
+		for _, ent := range allEntities {
+			if smEntityMatchesQuery(ent, q) {
+				matchedEntities = append(matchedEntities, ent)
+				matchedNames[ent.Name] = struct{}{}
+			}
 		}
 	}
-	matchedRelations := filterSMRelations(graph.Relations, matchedNames)
+
+	matchedRelations, err := s.loadSMRelationsBetweenLocked(matchedNames)
+	if err != nil {
+		return errToolResult("load relations: " + err.Error())
+	}
 	return jsonToolResult(serverMemoryGraph{
 		Entities:  matchedEntities,
 		Relations: matchedRelations,
@@ -831,41 +900,67 @@ func (s *Server) handleSMOpenNodes(args jsoncodec.RawMessage) toolCallResult {
 		return matchedEntities[i].Name < matchedEntities[j].Name
 	})
 
-	allRelations, err := s.loadAllSMRelationsLocked()
+	matchedRelations, err := s.loadSMRelationsBetweenLocked(matchedNames)
 	if err != nil {
 		return errToolResult("load relations: " + err.Error())
 	}
-	matchedRelations := filterSMRelations(allRelations, matchedNames)
 	return jsonToolResult(serverMemoryGraph{
 		Entities:  matchedEntities,
 		Relations: matchedRelations,
 	})
 }
 
-func filterSMRelations(rels []serverMemoryRelation, allowed map[string]struct{}) []serverMemoryRelation {
-	out := make([]serverMemoryRelation, 0)
-	for _, r := range rels {
-		if _, okFrom := allowed[r.From]; !okFrom {
-			continue
+func smQueryHasAlnumToken(q string) bool {
+	run := 0
+	for _, r := range q {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			run++
+			if run >= 2 {
+				return true
+			}
+		} else {
+			run = 0
 		}
-		if _, okTo := allowed[r.To]; !okTo {
-			continue
-		}
-		out = append(out, r)
 	}
-	return out
+	return false
 }
 
-func (s *Server) loadFullSMGraphLocked() (serverMemoryGraph, error) {
+func smEntityMatchesQuery(ent serverMemoryEntity, lowerQuery string) bool {
+	if lowerQuery == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(ent.Name), lowerQuery) ||
+		strings.Contains(strings.ToLower(ent.EntityType), lowerQuery) {
+		return true
+	}
+	for _, obs := range ent.Observations {
+		if strings.Contains(strings.ToLower(obs), lowerQuery) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) flushSMWritesLocked() error {
+	if s.store.ReadOnly() {
+		return nil
+	}
+	if mgr := s.store.Manager(); mgr != nil {
+		return mgr.FlushAll()
+	}
+	return nil
+}
+
+func (s *Server) loadAllSMEntitiesLocked() ([]serverMemoryEntity, error) {
 	entities := make([]serverMemoryEntity, 0)
 	ids, err := s.store.AgentMemories.FindByIndexValue("namespace", serverMemoryNamespace)
 	if err != nil {
-		return serverMemoryGraph{}, err
+		return nil, err
 	}
 	if len(ids) > 0 {
 		reader, err := doccodec.NewReader(s.store.AgentMemories)
 		if err != nil {
-			return serverMemoryGraph{}, err
+			return nil, err
 		}
 		var rawBuf []byte
 		for _, id := range ids {
@@ -888,7 +983,74 @@ func (s *Server) loadFullSMGraphLocked() (serverMemoryGraph, error) {
 	sort.Slice(entities, func(i, j int) bool {
 		return entities[i].Name < entities[j].Name
 	})
+	return entities, nil
+}
 
+func (s *Server) loadSMRelationsBetweenLocked(allowed map[string]struct{}) ([]serverMemoryRelation, error) {
+	relations := make([]serverMemoryRelation, 0)
+	if len(allowed) == 0 {
+		return relations, nil
+	}
+	srcKeys := make(map[string]struct{}, len(allowed))
+	for name := range allowed {
+		srcKeys[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+	}
+	reader, err := doccodec.NewReader(s.store.MemoryEdges)
+	if err != nil {
+		return nil, err
+	}
+	var rawBuf []byte
+	seenEdges := make(map[string]struct{})
+	for srcKey := range srcKeys {
+		edgeIDs, err := s.store.MemoryEdges.FindByIndexValue("src_entity", srcKey)
+		if err != nil {
+			return nil, err
+		}
+		for _, eid := range edgeIDs {
+			eidStr := string(eid)
+			if _, dup := seenEdges[eidStr]; dup {
+				continue
+			}
+			seenEdges[eidStr] = struct{}{}
+			raw, nextBuf, found, err := reader.GetIntoJSON(eid, rawBuf)
+			rawBuf = nextBuf
+			if err != nil || !found || len(raw) == 0 {
+				continue
+			}
+			var rec memory.EdgeRecord
+			if memory.DecodeEdgeRecord(raw, &rec) != nil || !rec.Active || rec.Namespace != serverMemoryNamespace {
+				continue
+			}
+			if _, okFrom := allowed[rec.SrcLabel]; !okFrom {
+				continue
+			}
+			if _, okTo := allowed[rec.DstLabel]; !okTo {
+				continue
+			}
+			relations = append(relations, serverMemoryRelation{
+				From:         rec.SrcLabel,
+				To:           rec.DstLabel,
+				RelationType: rec.Relation,
+			})
+		}
+	}
+	sort.Slice(relations, func(i, j int) bool {
+		if relations[i].From != relations[j].From {
+			return relations[i].From < relations[j].From
+		}
+		if relations[i].RelationType != relations[j].RelationType {
+			return relations[i].RelationType < relations[j].RelationType
+		}
+		return relations[i].To < relations[j].To
+	})
+	return relations, nil
+}
+
+func (s *Server) loadFullSMGraphLocked() (serverMemoryGraph, error) {
+	entities, err := s.loadAllSMEntitiesLocked()
+	if err != nil {
+		return serverMemoryGraph{}, err
+	}
 	relations, err := s.loadAllSMRelationsLocked()
 	if err != nil {
 		return serverMemoryGraph{}, err
@@ -967,7 +1129,7 @@ func (s *Server) loadSMEntityRecordByIDLocked(id string) (memory.MemoryRecord, s
 	return rec, ent, true, nil
 }
 
-func (s *Server) persistSMEntityLocked(ctx context.Context, id string, ent serverMemoryEntity, version int, createdAt, updatedAt int64, isReplace bool) error {
+func encodeSMEntityRecord(id string, ent serverMemoryEntity, version int, createdAt, updatedAt int64) ([]byte, error) {
 	if ent.Observations == nil {
 		ent.Observations = []string{}
 	}
@@ -975,11 +1137,11 @@ func (s *Server) persistSMEntityLocked(ctx context.Context, id string, ent serve
 	scanFields = append(scanFields, ent.Name, ent.EntityType)
 	scanFields = append(scanFields, ent.Observations...)
 	if err := memory.ScanSecrets(scanFields...); err != nil {
-		return err
+		return nil, err
 	}
 	bodyBytes, err := jsoncodec.Marshal(ent)
 	if err != nil {
-		return fmt.Errorf("encode entity payload: %w", err)
+		return nil, fmt.Errorf("encode entity payload: %w", err)
 	}
 	tags := []string{}
 	if ent.EntityType != "" {
@@ -1005,7 +1167,15 @@ func (s *Server) persistSMEntityLocked(ctx context.Context, id string, ent serve
 	}
 	raw, err := jsoncodec.Marshal(&rec)
 	if err != nil {
-		return fmt.Errorf("encode memory record: %w", err)
+		return nil, fmt.Errorf("encode memory record: %w", err)
+	}
+	return raw, nil
+}
+
+func (s *Server) persistSMEntityLocked(ctx context.Context, id string, ent serverMemoryEntity, version int, createdAt, updatedAt int64, isReplace bool) error {
+	raw, err := encodeSMEntityRecord(id, ent, version, createdAt, updatedAt)
+	if err != nil {
+		return err
 	}
 	idBytes := []byte(id)
 	if !s.store.HasMemoryVectors() {
