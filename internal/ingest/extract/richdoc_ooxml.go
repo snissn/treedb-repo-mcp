@@ -329,7 +329,7 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 					}
 				}
 			case "pageBreakBefore":
-				if inParagraph && tableDepth == 0 && curPage.Len() > 0 {
+				if inParagraph && tableDepth == 0 && curPage.Len() > 0 && ooxmlToggleEnabled(t.Attr) {
 					flushPage()
 				}
 			case "t":
@@ -1244,4 +1244,21 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitl
 		flushPendingTable()
 	}
 	return slideTitle, strings.Join(bodyParts, "\n\n"), truncated, nil
+}
+
+// ooxmlToggleEnabled evaluates an OOXML ST_OnOff toggle element (e.g.
+// <w:pageBreakBefore w:val="0"/>). Per OOXML, omitting val defaults to enabled;
+// "0", "false", and "off" (case-insensitive) explicitly disable the property.
+func ooxmlToggleEnabled(attrs []xml.Attr) bool {
+	for _, a := range attrs {
+		if a.Name.Local == "val" {
+			switch strings.ToLower(strings.TrimSpace(a.Value)) {
+			case "0", "false", "off":
+				return false
+			default:
+				return true
+			}
+		}
+	}
+	return true
 }

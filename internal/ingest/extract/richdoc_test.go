@@ -720,6 +720,42 @@ func (panicTestRichDocExtractor) Extract(context.Context, string, ExtractOptions
 	panic("simulated parser panic")
 }
 
+func TestRichDocExtractorDOCXDisabledPageBreakBefore(t *testing.T) {
+	docXML := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>First paragraph on page one</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore w:val="0"/></w:pPr><w:r><w:t>Second paragraph val zero</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore w:val="false"/></w:pPr><w:r><w:t>Third paragraph val false</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore w:val="OFF"/></w:pPr><w:r><w:t>Fourth paragraph val off</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Fifth paragraph starts page two</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	raw := buildTestZip(t, map[string]string{
+		"word/document.xml": docXML,
+	})
+	p := filepath.Join(t.TempDir(), "breaks.docx")
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{MaxPages: 1})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if len(doc.Pages) != 1 {
+		t.Fatalf("expected 1 page under MaxPages=1, got %d", len(doc.Pages))
+	}
+	for _, want := range []string{"First paragraph", "Second paragraph val zero", "Third paragraph val false", "Fourth paragraph val off"} {
+		if !strings.Contains(doc.Pages[0].Text, want) {
+			t.Fatalf("page 1 missing %q (disabled pageBreakBefore split page): %q", want, doc.Pages[0].Text)
+		}
+	}
+	if strings.Contains(doc.Pages[0].Text, "Fifth paragraph starts page two") {
+		t.Fatalf("enabled <w:pageBreakBefore/> should start page 2, got on page 1: %q", doc.Pages[0].Text)
+	}
+}
+
 func BenchmarkExtractRichDocs(b *testing.B) {
 	dir := b.TempDir()
 	fixtures := []struct {
