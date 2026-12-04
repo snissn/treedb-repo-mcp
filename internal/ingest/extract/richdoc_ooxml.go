@@ -366,6 +366,10 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, f *os.File, size int
 				if inParagraph {
 					paraBuf.WriteByte(' ')
 				}
+			case "cr":
+				if inParagraph {
+					paraBuf.WriteByte('\n')
+				}
 			case "br":
 				if inParagraph {
 					isPageBreak := false

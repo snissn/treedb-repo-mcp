@@ -821,6 +821,32 @@ func TestRichDocExtractorDOCXNestedTextboxPreservesOuterParagraph(t *testing.T) 
 	}
 }
 
+func TestRichDocExtractorDOCXCarriageReturnPreservesSeparation(t *testing.T) {
+	docXML := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Revenue</w:t><w:cr/><w:t>Forecast</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+	p := filepath.Join(t.TempDir(), "cr.docx")
+	if err := os.WriteFile(p, buildTestZip(t, map[string]string{"word/document.xml": docXML}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := SafeExtract(context.Background(), NewRichDocExtractor(), p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract cr docx: %v", err)
+	}
+	got := doc.Pages[0].Text
+	if strings.Contains(got, "RevenueForecast") {
+		t.Fatalf("expected <w:cr/> to separate Revenue and Forecast, got: %q", got)
+	}
+	if !strings.Contains(got, "Revenue\nForecast") {
+		t.Fatalf("expected Revenue\\nForecast, got: %q", got)
+	}
+}
+
 func TestRichDocExtractorHTMLImplicitCellsBudgetAndBlockSeparators(t *testing.T) {
 	ext := NewRichDocExtractor()
 
