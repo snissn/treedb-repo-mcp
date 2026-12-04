@@ -16,12 +16,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/buger/jsonparser"
 	"github.com/fsnotify/fsnotify"
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
-	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/localembed"
@@ -69,21 +67,17 @@ func computeCorpusCounts(st *store.Store) corpusCounts {
 		return out
 	}
 	if st.DocOutlines != nil {
-		n, err := st.DocOutlines.EstimatedDocumentCount()
-		if err == nil && n > 0 {
+		if n, err := st.DocOutlines.EstimatedDocumentCount(); err == nil && n > 0 {
 			out.docOutlines = int(n)
-			_ = doccodec.ForEachJSON(st.DocOutlines, 256, func(_, raw []byte) error {
-				_, _ = jsonparser.ArrayEach(raw, func(_ []byte, _ jsonparser.ValueType, _ int, _ error) {
-					out.captionAnchors++
-				}, "captions")
-				return nil
-			})
 		}
 	}
 	if st.DocEdges != nil {
 		if n, err := st.DocEdges.EstimatedDocumentCount(); err == nil && n > 0 {
 			out.docEdges = int(n)
 		}
+	}
+	if rec, ok, err := st.GetSyncState("repo"); err == nil && ok && rec.CaptionAnchorsCount > 0 {
+		out.captionAnchors = rec.CaptionAnchorsCount
 	}
 	return out
 }

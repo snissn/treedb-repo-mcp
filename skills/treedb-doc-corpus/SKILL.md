@@ -19,17 +19,17 @@ Use `treedb` MCP tools **first** whenever researching, auditing, or synthesizing
      {"repo": "<corpus>", "path": "papers/example.pdf", "outline": true}
      ```
    - This performs an **O(1)** lookup in TreeDB's `doc_outlines` collection and returns the document title, authors, total pages, Table of Contents (headings with page ranges), and deterministic figure/table caption anchors (`captions`) with exact page numbers.
-3. **Step 2 — Targeted Lexical/Hybrid Search (`search_code` / `phrase_search`):**
+3. **Step 2 — Targeted Lexical/Hybrid Search (`search` / `phrase_search`):**
    - Narrow to relevant documents and pages using structured document filters:
-     - `search_code(repo="<corpus>", query="...", response_mode="locations"|"passage", author="...", page_min=1, page_max=20, top_k=12)`
-     - `phrase_search(repo="<corpus>", phrase="...", author="...", page_min=..., page_max=..., response_mode="locations"|"passage", top_k=20)`
+     - `search(repo="<corpus>", query="...", response_mode="locations"|"passage", author="...", page_min=1, page_max=20, top_k=12)`
+     - `phrase_search(repo="<corpus>", phrase="...", ext="pdf", response_mode="locations"|"passage", top_k=20)`
    - Start with `response_mode="locations"` when surveying many papers, then switch to `"passage"` or bounded page reads for finalists.
 4. **Step 3 — Cross-Document Citation Graph (`doc_graph`):**
    - Trace citations across papers, RFCs, DOIs, arXiv IDs, and internal document links in `<1 ms` using TreeDB's `doc_edges` index:
-     - `doc_graph(repo="<corpus>", mode="summary", path="papers/example.pdf")` — top outgoing citations & incoming referrers.
+     - `doc_graph(repo="<corpus>", mode="summary")` — corpus-wide citation summary & top cited targets.
      - `doc_graph(repo="<corpus>", mode="citations", path="papers/example.pdf")` — outgoing references from a document.
      - `doc_graph(repo="<corpus>", mode="cited_by", target="arxiv:1706.03762")` (or `path="papers/base.pdf"`) — documents citing a target.
-     - `doc_graph(repo="<corpus>", mode="path", path="papers/a.pdf", target="papers/b.pdf")` — shortest citation chain between two documents.
+     - `doc_graph(repo="<corpus>", mode="path", path="papers/a.pdf", target_path="papers/b.pdf")` — shortest citation chain between two documents.
 5. **Step 4 — Bounded Page-Window Reads (`get_file_context(start_page, end_page)`):**
    - Fetch only the exact page range identified by `outline=true`, `search_code`, or `doc_graph`:
      ```json
@@ -46,17 +46,18 @@ Use `treedb` MCP tools **first** whenever researching, auditing, or synthesizing
 ## Mounting Local Folders & Portable Document Packs
 
 - **Mount a local folder (`--dir` + `--profile=docs`):**
-  - Serve a local folder of PDFs and rich documents directly:
+  - Sync and serve a local folder of PDFs and rich documents directly:
     ```sh
-    treedb-repo-mcp serve --dir ~/Papers --profile=docs
+    treedb-repo-mcp sync --dir ~/Papers --data-dir ~/.local/share/treedb-papers
+    treedb-repo-mcp mcp --dir ~/Papers --data-dir ~/.local/share/treedb-papers --profile=docs
     ```
   - Or add it to a multi-repo registry:
     ```sh
-    treedb-repo-mcp repo add --dir ~/Papers --profile=docs
+    treedb-repo-mcp repo add ~/Papers
     ```
   - On a loopback-local multi-repo daemon, you can also mount local folders from `/dashboard` (`Mount Local Folder (--dir)`).
-- **Query remote published `.treedbpack` archives without full download (`--remote-range`):**
-  - Attach read-only to a hosted document pack over HTTP Range requests:
+- **Query remote published document packs without full download (`--pack` + `--remote-range`):**
+  - Attach read-only to a hosted HTTP/S3/R2 or GitHub Release document pack over HTTP Range requests:
     ```sh
-    treedb-repo-mcp mcp --remote-range https://example.com/packs/corpus.treedbpack
+    treedb-repo-mcp mcp --pack https://example.com/packs/corpus/ --remote-range --profile=docs
     ```
