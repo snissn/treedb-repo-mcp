@@ -922,24 +922,38 @@ func buildQueryPlan(c *QueryClause) queryPlan {
 			}
 		}
 		shouldRequired := len(c.Bool.Must) == 0 && len(c.Bool.Filter) == 0 && len(c.Bool.MustNot) == 0
+		minShould := 0
 		if c.Bool.HasMinimumShouldMatch {
-			shouldRequired = c.Bool.MinimumShouldMatch > 0
+			minShould = c.Bool.MinimumShouldMatch
+			shouldRequired = minShould > 0
+		} else if shouldRequired && len(c.Bool.Should) > 0 {
+			minShould = 1
 		}
 		if textClauseCount == 1 && singlePhrase != nil && (!shouldRequired || len(c.Bool.Should) == 0) {
 			return queryPlan{isPhrase: true, phrase: singlePhrase.Query, slop: singlePhrase.Slop}
 		}
-		if shouldRequired {
+		if shouldRequired && len(c.Bool.Should) > 0 {
+			nonTextShould := 0
+			var shouldTextParts []string
 			for _, s := range c.Bool.Should {
 				switch s.Kind {
 				case QueryMatch, QueryMultiMatch, QueryMatchPhrase:
-					textParts = append(textParts, s.Query)
-					op = "or"
+					shouldTextParts = append(shouldTextParts, s.Query)
 				case QuerySimpleQueryString:
 					if pq := strings.TrimSpace(s.SQS.PositiveQuery()); pq != "" {
-						textParts = append(textParts, pq)
+						shouldTextParts = append(shouldTextParts, pq)
+					} else {
+						nonTextShould++
 					}
-					op = "or"
+				default:
+					nonTextShould++
 				}
+			}
+			// Only use should text clauses to restrict candidates when non-text
+			// should clauses cannot independently satisfy minShould.
+			if nonTextShould < minShould && len(shouldTextParts) > 0 {
+				textParts = append(textParts, shouldTextParts...)
+				op = "or"
 			}
 		}
 		q := strings.TrimSpace(strings.Join(textParts, " "))

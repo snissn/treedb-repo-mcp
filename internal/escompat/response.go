@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
 
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
@@ -386,24 +387,45 @@ func highlightFragment(text string, lowerTerms []string, pre, post string, maxCh
 	if len(lowerTerms) == 0 {
 		return window
 	}
-	// Wrap case-insensitive occurrences of lowerTerms in window.
+	// Wrap case-insensitive occurrences of lowerTerms in window using rune
+	// positions so Unicode characters whose lowercase form changes UTF-8 byte
+	// length (e.g. 'İ') never cause out-of-bounds slicing.
+	origRunes := []rune(window)
+	lowerRunes := make([]rune, len(origRunes))
+	for idx, r := range origRunes {
+		lowerRunes[idx] = unicode.ToLower(r)
+	}
+	termRunes := make([][]rune, 0, len(lowerTerms))
+	for _, t := range lowerTerms {
+		if tr := []rune(t); len(tr) > 0 {
+			termRunes = append(termRunes, tr)
+		}
+	}
 	var b strings.Builder
-	wLower := strings.ToLower(window)
 	i := 0
-	for i < len(window) {
+	for i < len(origRunes) {
 		matchedLen := 0
-		for _, t := range lowerTerms {
-			if len(t) > matchedLen && strings.HasPrefix(wLower[i:], t) {
-				matchedLen = len(t)
+		for _, tr := range termRunes {
+			if len(tr) > matchedLen && i+len(tr) <= len(lowerRunes) {
+				ok := true
+				for k := range tr {
+					if lowerRunes[i+k] != tr[k] {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					matchedLen = len(tr)
+				}
 			}
 		}
 		if matchedLen > 0 {
 			b.WriteString(pre)
-			b.WriteString(window[i : i+matchedLen])
+			b.WriteString(string(origRunes[i : i+matchedLen]))
 			b.WriteString(post)
 			i += matchedLen
 		} else {
-			b.WriteByte(window[i])
+			b.WriteRune(origRunes[i])
 			i++
 		}
 	}

@@ -5,6 +5,10 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
 // SQSNodeKind identifies an AST node in a parsed simple_query_string expression.
@@ -472,6 +476,15 @@ func evalSQSNode(n *SQSNode, docToks []string, tokSet map[string]struct{}) bool 
 // tokenizeForMatch splits text into lowercase alphanumeric tokens, splitting on
 // punctuation, whitespace, and underscores (aligned with code/text token matching).
 func tokenizeForMatch(s string) []string {
+	if toks, err := collections.AnalyzeTextWithOptions(store.TextAnalyzer, store.TextAnalyzerOptions(), s); err == nil {
+		out := make([]string, 0, len(toks))
+		for _, tok := range toks {
+			if tok.Term != "" {
+				out = append(out, tok.Term)
+			}
+		}
+		return out
+	}
 	var out []string
 	var cur strings.Builder
 	flush := func() {
