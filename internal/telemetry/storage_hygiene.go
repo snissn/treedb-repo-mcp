@@ -466,7 +466,16 @@ func InspectStoreStorageHygiene(ctx context.Context, target string, st *store.St
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	snap := st.InspectStorageHygiene(ctx)
+	return InspectStorageHygieneSnapshot(ctx, target, st.InspectStorageHygiene(ctx))
+}
+
+// InspectStorageHygieneSnapshot converts a store.StorageHygieneSnapshot (from a
+// repo Store, global-memory Store, or dedicated TraceStore) into a full
+// DBStorageHygiene report including orphaned-dir scans and warning evaluation.
+func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap store.StorageHygieneSnapshot) DBStorageHygiene {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return DBStorageHygiene{
 			Target:  target,

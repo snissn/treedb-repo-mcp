@@ -57,6 +57,83 @@ func TestSecretScanningGate(t *testing.T) {
 	}
 }
 
+func TestRedactSecrets_PreservesPromptText(t *testing.T) {
+	longPrefix := strings.Repeat("Analyze the B+Tree page split invariants in TreeDB. ", 12) // > 600 runes
+	longSuffix := strings.Repeat("Summarize compaction debt and value-log reachability. ", 12)
+
+	cases := []struct {
+		name       string
+		input      string
+		wantSecret string
+		wantChange bool
+	}{
+		{
+			name:       "github_token_in_long_prompt",
+			input:      longPrefix + "token=ghp_1234567890abcdef1234567890abcdef1234 " + longSuffix,
+			wantSecret: "ghp_1234567890abcdef1234567890abcdef1234",
+			wantChange: true,
+		},
+		{
+			name:       "openai_key_in_json_args",
+			input:      `{"prompt": "` + longPrefix + `", "key": "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", "tail": "` + longSuffix + `"}`,
+			wantSecret: "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+			wantChange: true,
+		},
+		{
+			name:       "pem_private_key_block",
+			input:      longPrefix + "\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890SECRETBODY\n-----END RSA PRIVATE KEY-----\n" + longSuffix,
+			wantSecret: "MIIEpAIBAAKCAQEA1234567890SECRETBODY",
+			wantChange: true,
+		},
+		{
+			name:       "generic_high_entropy_password",
+			input:      longPrefix + `password = "Xy7!kL9mQp2vRz8W" ` + longSuffix,
+			wantSecret: "Xy7!kL9mQp2vRz8W",
+			wantChange: true,
+		},
+		{
+			name:       "placeholder_preserved_unchanged",
+			input:      longPrefix + `api_key = "YOUR_API_KEY_EXAMPLE" ` + longSuffix,
+			wantSecret: "",
+			wantChange: false,
+		},
+		{
+			name:       "benign_long_prompt_unchanged",
+			input:      longPrefix + longSuffix,
+			wantSecret: "",
+			wantChange: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed := memory.RedactSecrets(tc.input)
+			if changed != tc.wantChange {
+				t.Fatalf("changed = %v, want %v (got=%q)", changed, tc.wantChange, got)
+			}
+			if !strings.Contains(got, longPrefix) {
+				t.Fatalf("long prefix was truncated or altered")
+			}
+			if !strings.Contains(got, longSuffix) {
+				t.Fatalf("long suffix was truncated or altered")
+			}
+			if tc.wantChange {
+				if !strings.Contains(got, "[REDACTED]") {
+					t.Fatalf("expected [REDACTED] marker in output")
+				}
+				if tc.wantSecret != "" && strings.Contains(got, tc.wantSecret) {
+					t.Fatalf("raw secret %q leaked into redacted output", tc.wantSecret)
+				}
+				if err := memory.ScanSecrets(got); err != nil {
+					t.Fatalf("redacted output still triggered ScanSecrets: %v", err)
+				}
+			} else if got != tc.input {
+				t.Fatalf("expected unchanged text when changed=false")
+			}
+		})
+	}
+}
+
 func TestAgentMemoryRetainRecallDriftVersioningAndReopen(t *testing.T) {
 	tmp := t.TempDir()
 	repoDir := filepath.Join(tmp, "repo")
