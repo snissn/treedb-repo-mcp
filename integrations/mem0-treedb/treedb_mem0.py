@@ -172,12 +172,28 @@ class TreeDBMCPClient:
             return joined
 
 
+_PAYLOAD_MARKER = "\n<!-- mem0_payload:"
+_PAYLOAD_MARKER_END = " -->"
+
+
 def _payload_to_body(payload: Dict[str, Any]) -> str:
+    text = ""
     for key in ("data", "memory", "text", "body", "content"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            text = val.strip()
+            break
+    if not text:
+        text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    meta_copy = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("treedb_id", "namespace")
+    }
+    if meta_copy:
+        encoded = json.dumps(meta_copy, sort_keys=True, separators=(",", ":"))
+        return f"{text}{_PAYLOAD_MARKER}{encoded}{_PAYLOAD_MARKER_END}"
+    return text
 
 
 def _payload_to_tags(payload: Dict[str, Any], external_id: Optional[str] = None) -> List[str]:
@@ -222,21 +238,35 @@ def _memory_view_to_output(mem: Dict[str, Any]) -> OutputData:
         else:
             user_tags.append(ts)
 
-    payload: Dict[str, Any] = {
-        "data": mem.get("body", ""),
-        "treedb_id": mem.get("id", ""),
-        "namespace": mem.get("namespace", ""),
-        "kind": mem.get("kind", "fact"),
-    }
-    if mem.get("title"):
+    raw_body = str(mem.get("body", ""))
+    embedded_payload: Dict[str, Any] = {}
+    body_text = raw_body
+    marker_idx = raw_body.rfind(_PAYLOAD_MARKER)
+    if marker_idx >= 0 and raw_body.endswith(_PAYLOAD_MARKER_END):
+        json_part = raw_body[marker_idx + len(_PAYLOAD_MARKER) : -len(_PAYLOAD_MARKER_END)]
+        try:
+            decoded = json.loads(json_part)
+            if isinstance(decoded, dict):
+                embedded_payload = decoded
+                body_text = raw_body[:marker_idx]
+        except json.JSONDecodeError:
+            pass
+
+    payload: Dict[str, Any] = dict(embedded_payload)
+    payload["data"] = embedded_payload.get("data", body_text)
+    payload["treedb_id"] = mem.get("id", "")
+    payload["namespace"] = mem.get("namespace", "")
+    payload["kind"] = mem.get("kind", payload.get("kind", "fact"))
+    if mem.get("title") and "title" not in payload:
         payload["title"] = mem["title"]
     if mem.get("created_at"):
         payload["created_at"] = mem["created_at"]
     if mem.get("updated_at"):
         payload["updated_at"] = mem["updated_at"]
-    if user_tags:
+    if user_tags and "tags" not in payload:
         payload["tags"] = user_tags
-    payload.update(metadata)
+    for k, v in metadata.items():
+        payload.setdefault(k, v)
 
     score = mem.get("score")
     return OutputData(
@@ -351,7 +381,10 @@ class TreeDBVectorStore:
         args = self._base_args()
         if query:
             args["query"] = query
-        args["top_k"] = max(1, int(limit))
+        has_custom_filter = bool(
+            filters and any(k not in ("user_id", "agent_id", "run_id", "category") for k in filters)
+        )
+        args["top_k"] = min(100, max(int(limit) * 4, 20)) if has_custom_filter else max(1, int(limit))
         if filters:
             for k in ("user_id", "agent_id", "run_id", "category"):
                 if filters.get(k):
@@ -460,7 +493,10 @@ class TreeDBVectorStore:
     ) -> List[OutputData]:
         """List active memories in this namespace with optional metadata filters."""
         args = self._base_args()
-        args["top_k"] = max(1, int(limit))
+        has_custom_filter = bool(
+            filters and any(k not in ("user_id", "agent_id", "run_id", "category") for k in filters)
+        )
+        args["top_k"] = min(100, max(int(limit) * 4, 20)) if has_custom_filter else max(1, int(limit))
         if filters:
             for k in ("user_id", "agent_id", "run_id", "category"):
                 if filters.get(k):
@@ -488,8 +524,20 @@ class TreeDBVectorStore:
         return {"name": self.collection_name, "namespace": self.namespace}
 
     def delete_col(self) -> None:
-        for item in self.list(limit=100):
-            self.delete(item.id)
+        seen_ids: set = set()
+        for _ in range(1000):
+            batch = self.list(limit=100)
+            if not batch:
+                break
+            progressed = False
+            for item in batch:
+                if item.id in seen_ids:
+                    continue
+                seen_ids.add(item.id)
+                self.delete(item.id)
+                progressed = True
+            if not progressed:
+                break
 
     def reset(self) -> None:
         self.delete_col()
@@ -510,7 +558,6 @@ class TreeDBGraphStore:
         self.namespace = namespace
         self.repo = repo
         self.client = client or TreeDBMCPClient(url=url, timeout=timeout, api_key=api_key)
-        self._known_entities: Dict[str, set] = {}
 
     @staticmethod
     def _extract_relation(item: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
@@ -553,20 +600,32 @@ class TreeDBGraphStore:
 
         added_entities: List[Dict[str, str]] = []
         edges: List[Dict[str, Any]] = []
-        known = self._known_entities.setdefault(ns, set())
 
         for src, rel, dst in relations:
-            args = {
+            mem_args: Dict[str, Any] = {
+                "namespace": ns,
+                "kind": "fact",
+                "title": f"{src} {rel} {dst}",
+                "body": f"{src} --[{rel}]--> {dst}",
+                "entities": [src, dst],
+                "tags": ["mem0_graph_triple"],
+            }
+            if self.repo:
+                mem_args["repo"] = self.repo
+            mem_res = self.client.call_tool("memory_retain", mem_args)
+            memory_id = str(mem_res.get("id", "")) if isinstance(mem_res, dict) else ""
+
+            link_args: Dict[str, Any] = {
                 "namespace": ns,
                 "src": src,
                 "relation": rel,
                 "dst": dst,
             }
+            if memory_id:
+                link_args["memory_id"] = memory_id
             if self.repo:
-                args["repo"] = self.repo
-            edge = self.client.call_tool("memory_link", args)
-            known.add(src)
-            known.add(dst)
+                link_args["repo"] = self.repo
+            edge = self.client.call_tool("memory_link", link_args)
             added_entities.append({"source": src, "relationship": rel, "destination": dst})
             if isinstance(edge, dict):
                 edges.append(edge)
@@ -610,12 +669,11 @@ class TreeDBGraphStore:
         filters: Optional[Dict[str, Any]] = None,
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
-        """Return all active graph relations in the scoped namespace."""
+        """Return all active graph relations in the scoped namespace discovered natively from TreeDB."""
         ns = _scoped_namespace(self.namespace, filters)
-        entities = set(self._known_entities.get(ns, set()))
+        entities: set = set()
 
-        # Also discover entities attached to memories in this namespace.
-        recall_args: Dict[str, Any] = {"namespace": ns, "top_k": max(1, int(limit))}
+        recall_args: Dict[str, Any] = {"namespace": ns, "top_k": max(1, min(100, int(limit)))}
         if self.repo:
             recall_args["repo"] = self.repo
         rec = self.client.call_tool("memory_recall", recall_args)
@@ -637,22 +695,35 @@ class TreeDBGraphStore:
         return results
 
     def delete_all(self, filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Invalidate all memories in the scoped namespace and clear tracked graph entities."""
+        """Drain and invalidate all memories (cascading attached memory_edges) in the scoped namespace."""
         ns = _scoped_namespace(self.namespace, filters)
-        recall_args: Dict[str, Any] = {"namespace": ns, "top_k": 100}
-        if self.repo:
-            recall_args["repo"] = self.repo
-        rec = self.client.call_tool("memory_recall", recall_args)
         deleted = 0
-        for mem in (rec.get("memories", []) if isinstance(rec, dict) else []):
-            if isinstance(mem, dict) and mem.get("id"):
+        seen_ids: set = set()
+        for _ in range(1000):
+            recall_args: Dict[str, Any] = {"namespace": ns, "top_k": 100}
+            if self.repo:
+                recall_args["repo"] = self.repo
+            rec = self.client.call_tool("memory_recall", recall_args)
+            memories = rec.get("memories", []) if isinstance(rec, dict) else []
+            if not memories:
+                break
+            progressed = False
+            for mem in memories:
+                if not isinstance(mem, dict) or not mem.get("id"):
+                    continue
+                mid = str(mem["id"])
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
                 inv_args: Dict[str, Any] = {
-                    "id": mem["id"],
+                    "id": mid,
                     "reason": "graph delete_all via mem0-treedb adapter",
                 }
                 if self.repo:
                     inv_args["repo"] = self.repo
                 self.client.call_tool("memory_invalidate", inv_args)
                 deleted += 1
-        self._known_entities.pop(ns, None)
+                progressed = True
+            if not progressed:
+                break
         return {"deleted": deleted, "namespace": ns}

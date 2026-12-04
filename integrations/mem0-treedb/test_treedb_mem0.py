@@ -71,6 +71,9 @@ class _MockTreeDBState:
             if target not in self.memories:
                 raise KeyError(f"memory {target!r} not found")
             self.memories[target]["active"] = False
+            for edge in self.edges.values():
+                if edge.get("memory_id") == target:
+                    edge["active"] = False
             return self.memories[target]
 
         if name == "memory_link":
@@ -79,6 +82,7 @@ class _MockTreeDBState:
             rec = {
                 "id": eid,
                 "namespace": args.get("namespace", "default"),
+                "memory_id": args.get("memory_id", ""),
                 "src_entity": args["src"].lower(),
                 "src_label": args["src"],
                 "relation": args["relation"],
@@ -231,6 +235,36 @@ class TestTreeDBMem0Adapters(unittest.TestCase):
         remaining = vs.list(limit=10)
         self.assertEqual([item.id for item in remaining], ["ext-1"])
 
+    def test_vector_store_custom_metadata_and_drain_delete_col(self) -> None:
+        vs = TreeDBVectorStore(collection_name="meta_mem", url=self.url)
+        vs.insert(
+            vectors=[[0.1], [0.2]],
+            payloads=[
+                {"data": "hello world", "custom": "value", "priority": 7},
+                {"data": "hello other", "custom": "other", "priority": 1},
+            ],
+            ids=["m1", "m2"],
+        )
+        got = vs.get("m1")
+        self.assertIsNotNone(got)
+        assert got is not None
+        self.assertEqual(got.payload["data"], "hello world")
+        self.assertEqual(got.payload["custom"], "value")
+        self.assertEqual(got.payload["priority"], 7)
+
+        filtered = vs.search(query="hello", limit=5, filters={"custom": "value"})
+        self.assertEqual([h.id for h in filtered], ["m1"])
+
+        # Drain > 100 memories in delete_col()
+        bulk_vs = TreeDBVectorStore(collection_name="bulk_drain", url=self.url)
+        bulk_vs.insert(
+            vectors=[[0.0]] * 120,
+            payloads=[{"data": f"item {i}"} for i in range(120)],
+            ids=[f"b-{i}" for i in range(120)],
+        )
+        bulk_vs.delete_col()
+        self.assertEqual(bulk_vs.list(limit=100), [])
+
     def test_graph_store_add_search_get_all_delete_all(self) -> None:
         gs = TreeDBGraphStore(url=self.url, namespace="team_graph")
 
@@ -255,15 +289,17 @@ class TestTreeDBMem0Adapters(unittest.TestCase):
         self.assertIn(("Alice", "maintains", "TreeDB"), triples)
         self.assertIn(("Alice", "collaborates_with", "Bob"), triples)
 
-        # get_all
-        all_edges = gs.get_all(filters={"user_id": "u1"})
+        # get_all from a fresh adapter instance (simulating process restart)
+        fresh_gs = TreeDBGraphStore(url=self.url, namespace="team_graph")
+        all_edges = fresh_gs.get_all(filters={"user_id": "u1"})
         self.assertEqual(len(all_edges), 2)
 
-        # delete_all
-        del_res = gs.delete_all(filters={"user_id": "u1"})
-        self.assertEqual(del_res["deleted"], 1)
+        # delete_all cascades to persisted edges
+        del_res = fresh_gs.delete_all(filters={"user_id": "u1"})
+        self.assertEqual(del_res["deleted"], 3)
         self.assertEqual(del_res["namespace"], "team_graph:user_id=u1")
-        self.assertEqual(gs.get_all(filters={"user_id": "u1"}), [])
+        self.assertEqual(fresh_gs.get_all(filters={"user_id": "u1"}), [])
+        self.assertEqual(fresh_gs.search("Alice", filters={"user_id": "u1"}), [])
 
 
 if __name__ == "__main__":
