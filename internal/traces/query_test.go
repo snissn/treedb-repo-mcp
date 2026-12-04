@@ -1,0 +1,446 @@
+package traces
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func openTestTraceStore(t *testing.T) *TraceStore {
+	t.Helper()
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	t.Cleanup(func() { _ = ts.Close() })
+	return ts
+}
+
+func TestTraceQuery_FiltersTreeRollupsAndScope(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	spans := []SpanRecord{
+		// Trace 1 (tenant-a, repo-a, acl team-alpha): root + child + error tool span
+		{
+			TraceID:           "tr-1",
+			SpanID:            "sp-1-root",
+			SessionID:         "sess-1",
+			AgentID:           "agent-alpha",
+			Client:            "agy",
+			Host:              "host-1",
+			Repo:              "snissn/repo-a",
+			OpName:            "agent.turn",
+			Provider:          "anthropic",
+			Model:             "claude-sonnet-4-6",
+			Status:            "ok",
+			StartNs:           base.Add(-10 * time.Minute).UnixNano(),
+			DurationMs:        120,
+			InputTokens:       1000,
+			OutputTokens:      250,
+			ReasoningTokens:   50,
+			CacheReadTokens:   500,
+			CacheCreateTokens: 100,
+			CostUSD:           0.015,
+			TenantID:          "tenant-a",
+			ACLGroups:         []string{"team-alpha"},
+			InputText:         "prompt alpha secret-needle",
+			OutputText:        "response alpha",
+			AttributesJSON:    `{"env":"prod"}`,
+		},
+		{
+			TraceID:        "tr-1",
+			SpanID:         "sp-1-tool",
+			ParentSpanID:   "sp-1-root",
+			SessionID:      "sess-1",
+			AgentID:        "agent-alpha",
+			Client:         "agy",
+			Repo:           "snissn/repo-a",
+			OpName:         "tool.call",
+			ToolName:       "search_code",
+			Status:         "error",
+			ErrorType:      "timeout",
+			ErrorMessage:   "deadline exceeded",
+			StartNs:        base.Add(-9 * time.Minute).UnixNano(),
+			DurationMs:     400,
+			TenantID:       "tenant-a",
+			ACLGroups:      []string{"team-alpha"},
+			ToolArgsJSON:   `{"query":"needle"}`,
+			ToolResultText: "timeout error",
+		},
+		// Trace 2 (tenant-a, repo-b, acl team-beta): newer than tr-1
+		{
+			TraceID:         "tr-2",
+			SpanID:          "sp-2-root",
+			SessionID:       "sess-2",
+			AgentID:         "agent-beta",
+			Client:          "codex",
+			Repo:            "snissn/repo-b",
+			OpName:          "llm.chat",
+			Provider:        "openai",
+			Model:           "gpt-5",
+			Status:          "ok",
+			StartNs:         base.Add(-5 * time.Minute).UnixNano(),
+			DurationMs:      80,
+			InputTokens:     400,
+			OutputTokens:    100,
+			CacheReadTokens: 200,
+			CostUSD:         0.008,
+			TenantID:        "tenant-a",
+			ACLGroups:       []string{"team-beta"},
+			InputText:       "prompt beta",
+			OutputText:      "response beta",
+		},
+		// Trace 3 (tenant-b, repo-a, acl team-alpha): cross-tenant isolation test
+		{
+			TraceID:         "tr-3",
+			SpanID:          "sp-3-root",
+			SessionID:       "sess-3",
+			AgentID:         "agent-gamma",
+			Client:          "agy",
+			Repo:            "snissn/repo-a",
+			OpName:          "llm.chat",
+			Model:           "claude-sonnet-4-6",
+			Status:          "error",
+			ErrorType:       "rate_limit",
+			ErrorMessage:    "429 too many requests",
+			StartNs:         base.Add(-2 * time.Minute).UnixNano(),
+			DurationMs:      900,
+			InputTokens:     9999,
+			OutputTokens:    9999,
+			CacheReadTokens: 9999,
+			CostUSD:         9.99,
+			TenantID:        "tenant-b",
+			ACLGroups:       []string{"team-alpha"},
+			InputText:       "tenant-b confidential",
+		},
+	}
+
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// 1. Unscoped ListTraces returns all 3 traces ordered by latest start_ns descending.
+	res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces unscoped: %v", err)
+	}
+	if len(res.Traces) != 3 {
+		t.Fatalf("expected 3 traces, got %d (%+v)", len(res.Traces), res.Traces)
+	}
+	if res.Traces[0].TraceID != "tr-3" || res.Traces[1].TraceID != "tr-2" || res.Traces[2].TraceID != "tr-1" {
+		t.Fatalf("unexpected trace order: %+v", res.Traces)
+	}
+	if res.Truncated {
+		t.Fatalf("expected truncated=false")
+	}
+
+	// 2. Multi-filter ListTraces (repo + tool + status + q).
+	filtered, err := ts.ListTraces(ctx, ListTracesQuery{
+		Repo:     "snissn/repo-a",
+		ToolName: "search_code",
+		Status:   "error",
+		Query:    "deadline",
+	})
+	if err != nil {
+		t.Fatalf("ListTraces filtered: %v", err)
+	}
+	if len(filtered.Traces) != 1 || filtered.Traces[0].TraceID != "tr-1" {
+		t.Fatalf("expected only tr-1, got %+v", filtered.Traces)
+	}
+
+	// 3. Scope tenant + AllowedRepos + ACLGroups isolation.
+	scopeA := &SecurityContext{
+		TenantID:     "tenant-a",
+		AllowedRepos: []string{"snissn/repo-a"},
+		ACLGroups:    []string{"team-alpha"},
+	}
+	scopedList, err := ts.ListTraces(ctx, ListTracesQuery{Scope: scopeA})
+	if err != nil {
+		t.Fatalf("ListTraces scoped: %v", err)
+	}
+	if len(scopedList.Traces) != 1 || scopedList.Traces[0].TraceID != "tr-1" {
+		t.Fatalf("expected only tr-1 under scopeA, got %+v", scopedList.Traces)
+	}
+
+	// Cross-tenant trace is invisible in GetTraceTree.
+	if _, found, err := ts.GetTraceTree(ctx, "tr-3", scopeA); err != nil || found {
+		t.Fatalf("expected tr-3 hidden under scopeA, found=%v err=%v", found, err)
+	}
+	// Wrong ACL group hides tr-2.
+	if _, found, err := ts.GetTraceTree(ctx, "tr-2", scopeA); err != nil || found {
+		t.Fatalf("expected tr-2 hidden under scopeA, found=%v err=%v", found, err)
+	}
+
+	// 4. RedactPayloads strips raw payload fields on GetTraceTree and prevents q oracle probing.
+	scopeRedact := &SecurityContext{
+		TenantID:       "tenant-a",
+		RedactPayloads: true,
+	}
+	tree, found, err := ts.GetTraceTree(ctx, "tr-1", scopeRedact)
+	if err != nil || !found {
+		t.Fatalf("GetTraceTree tr-1 redacted: found=%v err=%v", found, err)
+	}
+	if tree.SpanCount != 2 || len(tree.Roots) != 1 || len(tree.Roots[0].Children) != 1 {
+		t.Fatalf("unexpected tree structure: %+v", tree)
+	}
+	root := tree.Roots[0].Span
+	child := tree.Roots[0].Children[0].Span
+	if root.InputText != "" || root.OutputText != "" || root.AttributesJSON != "" || !root.PayloadStripped {
+		t.Fatalf("expected root payloads stripped, got %+v", root)
+	}
+	if child.ToolArgsJSON != "" || child.ToolResultText != "" || !child.PayloadStripped {
+		t.Fatalf("expected child payloads stripped, got %+v", child)
+	}
+	// Searching for a payload-only string with RedactPayloads must NOT match.
+	probe, err := ts.ListTraces(ctx, ListTracesQuery{Query: "secret-needle", Scope: scopeRedact})
+	if err != nil {
+		t.Fatalf("ListTraces probe: %v", err)
+	}
+	if len(probe.Traces) != 0 {
+		t.Fatalf("expected payload-only query not to match when RedactPayloads=true, got %+v", probe.Traces)
+	}
+
+	// 5. ComputeRollups under Scope: zero cross-tenant leakage into counts/tokens/cost/errors.
+	roll, err := ts.ComputeRollups(ctx, RollupQuery{
+		SinceNs: base.Add(-1 * time.Hour).UnixNano(),
+		UntilNs: base.Add(1 * time.Minute).UnixNano(),
+		Scope:   &SecurityContext{TenantID: "tenant-a"},
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups tenant-a: %v", err)
+	}
+	if roll.TotalSpans != 3 || roll.TotalTraces != 2 {
+		t.Fatalf("expected 3 spans / 2 traces for tenant-a, got %+v", roll)
+	}
+	if roll.InputTokens != 1400 || roll.OutputTokens != 350 || roll.ReasoningTokens != 50 || roll.CacheReadTokens != 700 || roll.CacheCreateTokens != 100 {
+		t.Fatalf("unexpected token rollups: %+v", roll)
+	}
+	if roll.CostUSD < 0.022 || roll.CostUSD > 0.024 {
+		t.Fatalf("expected cost ~0.023 (no tenant-b 9.99 leak), got %v", roll.CostUSD)
+	}
+	if roll.CacheHitPct <= 0 || roll.CacheHitPct > 100 {
+		t.Fatalf("unexpected cache hit pct: %v", roll.CacheHitPct)
+	}
+	// Durations for tenant-a: [80, 120, 400] -> p50=120, p95=400.
+	if roll.P50LatencyMs != 120 || roll.P95LatencyMs != 400 {
+		t.Fatalf("expected p50=120 p95=400, got p50=%v p95=%v", roll.P50LatencyMs, roll.P95LatencyMs)
+	}
+	if len(roll.TopErrors) != 1 || roll.TopErrors[0].ErrorType != "timeout" || roll.TopErrors[0].Count != 1 || roll.TopErrors[0].SampleTraceID != "tr-1" {
+		t.Fatalf("unexpected top errors: %+v", roll.TopErrors)
+	}
+}
+
+func TestTraceQuery_BoundedMaxScanSpansAndPagination(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	spans := make([]SpanRecord, 0, 25)
+	for i := 0; i < 25; i++ {
+		spans = append(spans, SpanRecord{
+			TraceID:    fmt.Sprintf("tr-%02d", i),
+			SpanID:     fmt.Sprintf("sp-%02d", i),
+			Repo:       "snissn/repo-a",
+			Status:     "ok",
+			StartNs:    base.Add(time.Duration(i) * time.Second).UnixNano(),
+			DurationMs: int64(10 + i),
+		})
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	res, err := ts.ListTraces(ctx, ListTracesQuery{
+		MaxScanSpans: 10,
+		Limit:        3,
+		Offset:       2,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces bounded: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatalf("expected truncated=true when 25 spans exceed maxScanSpans=10")
+	}
+	if res.ScannedSpans != 10 {
+		t.Fatalf("expected scanned_spans=10, got %d", res.ScannedSpans)
+	}
+	if res.TotalTraces != 10 {
+		t.Fatalf("expected total_traces=10 within scan window, got %d", res.TotalTraces)
+	}
+	if len(res.Traces) != 3 {
+		t.Fatalf("expected 3 traces for limit=3 offset=2, got %d", len(res.Traces))
+	}
+	// Newest 10 are tr-24..tr-15; offset 2 => tr-22, tr-21, tr-20.
+	if res.Traces[0].TraceID != "tr-22" || res.Traces[1].TraceID != "tr-21" || res.Traces[2].TraceID != "tr-20" {
+		t.Fatalf("unexpected paginated traces: %+v", res.Traces)
+	}
+}
+
+func TestTraceQuery_CycleSafeAndOrphanTreeReconstruction(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	spans := []SpanRecord{
+		// Out-of-order arrival: child arrives before parent
+		{TraceID: "tr-cyc", SpanID: "child", ParentSpanID: "root", StartNs: base.Add(2 * time.Millisecond).UnixNano(), DurationMs: 5},
+		{TraceID: "tr-cyc", SpanID: "root", StartNs: base.Add(1 * time.Millisecond).UnixNano(), DurationMs: 20},
+		// Orphan pointing to missing parent
+		{TraceID: "tr-cyc", SpanID: "orphan", ParentSpanID: "missing-parent", StartNs: base.Add(3 * time.Millisecond).UnixNano(), DurationMs: 4},
+		// Self-cycle
+		{TraceID: "tr-cyc", SpanID: "self", ParentSpanID: "self", StartNs: base.Add(4 * time.Millisecond).UnixNano(), DurationMs: 2},
+		// Mutual 2-cycle: cyc-a <-> cyc-b
+		{TraceID: "tr-cyc", SpanID: "cyc-a", ParentSpanID: "cyc-b", StartNs: base.Add(5 * time.Millisecond).UnixNano(), DurationMs: 3},
+		{TraceID: "tr-cyc", SpanID: "cyc-b", ParentSpanID: "cyc-a", StartNs: base.Add(6 * time.Millisecond).UnixNano(), DurationMs: 3},
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	tree, found, err := ts.GetTraceTree(ctx, "tr-cyc", nil)
+	if err != nil || !found {
+		t.Fatalf("GetTraceTree: found=%v err=%v", found, err)
+	}
+	if !tree.HasCycles {
+		t.Fatalf("expected HasCycles=true")
+	}
+	if tree.SpanCount != len(spans) {
+		t.Fatalf("expected SpanCount=%d, got %d", len(spans), tree.SpanCount)
+	}
+
+	// Verify every span appears exactly once in a finite DFS traversal.
+	seen := make(map[string]int)
+	var walk func(nodes []*SpanNode, depth int)
+	walk = func(nodes []*SpanNode, depth int) {
+		if depth > 20 {
+			t.Fatalf("cycle not broken: depth exceeded 20")
+		}
+		for _, n := range nodes {
+			seen[n.Span.SpanID]++
+			walk(n.Children, depth+1)
+		}
+	}
+	walk(tree.Roots, 0)
+	for _, sp := range spans {
+		if seen[sp.SpanID] != 1 {
+			t.Fatalf("span %q appeared %d times in tree (want 1)", sp.SpanID, seen[sp.SpanID])
+		}
+	}
+	// Verify root -> child relationship was reconstructed despite out-of-order arrival.
+	var foundRootChild bool
+	for _, r := range tree.Roots {
+		if r.Span.SpanID == "root" && len(r.Children) == 1 && r.Children[0].Span.SpanID == "child" {
+			foundRootChild = true
+		}
+	}
+	if !foundRootChild {
+		t.Fatalf("expected root -> child link to be reconstructed")
+	}
+}
+
+func BenchmarkTraceQuery_ListAndRollups_10kSpans(b *testing.B) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(filepath.Join(b.TempDir(), "bench-traces"), TraceStoreOptions{})
+	if err != nil {
+		b.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	const totalSpans = 10000
+	const batchSize = 500
+	payload := strings.Repeat("prompt context data ", 40) // ~800B payload per span
+
+	for off := 0; off < totalSpans; off += batchSize {
+		batch := make([]SpanRecord, 0, batchSize)
+		for i := off; i < off+batchSize; i++ {
+			traceIdx := i / 4
+			spanInTrace := i % 4
+			parent := ""
+			if spanInTrace > 0 {
+				parent = fmt.Sprintf("sp-%d-0", traceIdx)
+			}
+			repo := fmt.Sprintf("snissn/repo-%d", traceIdx%5)
+			status := "ok"
+			errType := ""
+			if i%50 == 0 {
+				status = "error"
+				errType = "timeout"
+			}
+			batch = append(batch, SpanRecord{
+				TraceID:         fmt.Sprintf("tr-%05d", traceIdx),
+				SpanID:          fmt.Sprintf("sp-%d-%d", traceIdx, spanInTrace),
+				ParentSpanID:    parent,
+				SessionID:       fmt.Sprintf("sess-%03d", traceIdx%20),
+				AgentID:         fmt.Sprintf("agent-%02d", traceIdx%10),
+				Client:          "agy",
+				Repo:            repo,
+				OpName:          "llm.chat",
+				Model:           "claude-sonnet-4-6",
+				Status:          status,
+				ErrorType:       errType,
+				StartNs:         base.Add(time.Duration(i) * time.Millisecond).UnixNano(),
+				DurationMs:      int64(20 + (i % 300)),
+				InputTokens:     500,
+				OutputTokens:    120,
+				CacheReadTokens: 300,
+				CostUSD:         0.004,
+				TenantID:        fmt.Sprintf("tenant-%d", traceIdx%2),
+				InputText:       payload,
+				OutputText:      payload,
+			})
+		}
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			b.Fatalf("WriteSpans: %v", err)
+		}
+	}
+	if err := ts.SyncDurable(); err != nil {
+		b.Fatalf("SyncDurable: %v", err)
+	}
+
+	b.Run("ListTraces_Filtered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := ts.ListTraces(ctx, ListTracesQuery{
+				Repo:  "snissn/repo-1",
+				Limit: 50,
+				Scope: &SecurityContext{TenantID: "tenant-1"},
+			})
+			if err != nil || len(res.Traces) == 0 {
+				b.Fatalf("ListTraces failed: len=%d err=%v", len(res.Traces), err)
+			}
+		}
+	})
+
+	b.Run("GetTraceTree", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			tree, found, err := ts.GetTraceTree(ctx, "tr-01250", nil)
+			if err != nil || !found || tree.SpanCount != 4 {
+				b.Fatalf("GetTraceTree failed: found=%v err=%v", found, err)
+			}
+		}
+	})
+
+	b.Run("ComputeRollups_10k", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			roll, err := ts.ComputeRollups(ctx, RollupQuery{
+				SinceNs: base.Add(-1 * time.Hour).UnixNano(),
+				UntilNs: base.Add(1 * time.Hour).UnixNano(),
+				Scope:   &SecurityContext{TenantID: "tenant-0"},
+			})
+			if err != nil || roll.TotalSpans == 0 {
+				b.Fatalf("ComputeRollups failed: spans=%d err=%v", roll.TotalSpans, err)
+			}
+		}
+	})
+}
