@@ -893,7 +893,7 @@
         <input id="leaseNewRepo" type="text" placeholder="Repo (optional)" style="width:170px" />
         <input id="leaseNewAgent" type="text" value="owner" placeholder="Holder agent_id" style="width:130px" />
         <input id="leaseNewBranch" type="text" placeholder="Branch (optional)" style="width:150px" />
-        <input id="leaseNewTTL" type="number" value="300" min="15" max="86400" style="width:85px" title="TTL seconds" />
+        <input id="leaseNewTTL" type="number" value="1800" min="15" max="86400" style="width:85px" title="TTL seconds" />
       </div>
       <div class="compose-row">
         <input id="leaseNewPaths" type="text" placeholder="Owned paths (comma-separated, e.g. internal/coord/, internal/dashboard/)" style="flex:1;min-width:240px" />
@@ -3105,8 +3105,8 @@ function render(data) {
   const msgDelivered = Number(mgs.delivered_total || 0);
   const msgAcked = Number(mgs.acked_total || 0);
   const msgHint = msgDelivered > 0
-    ? `${msgDelivered} delivered · ${msgAcked} acked · ${mgs.unacked_count || 0} unacked${(mgs.urgent_count || 0) ? ' · ' + mgs.urgent_count + ' urgent' : ''}`
-    : `${mgs.unacked_count || 0} unacked · ${mgs.urgent_count || 0} urgent`;
+    ? `${msgDelivered} deliveries · ${msgAcked} acks · ${mgs.unacked_count || 0} unacked msg${(mgs.urgent_count || 0) ? ' · ' + mgs.urgent_count + ' urgent' : ''}`
+    : `${mgs.unacked_count || 0} unacked msg · ${mgs.urgent_count || 0} urgent`;
   const memFresh = Math.max(0, Number(ms.total || 0) - Number(ms.stale_count || 0));
   let kpis = `
     <div class="kpi"><div class="label">Active Agents</div><div class="val">${activeCount}</div><div class="hint">${as.push_connected_count || 0} live push · ${inactiveCount} inactive (${winLabel})</div></div>

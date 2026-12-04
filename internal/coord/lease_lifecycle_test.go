@@ -144,3 +144,57 @@ func TestNotifyExpiringLeasesSendsOneShotPingAndResetsOnHeartbeat(t *testing.T) 
 		t.Fatalf("expected 1 ping in renewed expiry window, got %d", n)
 	}
 }
+
+func TestPassiveRenewThrottleBoundedAndSessionlessIsolated(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 4, 19, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	// 1. Sessionless lease held by agent-A must NOT be renewed by agent-B sharing a canonical session.
+	const sharedSess = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	resA, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "snissn/gomap#sessionless",
+		AgentID:  "agent-a",
+		TTLSec:   120,
+	})
+	if err != nil || !resA.OK {
+		t.Fatalf("AcquireLease(agent-a): err=%v res=%+v", err, resA)
+	}
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agent-a", SessionID: sharedSess, Status: "working"})
+	_, _ = svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agent-b", SessionID: sharedSess, Status: "working"})
+
+	// Advance exactly 60s: agent-b must NOT renew agent-a's sessionless lease,
+	// while agent-a at exactly 60s MUST renew its 120s lease.
+	now = now.Add(60 * time.Second)
+	if n := svc.ExtendAgentLeasesPassive("agent-b", sharedSess); n != 0 {
+		t.Fatalf("expected 0 renewals from alias agent-b for sessionless lease, got %d", n)
+	}
+	if n := svc.ExtendAgentLeasesPassive("agent-a", ""); n != 1 {
+		t.Fatalf("expected 1 renewal for 120s lease at exact 60s boundary, got %d", n)
+	}
+
+	// 2. Throttle map must stay strictly bounded <= maxLeaseAutoRenewThrottleEntries.
+	for i := 0; i < maxLeaseAutoRenewThrottleEntries+50; i++ {
+		svc.ExtendAgentLeasesPassive("agent-spam-"+string(rune('a'+i%26))+"-"+time.Duration(i).String(), "")
+	}
+	svc.leaseRenewMu.Lock()
+	gotLen := len(svc.lastLeaseAutoRenew)
+	svc.leaseRenewMu.Unlock()
+	if gotLen > maxLeaseAutoRenewThrottleEntries {
+		t.Fatalf("throttle map grew to %d > cap %d", gotLen, maxLeaseAutoRenewThrottleEntries)
+	}
+
+	// 3. Cancelled context in NotifyExpiringLeases must not leave unsent leases stamped.
+	now = now.Add(110 * time.Second)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if n := svc.NotifyExpiringLeases(cancelCtx, 5*time.Minute); n != 0 {
+		t.Fatalf("expected 0 pings on cancelled ctx, got %d", n)
+	}
+	if n := svc.NotifyExpiringLeases(ctx, 5*time.Minute); n != 1 {
+		t.Fatalf("expected 1 ping on subsequent live ctx after cancelled sweep, got %d", n)
+	}
+}

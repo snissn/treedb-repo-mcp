@@ -10,10 +10,13 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
+const maxLeaseAutoRenewThrottleEntries = 256
+
 // ExtendAgentLeasesPassive cheaply renews active leases held by agentID (or its
 // canonical session) when the agent demonstrates active work (MCP tool calls or
 // presence heartbeats). Throttled to at most once every 60s per agent in memory
-// to avoid COW write amplification, and skips short-lived test leases (<120s).
+// (with a strictly bounded cache) to avoid COW write amplification, and skips
+// short-lived test leases (<120s).
 func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 	if s == nil || s.readOnly || s.leaseCol == nil {
 		return 0
@@ -28,8 +31,7 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 		return 0
 	}
 
-	now := s.now()
-	nowUnix := now.Unix()
+	throttleNowUnix := s.now().Unix()
 	throttleKey := low
 	if isCanonicalSessionID(sessLow) {
 		throttleKey = "s:" + sessLow
@@ -39,11 +41,32 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 	if s.lastLeaseAutoRenew == nil {
 		s.lastLeaseAutoRenew = make(map[string]int64)
 	}
-	if last, ok := s.lastLeaseAutoRenew[throttleKey]; ok && nowUnix-last < leaseAutoRenewThrottleSec {
+	if last, ok := s.lastLeaseAutoRenew[throttleKey]; ok && throttleNowUnix-last < leaseAutoRenewThrottleSec {
 		s.leaseRenewMu.Unlock()
 		return 0
 	}
-	s.lastLeaseAutoRenew[throttleKey] = nowUnix
+	if len(s.lastLeaseAutoRenew) >= maxLeaseAutoRenewThrottleEntries {
+		for k, ts := range s.lastLeaseAutoRenew {
+			if throttleNowUnix-ts >= leaseAutoRenewThrottleSec {
+				delete(s.lastLeaseAutoRenew, k)
+			}
+		}
+		if len(s.lastLeaseAutoRenew) >= maxLeaseAutoRenewThrottleEntries {
+			// Still at cap: evict the oldest entry so the map stays strictly bounded.
+			var oldestKey string
+			var oldestTS int64
+			first := true
+			for k, ts := range s.lastLeaseAutoRenew {
+				if first || ts < oldestTS {
+					oldestKey, oldestTS, first = k, ts, false
+				}
+			}
+			if !first {
+				delete(s.lastLeaseAutoRenew, oldestKey)
+			}
+		}
+	}
+	s.lastLeaseAutoRenew[throttleKey] = throttleNowUnix
 	s.leaseRenewMu.Unlock()
 
 	extended := 0
@@ -54,7 +77,9 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 		if s.closed || s.leaseCol == nil {
 			return
 		}
-		canonSess, aliasLowers := s.resolveSessionIdentityLocked(aid, sessionID)
+		now := s.now()
+		nowUnix := now.Unix()
+		canonSess, _ := s.resolveSessionIdentityLocked(aid, sessionID)
 		_ = doccodec.ForEachJSON(s.leaseCol, 0, func(id, raw []byte) error {
 			var rec LeaseRecord
 			if err := DecodeLeaseRecord(raw, &rec); err != nil {
@@ -68,10 +93,11 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 				return nil
 			}
 			// Skip write if lease was already refreshed within the last 60s.
-			if rec.ExpiresAt-nowUnix >= rec.TTLSec-leaseAutoRenewThrottleSec {
+			// Use strict '>' so a 120s lease arriving at exactly 60s still renews.
+			if rec.ExpiresAt-nowUnix > rec.TTLSec-leaseAutoRenewThrottleSec {
 				return nil
 			}
-			if !leaseMatchesHolderIdentity(rec, low, canonSess, aliasLowers) {
+			if !leaseOwnedByIdentity(rec, aid, sessionID, canonSess) {
 				return nil
 			}
 			rec.LastHeartbeatAt = nowUnix
@@ -96,22 +122,6 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 	return extended
 }
 
-func leaseMatchesHolderIdentity(rec LeaseRecord, agentLow, canonSess string, aliasLowers map[string]struct{}) bool {
-	recSess := strings.ToLower(strings.TrimSpace(rec.HolderSessionID))
-	if canonSess != "" && isCanonicalSessionID(recSess) {
-		return recSess == canonSess
-	}
-	recHolder := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
-	if recHolder == "" {
-		return false
-	}
-	if agentLow != "" && recHolder == agentLow {
-		return true
-	}
-	_, ok := aliasLowers[recHolder]
-	return ok
-}
-
 // NotifyExpiringLeases scans open leases (TTL >= 120s) whose expiry is within
 // warnWindow (or already elapsed) and sends at most ONE high-priority wake-up
 // message from "treedb-lease-monitor" per TTL cycle so silent agents can either
@@ -132,12 +142,12 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 	}
 
 	type pendingPing struct {
+		id         []byte
 		rec        LeaseRecord
 		expired    bool
 		remainingS int64
 	}
 	var toNotify []pendingPing
-	needFlush := false
 
 	func() {
 		unlock := s.lockWrite()
@@ -145,8 +155,7 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 		if s.closed || s.leaseCol == nil {
 			return
 		}
-		now := s.now()
-		nowUnix := now.Unix()
+		nowUnix := s.now().Unix()
 		_ = doccodec.ForEachJSON(s.leaseCol, 0, func(id, raw []byte) error {
 			var rec LeaseRecord
 			if err := DecodeLeaseRecord(raw, &rec); err != nil {
@@ -162,25 +171,22 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 			if rem > warnSec {
 				return nil
 			}
-			rec.ExpiryNotifiedAt = nowUnix
-			if encoded, err := jsoncodec.Marshal(rec); err == nil {
-				if err := s.putDoc(s.leaseCol, id, encoded); err == nil {
-					needFlush = true
-					toNotify = append(toNotify, pendingPing{
-						rec:        rec,
-						expired:    rem <= 0,
-						remainingS: rem,
-					})
-				}
-			}
+			idCopy := append([]byte(nil), id...)
+			toNotify = append(toNotify, pendingPing{
+				id:         idCopy,
+				rec:        rec,
+				expired:    rem <= 0,
+				remainingS: rem,
+			})
 			return nil
 		})
 	}()
-	if needFlush {
-		_ = s.flushUnlocked()
-	}
 
-	sent := 0
+	type sentPing struct {
+		id        []byte
+		expiresAt int64
+	}
+	var sentItems []sentPing
 	for _, item := range toNotify {
 		if ctx.Err() != nil {
 			break
@@ -209,8 +215,43 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 			TaskRef:     rec.Resource,
 			Priority:    "high",
 		}); err == nil {
-			sent++
+			sentItems = append(sentItems, sentPing{id: item.id, expiresAt: rec.ExpiresAt})
 		}
 	}
-	return sent
+
+	if len(sentItems) > 0 {
+		needFlush := false
+		func() {
+			unlock := s.lockWrite()
+			defer unlock()
+			if s.closed || s.leaseCol == nil {
+				return
+			}
+			stampUnix := s.now().Unix()
+			for _, item := range sentItems {
+				raw, err := doccodec.GetJSON(s.leaseCol, item.id)
+				if err != nil || len(raw) == 0 {
+					continue
+				}
+				var cur LeaseRecord
+				if err := DecodeLeaseRecord(raw, &cur); err != nil {
+					continue
+				}
+				// Do not overwrite if a concurrent heartbeat/release already updated the lease.
+				if cur.State != "active" || cur.ExpiresAt != item.expiresAt || cur.ExpiryNotifiedAt > 0 {
+					continue
+				}
+				cur.ExpiryNotifiedAt = stampUnix
+				if encoded, err := jsoncodec.Marshal(cur); err == nil {
+					if err := s.putDoc(s.leaseCol, item.id, encoded); err == nil {
+						needFlush = true
+					}
+				}
+			}
+		}()
+		if needFlush {
+			_ = s.flushUnlocked()
+		}
+	}
+	return len(sentItems)
 }
