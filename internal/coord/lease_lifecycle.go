@@ -34,7 +34,7 @@ func (s *Service) ExtendAgentLeasesPassive(agentID, sessionID string) int {
 	throttleNowUnix := s.now().Unix()
 	throttleKey := low
 	if isCanonicalSessionID(sessLow) {
-		throttleKey = "s:" + sessLow
+		throttleKey = "s:" + sessLow + "|a:" + low
 	}
 
 	s.leaseRenewMu.Lock()
