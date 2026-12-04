@@ -117,9 +117,13 @@ func readSQLDump(ctx context.Context, data []byte, tableFilter, keyColumn string
 					continue
 				}
 				rowNum++
+				subj := resolveSubjectID(fields, keyColumn, rowNum)
+				if strings.TrimSpace(tableFilter) == "" && tbl != "" {
+					subj = baseTableName(tbl) + ":" + subj
+				}
 				row := Row{
 					RowNum:    rowNum,
-					SubjectID: resolveSubjectID(fields, keyColumn, rowNum),
+					SubjectID: subj,
 					Fields:    fields,
 				}
 				if err := emit(row); err != nil {
@@ -133,7 +137,10 @@ func readSQLDump(ctx context.Context, data []byte, tableFilter, keyColumn string
 			}
 
 		case "INSERT":
-			tbl, cols, tuples, ok := parseInsertStatement(toks)
+			tbl, cols, tuples, ok, pErr := parseInsertStatement(toks)
+			if pErr != nil {
+				return pErr
+			}
 			if !ok || !matchesTableFilter(tbl, tableFilter) {
 				continue
 			}
@@ -167,9 +174,13 @@ func readSQLDump(ctx context.Context, data []byte, tableFilter, keyColumn string
 					continue
 				}
 				rowNum++
+				subj := resolveSubjectID(fields, keyColumn, rowNum)
+				if strings.TrimSpace(tableFilter) == "" && tbl != "" {
+					subj = baseTableName(tbl) + ":" + subj
+				}
 				row := Row{
 					RowNum:    rowNum,
-					SubjectID: resolveSubjectID(fields, keyColumn, rowNum),
+					SubjectID: subj,
 					Fields:    fields,
 				}
 				if err := emit(row); err != nil {
@@ -219,6 +230,7 @@ func nextSQLStatement(src string, pos int) (stmt string, nextPos int, ok bool) {
 
 	start := pos
 	inSingle := false
+	inEscapeSingle := false
 	inDouble := false
 	inBacktick := false
 	for pos < n {
@@ -230,7 +242,8 @@ func nextSQLStatement(src string, pos int) (stmt string, nextPos int, ok bool) {
 					continue
 				}
 				inSingle = false
-			} else if c == '\\' && pos+1 < n {
+				inEscapeSingle = false
+			} else if inEscapeSingle && c == '\\' && pos+1 < n {
 				pos += 2
 				continue
 			}
@@ -275,8 +288,17 @@ func nextSQLStatement(src string, pos int) (stmt string, nextPos int, ok bool) {
 			continue
 		}
 		switch c {
+		case 'E', 'e':
+			if pos+1 < n && src[pos+1] == '\'' {
+				inSingle = true
+				inEscapeSingle = true
+				pos += 2
+				continue
+			}
+			pos++
 		case '\'':
 			inSingle = true
+			inEscapeSingle = false
 			pos++
 		case '"':
 			inDouble = true
@@ -322,9 +344,11 @@ func tokenizeSQL(stmt string) []sqlToken {
 			}
 			continue
 		}
-		if c == '\'' {
-			i++
+		// PostgreSQL escape string literal E'...' decodes backslash escapes.
+		if (c == 'E' || c == 'e') && i+1 < n && stmt[i+1] == '\'' {
+			i += 2
 			var sb strings.Builder
+			closed := false
 			for i < n {
 				if stmt[i] == '\'' {
 					if i+1 < n && stmt[i+1] == '\'' {
@@ -333,6 +357,7 @@ func tokenizeSQL(stmt string) []sqlToken {
 						continue
 					}
 					i++
+					closed = true
 					break
 				}
 				if stmt[i] == '\\' && i+1 < n {
@@ -356,7 +381,38 @@ func tokenizeSQL(stmt string) []sqlToken {
 				sb.WriteByte(stmt[i])
 				i++
 			}
-			toks = append(toks, sqlToken{kind: sqlTokString, text: sb.String()})
+			if !closed {
+				toks = append(toks, sqlToken{kind: sqlTokPunct, text: "UNCLOSED_STRING"})
+			} else {
+				toks = append(toks, sqlToken{kind: sqlTokString, text: sb.String()})
+			}
+			continue
+		}
+		// Standard SQL / SQLite / PostgreSQL standard_conforming_strings literal:
+		// backslashes are literal and '' escapes a single quote.
+		if c == '\'' {
+			i++
+			var sb strings.Builder
+			closed := false
+			for i < n {
+				if stmt[i] == '\'' {
+					if i+1 < n && stmt[i+1] == '\'' {
+						sb.WriteByte('\'')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				sb.WriteByte(stmt[i])
+				i++
+			}
+			if !closed {
+				toks = append(toks, sqlToken{kind: sqlTokPunct, text: "UNCLOSED_STRING"})
+			} else {
+				toks = append(toks, sqlToken{kind: sqlTokString, text: sb.String()})
+			}
 			continue
 		}
 		if c == '"' || c == '`' {
@@ -554,7 +610,12 @@ type sqlValueCell struct {
 	valid bool // false for NULL
 }
 
-func parseInsertStatement(toks []sqlToken) (table string, cols []string, tuples [][]sqlValueCell, ok bool) {
+func parseInsertStatement(toks []sqlToken) (table string, cols []string, tuples [][]sqlValueCell, ok bool, err error) {
+	for _, t := range toks {
+		if t.kind == sqlTokPunct && t.text == "UNCLOSED_STRING" {
+			return "", nil, nil, false, fmt.Errorf("facts: malformed SQL INSERT (unclosed string literal)")
+		}
+	}
 	i := 1
 	// Skip optional OR REPLACE / OR IGNORE / IGNORE
 	if i < len(toks) && toks[i].kind == sqlTokIdent {
@@ -569,7 +630,7 @@ func parseInsertStatement(toks []sqlToken) (table string, cols []string, tuples 
 	}
 	tbl, next, hasTbl := parseTableRef(toks, i)
 	if !hasTbl {
-		return "", nil, nil, false
+		return "", nil, nil, false, nil
 	}
 	i = next
 	if i < len(toks) && toks[i].kind == sqlTokPunct && toks[i].text == "(" {
@@ -585,7 +646,7 @@ func parseInsertStatement(toks []sqlToken) (table string, cols []string, tuples 
 		}
 	}
 	if i >= len(toks) || toks[i].kind != sqlTokIdent || !strings.EqualFold(toks[i].text, "VALUES") {
-		return "", nil, nil, false
+		return "", nil, nil, false, nil
 	}
 	i++
 	for i < len(toks) {
@@ -618,14 +679,15 @@ func parseInsertStatement(toks []sqlToken) (table string, cols []string, tuples 
 			}
 			i++
 		}
-		if i < len(toks) && toks[i].text == ")" {
-			i++
+		if i >= len(toks) || toks[i].kind != sqlTokPunct || toks[i].text != ")" {
+			return tbl, cols, nil, false, fmt.Errorf("facts: malformed SQL INSERT tuple (missing closing ')')")
 		}
+		i++
 		if len(tup) > 0 {
 			tuples = append(tuples, tup)
 		}
 	}
-	return tbl, cols, tuples, len(tuples) > 0
+	return tbl, cols, tuples, len(tuples) > 0, nil
 }
 
 func unescapePGCopyField(s string) string {
