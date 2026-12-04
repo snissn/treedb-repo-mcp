@@ -303,17 +303,18 @@ def evaluate_hits(per_query_hits, queries, max_chunks_per_file=2):
         hit5 = 1.0 if (first_rel_rank is not None and first_rel_rank <= 5) else 0.0
         hit10 = 1.0 if first_rel_rank is not None else 0.0
 
-        # Deduplicated gold-page nDCG@10 bounded in [0, 1].
+        # Deduplicated gold-page nDCG@10 strictly bounded in [0, 1].
+        # Each newly covered gold page earns 1/log2(rank+1) and all matched pages
+        # are recorded as seen so redundant overlapping hits earn zero extra gain.
         seen_pages = set()
         dcg = 0.0
         for rank, h in enumerate(top10, 1):
             mp = hit_matched_pages(h, gold_pdf, gold_pages)
             new_p = mp - seen_pages
             if new_p:
-                dcg += 1.0 / math.log2(rank + 1)
-                seen_pages.add(min(new_p))
-        ideal_rel = min(len(gold_pages), max_chunks_per_file, 10)
-        idcg = sum(1.0 / math.log2(r + 1) for r in range(1, ideal_rel + 1))
+                dcg += len(new_p) / math.log2(rank + 1)
+                seen_pages.update(new_p)
+        idcg = float(len(gold_pages))
         ndcg = (dcg / idcg) if idcg > 0 else 0.0
 
         refs_top5 = sum(1 for h in hits[:5] if h.get("is_references"))
