@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -98,7 +99,13 @@ func (e *RichDocExtractor) Extract(ctx context.Context, docPath string, opts Ext
 		return nil, err
 	}
 
-	info, err := os.Stat(docPath)
+	f, err := os.Open(docPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -116,15 +123,15 @@ func (e *RichDocExtractor) Extract(ctx context.Context, docPath string, opts Ext
 	ext := strings.ToLower(filepath.Ext(docPath))
 	switch ext {
 	case ".docx":
-		doc, err = e.extractDOCX(ctx, docPath, opts)
+		doc, err = e.extractDOCX(ctx, f, info.Size(), opts)
 	case ".xlsx":
-		doc, err = e.extractXLSX(ctx, docPath, opts)
+		doc, err = e.extractXLSX(ctx, f, info.Size(), opts)
 	case ".pptx":
-		doc, err = e.extractPPTX(ctx, docPath, opts)
+		doc, err = e.extractPPTX(ctx, f, info.Size(), opts)
 	case ".html", ".htm":
-		doc, err = e.extractHTMLFile(ctx, docPath, opts)
+		doc, err = e.extractHTMLFile(ctx, f, maxInput, opts)
 	case ".epub":
-		doc, err = e.extractEPUB(ctx, docPath, opts)
+		doc, err = e.extractEPUB(ctx, f, info.Size(), opts)
 	default:
 		return nil, fmt.Errorf("%w: unsupported rich document extension %q", ErrCorruptRichDoc, ext)
 	}
@@ -173,11 +180,11 @@ func (e *RichDocExtractor) Extract(ctx context.Context, docPath string, opts Ext
 	return doc, nil
 }
 
-// boundedZipReader wraps archive/zip.ReadCloser with strict entry-count,
-// per-entry decompressed size, cumulative decompressed size, and encryption
-// enforcement.
+// boundedZipReader wraps archive/zip.Reader with strict pre-parse central
+// directory entry-count enforcement, per-entry decompressed size, cumulative
+// decompressed size, and encryption checks.
 type boundedZipReader struct {
-	rc            *zip.ReadCloser
+	zr            *zip.Reader
 	entries       map[string]*zip.File
 	entriesLower  map[string]*zip.File
 	maxEntryBytes int64
@@ -185,35 +192,37 @@ type boundedZipReader struct {
 	totalRead     int64
 }
 
-func openBoundedZip(docPath string, maxEntries int, maxEntryBytes, maxTotalBytes int64) (*boundedZipReader, error) {
-	if err := checkEncryptedOLE2(docPath); err != nil {
+func openBoundedZip(f *os.File, size int64, maxEntries int, maxEntryBytes, maxTotalBytes int64) (*boundedZipReader, error) {
+	sr := io.NewSectionReader(f, 0, size)
+	if err := checkEncryptedOLE2ReaderAt(sr, size); err != nil {
 		return nil, err
 	}
-	rc, err := zip.OpenReader(docPath)
+	if err := validateBoundedZipCentralDir(sr, size, maxEntries); err != nil {
+		return nil, err
+	}
+	zr, err := zip.NewReader(sr, size)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open zip archive: %v", ErrCorruptRichDoc, err)
 	}
-	if len(rc.File) > maxEntries {
-		_ = rc.Close()
-		return nil, fmt.Errorf("%w: zip entry count %d exceeds cap %d", ErrRichDocLimitExceeded, len(rc.File), maxEntries)
+	if len(zr.File) > maxEntries {
+		return nil, fmt.Errorf("%w: zip entry count %d exceeds cap %d", ErrRichDocLimitExceeded, len(zr.File), maxEntries)
 	}
 
-	entries := make(map[string]*zip.File, len(rc.File))
-	entriesLower := make(map[string]*zip.File, len(rc.File))
-	for _, f := range rc.File {
-		if f.Flags&0x1 != 0 {
-			_ = rc.Close()
-			return nil, fmt.Errorf("%w: encrypted zip entry %q", ErrEncryptedRichDoc, f.Name)
+	entries := make(map[string]*zip.File, len(zr.File))
+	entriesLower := make(map[string]*zip.File, len(zr.File))
+	for _, zf := range zr.File {
+		if zf.Flags&0x1 != 0 {
+			return nil, fmt.Errorf("%w: encrypted zip entry %q", ErrEncryptedRichDoc, zf.Name)
 		}
-		clean := cleanZipEntryName(f.Name)
+		clean := cleanZipEntryName(zf.Name)
 		if clean == "" {
 			continue
 		}
-		entries[clean] = f
-		entriesLower[strings.ToLower(clean)] = f
+		entries[clean] = zf
+		entriesLower[strings.ToLower(clean)] = zf
 	}
 	return &boundedZipReader{
-		rc:            rc,
+		zr:            zr,
 		entries:       entries,
 		entriesLower:  entriesLower,
 		maxEntryBytes: maxEntryBytes,
@@ -222,10 +231,108 @@ func openBoundedZip(docPath string, maxEntries int, maxEntryBytes, maxTotalBytes
 }
 
 func (z *boundedZipReader) Close() error {
-	if z == nil || z.rc == nil {
-		return nil
+	return nil
+}
+
+// validateBoundedZipCentralDir scans the ZIP End-Of-Central-Directory (and
+// ZIP64 EOCD when present) and walks at most maxEntries+1 central directory
+// headers before archive/zip.NewReader allocates slices for the entire archive.
+func validateBoundedZipCentralDir(r io.ReaderAt, size int64, maxEntries int) error {
+	const (
+		eocdMinLen      = 22
+		eocdMaxTail     = 65535 + eocdMinLen
+		eocdSig         = 0x06054b50
+		zip64LocSig     = 0x07064b50
+		zip64EOCDSig    = 0x06064b50
+		cdHeaderSig     = 0x02014b50
+		cdHeaderMinLen  = 46
+		zip64LocatorLen = 20
+	)
+	if size < eocdMinLen {
+		return fmt.Errorf("%w: zip archive too small (%d bytes)", ErrCorruptRichDoc, size)
 	}
-	return z.rc.Close()
+	tailLen := size
+	if tailLen > eocdMaxTail {
+		tailLen = eocdMaxTail
+	}
+	tailOff := size - tailLen
+	tail := make([]byte, tailLen)
+	if _, err := r.ReadAt(tail, tailOff); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: read zip trailer: %v", ErrCorruptRichDoc, err)
+	}
+	eocdPos := -1
+	for i := len(tail) - eocdMinLen; i >= 0; i-- {
+		if binary.LittleEndian.Uint32(tail[i:i+4]) == eocdSig {
+			commentLen := int(binary.LittleEndian.Uint16(tail[i+20 : i+22]))
+			if i+eocdMinLen+commentLen == len(tail) {
+				eocdPos = i
+				break
+			}
+		}
+	}
+	if eocdPos < 0 {
+		return fmt.Errorf("%w: missing zip end-of-central-directory", ErrCorruptRichDoc)
+	}
+
+	cdSize := uint64(binary.LittleEndian.Uint32(tail[eocdPos+12 : eocdPos+16]))
+	cdOffset := uint64(binary.LittleEndian.Uint32(tail[eocdPos+16 : eocdPos+20]))
+	declaredEntries := uint64(binary.LittleEndian.Uint16(tail[eocdPos+10 : eocdPos+12]))
+
+	// Check for ZIP64 EOCD locator right before EOCD.
+	absEOCDOff := tailOff + int64(eocdPos)
+	if absEOCDOff >= zip64LocatorLen {
+		var loc [zip64LocatorLen]byte
+		if _, err := r.ReadAt(loc[:], absEOCDOff-zip64LocatorLen); err == nil &&
+			binary.LittleEndian.Uint32(loc[0:4]) == zip64LocSig {
+			z64Off := binary.LittleEndian.Uint64(loc[8:16])
+			if z64Off+56 <= uint64(size) {
+				var z64 [56]byte
+				if _, err := r.ReadAt(z64[:], int64(z64Off)); err == nil &&
+					binary.LittleEndian.Uint32(z64[0:4]) == zip64EOCDSig {
+					declaredEntries = binary.LittleEndian.Uint64(z64[32:40])
+					cdSize = binary.LittleEndian.Uint64(z64[40:48])
+					cdOffset = binary.LittleEndian.Uint64(z64[48:56])
+				}
+			}
+		}
+	}
+
+	if declaredEntries > uint64(maxEntries) {
+		return fmt.Errorf("%w: zip entry count %d exceeds cap %d", ErrRichDocLimitExceeded, declaredEntries, maxEntries)
+	}
+	if cdOffset > uint64(size) || cdSize > uint64(size)-cdOffset {
+		return fmt.Errorf("%w: zip central directory out of bounds", ErrCorruptRichDoc)
+	}
+
+	// Walk actual central-directory headers bounded by maxEntries+1 (do not trust declaredEntries alone).
+	pos := cdOffset
+	end := cdOffset + cdSize
+	var hdr [cdHeaderMinLen]byte
+	count := 0
+	for pos < end {
+		if end-pos < cdHeaderMinLen {
+			return fmt.Errorf("%w: truncated zip central directory header", ErrCorruptRichDoc)
+		}
+		if _, err := r.ReadAt(hdr[:], int64(pos)); err != nil {
+			return fmt.Errorf("%w: read zip central directory header: %v", ErrCorruptRichDoc, err)
+		}
+		if binary.LittleEndian.Uint32(hdr[0:4]) != cdHeaderSig {
+			return fmt.Errorf("%w: invalid zip central directory signature", ErrCorruptRichDoc)
+		}
+		count++
+		if count > maxEntries {
+			return fmt.Errorf("%w: zip entry count exceeds cap %d", ErrRichDocLimitExceeded, maxEntries)
+		}
+		nameLen := uint64(binary.LittleEndian.Uint16(hdr[28:30]))
+		extraLen := uint64(binary.LittleEndian.Uint16(hdr[30:32]))
+		commentLen := uint64(binary.LittleEndian.Uint16(hdr[32:34]))
+		step := cdHeaderMinLen + nameLen + extraLen + commentLen
+		if step > end-pos {
+			return fmt.Errorf("%w: zip central directory entry out of bounds", ErrCorruptRichDoc)
+		}
+		pos += step
+	}
+	return nil
 }
 
 func (z *boundedZipReader) lookup(name string) *zip.File {
@@ -284,15 +391,17 @@ func (z *boundedZipReader) readEntry(ctx context.Context, name string) ([]byte, 
 	return data, true, nil
 }
 
-func checkEncryptedOLE2(docPath string) error {
-	f, err := os.Open(docPath)
-	if err != nil {
-		return err
+func checkEncryptedOLE2ReaderAt(r io.ReaderAt, size int64) error {
+	readLen := int64(64 * 1024)
+	if size < readLen {
+		readLen = size
 	}
-	defer func() { _ = f.Close() }()
-	var buf [64 * 1024]byte
-	n, err := io.ReadFull(f, buf[:])
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if readLen <= 0 {
+		return nil
+	}
+	buf := make([]byte, readLen)
+	n, err := r.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	head := buf[:n]

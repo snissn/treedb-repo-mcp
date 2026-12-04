@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -150,8 +151,8 @@ func docxHeadingLevel(styleVal string) int {
 	return 0
 }
 
-func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts ExtractOptions) (*ExtractedDoc, error) {
-	zr, err := openBoundedZip(docPath, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
+func (e *RichDocExtractor) extractDOCX(ctx context.Context, f *os.File, size int64, opts ExtractOptions) (*ExtractedDoc, error) {
+	zr, err := openBoundedZip(f, size, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -498,8 +499,8 @@ type xlsxSheetRef struct {
 	target string
 }
 
-func (e *RichDocExtractor) extractXLSX(ctx context.Context, docPath string, opts ExtractOptions) (*ExtractedDoc, error) {
-	zr, err := openBoundedZip(docPath, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
+func (e *RichDocExtractor) extractXLSX(ctx context.Context, f *os.File, size int64, opts ExtractOptions) (*ExtractedDoc, error) {
+	zr, err := openBoundedZip(f, size, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -717,20 +718,27 @@ func parseXLSXSharedStrings(ssXML []byte) ([]string, error) {
 }
 
 func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes int64) ([][]string, bool, error) {
+	type sparseCell struct {
+		col int
+		val string
+	}
 	dec := newSafeXMLDecoder(sheetXML)
-	var rows [][]string
+	var sparseRows [][]sparseCell
+	usedColSet := make(map[int]struct{})
 	inRow := false
 	inCell := false
 	inVal := false
 	inInlineStr := false
 	inInlineT := false
-	var curRow []string
+	var curRow []sparseCell
+	var curRowNewCols []int
+	curRowColSeen := make(map[int]struct{})
 	var rowBytes int64
 	var estBytes int64
-	maxCols := 0
 	truncated := false
 	cellType := ""
 	cellCol := -1
+	nextImplicitCol := 0
 	var valBuf strings.Builder
 
 	for !truncated {
@@ -747,14 +755,17 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 			case "row":
 				inRow = true
 				curRow = nil
+				curRowNewCols = curRowNewCols[:0]
+				clear(curRowColSeen)
 				rowBytes = 2 // '|' + '\n'
+				nextImplicitCol = 0
 			case "c":
 				if !inRow {
 					continue
 				}
 				inCell = true
 				cellType = ""
-				cellCol = len(curRow)
+				cellCol = nextImplicitCol
 				valBuf.Reset()
 				for _, a := range t.Attr {
 					switch a.Name.Local {
@@ -766,6 +777,7 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 						}
 					}
 				}
+				nextImplicitCol = cellCol + 1
 			case "v":
 				if inCell {
 					inVal = true
@@ -808,77 +820,104 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 					val := resolveXLSXCellValue(cellType, rawVal, sharedStrings)
 					inCell = false
 					valBuf.Reset()
-					if val != "" && cellCol >= 0 && cellCol < maxXLSXRowCols {
-						pad := 0
-						if cellCol >= len(curRow) {
-							pad = cellCol - len(curRow)
+					// Preserve any populated Excel column (including beyond column IV)
+					// via sparse populated-column projection without empty-column bloat.
+					if val != "" && cellCol >= 0 {
+						extraColCost := int64(0)
+						isNewCol := false
+						if _, exists := usedColSet[cellCol]; !exists {
+							if _, inCur := curRowColSeen[cellCol]; !inCur {
+								isNewCol = true
+								// Adding a new populated column widens all previously
+								// collected rows by 1 empty Markdown cell (" | ", 3B).
+								extraColCost = int64(len(sparseRows)+1) * 3
+							}
 						}
-						cellCost := int64(pad)*3 + int64(len(val)) + 3
+						cellCost := int64(len(val)) + 3 + extraColCost
 						if maxBytes > 0 && estBytes+rowBytes+cellCost > maxBytes {
-							// If no rows/cells have been collected yet, keep a bounded prefix
-							// of the first cell so single huge or sparse cells still yield
-							// bounded non-empty truncated text without allocating empty padding.
-							if len(rows) == 0 && !rowHasNonEmptyCell(curRow) && val != "" {
-								avail := maxBytes - estBytes - rowBytes - int64(pad)*3 - 3
-								if avail > 0 {
+							// Keep a bounded prefix if nothing has been emitted yet so
+							// single huge cells still yield non-empty truncated output.
+							if len(sparseRows) == 0 && len(curRow) == 0 {
+								if avail := maxBytes - estBytes - rowBytes - 6; avail > 0 {
 									if int64(len(val)) > avail {
 										val = string(truncateValidUTF8([]byte(val[:avail])))
 									}
-									for len(curRow) <= cellCol {
-										curRow = append(curRow, "")
+									if val != "" {
+										usedColSet[cellCol] = struct{}{}
+										sparseRows = append(sparseRows, []sparseCell{{col: cellCol, val: val}})
 									}
-									curRow[cellCol] = val
-									rows = append(rows, curRow)
-								} else if noPadAvail := maxBytes - estBytes - rowBytes - 3; noPadAvail > 0 {
-									if int64(len(val)) > noPadAvail {
-										val = string(truncateValidUTF8([]byte(val[:noPadAvail])))
-									}
-									rows = append(rows, []string{val})
 								}
-							} else if rowHasNonEmptyCell(curRow) && estBytes+rowBytes <= maxBytes {
-								rows = append(rows, curRow)
+							} else if len(curRow) > 0 && estBytes+rowBytes <= maxBytes {
+								for _, nc := range curRowNewCols {
+									usedColSet[nc] = struct{}{}
+								}
+								sparseRows = append(sparseRows, curRow)
 							}
 							curRow = nil
 							truncated = true
 							break
 						}
-						for len(curRow) <= cellCol {
-							curRow = append(curRow, "")
+						if isNewCol {
+							curRowColSeen[cellCol] = struct{}{}
+							curRowNewCols = append(curRowNewCols, cellCol)
 						}
-						curRow[cellCol] = val
+						curRow = append(curRow, sparseCell{col: cellCol, val: val})
 						rowBytes += cellCost
 					}
 				}
 			case "row":
 				if inRow {
-					if rowHasNonEmptyCell(curRow) {
-						if len(curRow) > maxCols {
-							// Retroactively charge column-alignment width added to existing rows.
-							addedCols := len(curRow) - maxCols
-							estBytes += int64(len(rows)) * int64(addedCols) * 3
-							maxCols = len(curRow)
-						} else if len(curRow) < maxCols {
-							// Charge Markdown table right-padding for narrower rows.
-							rowBytes += int64(maxCols-len(curRow)) * 3
+					if len(curRow) > 0 {
+						newTotalCols := len(usedColSet) + len(curRowNewCols)
+						// Charge empty cells in this row for other already-populated columns.
+						if emptyInRow := newTotalCols - len(curRow); emptyInRow > 0 {
+							rowBytes += int64(emptyInRow) * 3
 						}
-						if maxBytes > 0 && len(rows) > 0 && estBytes+rowBytes > maxBytes {
+						if maxBytes > 0 && len(sparseRows) > 0 && estBytes+rowBytes > maxBytes {
 							truncated = true
 							curRow = nil
 							inRow = false
 							break
 						}
-						rows = append(rows, curRow)
+						for _, nc := range curRowNewCols {
+							usedColSet[nc] = struct{}{}
+						}
+						sparseRows = append(sparseRows, curRow)
 						estBytes += rowBytes
 						if maxBytes > 0 && estBytes >= maxBytes {
 							truncated = true
 						}
 					}
 					curRow = nil
+					curRowNewCols = curRowNewCols[:0]
 					rowBytes = 0
 					inRow = false
 				}
 			}
 		}
+	}
+
+	if len(sparseRows) == 0 || len(usedColSet) == 0 {
+		return nil, truncated, nil
+	}
+	usedCols := make([]int, 0, len(usedColSet))
+	for c := range usedColSet {
+		usedCols = append(usedCols, c)
+	}
+	sort.Ints(usedCols)
+	colIdx := make(map[int]int, len(usedCols))
+	for i, c := range usedCols {
+		colIdx[c] = i
+	}
+	rows := make([][]string, len(sparseRows))
+	for i, sr := range sparseRows {
+		dense := make([]string, len(usedCols))
+		for _, cell := range sr {
+			if pos, ok := colIdx[cell.col]; ok {
+				dense[pos] = cell.val
+			}
+		}
+		rows[i] = dense
 	}
 	return rows, truncated, nil
 }
@@ -935,8 +974,8 @@ func rowHasNonEmptyCell(row []string) bool {
 	return false
 }
 
-func (e *RichDocExtractor) extractPPTX(ctx context.Context, docPath string, opts ExtractOptions) (*ExtractedDoc, error) {
-	zr, err := openBoundedZip(docPath, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
+func (e *RichDocExtractor) extractPPTX(ctx context.Context, f *os.File, size int64, opts ExtractOptions) (*ExtractedDoc, error) {
+	zr, err := openBoundedZip(f, size, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
 	if err != nil {
 		return nil, err
 	}

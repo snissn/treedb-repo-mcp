@@ -24,13 +24,16 @@ type htmlExtractResult struct {
 	Truncated bool
 }
 
-func (e *RichDocExtractor) extractHTMLFile(ctx context.Context, docPath string, opts ExtractOptions) (*ExtractedDoc, error) {
+func (e *RichDocExtractor) extractHTMLFile(ctx context.Context, f *os.File, maxInput int64, opts ExtractOptions) (*ExtractedDoc, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(docPath)
+	raw, err := io.ReadAll(io.LimitReader(f, maxInput+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(raw)) > maxInput {
+		return nil, fmt.Errorf("%w: html input size exceeds cap %d", ErrRichDocLimitExceeded, maxInput)
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, ErrEmptyRichDoc
@@ -53,8 +56,8 @@ func (e *RichDocExtractor) extractHTMLFile(ctx context.Context, docPath string, 
 	}, nil
 }
 
-func (e *RichDocExtractor) extractEPUB(ctx context.Context, docPath string, opts ExtractOptions) (*ExtractedDoc, error) {
-	zr, err := openBoundedZip(docPath, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
+func (e *RichDocExtractor) extractEPUB(ctx context.Context, f *os.File, size int64, opts ExtractOptions) (*ExtractedDoc, error) {
+	zr, err := openBoundedZip(f, size, e.effectiveMaxZipEntries(), e.effectiveMaxZipEntryBytes(), e.effectiveMaxZipTotalBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -429,7 +432,11 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 	}
 	separateCellBlock := func() {
 		if inCell && cellBuf.Len() > 0 {
-			cellBuf.WriteByte(' ')
+			if int64(out.Len())+tableBytes+int64(cellBuf.Len()) < maxBytes {
+				cellBuf.WriteByte(' ')
+			} else {
+				res.Truncated = true
+			}
 		}
 	}
 
@@ -456,31 +463,40 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		return s[:cut]
 	}
 
-	writeBoundedText := func(dst *strings.Builder, rawText string, rem int64, markTruncated bool) {
+	sliceUTF8BytesPrefix := func(b []byte, maxLen int64) []byte {
+		if maxLen <= 0 {
+			return nil
+		}
+		if int64(len(b)) <= maxLen {
+			return b
+		}
+		cut := int(maxLen)
+		for cut > 0 && !utf8.RuneStart(b[cut]) {
+			cut--
+		}
+		return b[:cut]
+	}
+
+	writeBoundedText := func(dst *strings.Builder, rawBytes []byte, rem int64, markTruncated bool) {
 		if rem <= 0 {
 			if markTruncated {
 				res.Truncated = true
 			}
 			return
 		}
-		// Bound raw input before html.UnescapeString so multi-MiB text nodes
-		// cannot allocate huge intermediate buffers under small maxBytes caps.
-		// Allow a modest headroom for entities (&amp;, &#1234;) & collapsed spaces
-		// while still strictly capping memory to O(rem).
+		// Clip raw []byte BEFORE converting to string / html.UnescapeString so
+		// multi-MiB text nodes never allocate multi-MiB copies under small caps.
 		rawLimit := rem*6 + 64
 		if rawLimit > maxBytes*2+256 {
 			rawLimit = maxBytes*2 + 256
 		}
 		clippedRaw := false
-		chunk := rawText
+		chunk := rawBytes
 		if int64(len(chunk)) > rawLimit {
-			chunk = sliceUTF8Prefix(chunk, rawLimit)
+			chunk = sliceUTF8BytesPrefix(chunk, rawLimit)
 			clippedRaw = true
 		}
-		decoded := html.UnescapeString(chunk)
-		// Normalize inline whitespace on bounded chunks for non-pre buffers
-		// before checking remaining byte capacity, so repeated spaces don't
-		// prematurely exhaust rem or bloat memory.
+		decoded := html.UnescapeString(string(chunk))
 		if dst != &preBuf {
 			firstRune, _ := utf8.DecodeRuneInString(decoded)
 			lastRune, _ := utf8.DecodeLastRuneInString(decoded)
@@ -519,29 +535,29 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		}
 	}
 
-	appendText := func(rawText string) {
-		if rawText == "" || res.Truncated {
+	appendText := func(rawBytes []byte) {
+		if len(rawBytes) == 0 || res.Truncated {
 			return
 		}
 		switch {
 		case inTitle:
 			const maxTitleBuf = 4096
-			writeBoundedText(&titleBuf, rawText, maxTitleBuf-int64(titleBuf.Len()), false)
+			writeBoundedText(&titleBuf, rawBytes, maxTitleBuf-int64(titleBuf.Len()), false)
 		case headingLevel > 0:
 			rem := maxBytes - int64(out.Len()+headingBuf.Len())
-			writeBoundedText(&headingBuf, rawText, rem, true)
+			writeBoundedText(&headingBuf, rawBytes, rem, true)
 		case inCaption || inFigCaption:
 			const maxCapBuf = 4096
-			writeBoundedText(&captionBuf, rawText, maxCapBuf-int64(captionBuf.Len()), false)
+			writeBoundedText(&captionBuf, rawBytes, maxCapBuf-int64(captionBuf.Len()), false)
 		case inPre:
 			rem := maxBytes - int64(out.Len()+preBuf.Len())
-			writeBoundedText(&preBuf, rawText, rem, true)
+			writeBoundedText(&preBuf, rawBytes, rem, true)
 		case tableDepth == 1 && inCell:
 			rem := maxBytes - (int64(out.Len()) + tableBytes + int64(cellBuf.Len()))
-			writeBoundedText(&cellBuf, rawText, rem, true)
+			writeBoundedText(&cellBuf, rawBytes, rem, true)
 		default:
 			rem := maxBytes - int64(out.Len()+paraBuf.Len())
-			writeBoundedText(&paraBuf, rawText, rem, true)
+			writeBoundedText(&paraBuf, rawBytes, rem, true)
 			if res.Truncated && paraBuf.Len() > 0 {
 				txt := collapseInlineSpaces(paraBuf.String())
 				paraBuf.Reset()
@@ -556,11 +572,11 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 	for i := 0; i < n && !res.Truncated; {
 		lt := bytes.IndexByte(raw[i:], '<')
 		if lt < 0 {
-			appendText(string(raw[i:]))
+			appendText(raw[i:])
 			break
 		}
 		if lt > 0 {
-			appendText(string(raw[i : i+lt]))
+			appendText(raw[i : i+lt])
 		}
 		i += lt
 
@@ -577,10 +593,10 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		if i+9 <= n && bytes.Equal(raw[i:i+9], []byte("<![CDATA[")) {
 			end := bytes.Index(raw[i+9:], []byte("]]>"))
 			if end < 0 {
-				appendText(string(raw[i+9:]))
+				appendText(raw[i+9:])
 				break
 			}
-			appendText(string(raw[i+9 : i+9+end]))
+			appendText(raw[i+9 : i+9+end])
 			i = i + 9 + end + 3
 			continue
 		}
@@ -597,7 +613,7 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		// Literal '<' in text (e.g. "2 < 3") does not start an HTML tag; emit it
 		// as text instead of consuming content up to a later '>'.
 		if !isHTMLTagStart(raw, i) {
-			appendText("<")
+			appendText([]byte("<"))
 			i++
 			continue
 		}
@@ -605,7 +621,7 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		// Parse start or end tag safely (respecting quoted attribute values).
 		tagEnd := findHTMLTagEnd(raw, i)
 		if tagEnd < 0 {
-			appendText(string(raw[i:]))
+			appendText(raw[i:])
 			break
 		}
 		tagContent := raw[i+1 : tagEnd]
@@ -637,7 +653,11 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 					hText := collapseInlineSpaces(headingBuf.String())
 					headingBuf.Reset()
 					if hText != "" {
-						appendBlock(strings.Repeat("#", headingLevel) + " " + hText)
+						if res.Truncated {
+							appendBlockForce(strings.Repeat("#", headingLevel) + " " + hText)
+						} else {
+							appendBlock(strings.Repeat("#", headingLevel) + " " + hText)
+						}
 						if headingLevel <= 3 {
 							res.Outline = append(res.Outline, OutlineNode{
 								Title: hText,
@@ -680,7 +700,11 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 					preBuf.Reset()
 					inPre = false
 					if code != "" {
-						appendBlock("```\n" + code + "\n```")
+						if res.Truncated {
+							appendBlockForce("```\n" + code + "\n```")
+						} else {
+							appendBlock("```\n" + code + "\n```")
+						}
 					}
 				} else if tableDepth == 1 {
 					separateCellBlock()
@@ -783,23 +807,39 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		case "br":
 			switch {
 			case inTitle:
-				if titleBuf.Len() > 0 {
+				if titleBuf.Len() > 0 && titleBuf.Len() < 4096 {
 					titleBuf.WriteByte(' ')
 				}
 			case headingLevel > 0:
 				if headingBuf.Len() > 0 {
-					headingBuf.WriteByte(' ')
+					if int64(out.Len()+headingBuf.Len()) < maxBytes {
+						headingBuf.WriteByte(' ')
+					} else {
+						res.Truncated = true
+					}
 				}
 			case inCaption || inFigCaption:
-				if captionBuf.Len() > 0 {
+				if captionBuf.Len() > 0 && captionBuf.Len() < 4096 {
 					captionBuf.WriteByte(' ')
 				}
 			case tableDepth == 1 && inCell:
-				cellBuf.WriteByte(' ')
+				if int64(out.Len())+tableBytes+int64(cellBuf.Len()) < maxBytes {
+					cellBuf.WriteByte(' ')
+				} else {
+					res.Truncated = true
+				}
 			case inPre:
-				preBuf.WriteByte('\n')
+				if int64(out.Len()+preBuf.Len()) < maxBytes {
+					preBuf.WriteByte('\n')
+				} else {
+					res.Truncated = true
+				}
 			default:
-				paraBuf.WriteByte('\n')
+				if int64(out.Len()+paraBuf.Len()) < maxBytes {
+					paraBuf.WriteByte('\n')
+				} else {
+					res.Truncated = true
+				}
 			}
 		case "hr":
 			if tableDepth == 0 {

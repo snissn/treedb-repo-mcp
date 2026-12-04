@@ -3822,6 +3822,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 	}
 
 	var savedOutline *DocOutlineView
+	var usedPersistedOutline bool
 	var savedPageCount int
 	var savedComplexPages []int
 
@@ -3829,7 +3830,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 		if pinnedOv == nil {
 			return resp, nil
 		}
-		if resp.Status == "indexed" && (structuredBinaryPath || isPDFPath(resp.Path) || isRichDocBinaryPath(resp.Path) || savedOutline != nil || resp.Outline != nil) {
+		if resp.Status == "indexed" && (structuredBinaryPath || usedPersistedOutline || isPDFPath(resp.Path) || isRichDocBinaryPath(resp.Path) || savedOutline != nil || resp.Outline != nil) {
 			verifyPath := resp.Path
 			if norm, ok := normalizeSafeRelPath(verifyPath); ok {
 				verifyPath = norm
@@ -3853,6 +3854,7 @@ func (e *Engine) GetFileContextWithOptions(ctx context.Context, opts FileContext
 			return FileContextResponse{}, err
 		}
 		if hasOutline && rec != nil {
+			usedPersistedOutline = true
 			outlineView, complexPages := buildDocOutlineView(rec)
 			if opts.Outline {
 				savedOutline = outlineView

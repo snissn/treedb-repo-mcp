@@ -923,6 +923,68 @@ func TestRichDocExtractorHTMLBoundedLongParagraphAndLiteralLessThan(t *testing.T
 	if !strings.Contains(got3, "Hello world") || !strings.Contains(got3, "# First Second") || !strings.Contains(got3, "Cap One") {
 		t.Fatalf("nbsp or <br> handling broken: %q", got3)
 	}
+
+	// 4. Truncated single <h1> or <pre> block and repeated <br> in <pre> must commit bounded prefix.
+	p4 := filepath.Join(t.TempDir(), "trunc_h1_pre.html")
+	if err := os.WriteFile(p4, []byte("<html><body><h1>"+strings.Repeat("H", 200)+"</h1></body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc4, err := SafeExtract(context.Background(), ext, p4, ExtractOptions{MaxExtractedBytes: 60})
+	if err != nil || !doc4.Truncated || len(doc4.Pages) == 0 || len(doc4.Pages[0].Text) == 0 {
+		t.Fatalf("truncated <h1> failed: doc=%+v err=%v", doc4, err)
+	}
+
+	p5 := filepath.Join(t.TempDir(), "pre_br.html")
+	if err := os.WriteFile(p5, []byte("<html><body><pre>start"+strings.Repeat("<br>", 10000)+"end</pre></body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc5, err := SafeExtract(context.Background(), ext, p5, ExtractOptions{MaxExtractedBytes: 80})
+	if err != nil || !doc5.Truncated || len(doc5.Pages) == 0 || !strings.Contains(doc5.Pages[0].Text, "start") {
+		t.Fatalf("repeated <br> in <pre> failed: doc=%+v err=%v", doc5, err)
+	}
+}
+
+func TestRichDocExtractorXLSXColumnsBeyondIVPreserved(t *testing.T) {
+	sheetXML := `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>ColA</t></is></c>
+      <c r="IW1" t="inlineStr"><is><t>ColIW</t></is></c>
+      <c r="XFD1" t="inlineStr"><is><t>ColXFD</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>`
+	wbXML := `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Wide" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`
+	relsXML := `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+</Relationships>`
+	p := filepath.Join(t.TempDir(), "wide.xlsx")
+	raw := buildTestZip(t, map[string]string{
+		"xl/workbook.xml":            wbXML,
+		"xl/_rels/workbook.xml.rels": relsXML,
+		"xl/worksheets/sheet1.xml":   sheetXML,
+	})
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := SafeExtract(context.Background(), NewRichDocExtractor(), p, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract wide xlsx: %v", err)
+	}
+	if doc.Truncated {
+		t.Fatalf("expected Truncated=false on wide 3-cell xlsx")
+	}
+	got := doc.Pages[0].Text
+	for _, want := range []string{"ColA", "ColIW", "ColXFD"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("wide xlsx missing %q: %q", want, got)
+		}
+	}
 }
 
 func BenchmarkExtractRichDocs(b *testing.B) {
