@@ -478,60 +478,101 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 	}
 
 	writeBoundedText := func(dst *strings.Builder, rawBytes []byte, rem int64, markTruncated bool) {
-		if rem <= 0 {
-			if markTruncated {
-				res.Truncated = true
+		const (
+			minChunkBytes = 512
+			maxChunkBytes = 16 * 1024
+			maxEntityLen  = 32
+		)
+		for len(rawBytes) > 0 {
+			chunkLimit := int64(minChunkBytes)
+			if rem > 0 {
+				if want := rem*6 + 64; want > chunkLimit {
+					chunkLimit = want
+				}
 			}
-			return
-		}
-		// Clip raw []byte BEFORE converting to string / html.UnescapeString so
-		// multi-MiB text nodes never allocate multi-MiB copies under small caps.
-		rawLimit := rem*6 + 64
-		if rawLimit > maxBytes*2+256 {
-			rawLimit = maxBytes*2 + 256
-		}
-		clippedRaw := false
-		chunk := rawBytes
-		if int64(len(chunk)) > rawLimit {
-			chunk = sliceUTF8BytesPrefix(chunk, rawLimit)
-			clippedRaw = true
-		}
-		decoded := html.UnescapeString(string(chunk))
-		if dst != &preBuf {
-			firstRune, _ := utf8.DecodeRuneInString(decoded)
-			lastRune, _ := utf8.DecodeLastRuneInString(decoded)
-			leadingSpace := len(decoded) > 0 && unicode.IsSpace(firstRune)
-			trailingSpace := len(decoded) > 0 && unicode.IsSpace(lastRune)
-			collapsed := collapseInlineSpaces(decoded)
-			if collapsed == "" {
-				if leadingSpace && dst.Len() > 0 {
-					decoded = " "
+			if chunkLimit > maxChunkBytes {
+				chunkLimit = maxChunkBytes
+			}
+
+			chunk := rawBytes
+			if int64(len(chunk)) > chunkLimit {
+				chunk = sliceUTF8BytesPrefix(chunk, chunkLimit)
+				// Avoid splitting an HTML entity (&name; / &#123; / &#x1f;)
+				// across chunk boundaries so entities always decode cleanly.
+				scanStart := len(chunk) - maxEntityLen
+				if scanStart < 0 {
+					scanStart = 0
+				}
+				for j := len(chunk) - 1; j >= scanStart; j-- {
+					b := chunk[j]
+					if b == ';' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+						break
+					}
+					if b == '&' {
+						if j > 0 {
+							chunk = chunk[:j]
+						}
+						break
+					}
+				}
+			}
+			rawBytes = rawBytes[len(chunk):]
+
+			decoded := html.UnescapeString(string(chunk))
+			if dst != &preBuf {
+				firstRune, _ := utf8.DecodeRuneInString(decoded)
+				lastRune, _ := utf8.DecodeLastRuneInString(decoded)
+				leadingSpace := len(decoded) > 0 && unicode.IsSpace(firstRune)
+				trailingSpace := len(decoded) > 0 && unicode.IsSpace(lastRune)
+				collapsed := collapseInlineSpaces(decoded)
+				dstEndsSpace := false
+				if dst.Len() > 0 {
+					last := dst.String()[dst.Len()-1]
+					dstEndsSpace = last == ' ' || last == '\n'
+				}
+				if collapsed == "" {
+					if leadingSpace && dst.Len() > 0 && !dstEndsSpace && rem > 0 {
+						decoded = " "
+					} else {
+						decoded = ""
+					}
 				} else {
-					decoded = ""
+					var sb strings.Builder
+					if leadingSpace && dst.Len() > 0 && !dstEndsSpace {
+						sb.WriteByte(' ')
+					}
+					sb.WriteString(collapsed)
+					if trailingSpace {
+						sb.WriteByte(' ')
+					}
+					decoded = sb.String()
 				}
-			} else {
-				var sb strings.Builder
-				if leadingSpace && dst.Len() > 0 {
-					sb.WriteByte(' ')
-				}
-				sb.WriteString(collapsed)
-				if trailingSpace {
-					sb.WriteByte(' ')
-				}
-				decoded = sb.String()
 			}
-		}
-		if int64(len(decoded)) > rem {
-			decoded = sliceUTF8Prefix(decoded, rem)
+			if decoded == "" {
+				continue
+			}
+			if rem <= 0 {
+				if markTruncated {
+					res.Truncated = true
+				}
+				return
+			}
+			if int64(len(decoded)) > rem {
+				if dst != &preBuf && int64(len(decoded)) == rem+1 && decoded[len(decoded)-1] == ' ' {
+					decoded = decoded[:len(decoded)-1]
+					dst.WriteString(decoded)
+					rem = 0
+					continue
+				}
+				decoded = sliceUTF8Prefix(decoded, rem)
+				dst.WriteString(decoded)
+				if markTruncated {
+					res.Truncated = true
+				}
+				return
+			}
 			dst.WriteString(decoded)
-			if markTruncated {
-				res.Truncated = true
-			}
-			return
-		}
-		dst.WriteString(decoded)
-		if clippedRaw && markTruncated {
-			res.Truncated = true
+			rem -= int64(len(decoded))
 		}
 	}
 

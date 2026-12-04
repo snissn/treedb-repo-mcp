@@ -974,6 +974,41 @@ func TestRichDocExtractorHTMLBoundedLongParagraphAndLiteralLessThan(t *testing.T
 	if err != nil || !doc5.Truncated || len(doc5.Pages) == 0 || !strings.Contains(doc5.Pages[0].Text, "start") {
 		t.Fatalf("repeated <br> in <pre> failed: doc=%+v err=%v", doc5, err)
 	}
+
+	// 5. Leading whitespace/entities exceeding raw slice limit must still decode
+	// searchable content cleanly without returning ErrEmptyRichDoc or split entities.
+	p6 := filepath.Join(t.TempDir(), "leading_ws.html")
+	wsHTML := "<html><body><p>" + strings.Repeat(" ", 1000) + strings.Repeat("&nbsp;", 200) + "Searchable &amp; complete</p></body></html>"
+	if err := os.WriteFile(p6, []byte(wsHTML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc6, err := SafeExtract(context.Background(), ext, p6, ExtractOptions{MaxExtractedBytes: 100})
+	if err != nil {
+		t.Fatalf("Extract leading whitespace html: %v", err)
+	}
+	if doc6.Truncated {
+		t.Fatalf("expected Truncated=false when normalized output fits budget, got text=%q", doc6.Pages[0].Text)
+	}
+	if len(doc6.Pages) == 0 || !strings.Contains(doc6.Pages[0].Text, "Searchable & complete") {
+		t.Fatalf("expected Searchable & complete, got: %+v", doc6.Pages)
+	}
+
+	// 6. Entity-heavy text sliced at chunk boundary must not leak partial literal entities.
+	p7 := filepath.Join(t.TempDir(), "entities_chunk.html")
+	entHTML := "<html><body><p>" + strings.Repeat("&amp;x ", 400) + "</p></body></html>"
+	if err := os.WriteFile(p7, []byte(entHTML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc7, err := SafeExtract(context.Background(), ext, p7, ExtractOptions{MaxExtractedBytes: 120})
+	if err != nil {
+		t.Fatalf("Extract entity-heavy html: %v", err)
+	}
+	if !doc7.Truncated || len(doc7.Pages) == 0 || len(doc7.Pages[0].Text) > 120 {
+		t.Fatalf("expected bounded truncated entity output, got doc=%+v", doc7)
+	}
+	if strings.Contains(doc7.Pages[0].Text, "&am") || strings.Contains(doc7.Pages[0].Text, "amp;") {
+		t.Fatalf("partial entity leaked into output: %q", doc7.Pages[0].Text)
+	}
 }
 
 func TestRichDocExtractorXLSXColumnsBeyondIVPreserved(t *testing.T) {
