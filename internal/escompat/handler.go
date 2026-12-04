@@ -399,7 +399,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		fetchK = maxResultWindow
 	}
 
-	allHits, err := executeSearchAcrossTargets(r.Context(), st, eng, targets, req, fetchK, respMode)
+	allHits, truncated, err := executeSearchAcrossTargets(r.Context(), st, eng, targets, req, fetchK, window, respMode)
 	if err != nil {
 		var badReq *badRequestError
 		if errors.As(err, &badReq) {
@@ -450,6 +450,11 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		esHits = append(esHits, eh)
 	}
 
+	relation := "eq"
+	if truncated {
+		relation = "gte"
+	}
+
 	resp := esSearchResponse{
 		Took:     time.Since(start).Milliseconds(),
 		TimedOut: false,
@@ -460,7 +465,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		Hits: esHitsSection{
 			Total: esHitsTotal{
 				Value:    total,
-				Relation: "eq",
+				Relation: relation,
 			},
 			MaxScore: maxScore,
 			Hits:     esHits,
@@ -517,24 +522,25 @@ func executeSearchAcrossTargets(
 	targets []targetIndex,
 	req *SearchRequest,
 	fetchK int,
+	minNeeded int,
 	respMode string,
-) ([]internalHit, error) {
+) ([]internalHit, bool, error) {
 	// Case 1: top-level rank.rrf with both query and knn -> execute both and RRF fuse.
 	if req.RankRRF && req.Query != nil && req.KNN != nil {
-		lexHits, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, respMode)
+		lexHits, lexTrunc, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, minNeeded, respMode)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		vecHits, err := executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, respMode)
+		vecHits, vecTrunc, err := executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, minNeeded, respMode)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return fuseRRF([][]internalHit{lexHits, vecHits}, req.RRFK), nil
+		return fuseRRF([][]internalHit{lexHits, vecHits}, req.RRFK), lexTrunc || vecTrunc, nil
 	}
 
 	// Case 2: top-level knn without query (or with match_all).
 	if req.KNN != nil && (req.Query == nil || req.Query.Kind == QueryMatchAll) {
-		return executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, respMode)
+		return executeKNNAcrossTargets(ctx, st, eng, targets, req.KNN, fetchK, minNeeded, respMode)
 	}
 
 	// Case 3: query.hybrid with fusion="rrf".
@@ -542,12 +548,14 @@ func executeSearchAcrossTargets(
 		hc := req.Query.Hybrid
 		if len(hc.Queries) >= 2 {
 			lists := make([][]internalHit, 0, len(hc.Queries))
+			anyTrunc := false
 			for _, sub := range hc.Queries {
 				if sub.Kind == QueryKNN && sub.KNN != nil {
-					vh, err := executeKNNAcrossTargets(ctx, st, eng, targets, sub.KNN, fetchK, respMode)
+					vh, vt, err := executeKNNAcrossTargets(ctx, st, eng, targets, sub.KNN, fetchK, minNeeded, respMode)
 					if err != nil {
-						return nil, err
+						return nil, false, err
 					}
+					anyTrunc = anyTrunc || vt
 					lists = append(lists, vh)
 					continue
 				}
@@ -555,23 +563,24 @@ func executeSearchAcrossTargets(
 				if st.HasEmbedder() && len(hc.Queries) == 1 {
 					subMode = "hybrid"
 				}
-				lh, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, respMode)
+				lh, lt, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, minNeeded, respMode)
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
+				anyTrunc = anyTrunc || lt
 				lists = append(lists, lh)
 			}
-			return fuseRRF(lists, hc.RRFK), nil
+			return fuseRRF(lists, hc.RRFK), anyTrunc, nil
 		}
 		mode := "lexical"
 		if st.HasEmbedder() {
 			mode = "hybrid"
 		}
 		if len(hc.Queries) == 1 {
-			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, respMode)
+			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, minNeeded, respMode)
 		}
 		synthetic := &QueryClause{Kind: QueryMatch, Query: hc.Query, Operator: "or"}
-		return executeClauseAcrossTargets(ctx, st, eng, targets, synthetic, mode, fetchK, respMode)
+		return executeClauseAcrossTargets(ctx, st, eng, targets, synthetic, mode, fetchK, minNeeded, respMode)
 	}
 
 	// Case 4: top-level rank.rrf with query only -> Mode: "hybrid" when embedder enabled.
@@ -582,10 +591,10 @@ func executeSearchAcrossTargets(
 
 	// Case 5: query is a single knn clause.
 	if req.Query != nil && req.Query.Kind == QueryKNN && req.Query.KNN != nil {
-		return executeKNNAcrossTargets(ctx, st, eng, targets, req.Query.KNN, fetchK, respMode)
+		return executeKNNAcrossTargets(ctx, st, eng, targets, req.Query.KNN, fetchK, minNeeded, respMode)
 	}
 
-	return executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, mode, fetchK, respMode)
+	return executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, mode, fetchK, minNeeded, respMode)
 }
 
 func fuseRRF(lists [][]internalHit, k int) []internalHit {
@@ -630,33 +639,56 @@ func executeKNNAcrossTargets(
 	targets []targetIndex,
 	knn *KNNClause,
 	fetchK int,
+	minNeeded int,
 	respMode string,
-) ([]internalHit, error) {
+) ([]internalHit, bool, error) {
 	if !st.HasEmbedder() {
-		return nil, &badRequestError{errType: "illegal_argument_exception", msg: "knn search requires embeddings to be enabled on this server"}
+		return nil, false, &badRequestError{errType: "illegal_argument_exception", msg: "knn search requires embeddings to be enabled on this server"}
 	}
-	k := fetchK
-	if knn.K > 0 && knn.K < k {
-		k = knn.K
+	baseK := fetchK
+	if knn.K > 0 && knn.K < baseK {
+		baseK = knn.K
+	}
+	targetNeeded := minNeeded
+	if targetNeeded < 1 {
+		targetNeeded = 1
 	}
 	var all []internalHit
+	anyTruncated := false
 	for _, t := range targets {
-		hits, err := executeKNNOnTarget(ctx, st, eng, t, knn, k, respMode)
-		if err != nil {
-			return nil, err
-		}
-		if knn.Filter != nil {
-			filtered := make([]internalHit, 0, len(hits))
-			for _, h := range hits {
-				if matchesFilterClause(h.Source, knn.Filter) {
-					filtered = append(filtered, h)
-				}
+		curK := baseK
+		prevRaw := -1
+		for {
+			hits, rawTrunc, err := executeKNNOnTarget(ctx, st, eng, t, knn, curK, respMode)
+			if err != nil {
+				return nil, false, err
 			}
-			hits = filtered
+			rawCount := len(hits)
+			if knn.Filter != nil {
+				filtered := make([]internalHit, 0, len(hits))
+				for _, h := range hits {
+					if matchesFilterClause(h.Source, knn.Filter) {
+						filtered = append(filtered, h)
+					}
+				}
+				hits = filtered
+			}
+			if !rawTrunc || knn.Filter == nil || len(hits) >= targetNeeded || curK >= maxScanDocsCap || (prevRaw >= 0 && rawCount <= prevRaw) {
+				if rawTrunc {
+					anyTruncated = true
+				}
+				all = append(all, hits...)
+				break
+			}
+			prevRaw = rawCount
+			nextK := curK * 4
+			if nextK > maxScanDocsCap {
+				nextK = maxScanDocsCap
+			}
+			curK = nextK
 		}
-		all = append(all, hits...)
 	}
-	return all, nil
+	return all, anyTruncated, nil
 }
 
 func executeKNNOnTarget(
@@ -667,7 +699,7 @@ func executeKNNOnTarget(
 	knn *KNNClause,
 	topK int,
 	respMode string,
-) ([]internalHit, error) {
+) ([]internalHit, bool, error) {
 	// Text-based knn query: route through Engine vector mode for built-in vector collections.
 	if len(knn.QueryVector) == 0 && strings.TrimSpace(knn.Query) != "" {
 		switch t.Kind {
@@ -679,9 +711,10 @@ func executeKNNOnTarget(
 				ResponseMode: respMode,
 			})
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			return convertSearchHits(store.ColRepoChunks, resp.Hits), nil
+			trunc := (resp.Stats != nil && resp.Stats.Truncated) || len(resp.Hits) >= topK
+			return convertSearchHits(store.ColRepoChunks, resp.Hits), trunc, nil
 		case store.ColGHItems:
 			resp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
 				Query:        knn.Query,
@@ -691,9 +724,10 @@ func executeKNNOnTarget(
 				ResponseMode: respMode,
 			})
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			return filterGHItemHits(resp.Hits), nil
+			trunc := (resp.Stats != nil && resp.Stats.Truncated) || len(resp.Hits) >= topK
+			return filterGHItemHits(resp.Hits), trunc, nil
 		case store.ColGHComments:
 			resp, err := eng.SearchGitHub(ctx, search.GitHubOptions{
 				Query:        knn.Query,
@@ -703,21 +737,22 @@ func executeKNNOnTarget(
 				ResponseMode: respMode,
 			})
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			return convertSearchHits(store.ColGHComments, resp.Hits), nil
+			trunc := (resp.Stats != nil && resp.Stats.Truncated) || len(resp.Hits) >= topK
+			return convertSearchHits(store.ColGHComments, resp.Hits), trunc, nil
 		default:
-			return nil, nil
+			return nil, false, nil
 		}
 	}
 
 	// Explicit query_vector: run vector search directly on vector-indexed collections.
 	if t.Col == nil || (t.Kind != store.ColRepoChunks && t.Kind != store.ColGHItems && t.Kind != store.ColGHComments) {
-		return nil, nil
+		return nil, false, nil
 	}
 	wantDims := st.Config().Embedding.Dimensions
 	if wantDims > 0 && len(knn.QueryVector) != wantDims {
-		return nil, &badRequestError{
+		return nil, false, &badRequestError{
 			errType: "illegal_argument_exception",
 			msg:     fmt.Sprintf("knn query_vector dimension mismatch: got %d, want %d", len(knn.QueryVector), wantDims),
 		}
@@ -743,10 +778,10 @@ func executeKNNOnTarget(
 			Metric: collections.VectorMetricCosine,
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if len(exactRes) == 0 {
-			return nil, nil
+			return nil, false, nil
 		}
 		ids = make([][]byte, len(exactRes))
 		for i, r := range exactRes {
@@ -755,19 +790,20 @@ func executeKNNOnTarget(
 		}
 	}
 	if len(ids) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
+	truncated := len(ids) >= topK
 	view, err := t.Col.OpenCollectionReadView()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer view.Close()
 	fetched, err := view.FetchDocumentsByID(ids, doccodec.DocumentFetchOptionsExcludingEmbedding(ctx, t.Col))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := doccodec.MaterializeFetchResults(t.Col, fetched.Results); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := make([]internalHit, 0, len(fetched.Results))
 	for _, fr := range fetched.Results {
@@ -788,7 +824,7 @@ func executeKNNOnTarget(
 			Source: m,
 		})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 func executeClauseAcrossTargets(
@@ -799,17 +835,22 @@ func executeClauseAcrossTargets(
 	clause *QueryClause,
 	mode string,
 	fetchK int,
+	minNeeded int,
 	respMode string,
-) ([]internalHit, error) {
+) ([]internalHit, bool, error) {
 	var all []internalHit
+	anyTruncated := false
 	for _, t := range targets {
-		hits, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, respMode)
+		hits, trunc, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, minNeeded, respMode)
 		if err != nil {
-			return nil, err
+			return nil, false, err
+		}
+		if trunc {
+			anyTruncated = true
 		}
 		all = append(all, hits...)
 	}
-	return all, nil
+	return all, anyTruncated, nil
 }
 
 type queryPlan struct {
@@ -907,6 +948,44 @@ func defaultOpOr(op string) string {
 	return "or"
 }
 
+func clauseNeedsPostFilter(c *QueryClause) bool {
+	if c == nil || c.Kind == QueryMatchAll {
+		return false
+	}
+	switch c.Kind {
+	case QueryBool:
+		if c.Bool == nil {
+			return false
+		}
+		if len(c.Bool.Filter) > 0 || len(c.Bool.MustNot) > 0 {
+			return true
+		}
+		if len(c.Bool.Must) > 1 || len(c.Bool.Should) > 1 {
+			return true
+		}
+		if c.Bool.HasMinimumShouldMatch && c.Bool.MinimumShouldMatch > 0 && len(c.Bool.Should) > 0 {
+			return true
+		}
+		for _, m := range c.Bool.Must {
+			if clauseNeedsPostFilter(m) {
+				return true
+			}
+		}
+		for _, s := range c.Bool.Should {
+			if clauseNeedsPostFilter(s) {
+				return true
+			}
+		}
+		return false
+	case QueryTerm, QueryTerms, QueryRange, QueryPrefix, QuerySimpleQueryString:
+		return true
+	case QueryMatch, QueryMultiMatch, QueryMatchPhrase:
+		return (c.Field != "" && c.Field != "*") || len(c.Fields) > 0
+	default:
+		return false
+	}
+}
+
 func executeClauseOnTarget(
 	ctx context.Context,
 	st *store.Store,
@@ -915,12 +994,84 @@ func executeClauseOnTarget(
 	clause *QueryClause,
 	mode string,
 	fetchK int,
+	minNeeded int,
 	respMode string,
-) ([]internalHit, error) {
+) ([]internalHit, bool, error) {
 	plan := buildQueryPlan(clause)
-	var candidates []internalHit
-	var err error
+	if plan.isMatchAll {
+		candidates, truncated, err := scanCollectionHits(t.Col, t.Name, maxScanDocsCap)
+		if err != nil {
+			return nil, false, err
+		}
+		if clause == nil || clause.Kind == QueryMatchAll {
+			return candidates, truncated, nil
+		}
+		filtered := make([]internalHit, 0, len(candidates))
+		for _, h := range candidates {
+			if matchesFilterClause(h.Source, clause) {
+				filtered = append(filtered, h)
+			}
+		}
+		return filtered, truncated, nil
+	}
 
+	needsPostFilter := clauseNeedsPostFilter(clause)
+	curFetchK := fetchK
+	if curFetchK <= 0 {
+		curFetchK = 50
+	}
+	if curFetchK > maxScanDocsCap {
+		curFetchK = maxScanDocsCap
+	}
+	targetNeeded := minNeeded
+	if targetNeeded < 1 {
+		targetNeeded = 1
+	}
+
+	prevRawCount := -1
+	for {
+		candidates, rawCount, rawTruncated, err := fetchClauseCandidatesOnTarget(ctx, eng, t, plan, mode, curFetchK, respMode)
+		if err != nil {
+			return nil, false, err
+		}
+		var filtered []internalHit
+		if clause == nil || clause.Kind == QueryMatchAll {
+			filtered = candidates
+		} else {
+			filtered = make([]internalHit, 0, len(candidates))
+			for _, h := range candidates {
+				if matchesFilterClause(h.Source, clause) {
+					filtered = append(filtered, h)
+				}
+			}
+		}
+		if !rawTruncated || !needsPostFilter {
+			return filtered, rawTruncated, nil
+		}
+		if len(filtered) >= targetNeeded || curFetchK >= maxScanDocsCap {
+			return filtered, true, nil
+		}
+		if prevRawCount >= 0 && rawCount <= prevRawCount {
+			return filtered, true, nil
+		}
+		prevRawCount = rawCount
+		nextFetchK := curFetchK * 4
+		if nextFetchK > maxScanDocsCap {
+			nextFetchK = maxScanDocsCap
+		}
+		curFetchK = nextFetchK
+	}
+}
+
+func fetchClauseCandidatesOnTarget(
+	ctx context.Context,
+	eng *search.Engine,
+	t targetIndex,
+	plan queryPlan,
+	mode string,
+	fetchK int,
+	respMode string,
+) ([]internalHit, int, bool, error) {
 	switch t.Kind {
 	case store.ColRepoChunks:
 		if plan.isPhrase {
@@ -932,27 +1083,25 @@ func executeClauseOnTarget(
 				ResponseMode: respMode,
 			})
 			if pErr != nil {
-				return nil, pErr
+				return nil, 0, false, pErr
 			}
-			candidates = convertSearchHits(store.ColRepoChunks, resp.Hits)
-		} else if plan.isMatchAll {
-			candidates, err = scanCollectionHits(t.Col, store.ColRepoChunks, maxScanDocsCap)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			resp, sErr := eng.SearchCode(ctx, search.CodeOptions{
-				Query:        plan.textQuery,
-				Mode:         mode,
-				Operator:     plan.operator,
-				TopK:         fetchK,
-				ResponseMode: respMode,
-			})
-			if sErr != nil {
-				return nil, sErr
-			}
-			candidates = convertSearchHits(store.ColRepoChunks, resp.Hits)
+			rawCount := len(resp.Hits)
+			trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
+			return convertSearchHits(store.ColRepoChunks, resp.Hits), rawCount, trunc, nil
 		}
+		resp, sErr := eng.SearchCode(ctx, search.CodeOptions{
+			Query:        plan.textQuery,
+			Mode:         mode,
+			Operator:     plan.operator,
+			TopK:         fetchK,
+			ResponseMode: respMode,
+		})
+		if sErr != nil {
+			return nil, 0, false, sErr
+		}
+		rawCount := len(resp.Hits)
+		trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
+		return convertSearchHits(store.ColRepoChunks, resp.Hits), rawCount, trunc, nil
 
 	case store.ColGHItems:
 		if plan.isPhrase {
@@ -964,28 +1113,26 @@ func executeClauseOnTarget(
 				ResponseMode: respMode,
 			})
 			if pErr != nil {
-				return nil, pErr
+				return nil, 0, false, pErr
 			}
-			candidates = convertSearchHits(store.ColGHItems, resp.Hits)
-		} else if plan.isMatchAll {
-			candidates, err = scanCollectionHits(t.Col, store.ColGHItems, maxScanDocsCap)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			resp, sErr := eng.SearchGitHub(ctx, search.GitHubOptions{
-				Query:        plan.textQuery,
-				Scope:        "all",
-				Mode:         mode,
-				Operator:     plan.operator,
-				TopK:         fetchK,
-				ResponseMode: respMode,
-			})
-			if sErr != nil {
-				return nil, sErr
-			}
-			candidates = filterGHItemHits(resp.Hits)
+			rawCount := len(resp.Hits)
+			trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
+			return convertSearchHits(store.ColGHItems, resp.Hits), rawCount, trunc, nil
 		}
+		resp, sErr := eng.SearchGitHub(ctx, search.GitHubOptions{
+			Query:        plan.textQuery,
+			Scope:        "all",
+			Mode:         mode,
+			Operator:     plan.operator,
+			TopK:         fetchK,
+			ResponseMode: respMode,
+		})
+		if sErr != nil {
+			return nil, 0, false, sErr
+		}
+		rawCount := len(resp.Hits)
+		trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
+		return filterGHItemHits(resp.Hits), rawCount, trunc, nil
 
 	case store.ColGHComments:
 		if plan.isPhrase {
@@ -997,89 +1144,67 @@ func executeClauseOnTarget(
 				ResponseMode: respMode,
 			})
 			if pErr != nil {
-				return nil, pErr
+				return nil, 0, false, pErr
 			}
-			candidates = convertSearchHits(store.ColGHComments, resp.Hits)
-		} else if plan.isMatchAll {
-			candidates, err = scanCollectionHits(t.Col, store.ColGHComments, maxScanDocsCap)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			resp, sErr := eng.SearchGitHub(ctx, search.GitHubOptions{
-				Query:        plan.textQuery,
-				Scope:        "comments",
-				Mode:         mode,
-				Operator:     plan.operator,
-				TopK:         fetchK,
-				ResponseMode: respMode,
-			})
-			if sErr != nil {
-				return nil, sErr
-			}
-			candidates = convertSearchHits(store.ColGHComments, resp.Hits)
+			rawCount := len(resp.Hits)
+			trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
+			return convertSearchHits(store.ColGHComments, resp.Hits), rawCount, trunc, nil
 		}
+		resp, sErr := eng.SearchGitHub(ctx, search.GitHubOptions{
+			Query:        plan.textQuery,
+			Scope:        "comments",
+			Mode:         mode,
+			Operator:     plan.operator,
+			TopK:         fetchK,
+			ResponseMode: respMode,
+		})
+		if sErr != nil {
+			return nil, 0, false, sErr
+		}
+		rawCount := len(resp.Hits)
+		trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
+		return convertSearchHits(store.ColGHComments, resp.Hits), rawCount, trunc, nil
 
 	case store.ColRepoSymbols:
-		if plan.isMatchAll {
-			candidates, err = scanCollectionHits(t.Col, store.ColRepoSymbols, maxScanDocsCap)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			q := plan.textQuery
-			if plan.isPhrase {
-				q = plan.phrase
-			}
-			resp, sErr := eng.SearchSymbols(ctx, search.SymbolOptions{
-				Query: q,
-				TopK:  fetchK,
-			})
-			if sErr != nil {
-				return nil, sErr
-			}
-			candidates = convertSymbolHits(resp.Hits)
+		q := plan.textQuery
+		if plan.isPhrase {
+			q = plan.phrase
 		}
+		resp, sErr := eng.SearchSymbols(ctx, search.SymbolOptions{
+			Query: q,
+			TopK:  fetchK,
+		})
+		if sErr != nil {
+			return nil, 0, false, sErr
+		}
+		rawCount := len(resp.Hits)
+		trunc := rawCount >= fetchK
+		return convertSymbolHits(resp.Hits), rawCount, trunc, nil
 
 	case store.ColFacts:
-		if plan.isMatchAll {
-			candidates, err = scanCollectionHits(t.Col, store.ColFacts, maxScanDocsCap)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			q := plan.textQuery
-			if plan.isPhrase {
-				q = plan.phrase
-			}
-			resp, sErr := eng.QueryFacts(ctx, search.FactQueryOptions{
-				Query: q,
-				TopK:  fetchK,
-			})
-			if sErr != nil {
-				return nil, sErr
-			}
-			candidates = convertFactHits(resp.Hits)
+		q := plan.textQuery
+		if plan.isPhrase {
+			q = plan.phrase
 		}
+		resp, sErr := eng.QueryFacts(ctx, search.FactQueryOptions{
+			Query: q,
+			TopK:  fetchK,
+		})
+		if sErr != nil {
+			return nil, 0, false, sErr
+		}
+		rawCount := len(resp.Hits)
+		trunc := rawCount >= fetchK || rawCount >= 100
+		return convertFactHits(resp.Hits), rawCount, trunc, nil
 
 	case "es_custom":
-		candidates, err = searchESCustomCollection(ctx, t.Col, t.Name, plan, fetchK)
+		hits, trunc, err := searchESCustomCollection(ctx, t.Col, t.Name, plan, fetchK)
 		if err != nil {
-			return nil, err
+			return nil, 0, false, err
 		}
+		return hits, len(hits), trunc, nil
 	}
-
-	if clause == nil || clause.Kind == QueryMatchAll {
-		return candidates, nil
-	}
-
-	filtered := make([]internalHit, 0, len(candidates))
-	for _, h := range candidates {
-		if matchesFilterClause(h.Source, clause) {
-			filtered = append(filtered, h)
-		}
-	}
-	return filtered, nil
+	return nil, 0, false, nil
 }
 
 func searchESCustomCollection(
@@ -1088,16 +1213,17 @@ func searchESCustomCollection(
 	indexName string,
 	plan queryPlan,
 	fetchK int,
-) ([]internalHit, error) {
+) ([]internalHit, bool, error) {
 	if col == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	if plan.isMatchAll {
 		return scanCollectionHits(col, indexName, maxScanDocsCap)
 	}
+	probeK := fetchK + 1
 	opts := collections.TextSearchOptions{
 		IndexName:        store.TextIndexName,
-		TopK:             fetchK,
+		TopK:             probeK,
 		IncludeDocuments: true,
 		DocumentFetchOptions: collections.DocumentFetchOptions{
 			Context: ctx,
@@ -1118,13 +1244,18 @@ func searchESCustomCollection(
 	}
 	resp, err := col.SearchText(opts)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if err := doccodec.MaterializeTextResults(col, resp.Results); err != nil {
-		return nil, err
+	truncated := len(resp.Results) > fetchK
+	results := resp.Results
+	if truncated {
+		results = results[:fetchK]
 	}
-	out := make([]internalHit, 0, len(resp.Results))
-	for _, r := range resp.Results {
+	if err := doccodec.MaterializeTextResults(col, results); err != nil {
+		return nil, false, err
+	}
+	out := make([]internalHit, 0, len(results))
+	for _, r := range results {
 		var m map[string]any
 		if len(r.Document) > 0 {
 			decoded, dErr := jsoncodec.DecodeMap(r.Document)
@@ -1143,21 +1274,26 @@ func searchESCustomCollection(
 			Source: m,
 		})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
-func scanCollectionHits(col *collections.Collection, indexName string, limit int) ([]internalHit, error) {
+func scanCollectionHits(col *collections.Collection, indexName string, limit int) ([]internalHit, bool, error) {
 	if col == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	reader, err := doccodec.NewReader(col)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer reader.Close()
 
 	var out []internalHit
-	_, err = col.ScanDocumentsFunc(limit, func(rec collections.DocumentRecord) (bool, error) {
+	truncated := false
+	_, err = col.ScanDocumentsFunc(limit+1, func(rec collections.DocumentRecord) (bool, error) {
+		if len(out) >= limit {
+			truncated = true
+			return false, nil
+		}
 		raw, mErr := reader.JSON(rec.Document)
 		if mErr != nil || len(raw) == 0 {
 			return true, nil
@@ -1174,9 +1310,9 @@ func scanCollectionHits(col *collections.Collection, indexName string, limit int
 			Score:  1.0,
 			Source: m,
 		})
-		return len(out) < limit, nil
+		return true, nil
 	})
-	return out, err
+	return out, truncated, err
 }
 
 func convertSearchHits(indexName string, hits []search.Hit) []internalHit {

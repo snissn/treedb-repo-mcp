@@ -60,10 +60,12 @@ type KNNClause struct {
 
 // BoolClause holds a parsed single-level bool query.
 type BoolClause struct {
-	Must    []*QueryClause
-	Should  []*QueryClause
-	Filter  []*QueryClause
-	MustNot []*QueryClause
+	Must                  []*QueryClause
+	Should                []*QueryClause
+	Filter                []*QueryClause
+	MustNot               []*QueryClause
+	MinimumShouldMatch    int
+	HasMinimumShouldMatch bool
 }
 
 // HybridClause holds a parsed hybrid query with fusion="rrf".
@@ -1087,7 +1089,14 @@ func parseBoolClause(val []byte, dt jsonparser.ValueType, boolDepth int) (*Query
 				return err
 			}
 			bc.MustNot = append(bc.MustNot, list...)
-		case "minimum_should_match", "boost":
+		case "minimum_should_match":
+			n, err := parseMinimumShouldMatch(v, vdt)
+			if err != nil {
+				return err
+			}
+			bc.MinimumShouldMatch = n
+			bc.HasMinimumShouldMatch = true
+		case "boost":
 		default:
 			return fmt.Errorf("unsupported bool parameter %q", string(k))
 		}
@@ -1097,6 +1106,17 @@ func parseBoolClause(val []byte, dt jsonparser.ValueType, boolDepth int) (*Query
 		return nil, err
 	}
 	return &QueryClause{Kind: QueryBool, Bool: bc}, nil
+}
+
+func parseMinimumShouldMatch(val []byte, dt jsonparser.ValueType) (int, error) {
+	if dt != jsonparser.Number {
+		return 0, fmt.Errorf("unsupported minimum_should_match value %q: only non-negative integers are supported", string(val))
+	}
+	n, err := jsoncodec.Int(val, dt)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid minimum_should_match value %q: must be a non-negative integer", string(val))
+	}
+	return n, nil
 }
 
 func parseClauseOrArray(val []byte, dt jsonparser.ValueType, boolDepth int) ([]*QueryClause, error) {
@@ -1266,15 +1286,23 @@ func matchesFilterClause(src map[string]any, c *QueryClause) bool {
 				return false
 			}
 		}
-		if len(c.Bool.Should) > 0 && len(c.Bool.Must) == 0 && len(c.Bool.Filter) == 0 {
-			anyMatched := false
+		minShould := 0
+		if c.Bool.HasMinimumShouldMatch {
+			minShould = c.Bool.MinimumShouldMatch
+		} else if len(c.Bool.Should) > 0 && len(c.Bool.Must) == 0 && len(c.Bool.Filter) == 0 {
+			minShould = 1
+		}
+		if len(c.Bool.Should) > 0 && minShould > 0 {
+			matched := 0
 			for _, s := range c.Bool.Should {
 				if matchesFilterClause(src, s) {
-					anyMatched = true
-					break
+					matched++
+					if matched >= minShould {
+						break
+					}
 				}
 			}
-			if !anyMatched {
+			if matched < minShould {
 				return false
 			}
 		}

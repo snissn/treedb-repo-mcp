@@ -501,9 +501,7 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
 			}
 		}
-		for k, v := range docPatch {
-			existingMap[k] = v
-		}
+		deepMergeObject(existingMap, docPatch)
 		prepared, err := prepareESStoredDocFromMap(existingMap)
 		if err != nil {
 			return bulkItemResult{
@@ -585,4 +583,22 @@ func prepareESStoredDocFromMap(m map[string]any) ([]byte, error) {
 	delete(m, "_all_text")
 	m["_all_text"] = collectAllStrings(m)
 	return jsoncodec.Marshal(m)
+}
+
+// deepMergeObject recursively merges patch into dst, preserving sibling fields
+// in nested JSON objects while replacing arrays and scalar values (matching
+// Elasticsearch partial document update semantics).
+func deepMergeObject(dst, patch map[string]any) {
+	if dst == nil || patch == nil {
+		return
+	}
+	for k, v := range patch {
+		if patchChild, ok := v.(map[string]any); ok {
+			if dstChild, ok := dst[k].(map[string]any); ok && dstChild != nil {
+				deepMergeObject(dstChild, patchChild)
+				continue
+			}
+		}
+		dst[k] = v
+	}
 }

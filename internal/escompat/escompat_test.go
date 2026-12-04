@@ -701,3 +701,234 @@ func TestDaemonIntegrationESCompatUnixAndTCP(t *testing.T) {
 		t.Fatal("daemon did not shut down cleanly")
 	}
 }
+
+func TestBoolMinimumShouldMatch(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	// minimum_should_match: 2 with 2 should clauses requires BOTH to match.
+	// pkg/alpha.go has both "alpha" and "consensus"; docs/guide.md has only "consensus".
+	rec, resp := doJSONReq(t, h, http.MethodPost, "/repo/_search", `{
+		"query": {
+			"bool": {
+				"should": [
+					{"match": {"body": "alpha"}},
+					{"match": {"body": "consensus"}}
+				],
+				"minimum_should_match": 2
+			}
+		}
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("minimum_should_match=2 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	hits := extractHits(resp)
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 hit matching both should clauses, got %d: %+v", len(hits), hits)
+	}
+	if hits[0]["_source"].(map[string]any)["path"] != "pkg/alpha.go" {
+		t.Fatalf("expected pkg/alpha.go, got %v", hits[0]["_source"])
+	}
+
+	// minimum_should_match: 1 matches both pkg/alpha.go and docs/guide.md.
+	rec1, resp1 := doJSONReq(t, h, http.MethodPost, "/repo/_search", `{
+		"query": {
+			"bool": {
+				"should": [
+					{"match": {"body": "alpha"}},
+					{"match": {"body": "consensus"}}
+				],
+				"minimum_should_match": 1
+			}
+		}
+	}`)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("minimum_should_match=1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	if len(extractHits(resp1)) < 2 {
+		t.Fatalf("expected >=2 hits with minimum_should_match=1, got %d", len(extractHits(resp1)))
+	}
+
+	// Unsupported string / percentage / negative minimum_should_match returns 400 parsing_exception.
+	for _, bad := range []string{`"75%"`, `"2<75%"`, `"invalid"`, `-1`, `1.5`} {
+		recBad, errResp := doJSONReq(t, h, http.MethodPost, "/repo/_search", fmt.Sprintf(`{
+			"query": {
+				"bool": {
+					"should": [{"match": {"body": "alpha"}}],
+					"minimum_should_match": %s
+				}
+			}
+		}`, bad))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("minimum_should_match=%s: expected 400, got %d: %s", bad, recBad.Code, recBad.Body.String())
+		}
+		errObj, _ := errResp["error"].(map[string]any)
+		if errObj["type"] != "parsing_exception" {
+			t.Fatalf("minimum_should_match=%s: expected parsing_exception, got %+v", bad, errResp)
+		}
+	}
+}
+
+func TestBulkUpdateDeepMergeNestedObjects(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	indexPayload := strings.Join([]string{
+		`{"index":{"_index":"es_nested","_id":"u1"}}`,
+		`{"profile":{"name":"old","role":"admin","meta":{"tier":"gold","active":true}},"tags":["a","b"]}`,
+		"",
+	}, "\n")
+	recIdx, respIdx := doJSONReq(t, h, http.MethodPost, "/_bulk", indexPayload)
+	if recIdx.Code != http.StatusOK || respIdx["errors"] != false {
+		t.Fatalf("bulk index failed: status=%d body=%s", recIdx.Code, recIdx.Body.String())
+	}
+
+	updatePayload := strings.Join([]string{
+		`{"update":{"_index":"es_nested","_id":"u1"}}`,
+		`{"doc":{"profile":{"name":"new","meta":{"tier":"platinum"}},"tags":["c"]}}`,
+		"",
+	}, "\n")
+	recUpd, respUpd := doJSONReq(t, h, http.MethodPost, "/_bulk", updatePayload)
+	if recUpd.Code != http.StatusOK || respUpd["errors"] != false {
+		t.Fatalf("bulk update failed: status=%d body=%s", recUpd.Code, recUpd.Body.String())
+	}
+
+	recSearch, searchResp := doJSONReq(t, h, http.MethodPost, "/es_nested/_search", `{"query":{"match_all":{}}}`)
+	if recSearch.Code != http.StatusOK {
+		t.Fatalf("search failed: status=%d body=%s", recSearch.Code, recSearch.Body.String())
+	}
+	hits := extractHits(searchResp)
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(hits))
+	}
+	src := hits[0]["_source"].(map[string]any)
+	profile, ok := src["profile"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested profile object, got %#v", src["profile"])
+	}
+	if profile["name"] != "new" {
+		t.Fatalf("expected profile.name=new, got %v", profile["name"])
+	}
+	if profile["role"] != "admin" {
+		t.Fatalf("expected profile.role=admin to be preserved, got %v (full profile=%+v)", profile["role"], profile)
+	}
+	meta, ok := profile["meta"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested profile.meta object, got %#v", profile["meta"])
+	}
+	if meta["tier"] != "platinum" || meta["active"] != true {
+		t.Fatalf("expected profile.meta={tier:platinum, active:true}, got %+v", meta)
+	}
+	tags, ok := src["tags"].([]any)
+	if !ok || len(tags) != 1 || tags[0] != "c" {
+		t.Fatalf("expected tags array replaced with [c], got %#v", src["tags"])
+	}
+}
+
+func TestSearchTotalRelationGTEWhenTruncated(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	var b strings.Builder
+	const totalDocs = 65
+	for i := 0; i < totalDocs; i++ {
+		fmt.Fprintf(&b, "{\"index\":{\"_index\":\"es_trunc\",\"_id\":\"doc_%03d\"}}\n", i)
+		fmt.Fprintf(&b, "{\"title\":\"Item %d\",\"body\":\"quantum entanglement benchmark payload %d\"}\n", i, i)
+	}
+	recBulk, bulkResp := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
+	if recBulk.Code != http.StatusOK || bulkResp["errors"] != false {
+		t.Fatalf("bulk index failed: status=%d body=%s", recBulk.Code, recBulk.Body.String())
+	}
+
+	// size=10 -> initial fetchK=50 < 65 -> truncated, so relation must be "gte".
+	recTrunc, respTrunc := doJSONReq(t, h, http.MethodPost, "/es_trunc/_search", `{
+		"size": 10,
+		"query": {"match": {"body": "quantum"}}
+	}`)
+	if recTrunc.Code != http.StatusOK {
+		t.Fatalf("search status=%d body=%s", recTrunc.Code, recTrunc.Body.String())
+	}
+	totalObj := respTrunc["hits"].(map[string]any)["total"].(map[string]any)
+	if totalObj["relation"] != "gte" {
+		t.Fatalf("expected hits.total.relation=\"gte\" when truncated, got %+v", totalObj)
+	}
+	if int(totalObj["value"].(float64)) != 50 {
+		t.Fatalf("expected hits.total.value=50 (fetchK cap), got %+v", totalObj)
+	}
+
+	// size=100 -> fetchK=400 > 65 -> not truncated, so relation must be "eq" and value=65.
+	recExact, respExact := doJSONReq(t, h, http.MethodPost, "/es_trunc/_search", `{
+		"size": 100,
+		"query": {"match": {"body": "quantum"}}
+	}`)
+	if recExact.Code != http.StatusOK {
+		t.Fatalf("search status=%d body=%s", recExact.Code, recExact.Body.String())
+	}
+	totalExact := respExact["hits"].(map[string]any)["total"].(map[string]any)
+	if totalExact["relation"] != "eq" {
+		t.Fatalf("expected hits.total.relation=\"eq\" when untruncated, got %+v", totalExact)
+	}
+	if int(totalExact["value"].(float64)) != totalDocs {
+		t.Fatalf("expected hits.total.value=%d, got %+v", totalDocs, totalExact)
+	}
+}
+
+func TestSelectiveFilterExpandsCandidatesBeyondInitialFetchK(t *testing.T) {
+	st, eng, cfg := setupTestRepoStore(t, false)
+	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
+
+	// Index 70 high-TF "noise" docs and 1 lower-TF "signal" doc so the first >50
+	// text hits fail the filter and the later-ranked hit passes.
+	var b strings.Builder
+	for i := 0; i < 70; i++ {
+		fmt.Fprintf(&b, "{\"index\":{\"_index\":\"es_selective\",\"_id\":\"noise_%03d\"}}\n", i)
+		fmt.Fprintf(&b, "{\"category\":\"noise\",\"body\":\"telemetry telemetry telemetry telemetry noise record %d\"}\n", i)
+	}
+	b.WriteString("{\"index\":{\"_index\":\"es_selective\",\"_id\":\"signal_rare\"}}\n")
+	b.WriteString("{\"category\":\"signal\",\"body\":\"background archive note mentioning telemetry once among many other unrelated words for lower score\"}\n")
+
+	recBulk, bulkResp := doJSONReq(t, h, http.MethodPost, "/_bulk", b.String())
+	if recBulk.Code != http.StatusOK || bulkResp["errors"] != false {
+		t.Fatalf("bulk index failed: status=%d body=%s", recBulk.Code, recBulk.Body.String())
+	}
+
+	// Query with size=5 (initial fetchK=50) and selective bool.filter.
+	rec, resp := doJSONReq(t, h, http.MethodPost, "/es_selective/_search", `{
+		"size": 5,
+		"query": {
+			"bool": {
+				"must": [{"match": {"body": "telemetry"}}],
+				"filter": [{"term": {"category": "signal"}}]
+			}
+		}
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("selective filter search status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	ids := extractHitIDs(resp)
+	if len(ids) != 1 || ids[0] != "signal_rare" {
+		t.Fatalf("expected [signal_rare] after expanding candidates past initial fetchK, got %v", ids)
+	}
+	totalObj := resp["hits"].(map[string]any)["total"].(map[string]any)
+	if totalObj["relation"] != "eq" || int(totalObj["value"].(float64)) != 1 {
+		t.Fatalf("expected exact total=1 after full candidate expansion, got %+v", totalObj)
+	}
+
+	// Also verify selective must_not finds signal_rare past >50 excluded hits.
+	recMN, respMN := doJSONReq(t, h, http.MethodPost, "/es_selective/_search", `{
+		"size": 5,
+		"query": {
+			"bool": {
+				"must": [{"match": {"body": "telemetry"}}],
+				"must_not": [{"term": {"category": "noise"}}]
+			}
+		}
+	}`)
+	if recMN.Code != http.StatusOK {
+		t.Fatalf("selective must_not search status=%d body=%s", recMN.Code, recMN.Body.String())
+	}
+	idsMN := extractHitIDs(respMN)
+	if len(idsMN) != 1 || idsMN[0] != "signal_rare" {
+		t.Fatalf("expected [signal_rare] with must_not filter, got %v", idsMN)
+	}
+}
