@@ -194,15 +194,13 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) t
 	opts.ValueLog.PointerThreshold = 512
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
-	// Disable the 30s background index vacuum goroutine so index vacuuming
-	// runs deterministically inside explicit Maintain() -> CompactStorage
-	// rather than racing with long-running CommandWAL text rewrites
-	// (see snissn/gomap#5899).
-	opts.BackgroundIndexVacuumInterval = -1
 	// Disable background generational value-log maintenance so compaction
 	// runs deterministically inside explicit Maintain() -> CompactStorage.
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if bulkSync {
+		// Disable background index vacuuming during one-shot bulk ingest;
+		// explicit Maintain() -> CompactStorage runs at the end of sync.
+		opts.BackgroundIndexVacuumInterval = -1
 		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
 		// RSS low without shrinking daemon/query serving caches or lowering
 		// TreeDB's default FlushThreshold (which would amplify COW leaf rewrites).
@@ -210,8 +208,13 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) t
 		opts.ValueLog.GroupedFrameCacheEntries = 512
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	} else {
-		// Daemon / interactive RW serving mode: keep hot text_v2 and
-		// code_graph_adj pages warm inside TreeDB's own bounded native caches.
+		// Daemon / interactive RW serving mode: enable conservative background
+		// index vacuuming now that snissn/gomap#5899 (#6170) validates base
+		// root descriptors before Command WAL append so concurrent
+		// VacuumIndexOnline cannot poison the handle.
+		opts.BackgroundIndexVacuumInterval = 5 * time.Minute
+		// Keep hot text_v2 and code_graph_adj pages warm inside TreeDB's own
+		// bounded native caches.
 		opts.LeafPageReadCacheEntries = 32768
 		opts.ValueLog.GroupedFrameCacheEntries = 4096
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 64 << 20
