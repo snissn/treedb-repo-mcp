@@ -152,6 +152,7 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 		}
 	}
 
+	nextActionIdx := 0
 	execErr := writeFn(r.Context(), func(st *store.Store) error {
 		if st == nil || st.ReadOnly() {
 			return errors.New("store is read-only or unavailable")
@@ -169,9 +170,8 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 			return c, nil
 		}
 
-		resp.Items = resp.Items[:0]
-		resp.Errors = false
-		for _, act := range actions {
+		for nextActionIdx < len(actions) {
+			act := actions[nextActionIdx]
 			col, cErr := getCol(act.Index)
 			if cErr != nil {
 				return cErr
@@ -186,6 +186,7 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 			resp.Items = append(resp.Items, map[string]bulkItemResult{
 				act.Op: item,
 			})
+			nextActionIdx++
 		}
 		return nil
 	})
@@ -245,6 +246,8 @@ func parseBulkNDJSON(body []byte, defaultIndex string) ([]bulkAction, int, strin
 						return sErr
 					}
 					act.ID = strings.TrimSpace(s)
+				default:
+					return fmt.Errorf("unsupported bulk action metadata field %q", string(mk))
 				}
 				return nil
 			})

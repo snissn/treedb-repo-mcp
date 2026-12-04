@@ -164,14 +164,14 @@ func applySourceFilter(src map[string]any, sf SourceFilter) map[string]any {
 	}
 	out := make(map[string]any)
 	for k, v := range src {
+		if len(sf.Excludes) > 0 && matchesAnyFieldPattern(k, sf.Excludes) {
+			continue
+		}
 		if len(sf.Includes) > 0 && !matchesAnyFieldPattern(k, sf.Includes) {
 			// Check if any include pattern targets a nested key under k (e.g. "meta.lang" or "contacts.phone")
 			if filteredVal, ok := filterNestedValue(k, v, sf.Includes, sf.Excludes, false); ok {
 				out[k] = filteredVal
 			}
-			continue
-		}
-		if len(sf.Excludes) > 0 && matchesAnyFieldPattern(k, sf.Excludes) {
 			continue
 		}
 		if len(sf.Excludes) > 0 {

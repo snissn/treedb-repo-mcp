@@ -913,7 +913,7 @@ func parseTermClause(val []byte, dt jsonparser.ValueType) (*QueryClause, error) 
 			foundVal := false
 			err := jsoncodec.DecodeObject(fv, func(pk, pv []byte, pdt jsonparser.ValueType) error {
 				if string(pk) == "value" {
-					v, err := jsoncodec.DecodeAnyValue(pv, pdt)
+					v, err := decodeLosslessValue(pv, pdt)
 					if err != nil {
 						return err
 					}
@@ -930,7 +930,7 @@ func parseTermClause(val []byte, dt jsonparser.ValueType) (*QueryClause, error) 
 			}
 			return nil
 		}
-		v, err := jsoncodec.DecodeAnyValue(fv, fdt)
+		v, err := decodeLosslessValue(fv, fdt)
 		if err != nil {
 			return err
 		}
@@ -965,7 +965,7 @@ func parseTermsClause(val []byte, dt jsonparser.ValueType) (*QueryClause, error)
 			return fmt.Errorf("terms value for field %q must be an array", c.Field)
 		}
 		return jsoncodec.DecodeArray(fv, func(item []byte, idt jsonparser.ValueType) error {
-			v, err := jsoncodec.DecodeAnyValue(item, idt)
+			v, err := decodeLosslessValue(item, idt)
 			if err != nil {
 				return err
 			}

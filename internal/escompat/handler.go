@@ -595,6 +595,9 @@ func executeSearchAcrossTargets(
 			mode = "hybrid"
 		}
 		if len(hc.Queries) == 1 {
+			if hc.Queries[0].Kind == QueryKNN && hc.Queries[0].KNN != nil {
+				return executeKNNAcrossTargets(ctx, st, eng, targets, hc.Queries[0].KNN, fetchK, minNeeded, respMode)
+			}
 			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, minNeeded, respMode)
 		}
 		synthetic := &QueryClause{Kind: QueryMatch, Query: hc.Query, Operator: "or"}
@@ -1676,6 +1679,28 @@ func matchesHybridPostFilter(src map[string]any, c *QueryClause) bool {
 			continue
 		}
 		if !matchesFilterClause(src, m) {
+			return false
+		}
+	}
+	minShould := 0
+	if c.Bool.HasMinimumShouldMatch {
+		minShould = c.Bool.MinimumShouldMatch
+	} else if len(c.Bool.Should) > 0 && len(c.Bool.Must) == 0 && len(c.Bool.Filter) == 0 {
+		minShould = 1
+	}
+	if len(c.Bool.Should) > 0 && minShould > 0 {
+		hasTextShould := false
+		matched := 0
+		for _, s := range c.Bool.Should {
+			if isPureHybridTextClause(s) {
+				hasTextShould = true
+				continue
+			}
+			if matchesFilterClause(src, s) {
+				matched++
+			}
+		}
+		if !hasTextShould && matched < minShould {
 			return false
 		}
 	}
