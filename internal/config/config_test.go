@@ -405,8 +405,8 @@ func TestRichDocConfigDefaultsOverridesAndClassification(t *testing.T) {
 	}
 	baseFP := gitCfg.ChunkConfigFingerprint()
 	baseRichFP := gitCfg.RichDocExtractConfigFingerprint()
-	if !strings.HasPrefix(baseRichFP, "richdoc:v1:") {
-		t.Fatalf("RichDocExtractConfigFingerprint = %q, want richdoc:v1:* prefix", baseRichFP)
+	if !strings.HasPrefix(baseRichFP, "richdoc:v2:") {
+		t.Fatalf("RichDocExtractConfigFingerprint = %q, want richdoc:v2:* prefix", baseRichFP)
 	}
 	// Changing page/byte/chunk settings updates RichDocExtractConfigFingerprint without touching ChunkConfigFingerprint.
 	cfgPages := gitCfg
