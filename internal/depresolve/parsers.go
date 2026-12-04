@@ -1395,12 +1395,31 @@ func ParsePyProjectTomlFile(path string) ([]rawDep, error) {
 			if strings.HasPrefix(val, "{") {
 				rawVer = extractInlineTOMLField(val, "version")
 				srcURL = extractInlineTOMLField(val, "git")
+				pathVal := extractInlineTOMLField(val, "path")
+				urlVal := extractInlineTOMLField(val, "url")
 				gitTag = extractInlineTOMLField(val, "tag")
 				gitRef = extractInlineTOMLField(val, "rev")
 				if gitRef == "" {
 					gitRef = extractInlineTOMLField(val, "branch")
 				}
-				if srcURL != "" {
+				if pathVal != "" {
+					if !strings.HasPrefix(pathVal, ".") && !strings.HasPrefix(pathVal, "/") && !strings.HasPrefix(pathVal, "file:") {
+						pathVal = "file:" + pathVal
+					}
+					srcURL = pathVal
+					isGit = true
+					gitTag = ""
+					gitRef = pathVal
+					rawVer = pathVal
+				} else if urlVal != "" {
+					srcURL = urlVal
+					isGit = true
+					gitTag = ""
+					gitRef = urlVal
+					if rawVer == "" {
+						rawVer = "url"
+					}
+				} else if srcURL != "" {
 					isGit = true
 					if rawVer == "" {
 						if gitTag != "" {
@@ -1536,15 +1555,27 @@ func parsePEP508Spec(rawSpec, path string) (rawDep, bool) {
 	if name == "" {
 		return rawDep{}, false
 	}
-	// Take first constraint if comma-separated (e.g. ">=0.111.0,<1.0.0").
-	firstVer := verPart
-	if commaIdx := strings.IndexByte(firstVer, ','); commaIdx >= 0 {
-		firstVer = strings.TrimSpace(firstVer[:commaIdx])
+	// Take first constraint if comma-separated (e.g. ">=0.111.0,<1.0.0"),
+	// and reject the candidate if any clause in verPart explicitly excludes it (e.g. "!=2.32.0").
+	clauses := strings.Split(verPart, ",")
+	firstVer := strings.TrimSpace(clauses[0])
+	cleaned := cleanSemverRange(firstVer)
+	if cleaned != "" && len(clauses) > 1 {
+		for _, cl := range clauses[1:] {
+			c := strings.TrimSpace(cl)
+			if strings.HasPrefix(c, "!=") {
+				excl := strings.TrimSpace(strings.TrimPrefix(c, "!="))
+				if excl == cleaned || strings.TrimSuffix(excl, ".*") == cleaned {
+					cleaned = ""
+					break
+				}
+			}
+		}
 	}
 	return rawDep{
 		Ecosystem:    EcosystemPyPI,
 		Name:         name,
-		Version:      cleanSemverRange(firstVer),
+		Version:      cleaned,
 		RawVersion:   verPart,
 		LockfilePath: path,
 		Direct:       true,
