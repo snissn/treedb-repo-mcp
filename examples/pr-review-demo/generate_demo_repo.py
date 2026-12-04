@@ -215,6 +215,15 @@ func TestCalculatePricing(t *testing.T) {
 
 def run_git(repo: Path, *args: str) -> str:
     env = os.environ.copy()
+    for var in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ):
+        env.pop(var, None)
     env.setdefault("GIT_AUTHOR_NAME", "Demo Author")
     env.setdefault("GIT_AUTHOR_EMAIL", "demo@example.com")
     env.setdefault("GIT_COMMITTER_NAME", "Demo Author")

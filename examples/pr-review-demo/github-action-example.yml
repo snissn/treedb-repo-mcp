@@ -49,7 +49,7 @@ jobs:
 
           req_id = 0
           def call_tool(name, arguments):
-              nonlocal req_id
+              global req_id
               req_id += 1
               body = json.dumps({
                   "jsonrpc": "2.0",

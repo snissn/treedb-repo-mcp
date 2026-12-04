@@ -108,7 +108,17 @@ class TestOntologyGrounding(unittest.TestCase):
                 _ = self.rfile.read(length)
                 mock_triples = {
                     "triples": [
-                        # Valid triple (Aperture -> CNT-APERTURE-2026)
+                        # Valid triple (Aperture -> CNT-APERTURE-2026) with exact excerpt evidence
+                        {
+                            "src": "Aperture",
+                            "src_type": "Customer",
+                            "relation": "HAS_CONTRACT",
+                            "dst": "CNT-APERTURE-2026",
+                            "dst_type": "Contract",
+                            "evidence_span": "Aperture contract CNT-APERTURE-2026",
+                            "confidence": 0.91,
+                        },
+                        # Invalid invented evidence quote not in excerpt
                         {
                             "src": "Aperture",
                             "src_type": "Customer",
@@ -175,7 +185,7 @@ class TestOntologyGrounding(unittest.TestCase):
         self.assertEqual(accepted[0]["relation"], "HAS_CONTRACT")
         self.assertEqual(accepted[0]["dst"], "contract:cnt-aperture-2026")
         self.assertEqual(accepted[0]["extraction_tier"], "tier2_llm_validated")
-        self.assertEqual(len(rejected), 2)
+        self.assertEqual(len(rejected), 3)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -228,9 +229,13 @@ def _read_xlsx_lines(path: Path) -> list[str]:
 
 def _read_pdf_lines(path: Path) -> list[str]:
     raw = path.read_bytes().decode("latin-1", errors="ignore")
-    # Extract literal PDF text operator strings "(...) Tj".
-    matches = re.findall(r"\(([^()]*)\)\s*Tj", raw)
-    return [m.replace(r"\(", "(").replace(r"\)", ")").strip() for m in matches if m.strip()]
+    # Extract literal PDF text operator strings "(...) Tj", handling escaped parentheses.
+    matches = re.findall(r"\(((?:\\.|[^\\()])*)\)\s*Tj", raw)
+    return [
+        m.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\").strip()
+        for m in matches
+        if m.strip()
+    ]
 
 
 def _parse_crm_sql_rows(sql_text: str) -> list[dict[str, str]]:
@@ -394,13 +399,16 @@ def extract_tier1(
             continue
         doc_excerpts.append({"source_file": rel_path, "text": "\n".join(lines[:30])})
 
-        # Determine primary document-level Customer subject from the first heading/title line.
+        # Determine primary document-level Customer subject from the first heading/title line,
+        # ONLY if the heading unambiguously names a single unique Customer (skip joint headings).
         doc_primary_customer: dict[str, str] | None = None
+        heading_customers: dict[str, dict[str, str]] = {}
         for surface, rec in ontology.find_mentions(lines[0]):
             if rec["type"] == "Customer":
-                doc_primary_customer = rec
+                heading_customers[rec["canonical_id"]] = rec
                 register_node(rec, surface, rel_path)
-                break
+        if len(heading_customers) == 1:
+            doc_primary_customer = next(iter(heading_customers.values()))
 
         for line in lines:
             mentions = ontology.find_mentions(line)
@@ -413,11 +421,10 @@ def extract_tier1(
 
             # Determine active customer subject for this line:
             # 1. An explicit single Customer mentioned on the line ALWAYS takes precedence
-            #    over the document heading (prevents cross-account leaks when an Acme brief
-            #    explicitly discusses Globex's ticket/sponsor).
-            # 2. If multiple Customers appear on the same line, only bind to doc_primary_customer
-            #    when it is explicitly present in a comparative clause ("Unlike Globex, ACME ...");
-            #    otherwise skip ambiguous multi-customer lines.
+            #    over the document heading.
+            # 2. If multiple Customers appear in a contrastive "Unlike X, Y ..." clause,
+            #    pick the unique Customer appearing in the main clause AFTER the comma
+            #    (never blindly defaulting to doc_primary_customer); skip if ambiguous.
             # 3. Only fall back to doc_primary_customer when the line names no Customer.
             seen_cust_ids: dict[str, dict[str, str]] = {}
             for _, rec in mentions:
@@ -428,27 +435,41 @@ def extract_tier1(
             if len(unique_line_customers) == 1:
                 subject_customer = unique_line_customers[0]
             elif len(unique_line_customers) > 1:
-                lower_line = line.lower()
-                is_comparative = any(
-                    tok in lower_line for tok in ("unlike ", "versus ", " vs ", " vs. ", "compared to ", " than ")
-                )
-                if (
-                    is_comparative
-                    and doc_primary_customer is not None
-                    and doc_primary_customer["canonical_id"] in seen_cust_ids
-                ):
-                    subject_customer = doc_primary_customer
+                m_unlike = re.search(r"(?i)\bunlike\b[^,]*,\s*(.+)$", line)
+                if m_unlike:
+                    main_clause = m_unlike.group(1)
+                    main_custs = {
+                        rec["canonical_id"]: rec
+                        for _, rec in ontology.find_mentions(main_clause)
+                        if rec["type"] == "Customer"
+                    }
+                    if len(main_custs) == 1:
+                        subject_customer = next(iter(main_custs.values()))
             elif doc_primary_customer is not None:
                 subject_customer = doc_primary_customer
 
             if subject_customer is None:
                 continue
 
+            lower_line = line.lower()
+            is_tier_negated = any(
+                neg in lower_line
+                for neg in (
+                    "rejected",
+                    "declined",
+                    "will not subscribe",
+                    "did not subscribe",
+                    "not subscribed",
+                    "opted out",
+                )
+            )
             for _, target_rec in mentions:
                 if target_rec["type"] == "Customer":
                     continue
                 rel = _TYPE_TO_RELATION.get(target_rec["type"])
                 if not rel:
+                    continue
+                if rel == "SUBSCRIBES_TO" and is_tier_negated:
                     continue
                 add_triple(
                     subject_customer,
@@ -525,18 +546,29 @@ def extract_tier2_llm(
             )
             return accepted, rejected
 
-        content = (
-            resp_data.get("choices", [{}])[0]
-            .get("message", {})
-            .get("content", "{}")
-        )
+        choices = resp_data.get("choices") if isinstance(resp_data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            rejected.append({"source_file": source_file, "raw": resp_data, "reason": "missing or empty choices"})
+            continue
+        message = choices[0].get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if content is None:
+            rejected.append({"source_file": source_file, "raw": None, "reason": "null message content"})
+            continue
         try:
             parsed = json.loads(content) if isinstance(content, str) else content
         except json.JSONDecodeError as exc:
             rejected.append({"source_file": source_file, "raw": content, "reason": f"invalid JSON: {exc}"})
             continue
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("triples", []), list):
+            rejected.append({"source_file": source_file, "raw": parsed, "reason": "invalid triples payload"})
+            continue
 
+        norm_excerpt = " ".join(excerpt["text"].split()).lower()
         for cand in parsed.get("triples", []):
+            if not isinstance(cand, dict):
+                rejected.append({"source_file": source_file, "candidate": cand, "reason": "non-object triple"})
+                continue
             ok, norm_t, reason = ontology.validate_triple(
                 cand.get("src", ""),
                 cand.get("relation", ""),
@@ -546,6 +578,17 @@ def extract_tier2_llm(
             )
             if not ok or norm_t is None:
                 rejected.append({"source_file": source_file, "candidate": cand, "reason": reason})
+                continue
+            evidence_span = str(cand.get("evidence_span", "")).strip()
+            norm_evidence = " ".join(evidence_span.split()).lower()
+            if not norm_evidence or norm_evidence not in norm_excerpt:
+                rejected.append(
+                    {
+                        "source_file": source_file,
+                        "candidate": cand,
+                        "reason": "evidence_span empty or not found in cited excerpt",
+                    }
+                )
                 continue
             try:
                 conf = float(cand.get("confidence", 0.85))
@@ -565,7 +608,7 @@ def extract_tier2_llm(
                 {
                     **norm_t,
                     "source_file": source_file,
-                    "evidence_span": str(cand.get("evidence_span", ""))[:240],
+                    "evidence_span": evidence_span[:240],
                     "confidence": conf,
                     "extraction_tier": "tier2_llm_validated",
                 }
@@ -742,8 +785,14 @@ def main() -> None:
     parser.add_argument("--out", default="", help="Optional output path for grounded_graph.json")
     parser.add_argument("--llm-url", default="", help="Optional OpenAI-compatible base URL for Tier-2 constrained-JSON-schema extraction")
     parser.add_argument("--llm-model", default="gpt-4o-mini", help="Model name for Tier-2 LLM endpoint (default: gpt-4o-mini)")
-    parser.add_argument("--llm-api-key", default=os.environ.get("OPENAI_API_KEY", ""), help="Optional API key for Tier-2 LLM endpoint")
+    parser.add_argument("--llm-api-key", default="", help="Optional API key for Tier-2 LLM endpoint (or LLM_API_KEY env; OPENAI_API_KEY only sent to api.openai.com)")
     args = parser.parse_args()
+
+    api_key = args.llm_api_key or os.environ.get("LLM_API_KEY", "")
+    if not api_key and args.llm_url:
+        host = (urllib.parse.urlparse(args.llm_url).hostname or "").lower()
+        if host == "api.openai.com":
+            api_key = os.environ.get("OPENAI_API_KEY", "")
 
     report = run_pipeline(
         corpus_dir=Path(args.corpus).resolve(),
@@ -752,7 +801,7 @@ def main() -> None:
         out_path=args.out,
         llm_url=args.llm_url,
         llm_model=args.llm_model,
-        llm_api_key=args.llm_api_key,
+        llm_api_key=api_key,
     )
     print(
         f"Ontology grounding ({report['mode']}): "

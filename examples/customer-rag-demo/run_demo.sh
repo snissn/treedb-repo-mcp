@@ -225,7 +225,7 @@ queries = [
     ("Q10 Cross-Doc Citation Graph", "doc_graph", {"path": "docs/rfp_security_compliance.pdf"}, ["cites_path"], [], '"cites_path"', "binary_or_sql_numeric"),
     ("Q11 Ontology Alias Unification", "memory_graph", {"namespace": "sales_ontology", "entity": "cust:acme", "hops": 1}, ["contract:cnt-acme-2026", "renewal:ren-acme-2026q4"], [], '"cust:acme"', "alias_unification"),
     ("Q12 Typed ProductTier (Ent+)", "memory_graph", {"namespace": "sales_ontology", "entity": "cust:acme", "relation": "SUBSCRIBES_TO", "hops": 1}, ["tier:enterprise_plus", "subscribes_to"], [], '"SUBSCRIBES_TO"', "typed_tier"),
-    ("Q13 Clean Ticket+Sponsor Graph", "memory_graph", {"namespace": "sales_ontology", "entity": "cust:acme", "hops": 1}, ["ticket:tkt-4419", "sponsor:priya-nair"], ["cust:globex", "ticket:tkt-4502"], '"OPENED_TICKET"', "cross_account_clean"),
+    ("Q13 Clean Ticket+Sponsor Graph", "memory_graph", {"namespace": "sales_ontology", "entity": "cust:acme", "hops": 1}, ["ticket:tkt-4419", "sponsor:priya-nair"], ["cust:globex", "ticket:tkt-4502", "sponsor:marcus-vance", "Marcus Vance"], '"OPENED_TICKET"', "cross_account_clean"),
     ("Q14 Grounded Provenance Recall", "memory_recall", {"namespace": "sales_ontology", "query": "Acme Industries LLC Enterprise Plus TKT-4419", "top_k": 5}, ["docs/acme_renewal_brief.md", "tier1_deterministic", "Acme Corp"], [], '"tier1_deterministic"', "provenance"),
 ]
 
@@ -241,6 +241,10 @@ tdb_latencies = []
 for label, tool, args, expected_list, forbidden_list, fts_q, naive_kind in queries:
     out, dt_ms = call_tool(tool, args)
     ok = all(e in out for e in expected_list) and all(f not in out for f in forbidden_list)
+    if ok and label.startswith("Q13"):
+        # Also verify ticket:tkt-4419 itself has zero edges pointing to cust:globex.
+        tkt_out, _ = call_tool("memory_graph", {"namespace": "sales_ontology", "entity": "ticket:tkt-4419", "hops": 1})
+        ok = ("cust:acme" in tkt_out) and ("cust:globex" not in tkt_out)
     tdb_latencies.append(dt_ms)
     if ok:
         tdb_pass += 1

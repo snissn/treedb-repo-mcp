@@ -244,9 +244,9 @@ if isinstance(impact_summary, dict):
             caller_files.append(f)
 caller_files = sorted(set(caller_files))
 
-if len(caller_files) < 2:
+if len(caller_files) < 2 or "api/handler.go" not in caller_files:
     raise SystemExit(
-        f"FAIL: expected blast radius across >=2 caller files, got {caller_files}\n"
+        f"FAIL: expected blast radius across >=2 caller files including 2nd-hop api/handler.go, got {caller_files}\n"
         f"raw code_graph response: {json.dumps(graph_res, indent=2)[:800]}"
     )
 
