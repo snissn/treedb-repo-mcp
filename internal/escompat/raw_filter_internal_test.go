@@ -3,7 +3,15 @@ package escompat
 import "testing"
 
 func TestRawFilterTypeAndDottedKeySemantics(t *testing.T) {
-	raw := []byte(`{"priority":8,"build.version":7,"nested":{"code":"ok"}}`)
+	raw := []byte(`{"priority":8,"build.version":7,"status":null,"nested":{"code":"ok"}}`)
+
+	// JSON null must match nil term, NOT non-nil term.
+	if matched, handled := rawJSONMatchesFilterClause(raw, &QueryClause{Kind: QueryTerm, Field: "status", Value: nil}); !handled || !matched {
+		t.Fatalf("null term nil: got matched=%v handled=%v, want true/true", matched, handled)
+	}
+	if matched, handled := rawJSONMatchesFilterClause(raw, &QueryClause{Kind: QueryTerm, Field: "status", Value: "null"}); !handled || matched {
+		t.Fatalf("null term \"null\": got matched=%v handled=%v, want false/true", matched, handled)
+	}
 
 	// Numeric field must match numeric term, NOT string term.
 	if matched, handled := rawJSONMatchesFilterClause(raw, &QueryClause{Kind: QueryTerm, Field: "priority", Value: float64(8)}); !handled || !matched {

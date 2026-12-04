@@ -2030,6 +2030,8 @@ func rawScalarEquals(val []byte, dt jsonparser.ValueType, want any) bool {
 			}
 		}
 		return scalarEquals(jsoncodec.RawMessage(val), want)
+	case jsonparser.Null:
+		return want == nil
 	default:
 		return false
 	}
