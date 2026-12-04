@@ -335,3 +335,90 @@ func TestRichDocToggleZeroBlastRadiusOnGitRepo(t *testing.T) {
 		t.Fatalf("expected doc_outlines removed for guide.html after toggling index_rich_docs=false")
 	}
 }
+
+func TestRichDocExtractConfigFingerprintReindexesOnlyRichDocs(t *testing.T) {
+	gitDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(gitDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "main.go"), []byte("package main\n\nfunc Untouched() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	docxBytes := buildIngestZip(t, map[string]string{
+		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+			<w:p><w:r><w:t>Page one content alpha_cap_test.</w:t></w:r></w:p>
+			<w:p><w:r><w:br w:type="page"/></w:r></w:p>
+			<w:p><w:r><w:t>Page two content beta_cap_test.</w:t></w:r></w:p>
+		</w:body></w:document>`,
+	})
+	if err := os.WriteFile(filepath.Join(gitDir, "spec.docx"), docxBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "db")
+	cfg1, err := config.DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg1.DataDir = dataDir
+	cfg1.DisableGitHub = true
+	cfg1.SetIndexRichDocs(true)
+	cfg1.PDFMaxPages = 1
+
+	st1, err := store.Open(cfg1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats1, err := ingest.SyncRepo(context.Background(), st1, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	if stats1.FilesIndexed != 2 {
+		t.Fatalf("sync 1 expected 2 indexed, got %+v", stats1)
+	}
+	st1.Close()
+
+	// Raise PDFMaxPages from 1 -> 10: MUST re-index ONLY spec.docx (leaving main.go unchanged)
+	// and keep ChunkConfigFingerprint identical for code files!
+	cfg2 := cfg1
+	cfg2.PDFMaxPages = 10
+	if cfg2.ChunkConfigFingerprint() != cfg1.ChunkConfigFingerprint() {
+		t.Fatalf("ChunkConfigFingerprint must stay unchanged: %q vs %q", cfg1.ChunkConfigFingerprint(), cfg2.ChunkConfigFingerprint())
+	}
+	if cfg2.RichDocExtractConfigFingerprint() == cfg1.RichDocExtractConfigFingerprint() {
+		t.Fatalf("RichDocExtractConfigFingerprint must change when PDFMaxPages changes")
+	}
+	st2, err := store.Open(cfg2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats2, err := ingest.SyncRepo(context.Background(), st2, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if stats2.FilesUnchanged != 1 || stats2.FilesIndexed != 1 {
+		t.Fatalf("sync 2 expected 1 unchanged (main.go) + 1 re-indexed (spec.docx), got %+v", stats2)
+	}
+	eng := search.NewEngine(st2)
+	res, err := eng.SearchCode(context.Background(), search.CodeOptions{Query: "beta_cap_test", TopK: 5})
+	if err != nil || len(res.Hits) == 0 {
+		t.Fatalf("expected page 2 token indexed after raising PDFMaxPages, got hits=%d err=%v", len(res.Hits), err)
+	}
+	st2.Close()
+
+	// Change PDFChunkSizeRunes: MUST also re-index ONLY spec.docx without touching main.go!
+	cfg3 := cfg2
+	cfg3.PDFChunkSizeRunes = 800
+	st3, err := store.Open(cfg3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	stats3, err := ingest.SyncRepo(context.Background(), st3, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 3: %v", err)
+	}
+	if stats3.FilesUnchanged != 1 || stats3.FilesIndexed != 1 {
+		t.Fatalf("sync 3 expected 1 unchanged (main.go) + 1 re-indexed (spec.docx), got %+v", stats3)
+	}
+}

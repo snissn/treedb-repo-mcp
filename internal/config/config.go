@@ -439,10 +439,15 @@ func (c Config) EffectiveIndexRichDocs() bool {
 }
 
 // RichDocExtractConfigFingerprint returns a deterministic identifier of rich
-// document extraction settings so toggling or upgrading rich-doc extraction
-// re-indexes only rich-doc files without touching code files.
+// document extraction and chunking settings so changing page/byte caps or
+// chunk sizing re-indexes only rich-doc files without touching code files.
 func (c Config) RichDocExtractConfigFingerprint() string {
-	return "richdoc:v1"
+	return fmt.Sprintf("richdoc:v1:p%d:b%d:c%d:%d",
+		c.EffectivePDFMaxPages(),
+		c.EffectivePDFMaxExtractedBytes(),
+		c.EffectivePDFChunkSizeRunes(),
+		c.EffectivePDFChunkOverlapRunes(),
+	)
 }
 
 // EffectiveMaxDocBytes returns the max file size in bytes allowed for PDF/document files.

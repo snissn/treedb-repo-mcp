@@ -215,6 +215,7 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 	skipDepth := 0
 	tableDepth := 0
 	var tableRows [][]string
+	var tableBytes int64
 	var curRow []string
 	var curCellParts []string
 	inCell := false
@@ -263,6 +264,7 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 				tableDepth++
 				if tableDepth == 1 {
 					tableRows = nil
+					tableBytes = 0
 				}
 			case "tr":
 				if tableDepth == 1 {
@@ -352,21 +354,39 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 				paraHeadingLevel = 0
 			case "tc":
 				if tableDepth == 1 && inCell {
-					curRow = append(curRow, strings.Join(curCellParts, " "))
+					cellText := strings.Join(curCellParts, " ")
 					curCellParts = nil
 					inCell = false
+					if totalBytes+tableBytes < maxBytes {
+						curRow = append(curRow, cellText)
+						tableBytes += int64(len(cellText)) + 3
+					} else {
+						truncated = true
+					}
 				}
 			case "tr":
 				if tableDepth == 1 {
-					tableRows = append(tableRows, curRow)
+					if len(curRow) > 0 {
+						tableRows = append(tableRows, curRow)
+					}
 					curRow = nil
 				}
 			case "tbl":
 				if tableDepth == 1 {
-					if mdTbl := formatMarkdownTable(tableRows); mdTbl != "" {
-						appendToPage(mdTbl)
+					rem := maxBytes - totalBytes
+					if rem > 0 {
+						mdTbl, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
+						if mdTbl != "" {
+							appendToPage(mdTbl)
+						}
+						if tblTrunc {
+							truncated = true
+						}
+					} else {
+						truncated = true
 					}
 					tableRows = nil
+					tableBytes = 0
 				}
 				if tableDepth > 0 {
 					tableDepth--
@@ -469,19 +489,31 @@ func (e *RichDocExtractor) extractXLSX(ctx context.Context, docPath string, opts
 		if !found {
 			continue
 		}
-		rows, pErr := parseXLSXWorksheetRows(sheetXML, sharedStrings)
-		if pErr != nil {
-			return nil, pErr
-		}
 		sheetName := strings.TrimSpace(sh.name)
 		if sheetName == "" {
 			sheetName = fmt.Sprintf("Sheet %d", idx+1)
 		}
+		headerPrefix := "## " + sheetName + "\n\n"
+		remBytes := maxBytes - totalBytes - int64(len(headerPrefix))
+		if remBytes <= 0 {
+			truncated = true
+			break
+		}
+		rows, sheetTruncated, pErr := parseXLSXWorksheetRows(sheetXML, sharedStrings, remBytes)
+		if pErr != nil {
+			return nil, pErr
+		}
+		if sheetTruncated {
+			truncated = true
+		}
 		pageNum := len(pages) + 1
-		mdTable := formatMarkdownTable(rows)
+		mdTable, tblTruncated := formatMarkdownTableBounded(rows, remBytes)
+		if tblTruncated {
+			truncated = true
+		}
 		pageText := ""
 		if mdTable != "" {
-			pageText = "## " + sheetName + "\n\n" + mdTable
+			pageText = headerPrefix + mdTable
 		}
 		pages = append(pages, ExtractedPage{
 			PageNum:   pageNum,
@@ -494,6 +526,9 @@ func (e *RichDocExtractor) extractXLSX(ctx context.Context, docPath string, opts
 			Page:  pageNum,
 		})
 		totalBytes += int64(len(pageText))
+		if truncated {
+			break
+		}
 	}
 
 	return &ExtractedDoc{
@@ -603,7 +638,7 @@ func parseXLSXSharedStrings(ssXML []byte) ([]string, error) {
 	return out, nil
 }
 
-func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string) ([][]string, error) {
+func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes int64) ([][]string, bool, error) {
 	dec := newSafeXMLDecoder(sheetXML)
 	var rows [][]string
 	inRow := false
@@ -612,17 +647,20 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string) ([][]string
 	inInlineStr := false
 	inInlineT := false
 	var curRow []string
+	var rowBytes int64
+	var estBytes int64
+	truncated := false
 	cellType := ""
 	cellCol := -1
 	var valBuf strings.Builder
 
-	for {
+	for !truncated {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: parse xlsx worksheet: %v", ErrCorruptRichDoc, err)
+			return nil, false, fmt.Errorf("%w: parse xlsx worksheet: %v", ErrCorruptRichDoc, err)
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -630,6 +668,7 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string) ([][]string
 			case "row":
 				inRow = true
 				curRow = nil
+				rowBytes = 2 // '|' + '\n'
 			case "c":
 				if !inRow {
 					continue
@@ -663,7 +702,18 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string) ([][]string
 			}
 		case xml.CharData:
 			if inVal || inInlineT {
-				valBuf.Write(t)
+				if maxBytes > 0 && int64(valBuf.Len()) <= maxBytes {
+					rem := int(maxBytes) + 1 - valBuf.Len()
+					if rem > 0 {
+						if len(t) > rem {
+							valBuf.Write(t[:rem])
+						} else {
+							valBuf.Write(t)
+						}
+					}
+				} else if maxBytes <= 0 {
+					valBuf.Write(t)
+				}
 			}
 		case xml.EndElement:
 			switch t.Name.Local {
@@ -677,27 +727,62 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string) ([][]string
 				if inCell {
 					rawVal := valBuf.String()
 					val := resolveXLSXCellValue(cellType, rawVal, sharedStrings)
+					inCell = false
+					valBuf.Reset()
 					if cellCol >= 0 && cellCol < maxXLSXRowCols {
+						cellCost := int64(len(val)) + 3
+						if maxBytes > 0 && estBytes+rowBytes+cellCost > maxBytes {
+							// If no rows/cells have been collected yet, keep a bounded prefix
+							// of the first cell so single huge cells still yield truncated text.
+							if len(rows) == 0 && !rowHasNonEmptyCell(curRow) && val != "" {
+								avail := maxBytes - estBytes - rowBytes - 3
+								if avail > 0 {
+									if int64(len(val)) > avail {
+										val = string(truncateValidUTF8([]byte(val[:avail])))
+									}
+									for len(curRow) <= cellCol {
+										curRow = append(curRow, "")
+									}
+									curRow[cellCol] = val
+									rows = append(rows, curRow)
+								}
+							} else if rowHasNonEmptyCell(curRow) && estBytes+rowBytes <= maxBytes {
+								rows = append(rows, curRow)
+							}
+							curRow = nil
+							truncated = true
+							break
+						}
 						for len(curRow) <= cellCol {
 							curRow = append(curRow, "")
 						}
 						curRow[cellCol] = val
+						rowBytes += cellCost
 					}
-					inCell = false
-					valBuf.Reset()
 				}
 			case "row":
 				if inRow {
 					if rowHasNonEmptyCell(curRow) {
+						if maxBytes > 0 && len(rows) > 0 && estBytes+rowBytes > maxBytes {
+							truncated = true
+							curRow = nil
+							inRow = false
+							break
+						}
 						rows = append(rows, curRow)
+						estBytes += rowBytes
+						if maxBytes > 0 && estBytes >= maxBytes {
+							truncated = true
+						}
 					}
 					curRow = nil
+					rowBytes = 0
 					inRow = false
 				}
 			}
 		}
 	}
-	return rows, nil
+	return rows, truncated, nil
 }
 
 func parseXLSXColIndex(cellRef string) (int, bool) {
@@ -805,31 +890,45 @@ func (e *RichDocExtractor) extractPPTX(ctx context.Context, docPath string, opts
 		if !found {
 			continue
 		}
-		slideTitle, slideBody, pErr := parsePPTXSlideXML(slideXML, false)
+		remBytes := maxBytes - totalBytes
+		slideTitle, slideBody, slideTrunc, pErr := parsePPTXSlideXML(slideXML, false, remBytes)
 		if pErr != nil {
 			return nil, pErr
+		}
+		if slideTrunc {
+			truncated = true
 		}
 
 		// Optional speaker notes referenced from slide's .rels file.
 		var notesText string
-		slideRelsPath := path.Join(path.Dir(slidePath), "_rels", path.Base(slidePath)+".rels")
-		if slideRelsXML, hasRels, rrErr := zr.readEntry(ctx, slideRelsPath); rrErr != nil {
-			return nil, rrErr
-		} else if hasRels && len(slideRelsXML) > 0 {
-			targets, types := parseOOXMLRelsWithType(slideRelsXML)
-			for id, tgt := range targets {
-				if strings.Contains(strings.ToLower(types[id]), "notesslide") ||
-					strings.Contains(strings.ToLower(tgt), "notesslides/") {
-					notesPath := resolveZipRelativePath(path.Dir(slidePath), tgt)
-					if notesXML, okNotes, nErr := zr.readEntry(ctx, notesPath); nErr != nil {
-						return nil, nErr
-					} else if okNotes && len(notesXML) > 0 {
-						_, nb, npErr := parsePPTXSlideXML(notesXML, true)
-						if npErr == nil && strings.TrimSpace(nb) != "" {
-							notesText = strings.TrimSpace(nb)
+		if !truncated {
+			slideRelsPath := path.Join(path.Dir(slidePath), "_rels", path.Base(slidePath)+".rels")
+			if slideRelsXML, hasRels, rrErr := zr.readEntry(ctx, slideRelsPath); rrErr != nil {
+				return nil, rrErr
+			} else if hasRels && len(slideRelsXML) > 0 {
+				targets, types := parseOOXMLRelsWithType(slideRelsXML)
+				for id, tgt := range targets {
+					if strings.Contains(strings.ToLower(types[id]), "notesslide") ||
+						strings.Contains(strings.ToLower(tgt), "notesslides/") {
+						notesPath := resolveZipRelativePath(path.Dir(slidePath), tgt)
+						if notesXML, okNotes, nErr := zr.readEntry(ctx, notesPath); nErr != nil {
+							return nil, nErr
+						} else if okNotes && len(notesXML) > 0 {
+							notesRem := remBytes - int64(len(slideTitle)+len(slideBody))
+							if notesRem > 0 {
+								_, nb, nTrunc, npErr := parsePPTXSlideXML(notesXML, true, notesRem)
+								if npErr == nil && strings.TrimSpace(nb) != "" {
+									notesText = strings.TrimSpace(nb)
+								}
+								if nTrunc {
+									truncated = true
+								}
+							} else {
+								truncated = true
+							}
 						}
+						break
 					}
-					break
 				}
 			}
 		}
@@ -930,14 +1029,16 @@ func resolvePPTXSlidePaths(presXML []byte, rels map[string]string, zr *boundedZi
 	return out, nil
 }
 
-func parsePPTXSlideXML(slideXML []byte, isNotes bool) (slideTitle string, body string, err error) {
+func parsePPTXSlideXML(slideXML []byte, isNotes bool, maxBytes int64) (slideTitle string, body string, truncated bool, err error) {
 	dec := newSafeXMLDecoder(slideXML)
 	var bodyParts []string
+	var usedBytes int64
 
 	inShape := false
 	shapePHType := ""
 	inTable := false
 	var tableRows [][]string
+	var tableBytes int64
 	var curRow []string
 	var curCellParts []string
 	inCell := false
@@ -946,13 +1047,13 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool) (slideTitle string, body s
 	inText := false
 	var paraBuf strings.Builder
 
-	for {
+	for !truncated {
 		tok, tErr := dec.Token()
 		if errors.Is(tErr, io.EOF) {
 			break
 		}
 		if tErr != nil {
-			return "", "", fmt.Errorf("%w: parse pptx slide xml: %v", ErrCorruptRichDoc, tErr)
+			return "", "", false, fmt.Errorf("%w: parse pptx slide xml: %v", ErrCorruptRichDoc, tErr)
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -971,6 +1072,7 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool) (slideTitle string, body s
 			case "tbl":
 				inTable = true
 				tableRows = nil
+				tableBytes = 0
 			case "tr":
 				if inTable {
 					curRow = nil
@@ -1017,26 +1119,53 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool) (slideTitle string, body s
 				}
 				if !isNotes && (shapePHType == "title" || shapePHType == "ctrtitle") && slideTitle == "" {
 					slideTitle = txt
+					usedBytes += int64(len(txt))
 					continue
 				}
 				bodyParts = append(bodyParts, txt)
+				usedBytes += int64(len(txt)) + 2
+				if maxBytes > 0 && usedBytes >= maxBytes {
+					truncated = true
+				}
 			case "tc":
 				if inTable && inCell {
-					curRow = append(curRow, strings.Join(curCellParts, " "))
+					cellText := strings.Join(curCellParts, " ")
 					curCellParts = nil
 					inCell = false
+					if maxBytes <= 0 || usedBytes+tableBytes < maxBytes {
+						curRow = append(curRow, cellText)
+						tableBytes += int64(len(cellText)) + 3
+					} else {
+						truncated = true
+					}
 				}
 			case "tr":
 				if inTable {
-					tableRows = append(tableRows, curRow)
+					if len(curRow) > 0 {
+						tableRows = append(tableRows, curRow)
+					}
 					curRow = nil
 				}
 			case "tbl":
 				if inTable {
-					if md := formatMarkdownTable(tableRows); md != "" {
-						bodyParts = append(bodyParts, md)
+					rem := int64(0)
+					if maxBytes > 0 {
+						rem = maxBytes - usedBytes
+					}
+					if maxBytes <= 0 || rem > 0 {
+						md, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
+						if md != "" {
+							bodyParts = append(bodyParts, md)
+							usedBytes += int64(len(md)) + 2
+						}
+						if tblTrunc {
+							truncated = true
+						}
+					} else {
+						truncated = true
 					}
 					tableRows = nil
+					tableBytes = 0
 					inTable = false
 				}
 			case "sp":
@@ -1045,5 +1174,5 @@ func parsePPTXSlideXML(slideXML []byte, isNotes bool) (slideTitle string, body s
 			}
 		}
 	}
-	return slideTitle, strings.Join(bodyParts, "\n\n"), nil
+	return slideTitle, strings.Join(bodyParts, "\n\n"), truncated, nil
 }

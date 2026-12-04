@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -403,8 +404,30 @@ func TestRichDocConfigDefaultsOverridesAndClassification(t *testing.T) {
 		t.Fatalf("expected git_repo EffectiveIndexRichDocs=false by default")
 	}
 	baseFP := gitCfg.ChunkConfigFingerprint()
-	if got := gitCfg.RichDocExtractConfigFingerprint(); got != "richdoc:v1" {
-		t.Fatalf("RichDocExtractConfigFingerprint = %q, want richdoc:v1", got)
+	baseRichFP := gitCfg.RichDocExtractConfigFingerprint()
+	if !strings.HasPrefix(baseRichFP, "richdoc:v1:") {
+		t.Fatalf("RichDocExtractConfigFingerprint = %q, want richdoc:v1:* prefix", baseRichFP)
+	}
+	// Changing page/byte/chunk settings updates RichDocExtractConfigFingerprint without touching ChunkConfigFingerprint.
+	cfgPages := gitCfg
+	cfgPages.PDFMaxPages = 100
+	if cfgPages.RichDocExtractConfigFingerprint() == baseRichFP || cfgPages.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFMaxPages should change RichDocExtractConfigFingerprint only")
+	}
+	cfgBytes := gitCfg
+	cfgBytes.PDFMaxExtractedBytes = 1 << 20
+	if cfgBytes.RichDocExtractConfigFingerprint() == baseRichFP || cfgBytes.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFMaxExtractedBytes should change RichDocExtractConfigFingerprint only")
+	}
+	cfgChunk := gitCfg
+	cfgChunk.PDFChunkSizeRunes = 900
+	if cfgChunk.RichDocExtractConfigFingerprint() == baseRichFP || cfgChunk.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFChunkSizeRunes should change RichDocExtractConfigFingerprint only")
+	}
+	cfgOverlap := gitCfg
+	cfgOverlap.PDFChunkOverlapRunes = 100
+	if cfgOverlap.RichDocExtractConfigFingerprint() == baseRichFP || cfgOverlap.ChunkConfigFingerprint() != baseFP {
+		t.Fatalf("PDFChunkOverlapRunes should change RichDocExtractConfigFingerprint only")
 	}
 	for _, p := range []string{"a.docx", "b.xlsx", "c.pptx", "d.epub"} {
 		if _, _, ok, _ := gitCfg.ClassifyRepoFile(p); ok {

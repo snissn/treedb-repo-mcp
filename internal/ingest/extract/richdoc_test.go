@@ -559,6 +559,47 @@ func TestRichDocExtractorSecurityCapsCorruptEncryptedEmptyAndPanic(t *testing.T)
 	}
 }
 
+func TestRichDocExtractorXLSXSharedStringExpansionBounded(t *testing.T) {
+	// Synthetic XLSX referencing a 16 KiB shared string across 5,000 rows
+	// (80 MiB uncompressed if expanded before budget checks) must stop cleanly
+	// at MaxExtractedBytes=4096 without materializing the full table.
+	bigVal := strings.Repeat("Q", 16*1024)
+	var sheetBuilder strings.Builder
+	sheetBuilder.WriteString(`<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`)
+	sheetBuilder.WriteString(`<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>`)
+	for r := 2; r <= 5000; r++ {
+		fmt.Fprintf(&sheetBuilder, `<row r="%d"><c r="A%d" t="s"><v>2</v></c><c r="B%d" t="s"><v>2</v></c></row>`, r, r, r)
+	}
+	sheetBuilder.WriteString(`</sheetData></worksheet>`)
+
+	xlsxBytes := buildTestZip(t, map[string]string{
+		"xl/workbook.xml":            `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Huge" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+		"xl/_rels/workbook.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`,
+		"xl/sharedStrings.xml":       `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>ColA</t></si><si><t>ColB</t></si><si><t>` + bigVal + `</t></si></sst>`,
+		"xl/worksheets/sheet1.xml":   sheetBuilder.String(),
+	})
+
+	p := filepath.Join(t.TempDir(), "shared_string_bomb.xlsx")
+	if err := os.WriteFile(p, xlsxBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ext := NewRichDocExtractor()
+	doc, err := SafeExtract(context.Background(), ext, p, ExtractOptions{MaxExtractedBytes: 4096})
+	if err != nil {
+		t.Fatalf("Extract bounded XLSX: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatalf("expected doc.Truncated=true for shared-string expansion past 4096 bytes")
+	}
+	if len(doc.Pages) != 1 || len(doc.Pages[0].Text) == 0 || len(doc.Pages[0].Text) > 4096 {
+		t.Fatalf("expected 1 bounded page (<=4096 bytes), got pages=%d len=%d", len(doc.Pages), len(doc.Pages[0].Text))
+	}
+	if !strings.Contains(doc.Pages[0].Text, "ColA") {
+		t.Fatalf("expected header row preserved before truncation, got: %q", doc.Pages[0].Text)
+	}
+}
+
 type panicTestRichDocExtractor struct{}
 
 func (panicTestRichDocExtractor) Name() string    { return "panic-richdoc" }

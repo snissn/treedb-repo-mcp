@@ -334,35 +334,60 @@ func newSafeXMLDecoder(data []byte) *xml.Decoder {
 // formatMarkdownTable formats rows as a clean Markdown pipe table while
 // pruning completely empty rows and escaping pipe/newline characters in cells.
 func formatMarkdownTable(rows [][]string) string {
+	s, _ := formatMarkdownTableBounded(rows, 0)
+	return s
+}
+
+// formatMarkdownTableBounded formats rows as a Markdown pipe table while
+// respecting an optional maxBytes output cap (> 0) BEFORE materializing
+// arbitrarily large tables.
+func formatMarkdownTableBounded(rows [][]string, maxBytes int64) (string, bool) {
 	if len(rows) == 0 {
-		return ""
+		return "", false
 	}
 	var cleanRows [][]string
 	maxCols := 0
+	var estBytes int64
+	truncated := false
 	for _, r := range rows {
 		nonEmpty := false
 		cleaned := make([]string, len(r))
+		var rowBytes int64 = 2 // leading '|' + trailing '\n'
 		for i, c := range r {
 			cell := sanitizeMarkdownCell(c)
+			if maxBytes > 0 && int64(len(cell)) > maxBytes {
+				cell = string(truncateValidUTF8([]byte(cell[:maxBytes])))
+				truncated = true
+			}
 			cleaned[i] = cell
 			if cell != "" {
 				nonEmpty = true
 			}
+			rowBytes += int64(len(cell)) + 3
 		}
 		if !nonEmpty {
 			continue
+		}
+		if maxBytes > 0 && len(cleanRows) > 0 && estBytes+rowBytes > maxBytes {
+			truncated = true
+			break
 		}
 		if len(cleaned) > maxCols {
 			maxCols = len(cleaned)
 		}
 		cleanRows = append(cleanRows, cleaned)
+		estBytes += rowBytes
 	}
 	if len(cleanRows) == 0 || maxCols == 0 {
-		return ""
+		return "", truncated
 	}
 
 	var b strings.Builder
-	writeRow := func(cells []string) {
+	writeRow := func(cells []string) bool {
+		if maxBytes > 0 && b.Len() > 0 && int64(b.Len()) >= maxBytes {
+			truncated = true
+			return false
+		}
 		b.WriteByte('|')
 		for i := 0; i < maxCols; i++ {
 			b.WriteByte(' ')
@@ -372,6 +397,7 @@ func formatMarkdownTable(rows [][]string) string {
 			b.WriteString(" |")
 		}
 		b.WriteByte('\n')
+		return true
 	}
 
 	writeRow(cleanRows[0])
@@ -381,9 +407,16 @@ func formatMarkdownTable(rows [][]string) string {
 	}
 	b.WriteByte('\n')
 	for _, r := range cleanRows[1:] {
-		writeRow(r)
+		if !writeRow(r) {
+			break
+		}
 	}
-	return strings.TrimRight(b.String(), "\n")
+	out := strings.TrimRight(b.String(), "\n")
+	if maxBytes > 0 && int64(len(out)) > maxBytes {
+		out = string(truncateValidUTF8([]byte(out[:maxBytes])))
+		truncated = true
+	}
+	return out, truncated
 }
 
 func sanitizeMarkdownCell(s string) string {
