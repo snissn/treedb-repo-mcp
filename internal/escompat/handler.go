@@ -1186,9 +1186,9 @@ func fetchClauseCandidatesOnTarget(
 			trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
 			return convertSearchHits(store.ColGHItems, resp.Hits), rawCount, trunc, nil
 		}
-		resp, sErr := eng.SearchGitHub(ctx, search.GitHubOptions{
+		issueResp, sErr := eng.SearchGitHub(ctx, search.GitHubOptions{
 			Query:        plan.textQuery,
-			Scope:        "all",
+			Scope:        "issues",
 			Mode:         mode,
 			Operator:     plan.operator,
 			TopK:         fetchK,
@@ -1197,9 +1197,46 @@ func fetchClauseCandidatesOnTarget(
 		if sErr != nil {
 			return nil, 0, false, sErr
 		}
-		rawCount := len(resp.Hits)
-		trunc := (resp.Stats != nil && resp.Stats.Truncated) || rawCount >= fetchK
-		return filterGHItemHits(resp.Hits), rawCount, trunc, nil
+		prResp, sErr := eng.SearchGitHub(ctx, search.GitHubOptions{
+			Query:        plan.textQuery,
+			Scope:        "prs",
+			Mode:         mode,
+			Operator:     plan.operator,
+			TopK:         fetchK,
+			ResponseMode: respMode,
+		})
+		if sErr != nil {
+			return nil, 0, false, sErr
+		}
+		seen := make(map[string]struct{}, len(issueResp.Hits)+len(prResp.Hits))
+		merged := make([]internalHit, 0, len(issueResp.Hits)+len(prResp.Hits))
+		for _, h := range filterGHItemHits(issueResp.Hits) {
+			if _, ok := seen[h.ID]; !ok {
+				seen[h.ID] = struct{}{}
+				merged = append(merged, h)
+			}
+		}
+		for _, h := range filterGHItemHits(prResp.Hits) {
+			if _, ok := seen[h.ID]; !ok {
+				seen[h.ID] = struct{}{}
+				merged = append(merged, h)
+			}
+		}
+		sort.SliceStable(merged, func(i, j int) bool {
+			if merged[i].Score != merged[j].Score {
+				return merged[i].Score > merged[j].Score
+			}
+			return merged[i].ID < merged[j].ID
+		})
+		rawCount := len(merged)
+		trunc := (issueResp.Stats != nil && issueResp.Stats.Truncated) ||
+			(prResp.Stats != nil && prResp.Stats.Truncated) ||
+			len(issueResp.Hits) >= fetchK || len(prResp.Hits) >= fetchK
+		if len(merged) > fetchK {
+			merged = merged[:fetchK]
+			trunc = true
+		}
+		return merged, rawCount, trunc, nil
 
 	case store.ColGHComments:
 		if plan.isPhrase {

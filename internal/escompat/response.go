@@ -165,24 +165,67 @@ func applySourceFilter(src map[string]any, sf SourceFilter) map[string]any {
 	out := make(map[string]any)
 	for k, v := range src {
 		if len(sf.Includes) > 0 && !matchesAnyFieldPattern(k, sf.Includes) {
-			// Check if any include pattern targets a nested key under k (e.g. "meta.lang")
-			if subMap, ok := v.(map[string]any); ok {
-				if filteredSub := filterNestedMap(k, subMap, sf.Includes, sf.Excludes); len(filteredSub) > 0 {
-					out[k] = filteredSub
-				}
+			// Check if any include pattern targets a nested key under k (e.g. "meta.lang" or "contacts.phone")
+			if filteredVal, ok := filterNestedValue(k, v, sf.Includes, sf.Excludes, false); ok {
+				out[k] = filteredVal
 			}
 			continue
 		}
 		if len(sf.Excludes) > 0 && matchesAnyFieldPattern(k, sf.Excludes) {
 			continue
 		}
-		if subMap, ok := v.(map[string]any); ok && len(sf.Excludes) > 0 {
-			out[k] = filterNestedMap(k, subMap, nil, sf.Excludes)
+		if len(sf.Excludes) > 0 {
+			if filteredVal, ok := filterNestedValue(k, v, nil, sf.Excludes, true); ok {
+				out[k] = filteredVal
+			}
 		} else {
 			out[k] = v
 		}
 	}
 	return out
+}
+
+func filterNestedValue(prefix string, v any, includes, excludes []string, directInclude bool) (any, bool) {
+	switch tv := v.(type) {
+	case map[string]any:
+		hasChildInclude := len(includes) > 0 && hasNestedFieldPattern(prefix, includes)
+		if !directInclude && !hasChildInclude {
+			return nil, false
+		}
+		var subIncludes []string
+		if !directInclude {
+			subIncludes = includes
+		}
+		subOut := filterNestedMap(prefix, tv, subIncludes, excludes)
+		if len(subOut) > 0 || (directInclude && len(tv) == 0) {
+			return subOut, true
+		}
+		return nil, false
+	case []any:
+		hasChildInclude := len(includes) > 0 && hasNestedFieldPattern(prefix, includes)
+		if !directInclude && !hasChildInclude {
+			return nil, false
+		}
+		var subIncludes []string
+		if !directInclude {
+			subIncludes = includes
+		}
+		filtered := make([]any, 0, len(tv))
+		for _, elem := range tv {
+			if fv, ok := filterNestedValue(prefix, elem, subIncludes, excludes, directInclude); ok {
+				filtered = append(filtered, fv)
+			}
+		}
+		if len(filtered) > 0 || (directInclude && len(tv) == 0) {
+			return filtered, true
+		}
+		return nil, false
+	default:
+		if !directInclude {
+			return nil, false
+		}
+		return v, true
+	}
 }
 
 func filterNestedMap(prefix string, m map[string]any, includes, excludes []string) map[string]any {
@@ -192,26 +235,10 @@ func filterNestedMap(prefix string, m map[string]any, includes, excludes []strin
 		if len(excludes) > 0 && matchesAnyFieldPattern(full, excludes) {
 			continue
 		}
-		if subMap, ok := v.(map[string]any); ok {
-			directInclude := len(includes) == 0 || matchesAnyFieldPattern(full, includes)
-			hasChildInclude := len(includes) > 0 && hasNestedFieldPattern(full, includes)
-			if !directInclude && !hasChildInclude {
-				continue
-			}
-			var subIncludes []string
-			if !directInclude {
-				subIncludes = includes
-			}
-			subOut := filterNestedMap(full, subMap, subIncludes, excludes)
-			if len(subOut) > 0 || (directInclude && len(subMap) == 0) {
-				out[k] = subOut
-			}
-			continue
+		directInclude := len(includes) == 0 || matchesAnyFieldPattern(full, includes)
+		if fv, ok := filterNestedValue(full, v, includes, excludes, directInclude); ok {
+			out[k] = fv
 		}
-		if len(includes) > 0 && !matchesAnyFieldPattern(full, includes) {
-			continue
-		}
-		out[k] = v
 	}
 	return out
 }
