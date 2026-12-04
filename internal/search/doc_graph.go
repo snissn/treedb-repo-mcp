@@ -163,7 +163,6 @@ func (e *Engine) DocGraph(ctx context.Context, opts DocGraphOptions) (*DocGraphR
 
 func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTargetResolver) (*DocGraphResponse, error) {
 	docsWithIDs := 0
-	idToPath := make(map[string]string)
 	if e.store.DocOutlines != nil {
 		if err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
 			if err := ctx.Err(); err != nil {
@@ -175,14 +174,6 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 			}
 			if len(rec.DocIDs) > 0 {
 				docsWithIDs++
-				for _, id := range rec.DocIDs {
-					if id == "" || rec.Path == "" {
-						continue
-					}
-					if prev, ok := idToPath[id]; !ok || rec.Path < prev {
-						idToPath[id] = rec.Path
-					}
-				}
 			}
 			return nil
 		}); err != nil {
@@ -241,12 +232,19 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 		ranked = ranked[:topK]
 		truncated = true
 	}
+	externalKeys := make([]string, 0, len(ranked))
+	for i := range ranked {
+		if ranked[i].Kind != "cites_path" && ranked[i].TargetKey != "" {
+			externalKeys = append(externalKeys, ranked[i].TargetKey)
+		}
+	}
+	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
 	for i := range ranked {
 		if ranked[i].Kind == "cites_path" {
 			if resolver.pathExists(ranked[i].TargetKey) {
 				ranked[i].ResolvedPath = ranked[i].TargetKey
 			}
-		} else if p, ok := idToPath[ranked[i].TargetKey]; ok {
+		} else if p, ok := resolvedExternal[ranked[i].TargetKey]; ok {
 			ranked[i].ResolvedPath = p
 		}
 	}
@@ -294,8 +292,19 @@ func (e *Engine) docGraphCitations(ctx context.Context, normPath string, topK in
 		edges = edges[:topK]
 		truncated = true
 	}
+	externalKeys := make([]string, 0, len(edges))
 	for i := range edges {
-		edges[i].ResolvedPath = resolver.resolveTarget(edges[i].Kind, edges[i].TargetKey)
+		if edges[i].Kind != "cites_path" && edges[i].TargetKey != "" {
+			externalKeys = append(externalKeys, edges[i].TargetKey)
+		}
+	}
+	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
+	for i := range edges {
+		if edges[i].Kind == "cites_path" {
+			edges[i].ResolvedPath = resolver.resolveTarget(ctx, edges[i].Kind, edges[i].TargetKey)
+		} else {
+			edges[i].ResolvedPath = resolvedExternal[edges[i].TargetKey]
+		}
 	}
 
 	return &DocGraphResponse{
@@ -392,11 +401,23 @@ func (e *Engine) docGraphCitedBy(ctx context.Context, normPath, canonTarget stri
 			selfKeySet[id] = struct{}{}
 		}
 	}
+	externalKeys := make([]string, 0, len(edges))
+	for i := range edges {
+		if _, matchesPath := selfKeySet[edges[i].TargetKey]; matchesPath && normPath != "" {
+			continue
+		}
+		if edges[i].Kind != "cites_path" && edges[i].TargetKey != "" {
+			externalKeys = append(externalKeys, edges[i].TargetKey)
+		}
+	}
+	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
 	for i := range edges {
 		if _, matchesPath := selfKeySet[edges[i].TargetKey]; matchesPath && normPath != "" {
 			edges[i].ResolvedPath = normPath
+		} else if edges[i].Kind == "cites_path" {
+			edges[i].ResolvedPath = resolver.resolveTarget(ctx, edges[i].Kind, edges[i].TargetKey)
 		} else {
-			edges[i].ResolvedPath = resolver.resolveTarget(edges[i].Kind, edges[i].TargetKey)
+			edges[i].ResolvedPath = resolvedExternal[edges[i].TargetKey]
 		}
 	}
 
@@ -485,7 +506,7 @@ func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, dept
 				return outEdges[i].TargetKey < outEdges[j].TargetKey
 			})
 			for _, edge := range outEdges {
-				nextPath := resolver.resolveTarget(edge.Kind, edge.TargetKey)
+				nextPath := resolver.resolveTarget(ctx, edge.Kind, edge.TargetKey)
 				if nextPath == "" || visited[nextPath] {
 					continue
 				}
@@ -573,13 +594,12 @@ func readDocEdgesByIDs(ctx context.Context, col *collections.Collection, ids [][
 
 // docTargetResolver resolves target_key <-> local corpus path dynamically using
 // TreeDB's doc_outlines and repo_files_meta collections, scoped strictly to one
-// DocGraph call (zero persistent in-RAM sidecar state).
+// DocGraph call with strictly bounded request-local caches (zero corpus-wide
+// maps or persistent in-RAM sidecar state).
 type docTargetResolver struct {
 	st              *store.Store
 	outlineReader   *doccodec.Reader
 	hasDocIDsIndex  bool
-	fallbackScanned bool
-	fallbackIDMap   map[string]string
 	resolvedCache   map[string]string
 	pathExistsCache map[string]bool
 	rawBuf          []byte
@@ -647,11 +667,13 @@ func (r *docTargetResolver) pathExists(normPath string) bool {
 	}
 	raw, err := r.st.RepoFilesMeta.Get([]byte(store.EncodeParentID(normPath)))
 	exists := err == nil && len(raw) > 0
-	r.pathExistsCache[normPath] = exists
+	if len(r.pathExistsCache) < maxDocGraphBFSNodes {
+		r.pathExistsCache[normPath] = exists
+	}
 	return exists
 }
 
-func (r *docTargetResolver) resolveTarget(kind, targetKey string) string {
+func (r *docTargetResolver) resolveTarget(ctx context.Context, kind, targetKey string) string {
 	if r == nil || targetKey == "" {
 		return ""
 	}
@@ -664,12 +686,81 @@ func (r *docTargetResolver) resolveTarget(kind, targetKey string) string {
 	if cached, ok := r.resolvedCache[targetKey]; ok {
 		return cached
 	}
-	resolved := r.resolveExternalID(targetKey)
-	r.resolvedCache[targetKey] = resolved
+	resolved := r.resolveExternalID(ctx, targetKey)
+	if len(r.resolvedCache) < maxDocGraphBFSNodes {
+		r.resolvedCache[targetKey] = resolved
+	}
 	return resolved
 }
 
-func (r *docTargetResolver) resolveExternalID(targetKey string) string {
+// resolveExternalIDs resolves a bounded batch of external citation target keys
+// (e.g. top-K summary targets or page-capped citation lists) using TreeDB's
+// native doc_ids index when present, or a single bounded scan retaining only
+// requested keys on legacy stores lacking the doc_ids index.
+func (r *docTargetResolver) resolveExternalIDs(ctx context.Context, targetKeys []string) map[string]string {
+	out := make(map[string]string, len(targetKeys))
+	if r == nil || r.st == nil || r.st.DocOutlines == nil || len(targetKeys) == 0 {
+		return out
+	}
+	if r.hasDocIDsIndex {
+		for _, k := range targetKeys {
+			if k == "" {
+				continue
+			}
+			if _, seen := out[k]; seen {
+				continue
+			}
+			out[k] = r.resolveTarget(ctx, "", k)
+		}
+		return out
+	}
+
+	// Legacy store without native doc_ids index: scan DocOutlines once while
+	// retaining ONLY entries matching the bounded requested set.
+	want := make(map[string]struct{}, len(targetKeys))
+	for _, k := range targetKeys {
+		if k == "" {
+			continue
+		}
+		if cached, ok := r.resolvedCache[k]; ok {
+			out[k] = cached
+			continue
+		}
+		want[k] = struct{}{}
+	}
+	if len(want) == 0 {
+		return out
+	}
+	_ = doccodec.ForEachJSON(r.st.DocOutlines, 4096, func(_, raw []byte) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		var rec storedDocOutline
+		if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
+			return nil
+		}
+		for _, id := range rec.DocIDs {
+			if _, needed := want[id]; !needed {
+				continue
+			}
+			if prev, ok := out[id]; !ok || rec.Path < prev {
+				out[id] = rec.Path
+			}
+		}
+		return nil
+	})
+	for k := range want {
+		resolved := out[k]
+		if len(r.resolvedCache) < maxDocGraphBFSNodes {
+			r.resolvedCache[k] = resolved
+		}
+	}
+	return out
+}
+
+func (r *docTargetResolver) resolveExternalID(ctx context.Context, targetKey string) string {
 	if r == nil || r.st == nil || r.st.DocOutlines == nil || targetKey == "" {
 		return ""
 	}
@@ -703,27 +794,27 @@ func (r *docTargetResolver) resolveExternalID(targetKey string) string {
 		return best
 	}
 
-	// Fallback for pre-B4 legacy doc_outlines collections lacking the doc_ids scalar index.
-	if !r.fallbackScanned {
-		r.fallbackScanned = true
-		r.fallbackIDMap = make(map[string]string)
-		_ = doccodec.ForEachJSON(r.st.DocOutlines, 4096, func(_, raw []byte) error {
-			var rec storedDocOutline
-			if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
-				return nil
+	// Legacy store without native doc_ids index: scan for only the requested
+	// targetKey with O(1) memory (never materializing a corpus-wide ID map).
+	best := ""
+	_ = doccodec.ForEachJSON(r.st.DocOutlines, 4096, func(_, raw []byte) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			for _, id := range rec.DocIDs {
-				if id == "" {
-					continue
-				}
-				if prev, ok := r.fallbackIDMap[id]; !ok || rec.Path < prev {
-					r.fallbackIDMap[id] = rec.Path
-				}
-			}
+		}
+		var rec storedDocOutline
+		if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
 			return nil
-		})
-	}
-	return r.fallbackIDMap[targetKey]
+		}
+		for _, id := range rec.DocIDs {
+			if id == targetKey && (best == "" || rec.Path < best) {
+				best = rec.Path
+			}
+		}
+		return nil
+	})
+	return best
 }
 
 func normalizeDocGraphPath(raw string) string {
