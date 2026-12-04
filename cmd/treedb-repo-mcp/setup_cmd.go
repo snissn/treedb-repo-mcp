@@ -53,8 +53,17 @@ func buildCursorRuleTemplate(httpURL string) string {
 }
 
 func emitIDETemplates(dir, httpURL string, dryRun bool) error {
-	if err := ensureCursorRuleContent(filepath.Join(dir, ".cursor", "rules", "treedb.mdc"), buildCursorRuleTemplate(httpURL), dryRun); err != nil {
+	cursorPath := filepath.Join(dir, ".cursor", "rules", "treedb.mdc")
+	if _, err := os.Stat(cursorPath); os.IsNotExist(err) {
+		if err := ensureCursorRuleContent(cursorPath, buildCursorRuleTemplate(httpURL), dryRun); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
+	} else {
+		if err := ensureDirectiveFile(cursorPath, buildIDEDirective("cursor", httpURL), dryRun); err != nil {
+			return err
+		}
 	}
 	if err := ensureDirectiveFile(filepath.Join(dir, "CLAUDE.md"), buildIDEDirective("claude", httpURL), dryRun); err != nil {
 		return err
