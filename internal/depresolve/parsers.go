@@ -214,11 +214,14 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 		}
 	}
 
-	// Deduplicate by (ecosystem, normalized name), preserving direct flag and
-	// preferring non-empty version / source URL.
+	// Deduplicate by (ecosystem, normalized name, version, source URL) so distinct
+	// locked versions (e.g. Cargo rand 0.8.5 and 0.9.0, nested npm packages) are
+	// all preserved for version-aware search.
 	type depKey struct {
-		eco  string
-		name string
+		eco     string
+		name    string
+		version string
+		source  string
 	}
 	dedup := make(map[depKey]rawDep, len(rawDeps))
 	for _, rd := range rawDeps {
@@ -231,17 +234,15 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 		if rd.Ecosystem == EcosystemPyPI {
 			normName = normalizePyPIName(name)
 		}
-		k := depKey{eco: rd.Ecosystem, name: normName}
+		k := depKey{
+			eco:     rd.Ecosystem,
+			name:    normName,
+			version: strings.TrimSpace(rd.Version),
+			source:  strings.TrimSpace(rd.SourceURL),
+		}
 		if prev, exists := dedup[k]; exists {
 			if rd.Direct {
 				prev.Direct = true
-			}
-			if prev.Version == "" && rd.Version != "" {
-				prev.Version = rd.Version
-				prev.RawVersion = rd.RawVersion
-			}
-			if prev.SourceURL == "" && rd.SourceURL != "" {
-				prev.SourceURL = rd.SourceURL
 			}
 			dedup[k] = prev
 			continue
@@ -252,7 +253,11 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 	resolved := make([]Dependency, 0, len(dedup))
 	for _, rd := range dedup {
 		ghRepo, resolvedBy := ResolveGitHubRepo(rd.Ecosystem, rd.Name, rd.SourceURL, opts.MapOverrides)
-		tags := CandidateTags(rd.Ecosystem, rd.Name, rd.Version)
+		tagSource := rd.Name
+		if strings.TrimSpace(rd.SourceURL) != "" && rd.Ecosystem == EcosystemGo {
+			tagSource = rd.SourceURL
+		}
+		tags := CandidateTags(rd.Ecosystem, tagSource, rd.Version)
 		resolved = append(resolved, Dependency{
 			Ecosystem:     rd.Ecosystem,
 			Name:          rd.Name,
@@ -837,6 +842,7 @@ func parseYarnDescriptorName(desc string) string {
 	return s
 }
 
+
 func parsePackageJSONDirectNames(path string) (map[string]bool, error) {
 	data, err := readBoundedFile(path, MaxLockfileBytes)
 	if err != nil {
@@ -1177,7 +1183,7 @@ func ParsePyProjectTomlFile(path string) ([]rawDep, error) {
 			continue
 		}
 		if inDepsArray {
-			if idx := strings.IndexByte(line, ']'); idx >= 0 {
+			if idx := indexByteOutsideQuotes(line, ']'); idx >= 0 {
 				before := line[:idx]
 				for _, item := range extractQuotedStrings(before) {
 					addPEP508(item)
@@ -1205,8 +1211,8 @@ func ParsePyProjectTomlFile(path string) ([]rawDep, error) {
 			val := strings.TrimSpace(v)
 			if (section == "project" && key == "dependencies") || strings.HasPrefix(section, "project.optional-dependencies") {
 				if strings.HasPrefix(val, "[") {
-					if idx := strings.IndexByte(val, ']'); idx >= 0 {
-						for _, item := range extractQuotedStrings(val[1:idx]) {
+					if idx := indexByteOutsideQuotes(val[1:], ']'); idx >= 0 {
+						for _, item := range extractQuotedStrings(val[1 : 1+idx]) {
 							addPEP508(item)
 						}
 					} else {
@@ -1353,6 +1359,7 @@ func unquoteSimple(s string) string {
 	return s
 }
 
+
 func countLeadingSpaces(s string) int {
 	n := 0
 	for i := 0; i < len(s); i++ {
@@ -1480,4 +1487,31 @@ func cleanSemverRange(raw string) string {
 		return ""
 	}
 	return s
+}
+
+// indexByteOutsideQuotes returns the index of the first occurrence of target in
+// s that is not inside single or double quotes (respecting backslash escapes).
+func indexByteOutsideQuotes(s string, target byte) int {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && quote == '"' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == target {
+			return i
+		}
+	}
+	return -1
 }

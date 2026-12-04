@@ -526,3 +526,91 @@ func indexDeps(deps []Dependency) map[string]Dependency {
 	}
 	return out
 }
+
+func TestResolve_MultiVersionReplaceAndQuotedBrackets(t *testing.T) {
+	t.Run("cargo-multi-version-preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		lock := `[[package]]
+name = "rand"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rand"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`
+		if err := os.WriteFile(filepath.Join(dir, "Cargo.lock"), []byte(lock), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := Resolve(ResolveOptions{Dir: dir})
+		if err != nil {
+			t.Fatalf("Resolve Cargo.lock: %v", err)
+		}
+		vers := map[string]bool{}
+		for _, d := range res.Dependencies {
+			if d.Name == "rand" {
+				vers[d.Version] = true
+			}
+		}
+		if !vers["0.8.5"] || !vers["0.9.0"] {
+			t.Fatalf("expected both rand 0.8.5 and 0.9.0 preserved, got %+v", res.Dependencies)
+		}
+	})
+
+	t.Run("gomod-replace-prefers-replacement-repo", func(t *testing.T) {
+		dir := t.TempDir()
+		gomod := `module example.com/app
+go 1.26
+require github.com/spf13/cobra v1.8.0
+replace github.com/spf13/cobra => github.com/acme/cobra/submod v1.9.0
+`
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := Resolve(ResolveOptions{Dir: dir})
+		if err != nil {
+			t.Fatalf("Resolve go.mod: %v", err)
+		}
+		byName := indexDeps(res.Dependencies)
+		got := byName["github.com/spf13/cobra"]
+		if got.GitHubRepo != "acme/cobra" || got.Version != "v1.9.0" {
+			t.Fatalf("expected replacement acme/cobra@v1.9.0, got %+v", got)
+		}
+		foundSubTag := false
+		for _, tag := range got.CandidateTags {
+			if tag == "submod/v1.9.0" {
+				foundSubTag = true
+			}
+		}
+		if !foundSubTag {
+			t.Fatalf("expected submod/v1.9.0 candidate tag from replacement path, got %v", got.CandidateTags)
+		}
+	})
+
+	t.Run("pyproject-quoted-extras-brackets", func(t *testing.T) {
+		dir := t.TempDir()
+		toml := `[project]
+name = "demo"
+dependencies = [
+  "requests[security]==2.32.0",
+  "fastapi==0.111.0",
+]
+[project.optional-dependencies]
+dev = ["pytest[extra]==8.2.2", "pydantic==2.7.0"]
+`
+		if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(toml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := Resolve(ResolveOptions{Dir: dir})
+		if err != nil {
+			t.Fatalf("Resolve pyproject.toml: %v", err)
+		}
+		byName := indexDeps(res.Dependencies)
+		for _, want := range []string{"requests", "fastapi", "pytest", "pydantic"} {
+			if _, ok := byName[want]; !ok {
+				t.Fatalf("missing %q after quoted extras bracket; got %+v", want, res.Dependencies)
+			}
+		}
+	})
+}

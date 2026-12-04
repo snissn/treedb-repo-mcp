@@ -229,11 +229,12 @@ func ResolveGitHubRepo(ecosystem, name, sourceURL string, overrides map[string]s
 		}
 	}
 
-	// (2) Direct github.com module path (Go) or source URL (lockfile git URL).
-	if repo, _, ok := ExtractGitHubRepoFromURL(name); ok {
+	// (2) Effective source URL (e.g. Go replace directive or lockfile git URL)
+	// takes precedence over the original module path.
+	if repo, _, ok := ExtractGitHubRepoFromURL(sourceURL); ok {
 		return repo, "direct"
 	}
-	if repo, _, ok := ExtractGitHubRepoFromURL(sourceURL); ok {
+	if repo, _, ok := ExtractGitHubRepoFromURL(name); ok {
 		return repo, "direct"
 	}
 
