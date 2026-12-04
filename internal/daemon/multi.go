@@ -1226,9 +1226,9 @@ const (
 	storageTrendMaxSamples     = 720
 )
 
-func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) *telemetry.StorageHygieneReport {
+func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetry.StorageHygieneReport, error) {
 	if m == nil {
-		return telemetry.AggregateStorageHygiene()
+		return telemetry.AggregateStorageHygiene(), nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1240,12 +1240,21 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) *telemetry
 	if m.control != nil {
 		dbs = append(dbs, m.control.InspectStorageHygiene(scanCtx))
 	}
-	if m.globalStore != nil && scanCtx.Err() == nil {
+	if scanCtx.Err() != nil {
+		return nil, scanCtx.Err()
+	}
+	if m.globalStore != nil {
 		dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, "global-memory", m.globalStore))
 	}
+	if scanCtx.Err() != nil {
+		return nil, scanCtx.Err()
+	}
 	for _, mr := range m.Repos() {
-		if mr == nil || scanCtx.Err() != nil {
-			break
+		if mr == nil {
+			continue
+		}
+		if scanCtx.Err() != nil {
+			return nil, scanCtx.Err()
 		}
 		if st := mr.ActiveStore(); st != nil {
 			dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, mr.Name, st))
@@ -1256,7 +1265,10 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) *telemetry
 			dbs = append(dbs, telemetry.InspectDirStorageHygieneContext(scanCtx, mr.Name, cfg.DataDir, cfg.DBDir()))
 		}
 	}
-	return telemetry.AggregateStorageHygiene(dbs...)
+	if scanCtx.Err() != nil {
+		return nil, scanCtx.Err()
+	}
+	return telemetry.AggregateStorageHygiene(dbs...), nil
 }
 
 // sampleStorageTrendIfDue records at most one fleet storage hygiene trend sample
@@ -1288,9 +1300,9 @@ func (m *MultiDaemon) sampleStorageTrendIfDue(ctx context.Context, now time.Time
 		return false, nil
 	}
 
-	rep := m.collectFleetStorageHygiene(ctx)
-	if ctx.Err() != nil {
-		return false, ctx.Err()
+	rep, err := m.collectFleetStorageHygiene(ctx)
+	if err != nil {
+		return false, err
 	}
 	sample := telemetry.StorageTrendSample{
 		ID:              fmt.Sprintf("trend_%020d", now.UnixMilli()),
