@@ -1661,35 +1661,102 @@ class MCPStdioSession:
             self.proc.wait(timeout=5)
 
 
-def extract_ranked_paths_from_mcp_text(text: str) -> list[str]:
-    """Parse ranked file paths from treedb-repo-mcp search / phrase_search text output."""
-    # First try JSON in case response is structured JSON
+def extract_ranked_hits_from_mcp_text(text: str) -> list[dict[str, Any]]:
+    """Parse ranked hits (path, page metadata, text snippet) from MCP search / phrase_search output."""
     stripped = text.strip()
     if stripped.startswith("{") or stripped.startswith("["):
         try:
             obj = json.loads(stripped)
             hits = obj.get("hits") or obj.get("results") or []
-            out: list[str] = []
+            out: list[dict[str, Any]] = []
             for h in hits:
                 p = h.get("path") or h.get("file_path") or ""
-                if p and p not in out:
-                    out.append(p)
+                if not p:
+                    continue
+                pages: set[int] = set()
+                for k in ("page", "page_start", "page_end", "start_page", "end_page"):
+                    v = h.get(k)
+                    if isinstance(v, int) and v > 0:
+                        pages.add(v)
+                ps = h.get("page_start") or h.get("start_page")
+                pe = h.get("page_end") or h.get("end_page")
+                if isinstance(ps, int) and isinstance(pe, int) and 0 < ps <= pe:
+                    pages.update(range(ps, pe + 1))
+                snippet = " ".join(
+                    str(h.get(k) or "")
+                    for k in ("passage", "body", "snippet", "text", "content", "title", "heading", "caption", "label")
+                )
+                out.append({"path": p, "pages": sorted(pages), "text": snippet})
             if out:
                 return out
         except json.JSONDecodeError:
             pass
 
-    # Passage/compact markdown format: paths like `papers/arxiv_2401_10412_storage_engine.pdf`
+    # Passage/compact markdown format: split around each corpus path occurrence
     path_re = re.compile(
         r"(?:papers|docs|reports|spreadsheets|decks|web|books|notes|tex)/"
         r"[A-Za-z0-9_.\-]+\.(?:pdf|docx|xlsx|pptx|html|htm|epub|md|tex)"
     )
-    seen: list[str] = []
-    for m in path_re.finditer(text):
+    page_range_re = re.compile(r"\b(?:pp?\.?|pages?)\s*(\d+)(?:\s*[-–]\s*(\d+))?", re.IGNORECASE)
+    matches = list(path_re.finditer(text))
+    hits_out: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
         p = m.group(0)
+        seg_start = m.start()
+        seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        block = text[seg_start:seg_end]
+        pages_set: set[int] = set()
+        for pm in page_range_re.finditer(block):
+            a = int(pm.group(1))
+            b = int(pm.group(2)) if pm.group(2) else a
+            if 0 < a <= b <= 10000:
+                pages_set.update(range(a, b + 1))
+        hits_out.append({"path": p, "pages": sorted(pages_set), "text": block})
+    return hits_out
+
+
+def extract_ranked_paths_from_mcp_text(text: str) -> list[str]:
+    """Parse deduplicated ranked file paths from treedb-repo-mcp search / phrase_search text output."""
+    seen: list[str] = []
+    for h in extract_ranked_hits_from_mcp_text(text):
+        p = h["path"]
         if p not in seen:
             seen.append(p)
     return seen
+
+
+def score_hit_ground_truth(hits: list[dict[str, Any]], q: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate optional expected_pages and expected_caption_label against full MCP hit metadata."""
+    exp_paths = set(q.get("expected_paths") or [])
+    extra: dict[str, Any] = {}
+    exp_pages = q.get("expected_pages")
+    if exp_pages:
+        exp_page_set = {int(x) for x in exp_pages}
+        hit_at_1 = False
+        hit_at_5 = False
+        for idx, h in enumerate(hits[:5], start=1):
+            if h["path"] in exp_paths and (exp_page_set & set(h.get("pages") or [])):
+                hit_at_5 = True
+                if idx == 1:
+                    hit_at_1 = True
+                break
+        extra["page_hit_at_1"] = hit_at_1
+        extra["page_hit_at_5"] = hit_at_5
+
+    exp_cap = q.get("expected_caption_label")
+    if exp_cap:
+        needle = str(exp_cap).lower()
+        cap_at_1 = False
+        cap_at_5 = False
+        for idx, h in enumerate(hits[:5], start=1):
+            if h["path"] in exp_paths and needle in str(h.get("text") or "").lower():
+                cap_at_5 = True
+                if idx == 1:
+                    cap_at_1 = True
+                break
+        extra["caption_hit_at_1"] = cap_at_1
+        extra["caption_hit_at_5"] = cap_at_5
+    return extra
 
 
 # ---------------------------------------------------------------------------
@@ -2120,6 +2187,13 @@ def main() -> int:
     if args.work_dir:
         work_dir = Path(args.work_dir).resolve()
         work_dir.mkdir(parents=True, exist_ok=True)
+        # Always start cold measurements with fresh corpus, DB, pack, and cache state.
+        for stale_name in ("corpus", "treedb-data", "pack-out", "remote-range-cache", "empty-cwd", "baseline_fts5.sqlite"):
+            stale_path = work_dir / stale_name
+            if stale_path.is_dir():
+                shutil.rmtree(stale_path)
+            elif stale_path.exists():
+                stale_path.unlink()
     else:
         work_dir = Path(tempfile.mkdtemp(prefix="treedb_doc_bench_"))
         created_temp = True
@@ -2242,8 +2316,13 @@ def main() -> int:
                         "search",
                         {"query": q["query"], "response_mode": "passage", "top_k": 5},
                     )
-                    paths = extract_ranked_paths_from_mcp_text(text)
+                    hits = extract_ranked_hits_from_mcp_text(text)
+                    paths = []
+                    for h in hits:
+                        if h["path"] not in paths:
+                            paths.append(h["path"])
                     sc = score_ranked(paths, q["expected_paths"])
+                    gt = score_hit_ground_truth(hits, q)
                     rec = {
                         "id": q["id"],
                         "category": q["category"],
@@ -2251,6 +2330,7 @@ def main() -> int:
                         "latency_ms": round(lat_ms, 2),
                         "top_paths": paths[:5],
                         **sc,
+                        **gt,
                     }
                     ranked_results.append(rec)
                     by_cat_ranked.setdefault(q["category"], []).append(rec)
@@ -2259,8 +2339,13 @@ def main() -> int:
                         "phrase_search",
                         {"phrase": q["query"], "top_k": 5},
                     )
-                    paths = extract_ranked_paths_from_mcp_text(text)
+                    hits = extract_ranked_hits_from_mcp_text(text)
+                    paths = []
+                    for h in hits:
+                        if h["path"] not in paths:
+                            paths.append(h["path"])
                     sc = score_ranked(paths, q["expected_paths"])
+                    gt = score_hit_ground_truth(hits, q)
                     rec = {
                         "id": q["id"],
                         "category": q["category"],
@@ -2268,6 +2353,7 @@ def main() -> int:
                         "latency_ms": round(lat_ms, 2),
                         "top_paths": paths[:5],
                         **sc,
+                        **gt,
                     }
                     ranked_results.append(rec)
                     by_cat_ranked.setdefault(q["category"], []).append(rec)
@@ -2480,6 +2566,16 @@ def main() -> int:
                 "retrieval": {
                     "ranked_summary": mcp_ranked_summary,
                     "by_category": {cat: summarize_ranked(items) for cat, items in sorted(by_cat_ranked.items())},
+                    "page_ground_truth": {
+                        "count": sum(1 for x in ranked_results if "page_hit_at_5" in x),
+                        "hit_at_1": sum(1 for x in ranked_results if x.get("page_hit_at_1")),
+                        "hit_at_5": sum(1 for x in ranked_results if x.get("page_hit_at_5")),
+                    },
+                    "caption_ground_truth": {
+                        "count": sum(1 for x in ranked_results if "caption_hit_at_5" in x),
+                        "hit_at_1": sum(1 for x in ranked_results if x.get("caption_hit_at_1")),
+                        "hit_at_5": sum(1 for x in ranked_results if x.get("caption_hit_at_5")),
+                    },
                     "outline": {
                         "count": len(outline_results),
                         "passed": sum(1 for x in outline_results if x["passed"]),
