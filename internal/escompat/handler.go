@@ -15,7 +15,6 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
-	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -816,7 +815,7 @@ func executeKNNOnTarget(
 		if !fr.Found || len(fr.Document) == 0 {
 			continue
 		}
-		m, err := jsoncodec.DecodeMap(fr.Document)
+		m, err := decodeLosslessMap(fr.Document)
 		if err != nil {
 			continue
 		}
@@ -1296,7 +1295,7 @@ func searchESCustomCollection(
 	for _, r := range results {
 		var m map[string]any
 		if len(r.Document) > 0 {
-			decoded, dErr := jsoncodec.DecodeMap(r.Document)
+			decoded, dErr := decodeLosslessMap(r.Document)
 			if dErr == nil {
 				delete(decoded, "_all_text")
 				m = decoded
@@ -1336,7 +1335,7 @@ func scanCollectionHits(col *collections.Collection, indexName string, limit int
 		if mErr != nil || len(raw) == 0 {
 			return true, nil
 		}
-		m, dErr := jsoncodec.DecodeMap(raw)
+		m, dErr := decodeLosslessMap(raw)
 		if dErr != nil {
 			return true, nil
 		}

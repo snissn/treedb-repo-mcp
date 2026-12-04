@@ -626,12 +626,18 @@ func parseQueryClause(val []byte, dt jsonparser.ValueType, boolDepth int) (*Quer
 			}
 			clause = c
 		case "knn":
+			if boolDepth > 0 {
+				return fmt.Errorf("knn queries are not supported inside bool; use top-level knn or query.hybrid")
+			}
 			knn, err := parseKNNObject(v, vdt)
 			if err != nil {
 				return err
 			}
 			clause = &QueryClause{Kind: QueryKNN, KNN: knn}
 		case "hybrid":
+			if boolDepth > 0 {
+				return fmt.Errorf("hybrid queries are not supported inside bool")
+			}
 			c, err := parseHybridClause(v, vdt, boolDepth)
 			if err != nil {
 				return err
@@ -1525,6 +1531,10 @@ func toFloat64(v any) (float64, bool) {
 		return float64(x), true
 	case uint64:
 		return float64(x), true
+	case jsoncodec.RawMessage:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(string(x)), 64); err == nil {
+			return f, true
+		}
 	case string:
 		if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
 			return f, true
