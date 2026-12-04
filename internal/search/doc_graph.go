@@ -1,0 +1,799 @@
+package search
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+const (
+	defaultDocGraphTopK  = 20
+	maxDocGraphTopK      = 100
+	defaultDocGraphDepth = 4
+	maxDocGraphDepth     = 4
+	maxDocGraphBFSNodes  = 2048
+)
+
+// DocGraphOptions configures Engine.DocGraph queries over TreeDB's native
+// doc_edges and doc_outlines collections.
+type DocGraphOptions struct {
+	Mode       string `json:"mode,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Target     string `json:"target,omitempty"`
+	TargetPath string `json:"target_path,omitempty"`
+	Depth      int    `json:"depth,omitempty"`
+	TopK       int    `json:"top_k,omitempty"`
+}
+
+// DocGraphEdge represents one directed citation edge annotated with dynamic
+// local corpus resolution when the cited target exists in the indexed corpus.
+type DocGraphEdge struct {
+	SourcePath   string `json:"source_path"`
+	TargetKey    string `json:"target_key"`
+	Kind         string `json:"kind"`
+	Page         int    `json:"page,omitempty"`
+	Excerpt      string `json:"excerpt,omitempty"`
+	ResolvedPath string `json:"resolved_path,omitempty"`
+}
+
+// DocGraphTargetSummary summarizes one frequently cited target in summary mode.
+type DocGraphTargetSummary struct {
+	TargetKey    string `json:"target_key"`
+	Kind         string `json:"kind,omitempty"`
+	Count        int    `json:"count"`
+	ResolvedPath string `json:"resolved_path,omitempty"`
+}
+
+// DocGraphSummary reports corpus-level citation graph totals and top cited targets.
+type DocGraphSummary struct {
+	DocsWithIDs int                     `json:"docs_with_ids"`
+	TotalEdges  int                     `json:"total_edges"`
+	TopCited    []DocGraphTargetSummary `json:"top_cited,omitempty"`
+}
+
+// DocGraphResponse is the structured response for Engine.DocGraph.
+type DocGraphResponse struct {
+	Repo       string           `json:"repo,omitempty"`
+	Mode       string           `json:"mode"`
+	Path       string           `json:"path,omitempty"`
+	Target     string           `json:"target,omitempty"`
+	TargetPath string           `json:"target_path,omitempty"`
+	DocIDs     []string         `json:"doc_ids,omitempty"`
+	Found      bool             `json:"found,omitempty"`
+	Summary    *DocGraphSummary `json:"summary,omitempty"`
+	Edges      []DocGraphEdge   `json:"edges,omitempty"`
+	PathHops   []DocGraphEdge   `json:"path_hops,omitempty"`
+	TotalEdges int              `json:"total_edges,omitempty"`
+	Truncated  bool             `json:"truncated,omitempty"`
+	Note       string           `json:"note,omitempty"`
+}
+
+// DocGraph queries the TreeDB-native document citation graph (doc_edges + doc_outlines)
+// with zero persistent in-RAM sidecar indexes and dynamic query-time resolution of
+// external IDs (arxiv/doi/rfc) to local corpus paths.
+func (e *Engine) DocGraph(ctx context.Context, opts DocGraphOptions) (*DocGraphResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = "summary"
+	}
+	switch mode {
+	case "summary", "citations", "cited_by", "path":
+	default:
+		return nil, fmt.Errorf("invalid doc_graph mode %q (want summary, citations, cited_by, or path)", opts.Mode)
+	}
+
+	topK := opts.TopK
+	if topK <= 0 {
+		topK = defaultDocGraphTopK
+	} else if topK > maxDocGraphTopK {
+		topK = maxDocGraphTopK
+	}
+	depth := opts.Depth
+	if depth <= 0 {
+		depth = defaultDocGraphDepth
+	} else if depth > maxDocGraphDepth {
+		depth = maxDocGraphDepth
+	}
+
+	rawPath := strings.TrimSpace(opts.Path)
+	rawTarget := strings.TrimSpace(opts.Target)
+	rawTargetPath := strings.TrimSpace(opts.TargetPath)
+
+	switch mode {
+	case "citations":
+		if rawPath == "" {
+			return nil, errors.New(`doc_graph mode "citations" requires non-empty path`)
+		}
+	case "cited_by":
+		if rawPath == "" && rawTarget == "" {
+			return nil, errors.New(`doc_graph mode "cited_by" requires non-empty path or target`)
+		}
+	case "path":
+		if rawPath == "" || rawTargetPath == "" {
+			return nil, errors.New(`doc_graph mode "path" requires non-empty path and target_path`)
+		}
+	}
+
+	normPath := normalizeDocGraphPath(rawPath)
+	canonTarget := normalizeDocGraphTarget(rawTarget)
+	normTargetPath := normalizeDocGraphPath(rawTargetPath)
+
+	if e == nil || e.store == nil || e.store.DocEdges == nil {
+		return &DocGraphResponse{
+			Mode:       mode,
+			Path:       normPath,
+			Target:     canonTarget,
+			TargetPath: normTargetPath,
+			Note:       "doc_edges not populated in this store",
+		}, nil
+	}
+
+	resolver := newDocTargetResolver(e.store)
+	defer resolver.Close()
+
+	switch mode {
+	case "summary":
+		return e.docGraphSummary(ctx, topK, resolver)
+	case "citations":
+		return e.docGraphCitations(ctx, normPath, topK, resolver)
+	case "cited_by":
+		return e.docGraphCitedBy(ctx, normPath, canonTarget, topK, resolver)
+	case "path":
+		return e.docGraphPath(ctx, normPath, normTargetPath, depth, resolver)
+	default:
+		return nil, fmt.Errorf("invalid doc_graph mode %q (want summary, citations, cited_by, or path)", opts.Mode)
+	}
+}
+
+func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTargetResolver) (*DocGraphResponse, error) {
+	docsWithIDs := 0
+	idToPath := make(map[string]string)
+	if e.store.DocOutlines != nil {
+		if err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var rec storedDocOutline
+			if err := decodeStoredDocOutline(raw, &rec); err != nil {
+				return nil
+			}
+			if len(rec.DocIDs) > 0 {
+				docsWithIDs++
+				for _, id := range rec.DocIDs {
+					if id == "" || rec.Path == "" {
+						continue
+					}
+					if prev, ok := idToPath[id]; !ok || rec.Path < prev {
+						idToPath[id] = rec.Path
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	type targetAgg struct {
+		kind  string
+		count int
+	}
+	agg := make(map[string]*targetAgg)
+	totalEdges := 0
+	if err := doccodec.ForEachJSON(e.store.DocEdges, 4096, func(_, raw []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var edge storedDocEdge
+		if err := decodeStoredDocEdge(raw, &edge); err != nil {
+			return nil
+		}
+		if edge.TargetKey == "" {
+			return nil
+		}
+		totalEdges++
+		a, ok := agg[edge.TargetKey]
+		if !ok {
+			agg[edge.TargetKey] = &targetAgg{kind: edge.Kind, count: 1}
+		} else {
+			a.count++
+			if a.kind == "" && edge.Kind != "" {
+				a.kind = edge.Kind
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	ranked := make([]DocGraphTargetSummary, 0, len(agg))
+	for tk, a := range agg {
+		ranked = append(ranked, DocGraphTargetSummary{
+			TargetKey: tk,
+			Kind:      a.kind,
+			Count:     a.count,
+		})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].Count != ranked[j].Count {
+			return ranked[i].Count > ranked[j].Count
+		}
+		return ranked[i].TargetKey < ranked[j].TargetKey
+	})
+	truncated := false
+	if len(ranked) > topK {
+		ranked = ranked[:topK]
+		truncated = true
+	}
+	for i := range ranked {
+		if ranked[i].Kind == "cites_path" {
+			if resolver.pathExists(ranked[i].TargetKey) {
+				ranked[i].ResolvedPath = ranked[i].TargetKey
+			}
+		} else if p, ok := idToPath[ranked[i].TargetKey]; ok {
+			ranked[i].ResolvedPath = p
+		}
+	}
+
+	return &DocGraphResponse{
+		Mode: "summary",
+		Summary: &DocGraphSummary{
+			DocsWithIDs: docsWithIDs,
+			TotalEdges:  totalEdges,
+			TopCited:    ranked,
+		},
+		TotalEdges: totalEdges,
+		Truncated:  truncated,
+	}, nil
+}
+
+func (e *Engine) docGraphCitations(ctx context.Context, normPath string, topK int, resolver *docTargetResolver) (*DocGraphResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	selfIDs := resolver.docIDsForPath(normPath)
+
+	ids, err := e.store.DocEdges.FindByIndexValue("source_path", normPath)
+	if err != nil {
+		return nil, fmt.Errorf("query doc_edges by source_path: %w", err)
+	}
+	edges, err := readDocEdgesByIDs(ctx, e.store.DocEdges, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].Page != edges[j].Page {
+			return edges[i].Page < edges[j].Page
+		}
+		if edges[i].Kind != edges[j].Kind {
+			return edges[i].Kind < edges[j].Kind
+		}
+		return edges[i].TargetKey < edges[j].TargetKey
+	})
+
+	total := len(edges)
+	truncated := false
+	if len(edges) > topK {
+		edges = edges[:topK]
+		truncated = true
+	}
+	for i := range edges {
+		edges[i].ResolvedPath = resolver.resolveTarget(edges[i].Kind, edges[i].TargetKey)
+	}
+
+	return &DocGraphResponse{
+		Mode:       "citations",
+		Path:       normPath,
+		DocIDs:     selfIDs,
+		Edges:      edges,
+		TotalEdges: total,
+		Truncated:  truncated,
+	}, nil
+}
+
+func (e *Engine) docGraphCitedBy(ctx context.Context, normPath, canonTarget string, topK int, resolver *docTargetResolver) (*DocGraphResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var selfIDs []string
+	targetKeySet := make(map[string]struct{}, 4)
+	var targetKeys []string
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, dup := targetKeySet[k]; dup {
+			return
+		}
+		targetKeySet[k] = struct{}{}
+		targetKeys = append(targetKeys, k)
+	}
+
+	if normPath != "" {
+		addKey(normPath)
+		selfIDs = resolver.docIDsForPath(normPath)
+		for _, id := range selfIDs {
+			addKey(id)
+		}
+	}
+	if canonTarget != "" {
+		addKey(canonTarget)
+	}
+
+	seenDocIDs := make(map[string]struct{})
+	var edgeIDs [][]byte
+	for _, tk := range targetKeys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ids, err := e.store.DocEdges.FindByIndexValue("target_key", tk)
+		if err != nil {
+			return nil, fmt.Errorf("query doc_edges by target_key %q: %w", tk, err)
+		}
+		for _, id := range ids {
+			key := string(id)
+			if _, dup := seenDocIDs[key]; dup {
+				continue
+			}
+			seenDocIDs[key] = struct{}{}
+			cp := make([]byte, len(id))
+			copy(cp, id)
+			edgeIDs = append(edgeIDs, cp)
+		}
+	}
+
+	edges, err := readDocEdgesByIDs(ctx, e.store.DocEdges, edgeIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].SourcePath != edges[j].SourcePath {
+			return edges[i].SourcePath < edges[j].SourcePath
+		}
+		if edges[i].Page != edges[j].Page {
+			return edges[i].Page < edges[j].Page
+		}
+		if edges[i].Kind != edges[j].Kind {
+			return edges[i].Kind < edges[j].Kind
+		}
+		return edges[i].TargetKey < edges[j].TargetKey
+	})
+
+	total := len(edges)
+	truncated := false
+	if len(edges) > topK {
+		edges = edges[:topK]
+		truncated = true
+	}
+
+	selfKeySet := make(map[string]struct{}, len(selfIDs)+1)
+	if normPath != "" {
+		selfKeySet[normPath] = struct{}{}
+		for _, id := range selfIDs {
+			selfKeySet[id] = struct{}{}
+		}
+	}
+	for i := range edges {
+		if _, matchesPath := selfKeySet[edges[i].TargetKey]; matchesPath && normPath != "" {
+			edges[i].ResolvedPath = normPath
+		} else {
+			edges[i].ResolvedPath = resolver.resolveTarget(edges[i].Kind, edges[i].TargetKey)
+		}
+	}
+
+	return &DocGraphResponse{
+		Mode:       "cited_by",
+		Path:       normPath,
+		Target:     canonTarget,
+		DocIDs:     selfIDs,
+		Edges:      edges,
+		TotalEdges: total,
+		Truncated:  truncated,
+	}, nil
+}
+
+func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, depth int, resolver *docTargetResolver) (*DocGraphResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if srcPath == dstPath {
+		return &DocGraphResponse{
+			Mode:       "path",
+			Path:       srcPath,
+			TargetPath: dstPath,
+			Found:      true,
+		}, nil
+	}
+
+	edgeReader, err := doccodec.NewReader(e.store.DocEdges)
+	if err != nil {
+		return nil, err
+	}
+	defer edgeReader.Close()
+	var rawBuf []byte
+
+	visited := map[string]bool{srcPath: true}
+	parentEdge := make(map[string]DocGraphEdge)
+	frontier := []string{srcPath}
+	expanded := 0
+
+	for hop := 1; hop <= depth && len(frontier) > 0; hop++ {
+		var nextFrontier []string
+		for _, cur := range frontier {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			expanded++
+			if expanded > maxDocGraphBFSNodes {
+				return &DocGraphResponse{
+					Mode:       "path",
+					Path:       srcPath,
+					TargetPath: dstPath,
+					Found:      false,
+					Note:       fmt.Sprintf("path search exceeded expansion cap (%d nodes) within %d hops", maxDocGraphBFSNodes, depth),
+				}, nil
+			}
+			ids, err := e.store.DocEdges.FindByIndexValue("source_path", cur)
+			if err != nil {
+				return nil, fmt.Errorf("query doc_edges during path BFS for %q: %w", cur, err)
+			}
+			var outEdges []DocGraphEdge
+			for _, id := range ids {
+				docJSON, nextBuf, found, rErr := edgeReader.GetIntoJSON(id, rawBuf)
+				rawBuf = nextBuf
+				if rErr != nil || !found || len(docJSON) == 0 {
+					continue
+				}
+				var stored storedDocEdge
+				if decodeStoredDocEdge(docJSON, &stored) != nil {
+					continue
+				}
+				outEdges = append(outEdges, DocGraphEdge{
+					SourcePath: stored.SourcePath,
+					TargetKey:  stored.TargetKey,
+					Kind:       stored.Kind,
+					Page:       stored.Page,
+					Excerpt:    stored.Excerpt,
+				})
+			}
+			sort.Slice(outEdges, func(i, j int) bool {
+				if outEdges[i].Page != outEdges[j].Page {
+					return outEdges[i].Page < outEdges[j].Page
+				}
+				if outEdges[i].Kind != outEdges[j].Kind {
+					return outEdges[i].Kind < outEdges[j].Kind
+				}
+				return outEdges[i].TargetKey < outEdges[j].TargetKey
+			})
+			for _, edge := range outEdges {
+				nextPath := resolver.resolveTarget(edge.Kind, edge.TargetKey)
+				if nextPath == "" || visited[nextPath] {
+					continue
+				}
+				edge.ResolvedPath = nextPath
+				visited[nextPath] = true
+				parentEdge[nextPath] = edge
+				if nextPath == dstPath {
+					// Reconstruct shortest directed path from dstPath back to srcPath.
+					var hops []DocGraphEdge
+					node := dstPath
+					for node != srcPath {
+						pe, ok := parentEdge[node]
+						if !ok {
+							break
+						}
+						hops = append(hops, pe)
+						node = pe.SourcePath
+					}
+					for i, j := 0, len(hops)-1; i < j; i, j = i+1, j-1 {
+						hops[i], hops[j] = hops[j], hops[i]
+					}
+					return &DocGraphResponse{
+						Mode:       "path",
+						Path:       srcPath,
+						TargetPath: dstPath,
+						Found:      true,
+						PathHops:   hops,
+						TotalEdges: len(hops),
+					}, nil
+				}
+				nextFrontier = append(nextFrontier, nextPath)
+			}
+		}
+		sort.Strings(nextFrontier)
+		frontier = nextFrontier
+	}
+
+	return &DocGraphResponse{
+		Mode:       "path",
+		Path:       srcPath,
+		TargetPath: dstPath,
+		Found:      false,
+		Note:       fmt.Sprintf("no directed citation path found from %q to %q within %d hops", srcPath, dstPath, depth),
+	}, nil
+}
+
+func readDocEdgesByIDs(ctx context.Context, col *collections.Collection, ids [][]byte) ([]DocGraphEdge, error) {
+	if col == nil || len(ids) == 0 {
+		return nil, nil
+	}
+	reader, err := doccodec.NewReader(col)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+
+	edges := make([]DocGraphEdge, 0, len(ids))
+	var rawBuf []byte
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		docJSON, nextBuf, found, rErr := reader.GetIntoJSON(id, rawBuf)
+		rawBuf = nextBuf
+		if rErr != nil {
+			return nil, rErr
+		}
+		if !found || len(docJSON) == 0 {
+			continue
+		}
+		var stored storedDocEdge
+		if err := decodeStoredDocEdge(docJSON, &stored); err != nil {
+			continue
+		}
+		edges = append(edges, DocGraphEdge{
+			SourcePath: stored.SourcePath,
+			TargetKey:  stored.TargetKey,
+			Kind:       stored.Kind,
+			Page:       stored.Page,
+			Excerpt:    stored.Excerpt,
+		})
+	}
+	return edges, nil
+}
+
+// docTargetResolver resolves target_key <-> local corpus path dynamically using
+// TreeDB's doc_outlines and repo_files_meta collections, scoped strictly to one
+// DocGraph call (zero persistent in-RAM sidecar state).
+type docTargetResolver struct {
+	st              *store.Store
+	outlineReader   *doccodec.Reader
+	hasDocIDsIndex  bool
+	fallbackScanned bool
+	fallbackIDMap   map[string]string
+	resolvedCache   map[string]string
+	pathExistsCache map[string]bool
+	rawBuf          []byte
+}
+
+func newDocTargetResolver(st *store.Store) *docTargetResolver {
+	r := &docTargetResolver{
+		st:              st,
+		resolvedCache:   make(map[string]string, 16),
+		pathExistsCache: make(map[string]bool, 16),
+	}
+	if st != nil && st.DocOutlines != nil {
+		for _, idx := range st.DocOutlines.MetaView().Indexes {
+			if idx.Name == "doc_ids" {
+				r.hasDocIDsIndex = true
+				break
+			}
+		}
+		if reader, err := doccodec.NewReader(st.DocOutlines); err == nil {
+			r.outlineReader = reader
+		}
+	}
+	return r
+}
+
+func (r *docTargetResolver) Close() {
+	if r != nil && r.outlineReader != nil {
+		_ = r.outlineReader.Close()
+		r.outlineReader = nil
+	}
+}
+
+func (r *docTargetResolver) docIDsForPath(normPath string) []string {
+	if r == nil || r.st == nil || r.st.DocOutlines == nil || normPath == "" {
+		return nil
+	}
+	var docJSON []byte
+	var found bool
+	var err error
+	key := []byte(store.EncodeParentID(normPath))
+	if r.outlineReader != nil {
+		docJSON, r.rawBuf, found, err = r.outlineReader.GetIntoJSON(key, r.rawBuf)
+	} else {
+		docJSON, err = doccodec.GetJSON(r.st.DocOutlines, key)
+		found = len(docJSON) > 0
+	}
+	if err != nil || !found || len(docJSON) == 0 {
+		return nil
+	}
+	var rec storedDocOutline
+	if decodeStoredDocOutline(docJSON, &rec) != nil || len(rec.DocIDs) == 0 {
+		return nil
+	}
+	out := make([]string, len(rec.DocIDs))
+	copy(out, rec.DocIDs)
+	return out
+}
+
+func (r *docTargetResolver) pathExists(normPath string) bool {
+	if r == nil || r.st == nil || r.st.RepoFilesMeta == nil || normPath == "" {
+		return false
+	}
+	if cached, ok := r.pathExistsCache[normPath]; ok {
+		return cached
+	}
+	raw, err := r.st.RepoFilesMeta.Get([]byte(store.EncodeParentID(normPath)))
+	exists := err == nil && len(raw) > 0
+	r.pathExistsCache[normPath] = exists
+	return exists
+}
+
+func (r *docTargetResolver) resolveTarget(kind, targetKey string) string {
+	if r == nil || targetKey == "" {
+		return ""
+	}
+	if kind == "cites_path" {
+		if r.pathExists(targetKey) {
+			return targetKey
+		}
+		return ""
+	}
+	if cached, ok := r.resolvedCache[targetKey]; ok {
+		return cached
+	}
+	resolved := r.resolveExternalID(targetKey)
+	r.resolvedCache[targetKey] = resolved
+	return resolved
+}
+
+func (r *docTargetResolver) resolveExternalID(targetKey string) string {
+	if r == nil || r.st == nil || r.st.DocOutlines == nil || targetKey == "" {
+		return ""
+	}
+	if r.hasDocIDsIndex {
+		ids, err := r.st.DocOutlines.FindByIndexValue("doc_ids", targetKey)
+		if err != nil || len(ids) == 0 {
+			return ""
+		}
+		best := ""
+		for _, id := range ids {
+			var docJSON []byte
+			var found bool
+			var gErr error
+			if r.outlineReader != nil {
+				docJSON, r.rawBuf, found, gErr = r.outlineReader.GetIntoJSON(id, r.rawBuf)
+			} else {
+				docJSON, gErr = doccodec.GetJSON(r.st.DocOutlines, id)
+				found = len(docJSON) > 0
+			}
+			if gErr != nil || !found || len(docJSON) == 0 {
+				continue
+			}
+			var rec storedDocOutline
+			if decodeStoredDocOutline(docJSON, &rec) != nil || rec.Path == "" {
+				continue
+			}
+			if best == "" || rec.Path < best {
+				best = rec.Path
+			}
+		}
+		return best
+	}
+
+	// Fallback for pre-B4 legacy doc_outlines collections lacking the doc_ids scalar index.
+	if !r.fallbackScanned {
+		r.fallbackScanned = true
+		r.fallbackIDMap = make(map[string]string)
+		_ = doccodec.ForEachJSON(r.st.DocOutlines, 4096, func(_, raw []byte) error {
+			var rec storedDocOutline
+			if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
+				return nil
+			}
+			for _, id := range rec.DocIDs {
+				if id == "" {
+					continue
+				}
+				if prev, ok := r.fallbackIDMap[id]; !ok || rec.Path < prev {
+					r.fallbackIDMap[id] = rec.Path
+				}
+			}
+			return nil
+		})
+	}
+	return r.fallbackIDMap[targetKey]
+}
+
+func normalizeDocGraphPath(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	s = strings.TrimPrefix(s, "./")
+	if s == "" {
+		return ""
+	}
+	clean := path.Clean(s)
+	if clean == "." {
+		return ""
+	}
+	return clean
+}
+
+func normalizeDocGraphTarget(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(lower, "arxiv:"):
+		rest := strings.TrimSpace(lower[len("arxiv:"):])
+		if idx := strings.IndexByte(rest, 'v'); idx > 0 && isAllASCIIZerosToNines(rest[idx+1:]) {
+			rest = rest[:idx]
+		}
+		return "arxiv:" + rest
+	case strings.HasPrefix(lower, "https://arxiv.org/abs/"):
+		rest := strings.TrimSpace(lower[len("https://arxiv.org/abs/"):])
+		rest = strings.TrimSuffix(rest, ".pdf")
+		if idx := strings.IndexByte(rest, 'v'); idx > 0 && isAllASCIIZerosToNines(rest[idx+1:]) {
+			rest = rest[:idx]
+		}
+		return "arxiv:" + rest
+	case strings.HasPrefix(lower, "doi:"):
+		rest := strings.TrimSpace(lower[len("doi:"):])
+		return "doi:" + strings.TrimRight(rest, ".,;:'\">!?")
+	case strings.HasPrefix(lower, "https://doi.org/"):
+		rest := strings.TrimSpace(lower[len("https://doi.org/"):])
+		return "doi:" + strings.TrimRight(rest, ".,;:'\">!?")
+	case strings.HasPrefix(lower, "http://dx.doi.org/"):
+		rest := strings.TrimSpace(lower[len("http://dx.doi.org/"):])
+		return "doi:" + strings.TrimRight(rest, ".,;:'\">!?")
+	case strings.HasPrefix(lower, "rfc:") || strings.HasPrefix(lower, "rfc ") || strings.HasPrefix(lower, "rfc-"):
+		rest := strings.TrimSpace(lower[4:])
+		rest = strings.TrimLeft(rest, "0")
+		if n, err := strconv.Atoi(rest); err == nil && n > 0 {
+			return "rfc:" + strconv.Itoa(n)
+		}
+		return "rfc:" + rest
+	default:
+		if strings.HasPrefix(lower, "rfc") && len(lower) > 3 && isAllASCIIZerosToNines(lower[3:]) {
+			rest := strings.TrimLeft(lower[3:], "0")
+			if n, err := strconv.Atoi(rest); err == nil && n > 0 {
+				return "rfc:" + strconv.Itoa(n)
+			}
+		}
+		return normalizeDocGraphPath(s)
+	}
+}
+
+func isAllASCIIZerosToNines(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
