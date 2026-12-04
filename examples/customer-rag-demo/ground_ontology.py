@@ -688,23 +688,23 @@ def run_pipeline(
             excerpts, ontology, llm_url=llm_url, llm_model=llm_model, api_key=llm_api_key
         )
         for t in tier2_accepted:
-            for endpoint_id, endpoint_type, endpoint_label in (
-                (t["src"], t["src_type"], t.get("src_label") or t["src"]),
-                (t["dst"], t["dst_type"], t.get("dst_label") or t["dst"]),
+            for endpoint_id, endpoint_type, endpoint_name in (
+                (t["src"], t["src_type"], t.get("src_name") or t["src"]),
+                (t["dst"], t["dst_type"], t.get("dst_name") or t["dst"]),
             ):
                 entry = nodes.setdefault(
                     endpoint_id,
                     {
                         "canonical_id": endpoint_id,
                         "type": endpoint_type,
-                        "label": endpoint_label,
+                        "canonical_name": endpoint_name,
                         "aliases_seen": [],
-                        "sources": [],
+                        "source_files": [],
                     },
                 )
                 src_file = t.get("source_file", "")
-                if src_file and src_file not in entry["sources"]:
-                    entry["sources"].append(src_file)
+                if src_file and src_file not in entry["source_files"]:
+                    entry["source_files"].append(src_file)
             key = (t["src"], t["relation"], t["dst"])
             if key not in triples_by_key:
                 triples_by_key[key] = t
