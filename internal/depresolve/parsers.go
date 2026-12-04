@@ -19,6 +19,9 @@ type rawDep struct {
 	Version      string
 	RawVersion   string
 	SourceURL    string
+	GitSource    bool
+	GitTag       string
+	GitRef       string
 	LockfilePath string
 	Direct       bool
 }
@@ -257,7 +260,19 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 		if strings.TrimSpace(rd.SourceURL) != "" && rd.Ecosystem == EcosystemGo {
 			tagSource = rd.SourceURL
 		}
-		tags := CandidateTags(rd.Ecosystem, tagSource, rd.Version)
+		var tags []string
+		if rd.GitSource {
+			if gt := strings.TrimSpace(rd.GitTag); gt != "" {
+				bare := strings.TrimPrefix(gt, "v")
+				if len(bare) > 0 && bare[0] >= '0' && bare[0] <= '9' {
+					tags = CandidateTags(rd.Ecosystem, tagSource, gt)
+				} else if ValidateTag(gt) == nil {
+					tags = []string{gt}
+				}
+			}
+		} else {
+			tags = CandidateTags(rd.Ecosystem, tagSource, rd.Version)
+		}
 		resolved = append(resolved, Dependency{
 			Ecosystem:     rd.Ecosystem,
 			Name:          rd.Name,
@@ -915,22 +930,38 @@ func parseTOMLPackageLock(data []byte, ecosystem, path string) []rawDep {
 	var deps []rawDep
 	inPkg := false
 	inPkgSource := false
-	var curName, curVer, curSrc string
+	var curName, curVer, curSrc, curGitRef, curGitTag string
+	var curIsGit bool
 
 	flush := func() {
 		if inPkg && curName != "" && curVer != "" {
+			if curIsGit && curGitTag == "" && curSrc != "" {
+				gTag, gRef := parseGitSourceRef(curSrc)
+				if gTag != "" {
+					curGitTag = gTag
+				}
+				if curGitRef == "" && gRef != "" {
+					curGitRef = gRef
+				}
+			}
 			deps = append(deps, rawDep{
 				Ecosystem:    ecosystem,
 				Name:         curName,
 				Version:      curVer,
 				RawVersion:   curVer,
 				SourceURL:    curSrc,
+				GitSource:    curIsGit,
+				GitTag:       curGitTag,
+				GitRef:       curGitRef,
 				LockfilePath: path,
 			})
 		}
 		curName = ""
 		curVer = ""
 		curSrc = ""
+		curGitRef = ""
+		curGitTag = ""
+		curIsGit = false
 	}
 
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -971,8 +1002,19 @@ func parseTOMLPackageLock(data []byte, ecosystem, path string) []rawDep {
 		key := strings.TrimSpace(k)
 		val := strings.TrimSpace(v)
 		if inPkgSource {
-			if key == "url" {
+			switch key {
+			case "type":
+				if strings.EqualFold(unquoteSimple(val), "git") {
+					curIsGit = true
+				}
+			case "url":
 				curSrc = unquoteSimple(val)
+			case "reference":
+				curGitRef = unquoteSimple(val)
+			case "resolved_reference":
+				if curGitRef == "" {
+					curGitRef = unquoteSimple(val)
+				}
 			}
 			continue
 		}
@@ -986,9 +1028,14 @@ func parseTOMLPackageLock(data []byte, ecosystem, path string) []rawDep {
 				// uv.lock inline table: source = { git = "https://github.com/..." }
 				if gitVal := extractInlineTOMLField(val, "git"); gitVal != "" {
 					curSrc = gitVal
+					curIsGit = true
 				}
 			} else {
-				curSrc = unquoteSimple(val)
+				srcVal := unquoteSimple(val)
+				curSrc = srcVal
+				if strings.HasPrefix(srcVal, "git+") {
+					curIsGit = true
+				}
 			}
 		}
 	}
@@ -1514,4 +1561,43 @@ func indexByteOutsideQuotes(s string, target byte) int {
 		}
 	}
 	return -1
+}
+
+// parseGitSourceRef extracts an explicit Git ?tag=<tag> or commit/branch ref
+// from Cargo/uv Git source URLs like "git+https://github.com/acme/lib?tag=patched#abcdef".
+func parseGitSourceRef(src string) (tag string, ref string) {
+	s := strings.TrimSpace(src)
+	if s == "" {
+		return "", ""
+	}
+	if hashIdx := strings.IndexByte(s, '#'); hashIdx >= 0 {
+		ref = strings.TrimSpace(s[hashIdx+1:])
+		s = s[:hashIdx]
+	}
+	if qIdx := strings.IndexByte(s, '?'); qIdx >= 0 {
+		query := s[qIdx+1:]
+		for _, part := range strings.Split(query, "&") {
+			k, v, ok := strings.Cut(part, "=")
+			if !ok {
+				continue
+			}
+			k = strings.ToLower(strings.TrimSpace(k))
+			v = strings.TrimSpace(v)
+			if v == "" {
+				continue
+			}
+			switch k {
+			case "tag":
+				tag = v
+				if ref == "" {
+					ref = v
+				}
+			case "branch", "rev":
+				if ref == "" {
+					ref = v
+				}
+			}
+		}
+	}
+	return tag, ref
 }

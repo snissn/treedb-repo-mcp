@@ -342,9 +342,12 @@ func CandidateTags(ecosystem, name, version string) []string {
 	if ecosystem == EcosystemGo {
 		if sub := goSubmodulePrefix(name); sub != "" {
 			raw = append(raw, sub+"/"+vTag, sub+"/"+bare)
+		} else {
+			raw = append(raw, vTag, bare)
 		}
+	} else {
+		raw = append(raw, vTag, bare)
 	}
-	raw = append(raw, vTag, bare)
 
 	out := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))

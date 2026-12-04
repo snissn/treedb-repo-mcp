@@ -614,3 +614,47 @@ dev = ["pytest[extra]==8.2.2", "pydantic==2.7.0"]
 		}
 	})
 }
+
+func TestResolve_SubmoduleScopedAndGitRefTags(t *testing.T) {
+	// Go submodule CandidateTags must stay scoped to submodule tags only.
+	subTags := CandidateTags(EcosystemGo, "github.com/aws/aws-sdk-go-v2/service/s3", "v1.54.0")
+	wantSub := []string{"service/s3/v1.54.0", "service/s3/1.54.0"}
+	if len(subTags) != len(wantSub) || subTags[0] != wantSub[0] || subTags[1] != wantSub[1] {
+		t.Fatalf("submodule CandidateTags = %v, want %v", subTags, wantSub)
+	}
+
+	// Cargo.lock Git dependencies must use ?tag= when present and avoid
+	// substituting declared semver when pinned to a commit/branch without a tag.
+	dir := t.TempDir()
+	cargoLock := `version = 3
+
+[[package]]
+name = "tagged-lib"
+version = "0.2.0"
+source = "git+https://github.com/acme/tagged-lib?tag=patched#1111111111111111111111111111111111111111"
+
+[[package]]
+name = "rev-lib"
+version = "0.3.0"
+source = "git+https://github.com/acme/rev-lib#2222222222222222222222222222222222222222"
+`
+	if err := os.WriteFile(filepath.Join(dir, "Cargo.lock"), []byte(cargoLock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Resolve(ResolveOptions{Dir: dir})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	byName := map[string]Dependency{}
+	for _, d := range res.Dependencies {
+		byName[d.Name] = d
+	}
+	tagged := byName["tagged-lib"]
+	if len(tagged.CandidateTags) != 1 || tagged.CandidateTags[0] != "patched" {
+		t.Fatalf("tagged-lib CandidateTags = %v, want [patched]", tagged.CandidateTags)
+	}
+	rev := byName["rev-lib"]
+	if len(rev.CandidateTags) != 0 {
+		t.Fatalf("rev-lib CandidateTags = %v, want empty", rev.CandidateTags)
+	}
+}

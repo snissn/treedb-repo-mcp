@@ -302,8 +302,11 @@ func checkLocalPackCache(cacheRoot, repo string, candidateTags []string) (bool, 
 }
 
 func fetchResolvedDependency(ctx context.Context, dep depresolve.Dependency, cacheRoot, apiBase string, remoteRange bool) (releasepack.FetchResult, error) {
-	tags := deduplicateTagsForVFallback(dep.CandidateTags)
+	tags := dep.CandidateTags
 	if len(tags) == 0 {
+		if strings.TrimSpace(dep.Version) != "" {
+			return releasepack.FetchResult{}, releasepack.ErrPackNotFound
+		}
 		tags = []string{releasepack.DefaultReleaseTag}
 	}
 
@@ -339,31 +342,4 @@ func fetchResolvedDependency(ctx context.Context, dep depresolve.Dependency, cac
 		}
 	}
 	return releasepack.FetchResult{}, lastErr
-}
-
-// deduplicateTagsForVFallback removes tags that would already be tried by
-// releasepack's built-in 404 v-prefix fallback (e.g. "1.2.3" after "v1.2.3").
-func deduplicateTagsForVFallback(tags []string) []string {
-	out := make([]string, 0, len(tags))
-	covered := make(map[string]struct{}, len(tags)*2)
-	for _, t := range tags {
-		if _, ok := covered[t]; ok {
-			continue
-		}
-		out = append(out, t)
-		covered[t] = struct{}{}
-		// Also mark the v-prefix toggle as covered by releasepack's 404 fallback.
-		prefix := ""
-		seg := t
-		if idx := strings.LastIndexByte(t, '/'); idx >= 0 {
-			prefix = t[:idx+1]
-			seg = t[idx+1:]
-		}
-		if len(seg) >= 2 && seg[0] == 'v' && seg[1] >= '0' && seg[1] <= '9' {
-			covered[prefix+seg[1:]] = struct{}{}
-		} else if len(seg) >= 1 && seg[0] >= '0' && seg[0] <= '9' {
-			covered[prefix+"v"+seg] = struct{}{}
-		}
-	}
-	return out
 }
