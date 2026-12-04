@@ -273,11 +273,21 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 		} else {
 			tags = CandidateTags(rd.Ecosystem, tagSource, rd.Version)
 		}
+		rawVer := rd.RawVersion
+		if rd.GitSource && strings.TrimSpace(rawVer) == "" {
+			if strings.TrimSpace(rd.GitRef) != "" {
+				rawVer = strings.TrimSpace(rd.GitRef)
+			} else if strings.TrimSpace(rd.GitTag) != "" {
+				rawVer = strings.TrimSpace(rd.GitTag)
+			} else {
+				rawVer = "git"
+			}
+		}
 		resolved = append(resolved, Dependency{
 			Ecosystem:     rd.Ecosystem,
 			Name:          rd.Name,
 			Version:       rd.Version,
-			RawVersion:    rd.RawVersion,
+			RawVersion:    rawVer,
 			GitHubRepo:    ghRepo,
 			CandidateTags: tags,
 			LockfilePath:  rd.LockfilePath,
@@ -1069,10 +1079,23 @@ func parseTOMLPackageLock(data []byte, ecosystem, path string) []rawDep {
 			curVer = unquoteSimple(val)
 		case "source":
 			if strings.HasPrefix(val, "{") {
-				// uv.lock inline table: source = { git = "https://github.com/..." }
+				// uv.lock inline table: source = { git = "..." } or { editable = "..." } / { directory = "..." } / { path = "..." }
 				if gitVal := extractInlineTOMLField(val, "git"); gitVal != "" {
 					curSrc = gitVal
 					curIsGit = true
+				} else {
+					for _, localKey := range []string{"editable", "directory", "path"} {
+						if lv := extractInlineTOMLField(val, localKey); lv != "" {
+							if !strings.HasPrefix(lv, ".") && !strings.HasPrefix(lv, "/") && !strings.HasPrefix(lv, "file:") {
+								lv = "file:" + lv
+							}
+							curSrc = lv
+							curIsGit = true
+							curGitTag = ""
+							curGitRef = lv
+							break
+						}
+					}
 				}
 			} else {
 				srcVal := unquoteSimple(val)
