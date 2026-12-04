@@ -182,6 +182,10 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 		if s == "" || truncated {
 			return
 		}
+		if len(pages) >= maxPages {
+			truncated = true
+			return
+		}
 		if curPage.Len() > 0 && !strings.HasSuffix(curPage.String(), "\n") {
 			curPage.WriteString("\n\n")
 			totalBytes += 2
@@ -252,6 +256,12 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 			curRow = nil
 		}
 		if len(tableRows) > 0 {
+			if len(pages) >= maxPages {
+				truncated = true
+				tableRows = nil
+				tableBytes = 0
+				return
+			}
 			rem := maxBytes - totalBytes
 			if rem > 0 {
 				mdTbl, tblTrunc := formatMarkdownTableBounded(tableRows, rem)
@@ -272,6 +282,10 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 		txt := strings.TrimSpace(paraBuf.String())
 		paraBuf.Reset()
 		if txt == "" {
+			return
+		}
+		if len(pages) >= maxPages {
+			truncated = true
 			return
 		}
 		pageNum := len(pages) + 1
@@ -455,12 +469,16 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, docPath string, opts
 		flushPendingTable()
 	}
 
-	if rem := strings.TrimSpace(curPage.String()); rem != "" && len(pages) < maxPages {
-		pages = append(pages, ExtractedPage{
-			PageNum:   len(pages) + 1,
-			PageLabel: strconv.Itoa(len(pages) + 1),
-			Text:      rem,
-		})
+	if rem := strings.TrimSpace(curPage.String()); rem != "" {
+		if len(pages) < maxPages {
+			pages = append(pages, ExtractedPage{
+				PageNum:   len(pages) + 1,
+				PageLabel: strconv.Itoa(len(pages) + 1),
+				Text:      rem,
+			})
+		} else {
+			truncated = true
+		}
 	}
 	if len(pages) == 0 {
 		return nil, ErrEmptyRichDoc
@@ -790,7 +808,7 @@ func parseXLSXWorksheetRows(sheetXML []byte, sharedStrings []string, maxBytes in
 					val := resolveXLSXCellValue(cellType, rawVal, sharedStrings)
 					inCell = false
 					valBuf.Reset()
-					if cellCol >= 0 && cellCol < maxXLSXRowCols {
+					if val != "" && cellCol >= 0 && cellCol < maxXLSXRowCols {
 						pad := 0
 						if cellCol >= len(curRow) {
 							pad = cellCol - len(curRow)

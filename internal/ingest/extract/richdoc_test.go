@@ -754,6 +754,40 @@ func TestRichDocExtractorDOCXDisabledPageBreakBefore(t *testing.T) {
 	if strings.Contains(doc.Pages[0].Text, "Fifth paragraph starts page two") {
 		t.Fatalf("enabled <w:pageBreakBefore/> should start page 2, got on page 1: %q", doc.Pages[0].Text)
 	}
+	if !doc.Truncated {
+		t.Fatalf("expected Truncated=true when enabled pageBreakBefore overflows MaxPages=1")
+	}
+
+	// Verify 2-page DOCX with heading on page 2 under MaxPages=1 sets Truncated=true
+	// and never leaks out-of-range OutlineNode.Page > PageCount.
+	docXML2 := `<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Page One Heading</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Body on page one.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore/><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Page Two Heading</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Body on page two.</w:t></w:r></w:p>
+  </w:body>
+</w:document>`
+	p2 := filepath.Join(t.TempDir(), "overflow.docx")
+	if err := os.WriteFile(p2, buildTestZip(t, map[string]string{"word/document.xml": docXML2}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc2, err := SafeExtract(context.Background(), ext, p2, ExtractOptions{MaxPages: 1})
+	if err != nil {
+		t.Fatalf("Extract overflow docx: %v", err)
+	}
+	if doc2.PageCount != 1 || !doc2.Truncated {
+		t.Fatalf("expected PageCount=1 Truncated=true, got PageCount=%d Truncated=%v", doc2.PageCount, doc2.Truncated)
+	}
+	for _, n := range doc2.Outline {
+		if n.Page > doc2.PageCount || n.Page < 1 {
+			t.Fatalf("out-of-range OutlineNode %+v for PageCount=%d", n, doc2.PageCount)
+		}
+	}
+	if len(doc2.Outline) != 1 || doc2.Outline[0].Title != "Page One Heading" {
+		t.Fatalf("expected only Page One Heading in outline, got %+v", doc2.Outline)
+	}
 }
 
 func TestRichDocExtractorDOCXNestedTextboxPreservesOuterParagraph(t *testing.T) {

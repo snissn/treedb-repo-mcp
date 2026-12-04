@@ -159,6 +159,15 @@ func (e *RichDocExtractor) Extract(ctx context.Context, docPath string, opts Ext
 	doc.Title = strings.TrimSpace(doc.Title)
 	doc.Author = strings.TrimSpace(doc.Author)
 	doc.PageCount = len(doc.Pages)
+	if len(doc.Outline) > 0 {
+		pruned := doc.Outline[:0]
+		for _, node := range doc.Outline {
+			if node.Page >= 1 && node.Page <= doc.PageCount {
+				pruned = append(pruned, node)
+			}
+		}
+		doc.Outline = pruned
+	}
 	doc.ExtractorVersion = e.Version()
 	doc.ExtractionQuality = "richdoc_ok"
 	return doc, nil
