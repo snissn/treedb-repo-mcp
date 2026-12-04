@@ -304,7 +304,7 @@ func checkLocalPackCache(cacheRoot, repo string, candidateTags []string) (bool, 
 func fetchResolvedDependency(ctx context.Context, dep depresolve.Dependency, cacheRoot, apiBase string, remoteRange bool) (releasepack.FetchResult, error) {
 	tags := dep.CandidateTags
 	if len(tags) == 0 {
-		if strings.TrimSpace(dep.Version) != "" {
+		if strings.TrimSpace(dep.Version) != "" || strings.TrimSpace(dep.RawVersion) != "" {
 			return releasepack.FetchResult{}, releasepack.ErrPackNotFound
 		}
 		tags = []string{releasepack.DefaultReleaseTag}

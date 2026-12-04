@@ -808,12 +808,21 @@ func parseYarnLock(data []byte, path string) []rawDep {
 
 	flush := func() {
 		if curName != "" && curVer != "" {
+			srcURL := strings.TrimSpace(curResolved)
+			isGit := strings.HasPrefix(srcURL, "git+") || strings.HasPrefix(srcURL, "git://") || strings.HasPrefix(srcURL, "github:")
+			var gTag, gRef string
+			if isGit {
+				gTag, gRef = parseGitSourceRef(srcURL)
+			}
 			deps = append(deps, rawDep{
 				Ecosystem:    EcosystemNPM,
 				Name:         curName,
 				Version:      curVer,
 				RawVersion:   curVer,
-				SourceURL:    curResolved,
+				SourceURL:    srcURL,
+				GitSource:    isGit,
+				GitTag:       gTag,
+				GitRef:       gRef,
 				LockfilePath: path,
 			})
 		}
@@ -1334,10 +1343,28 @@ func ParsePyProjectTomlFile(path string) ([]rawDep, error) {
 				continue
 			}
 			val := strings.TrimSpace(v)
-			var rawVer, srcURL string
+			var rawVer, srcURL, gitTag, gitRef string
+			isGit := false
 			if strings.HasPrefix(val, "{") {
 				rawVer = extractInlineTOMLField(val, "version")
 				srcURL = extractInlineTOMLField(val, "git")
+				gitTag = extractInlineTOMLField(val, "tag")
+				gitRef = extractInlineTOMLField(val, "rev")
+				if gitRef == "" {
+					gitRef = extractInlineTOMLField(val, "branch")
+				}
+				if srcURL != "" {
+					isGit = true
+					if rawVer == "" {
+						if gitTag != "" {
+							rawVer = gitTag
+						} else if gitRef != "" {
+							rawVer = gitRef
+						} else {
+							rawVer = "git"
+						}
+					}
+				}
 			} else {
 				rawVer = unquoteSimple(val)
 			}
@@ -1347,6 +1374,9 @@ func ParsePyProjectTomlFile(path string) ([]rawDep, error) {
 				Version:      cleanSemverRange(rawVer),
 				RawVersion:   rawVer,
 				SourceURL:    srcURL,
+				GitSource:    isGit,
+				GitTag:       gitTag,
+				GitRef:       gitRef,
 				LockfilePath: path,
 				Direct:       true,
 			})
