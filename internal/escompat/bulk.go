@@ -169,12 +169,17 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 			return c, nil
 		}
 
+		resp.Items = resp.Items[:0]
+		resp.Errors = false
 		for _, act := range actions {
 			col, cErr := getCol(act.Index)
 			if cErr != nil {
 				return cErr
 			}
-			item := executeBulkAction(col, act)
+			item, fatalErr := executeBulkAction(col, act)
+			if fatalErr != nil {
+				return fatalErr
+			}
 			if item.Error != nil {
 				resp.Errors = true
 			}
@@ -336,18 +341,21 @@ func ensureESCollection(st *store.Store, name string) (*collections.Collection, 
 	return col, nil
 }
 
-func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResult {
+func executeBulkAction(col *collections.Collection, act bulkAction) (bulkItemResult, error) {
 	idBytes := []byte(act.ID)
 	switch act.Op {
 	case "delete":
 		deleted, err := col.DeleteDocument(idBytes)
 		if err != nil {
+			if store.IsReopenRequiredError(err) {
+				return bulkItemResult{}, err
+			}
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-			}
+			}, nil
 		}
 		if !deleted {
 			return bulkItemResult{
@@ -355,24 +363,27 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				ID:     act.ID,
 				Result: "not_found",
 				Status: http.StatusNotFound,
-			}
+			}, nil
 		}
 		return bulkItemResult{
 			Index:  act.Index,
 			ID:     act.ID,
 			Result: "deleted",
 			Status: http.StatusOK,
-		}
+		}, nil
 
 	case "create":
 		existing, err := col.Get(idBytes)
 		if err != nil {
+			if store.IsReopenRequiredError(err) {
+				return bulkItemResult{}, err
+			}
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-			}
+			}, nil
 		}
 		if len(existing) > 0 {
 			return bulkItemResult{
@@ -380,7 +391,7 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				ID:     act.ID,
 				Status: http.StatusConflict,
 				Error:  &esErrorCause{Type: "version_conflict_engine_exception", Reason: fmt.Sprintf("[%s]: document already exists", act.ID)},
-			}
+			}, nil
 		}
 		prepared, err := prepareESStoredDoc(act.SourceJSON)
 		if err != nil {
@@ -389,22 +400,25 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				ID:     act.ID,
 				Status: http.StatusBadRequest,
 				Error:  &esErrorCause{Type: "mapper_parsing_exception", Reason: err.Error()},
-			}
+			}, nil
 		}
 		if _, err := doccodec.InsertJSON(col, idBytes, prepared); err != nil {
+			if store.IsReopenRequiredError(err) {
+				return bulkItemResult{}, err
+			}
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-			}
+			}, nil
 		}
 		return bulkItemResult{
 			Index:  act.Index,
 			ID:     act.ID,
 			Result: "created",
 			Status: http.StatusCreated,
-		}
+		}, nil
 
 	case "index":
 		prepared, err := prepareESStoredDoc(act.SourceJSON)
@@ -414,16 +428,19 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				ID:     act.ID,
 				Status: http.StatusBadRequest,
 				Error:  &esErrorCause{Type: "mapper_parsing_exception", Reason: err.Error()},
-			}
+			}, nil
 		}
 		inserted, err := doccodec.UpsertJSON(col, idBytes, prepared)
 		if err != nil {
+			if store.IsReopenRequiredError(err) {
+				return bulkItemResult{}, err
+			}
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-			}
+			}, nil
 		}
 		if inserted {
 			return bulkItemResult{
@@ -431,14 +448,14 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				ID:     act.ID,
 				Result: "created",
 				Status: http.StatusCreated,
-			}
+			}, nil
 		}
 		return bulkItemResult{
 			Index:  act.Index,
 			ID:     act.ID,
 			Result: "updated",
 			Status: http.StatusOK,
-		}
+		}, nil
 
 	case "update":
 		docPatch, docAsUpsert, err := parseBulkUpdateBody(act.SourceJSON)
@@ -448,16 +465,19 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				ID:     act.ID,
 				Status: http.StatusBadRequest,
 				Error:  &esErrorCause{Type: "parsing_exception", Reason: err.Error()},
-			}
+			}, nil
 		}
 		existingRaw, err := doccodec.GetJSON(col, idBytes)
 		if err != nil {
+			if store.IsReopenRequiredError(err) {
+				return bulkItemResult{}, err
+			}
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-			}
+			}, nil
 		}
 		if len(existingRaw) == 0 {
 			if !docAsUpsert {
@@ -466,7 +486,7 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 					ID:     act.ID,
 					Status: http.StatusNotFound,
 					Error:  &esErrorCause{Type: "document_missing_exception", Reason: fmt.Sprintf("[%s]: document missing", act.ID)},
-				}
+				}, nil
 			}
 			prepared, err := prepareESStoredDocFromMap(docPatch)
 			if err != nil {
@@ -475,31 +495,34 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 					ID:     act.ID,
 					Status: http.StatusBadRequest,
 					Error:  &esErrorCause{Type: "mapper_parsing_exception", Reason: err.Error()},
-				}
+				}, nil
 			}
 			if _, err := doccodec.InsertJSON(col, idBytes, prepared); err != nil {
+				if store.IsReopenRequiredError(err) {
+					return bulkItemResult{}, err
+				}
 				return bulkItemResult{
 					Index:  act.Index,
 					ID:     act.ID,
 					Status: http.StatusInternalServerError,
 					Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-				}
+				}, nil
 			}
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Result: "created",
 				Status: http.StatusCreated,
-			}
+			}, nil
 		}
-		existingMap, err := jsoncodec.DecodeMap(existingRaw)
+		existingMap, err := decodeLosslessMap(existingRaw)
 		if err != nil {
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-			}
+			}, nil
 		}
 		deepMergeObject(existingMap, docPatch)
 		prepared, err := prepareESStoredDocFromMap(existingMap)
@@ -509,29 +532,32 @@ func executeBulkAction(col *collections.Collection, act bulkAction) bulkItemResu
 				ID:     act.ID,
 				Status: http.StatusBadRequest,
 				Error:  &esErrorCause{Type: "mapper_parsing_exception", Reason: err.Error()},
-			}
+			}, nil
 		}
 		if _, _, err := doccodec.UpdateJSON(col, idBytes, prepared); err != nil {
+			if store.IsReopenRequiredError(err) {
+				return bulkItemResult{}, err
+			}
 			return bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
-			}
+			}, nil
 		}
 		return bulkItemResult{
 			Index:  act.Index,
 			ID:     act.ID,
 			Result: "updated",
 			Status: http.StatusOK,
-		}
+		}, nil
 	default:
 		return bulkItemResult{
 			Index:  act.Index,
 			ID:     act.ID,
 			Status: http.StatusBadRequest,
 			Error:  &esErrorCause{Type: "parsing_exception", Reason: fmt.Sprintf("unsupported bulk op %q", act.Op)},
-		}
+		}, nil
 	}
 }
 
@@ -541,7 +567,10 @@ func parseBulkUpdateBody(raw []byte) (map[string]any, bool, error) {
 	err := jsoncodec.DecodeObject(raw, func(k, v []byte, dt jsonparser.ValueType) error {
 		switch string(k) {
 		case "doc":
-			m, err := jsoncodec.DecodeMapValue(v, dt)
+			if dt != jsonparser.Object {
+				return fmt.Errorf("bulk update \"doc\" must be a JSON object")
+			}
+			m, err := decodeLosslessMap(v)
 			if err != nil {
 				return err
 			}
@@ -566,10 +595,75 @@ func parseBulkUpdateBody(raw []byte) (map[string]any, bool, error) {
 	return docMap, docAsUpsert, nil
 }
 
-// prepareESStoredDoc decodes rawJSON, attaches synthetic "_all_text" containing
-// all string values for BM25F/phrase search, and re-encodes via jsoncodec.
+// decodeLosslessMap decodes a JSON object while preserving numeric literals as
+// jsoncodec.RawMessage so 64-bit integers above 2^53 never lose precision.
+func decodeLosslessMap(raw []byte) (map[string]any, error) {
+	out := make(map[string]any)
+	err := jsoncodec.DecodeObject(raw, func(k, v []byte, dt jsonparser.ValueType) error {
+		val, err := decodeLosslessValue(v, dt)
+		if err != nil {
+			return err
+		}
+		out[string(k)] = val
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func decodeLosslessValue(v []byte, dt jsonparser.ValueType) (any, error) {
+	switch dt {
+	case jsonparser.String:
+		return jsoncodec.String(v, dt, nil)
+	case jsonparser.Number:
+		cp := make([]byte, len(v))
+		copy(cp, v)
+		return jsoncodec.RawMessage(cp), nil
+	case jsonparser.Boolean:
+		return jsoncodec.Bool(v, dt)
+	case jsonparser.Null:
+		return nil, nil
+	case jsonparser.Object:
+		return decodeLosslessMap(v)
+	case jsonparser.Array:
+		var arr []any
+		var itemErr error
+		_, err := jsonparser.ArrayEach(v, func(elem []byte, edt jsonparser.ValueType, _ int, cbErr error) {
+			if itemErr != nil {
+				return
+			}
+			if cbErr != nil {
+				itemErr = cbErr
+				return
+			}
+			val, err := decodeLosslessValue(elem, edt)
+			if err != nil {
+				itemErr = err
+				return
+			}
+			arr = append(arr, val)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if itemErr != nil {
+			return nil, itemErr
+		}
+		if arr == nil {
+			arr = []any{}
+		}
+		return arr, nil
+	default:
+		return jsoncodec.RawValue(v, dt), nil
+	}
+}
+
+// prepareESStoredDoc decodes rawJSON losslessly, attaches synthetic "_all_text"
+// containing all string values for BM25F/phrase search, and re-encodes via jsoncodec.
 func prepareESStoredDoc(rawJSON []byte) ([]byte, error) {
-	m, err := jsoncodec.DecodeMap(rawJSON)
+	m, err := decodeLosslessMap(rawJSON)
 	if err != nil {
 		return nil, err
 	}

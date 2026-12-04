@@ -878,6 +878,9 @@ func buildQueryPlan(c *QueryClause) queryPlan {
 	case QueryMatch, QueryMultiMatch:
 		return queryPlan{textQuery: strings.TrimSpace(c.Query), operator: defaultOpOr(c.Operator)}
 	case QuerySimpleQueryString:
+		if c.SQS.CanMatchWithoutPositive() {
+			return queryPlan{isMatchAll: true}
+		}
 		if p, ok := c.SQS.SinglePhrase(); ok {
 			return queryPlan{isPhrase: true, phrase: p.Text, slop: p.Slop}
 		}
@@ -896,7 +899,7 @@ func buildQueryPlan(c *QueryClause) queryPlan {
 		}
 		// If there's a single phrase clause in Must (and no other text queries), route to PhraseSearch.
 		var textParts []string
-		op := "or"
+		singleOp := "or"
 		var singlePhrase *QueryClause
 		textClauseCount := 0
 		for _, m := range c.Bool.Must {
@@ -908,10 +911,13 @@ func buildQueryPlan(c *QueryClause) queryPlan {
 			case QueryMatch, QueryMultiMatch:
 				textClauseCount++
 				textParts = append(textParts, m.Query)
-				if m.Operator == "and" {
-					op = "and"
+				if textClauseCount == 1 {
+					singleOp = defaultOpOr(m.Operator)
 				}
 			case QuerySimpleQueryString:
+				if m.SQS.CanMatchWithoutPositive() {
+					continue
+				}
 				textClauseCount++
 				if p, ok := m.SQS.SinglePhrase(); ok {
 					singlePhrase = &QueryClause{Kind: QueryMatchPhrase, Query: p.Text, Slop: p.Slop}
@@ -920,6 +926,10 @@ func buildQueryPlan(c *QueryClause) queryPlan {
 					textParts = append(textParts, pq)
 				}
 			}
+		}
+		op := "or"
+		if textClauseCount == 1 {
+			op = singleOp
 		}
 		shouldRequired := len(c.Bool.Must) == 0 && len(c.Bool.Filter) == 0 && len(c.Bool.MustNot) == 0
 		minShould := 0
@@ -940,11 +950,13 @@ func buildQueryPlan(c *QueryClause) queryPlan {
 				case QueryMatch, QueryMultiMatch, QueryMatchPhrase:
 					shouldTextParts = append(shouldTextParts, s.Query)
 				case QuerySimpleQueryString:
-					if pq := strings.TrimSpace(s.SQS.PositiveQuery()); pq != "" {
-						shouldTextParts = append(shouldTextParts, pq)
-					} else {
-						nonTextShould++
+					if !s.SQS.CanMatchWithoutPositive() {
+						if pq := strings.TrimSpace(s.SQS.PositiveQuery()); pq != "" {
+							shouldTextParts = append(shouldTextParts, pq)
+							continue
+						}
 					}
+					nonTextShould++
 				default:
 					nonTextShould++
 				}

@@ -551,3 +551,12 @@ func matchPhraseFrom(docToks, pToks []string, prevDocIdx, pIdx, remSlop int) boo
 	}
 	return false
 }
+
+// CanMatchWithoutPositive reports whether q can match a document containing no
+// positive terms (for example, "alpha | -beta" or "-beta").
+func (q *SQSQuery) CanMatchWithoutPositive() bool {
+	if q == nil || q.Root == nil {
+		return true
+	}
+	return q.Matches("")
+}
