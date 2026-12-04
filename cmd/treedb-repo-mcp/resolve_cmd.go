@@ -125,7 +125,7 @@ func runResolveWithWriters(ctx context.Context, args []string, stdout, stderr io
 			Dependency: dep,
 		}
 		if dep.GitHubRepo != "" {
-			cached, cTag, cPackDir := checkLocalPackCache(cacheRoot, dep.GitHubRepo, dep.CandidateTags)
+			cached, cTag, cPackDir := checkLocalPackCache(cacheRoot, dep)
 			item.Cached = cached
 			item.CachedTag = cTag
 			item.PackDir = cPackDir
@@ -262,9 +262,13 @@ func formatPackCommands(repo, tag string, remoteRange bool) (mcpCmd, queryCmd st
 	return mcpCmd, queryCmd
 }
 
-func checkLocalPackCache(cacheRoot, repo string, candidateTags []string) (bool, string, string) {
-	tags := candidateTags
+func checkLocalPackCache(cacheRoot string, dep depresolve.Dependency) (bool, string, string) {
+	repo := dep.GitHubRepo
+	tags := dep.CandidateTags
 	if len(tags) == 0 {
+		if strings.TrimSpace(dep.Version) != "" || strings.TrimSpace(dep.RawVersion) != "" {
+			return false, "", ""
+		}
 		tags = []string{releasepack.DefaultReleaseTag}
 	}
 	for _, tag := range tags {

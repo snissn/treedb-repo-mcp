@@ -134,21 +134,31 @@ func Resolve(opts ResolveOptions) (ResolveResult, error) {
 			if err != nil {
 				return ResolveResult{}, err
 			}
+			var directCargo map[string]bool
+			var rootPkg string
 			if fileExists(cargoToml) {
-				directCargo, rootPkg := parseCargoTomlMetadata(cargoToml)
-				filtered := deps[:0]
-				for _, d := range deps {
-					// Skip the workspace/root crate itself when it has no external source.
-					if rootPkg != "" && d.Name == rootPkg && d.SourceURL == "" {
-						continue
-					}
-					if directCargo[d.Name] {
-						d.Direct = true
-					}
-					filtered = append(filtered, d)
-				}
-				deps = filtered
+				directCargo, rootPkg = parseCargoTomlMetadata(cargoToml)
 			}
+			filtered := deps[:0]
+			for _, d := range deps {
+				// Skip the workspace/root crate itself when it has no external source.
+				if rootPkg != "" && d.Name == rootPkg && d.SourceURL == "" {
+					continue
+				}
+				// In Cargo.lock, any remaining package with no source field is a
+				// local/path crate; mark it as local so it never maps to registry upstream.
+				if strings.TrimSpace(d.SourceURL) == "" {
+					d.SourceURL = "file:local"
+					d.GitSource = true
+					d.GitTag = ""
+					d.GitRef = "local"
+				}
+				if directCargo[d.Name] {
+					d.Direct = true
+				}
+				filtered = append(filtered, d)
+			}
+			deps = filtered
 			lockfiles = append(lockfiles, cargoLock)
 			rawDeps = append(rawDeps, deps...)
 		} else if fileExists(cargoToml) {
