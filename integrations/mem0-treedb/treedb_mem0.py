@@ -467,14 +467,15 @@ class TreeDBVectorStore:
         return OutputData(id=vector_id, payload=payload_dict)
 
     def delete(self, vector_id: str) -> bool:
-        """Soft-delete (invalidate) a memory via ``memory_invalidate``."""
-        treedb_id = ""
+        """Soft-delete (invalidate) a memory scoped to this collection via ``memory_invalidate``."""
         existing = self.get(vector_id)
-        if existing and existing.payload:
-            treedb_id = str(existing.payload.get("treedb_id") or "")
-        target_id = treedb_id or vector_id
+        if not existing or not existing.payload:
+            return False
+        treedb_id = str(existing.payload.get("treedb_id") or "")
+        if not treedb_id:
+            return False
         args: Dict[str, Any] = {
-            "id": target_id,
+            "id": treedb_id,
             "reason": "deleted via mem0-treedb adapter",
         }
         if self.repo:
@@ -676,7 +677,11 @@ class TreeDBGraphStore:
         ns = _scoped_namespace(self.namespace, filters)
         entities: set = set()
 
-        recall_args: Dict[str, Any] = {"namespace": ns, "top_k": max(1, min(100, int(limit)))}
+        recall_args: Dict[str, Any] = {
+            "namespace": ns,
+            "tag": "mem0_graph_triple",
+            "top_k": 100,
+        }
         if self.repo:
             recall_args["repo"] = self.repo
         rec = self.client.call_tool("memory_recall", recall_args)
