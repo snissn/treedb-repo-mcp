@@ -1744,7 +1744,11 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 		}
 	}
 	if mode != "vector" && !hasPDFMetaFilter {
-		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, max(reqTopK, len(hits)+maxSingleIdentBoost), maxPerFile, repoSpec, df)
+		boostMaxPerFile := maxPerFile
+		if deferParentCollapseForRefs && !hasPageFilter && hybridMaxPerParent > boostMaxPerFile {
+			boostMaxPerFile = hybridMaxPerParent
+		}
+		hits = e.boostSingleIdentifierDefs(ctx, opts, hits, max(reqTopK, len(hits)+maxSingleIdentBoost), boostMaxPerFile, repoSpec, df)
 	}
 	finalMaxPerFile := 0
 	finalRefQuery := opts.Query
