@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -11,12 +12,17 @@ import (
 )
 
 func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
-	daemonOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false)
+	daemonOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, true)
 	if daemonOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
 		t.Fatalf("daemon BackgroundIndexVacuumInterval = %v, want %v", daemonOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
 	}
 
-	bulkOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), true)
+	oneShotOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false)
+	if oneShotOpts.BackgroundIndexVacuumInterval != -1 {
+		t.Fatalf("one-shot RW BackgroundIndexVacuumInterval = %v, want -1", oneShotOpts.BackgroundIndexVacuumInterval)
+	}
+
+	bulkOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), true, true)
 	if bulkOpts.BackgroundIndexVacuumInterval != -1 {
 		t.Fatalf("bulkSync BackgroundIndexVacuumInterval = %v, want -1", bulkOpts.BackgroundIndexVacuumInterval)
 	}
@@ -24,20 +30,24 @@ func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
 
 func TestCommandWALMaintainTextIndexesWithActiveBackgroundIndexVacuum(t *testing.T) {
 	dir := t.TempDir()
-	opts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, dir, false)
-	// Use an aggressive interval so BackgroundIndexVacuum overlaps with
-	// text_v2 rewrites and compaction under -race.
+	opts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, dir, false, true)
+	// Use an aggressive interval so BackgroundIndexVacuum actively ticks and
+	// overlaps with text_v2 rewrites and compaction under -race.
 	opts.BackgroundIndexVacuumInterval = 25 * time.Millisecond
 
-	backend, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	backend, closeDB, statsSnap, err := treedb.OpenBackendWithCachedLeafLogStats(opts)
 	if err != nil {
-		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		t.Fatalf("OpenBackendWithCachedLeafLogStats: %v", err)
 	}
 	defer func() {
 		if err := closeDB(); err != nil {
 			t.Errorf("closeDB: %v", err)
 		}
 	}()
+
+	if got := statsSnap()["treedb.bg_vacuum.enabled"]; got != "true" {
+		t.Fatalf("treedb.bg_vacuum.enabled = %q, want %q", got, "true")
+	}
 
 	mgr := collections.NewCollectionManager(backend)
 	defer func() {
@@ -95,6 +105,23 @@ func TestCommandWALMaintainTextIndexesWithActiveBackgroundIndexVacuum(t *testing
 		if err := backend.CheckCommandWALPublishReady(); err != nil {
 			t.Fatalf("round %d CheckCommandWALPublishReady poisoned: %v", round, err)
 		}
+	}
+
+	// Prove the background index vacuum worker actually ticked and executed
+	// trigger probes (fails if the worker is disabled or never started).
+	deadline := time.Now().Add(2 * time.Second)
+	var bgRuns, bgProbes int64
+	for time.Now().Before(deadline) {
+		st := statsSnap()
+		bgRuns, _ = strconv.ParseInt(st["treedb.bg_vacuum.runs"], 10, 64)
+		bgProbes, _ = strconv.ParseInt(st["treedb.bg_vacuum.trigger_probes"], 10, 64)
+		if bgRuns > 0 && bgProbes > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if bgRuns == 0 || bgProbes == 0 {
+		t.Fatalf("expected active background index vacuum worker activity, got runs=%d trigger_probes=%d", bgRuns, bgProbes)
 	}
 
 	// Verify subsequent writes succeed on the same live handle.

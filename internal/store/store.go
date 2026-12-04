@@ -182,25 +182,27 @@ func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
 }
 
 type openOptions struct {
-	ReadOnly           bool
-	BulkSync           bool
-	RemoteSegments     []treedb.RemoteValueLogSegment
-	RemoteColumnAssets []treedb.RemoteColumnAsset
+	ReadOnly              bool
+	BulkSync              bool
+	BackgroundIndexVacuum bool
+	RemoteSegments        []treedb.RemoteValueLogSegment
+	RemoteColumnAssets    []treedb.RemoteColumnAsset
 }
 
-func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) treedb.Options {
+func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgroundIndexVacuum bool) treedb.Options {
 	opts := treedb.OptionsForSemantic(profile, dbDir)
 	opts.IndexOuterLeavesInValueLog = true
 	opts.ValueLog.PointerThreshold = 512
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
+	// Keep one-shot Open / OpenForSync callers out of background index vacuuming
+	// so finite jobs (snapshot, import, bulk sync) run compaction deterministically
+	// via explicit Maintain() -> CompactStorage.
+	opts.BackgroundIndexVacuumInterval = -1
 	// Disable background generational value-log maintenance so compaction
 	// runs deterministically inside explicit Maintain() -> CompactStorage.
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if bulkSync {
-		// Disable background index vacuuming during one-shot bulk ingest;
-		// explicit Maintain() -> CompactStorage runs at the end of sync.
-		opts.BackgroundIndexVacuumInterval = -1
 		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
 		// RSS low without shrinking daemon/query serving caches or lowering
 		// TreeDB's default FlushThreshold (which would amplify COW leaf rewrites).
@@ -208,11 +210,13 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) t
 		opts.ValueLog.GroupedFrameCacheEntries = 512
 		opts.ValueLog.GroupedFrameCacheMaxBytes = 16 << 20
 	} else {
-		// Daemon / interactive RW serving mode: enable conservative background
-		// index vacuuming now that snissn/gomap#5899 (#6170) validates base
-		// root descriptors before Command WAL append so concurrent
-		// VacuumIndexOnline cannot poison the handle.
-		opts.BackgroundIndexVacuumInterval = 5 * time.Minute
+		if backgroundIndexVacuum {
+			// Long-lived daemon serving mode: enable conservative background
+			// index vacuuming now that snissn/gomap#5899 (#6170) validates base
+			// root descriptors before Command WAL append so concurrent
+			// VacuumIndexOnline cannot poison the handle.
+			opts.BackgroundIndexVacuumInterval = 5 * time.Minute
+		}
 		// Keep hot text_v2 and code_graph_adj pages warm inside TreeDB's own
 		// bounded native caches.
 		opts.LeafPageReadCacheEntries = 32768
@@ -225,6 +229,12 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync bool) t
 // Open opens (or initializes) the TreeDB store for cfg.
 func Open(cfg config.Config, readOnly bool) (*Store, error) {
 	return openWithOptions(cfg, openOptions{ReadOnly: readOnly})
+}
+
+// OpenForDaemon opens (or initializes) the TreeDB store in long-lived daemon
+// read-write serving mode with conservative background index vacuuming enabled.
+func OpenForDaemon(cfg config.Config) (*Store, error) {
+	return openWithOptions(cfg, openOptions{BackgroundIndexVacuum: true})
 }
 
 // OpenReadOnlyWithRemoteSegments opens the TreeDB store in read-only mode using
@@ -323,7 +333,7 @@ func openWithOptions(cfg config.Config, openOpts openOptions) (*Store, error) {
 				profile = treedb.ProfileCommandWALDurable
 			}
 		}
-		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync)
+		opts := buildRWTreeDBOptions(profile, dbDir, openOpts.BulkSync, openOpts.BackgroundIndexVacuum)
 		backend, closeFn, err = treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, fmt.Errorf("open treedb %q: %w", dbDir, err)
