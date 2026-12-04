@@ -14,7 +14,9 @@ import itertools
 import json
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 
 __all__ = [
     "OutputData",
@@ -299,11 +301,11 @@ def _matches_filters(payload: Optional[Dict[str, Any]], filters: Optional[Dict[s
 def _scoped_namespace(base: str, filters: Optional[Dict[str, Any]]) -> str:
     if not filters:
         return base
-    parts = [base]
+    parts = [urllib.parse.quote(base, safe="")]
     for k in ("user_id", "agent_id", "run_id"):
         v = filters.get(k)
         if v is not None and str(v).strip():
-            parts.append(f"{k}={str(v).strip()}")
+            parts.append(f"{k}={urllib.parse.quote(str(v).strip(), safe='')}")
     return ":".join(parts)
 
 
@@ -352,7 +354,11 @@ class TreeDBVectorStore:
         inserted_ids: List[str] = []
         for idx in range(count):
             payload = dict(payloads[idx]) if payloads and idx < len(payloads) and payloads[idx] else {}
-            ext_id = str(ids[idx]) if ids and idx < len(ids) and ids[idx] else None
+            ext_id = (
+                str(ids[idx])
+                if ids and idx < len(ids) and ids[idx]
+                else f"mem0-{uuid.uuid4().hex}"
+            )
             args = self._base_args()
             args["kind"] = str(payload.get("kind") or "fact")
             args["body"] = _payload_to_body(payload, external_id=ext_id)
@@ -383,10 +389,11 @@ class TreeDBVectorStore:
         args = self._base_args()
         if query:
             args["query"] = query
-        has_custom_filter = bool(
-            filters and any(k not in ("user_id", "agent_id", "run_id", "category") for k in filters)
+        active_filters = {k: v for k, v in (filters or {}).items() if v is not None}
+        needs_overfetch = len(active_filters) > 1 or any(
+            k not in ("user_id", "agent_id", "run_id", "category") for k in active_filters
         )
-        args["top_k"] = min(100, max(int(limit) * 4, 20)) if has_custom_filter else max(1, int(limit))
+        args["top_k"] = min(100, max(int(limit) * 4, 20)) if needs_overfetch else max(1, int(limit))
         if filters:
             for k in ("user_id", "agent_id", "run_id", "category"):
                 if filters.get(k):
@@ -482,10 +489,11 @@ class TreeDBVectorStore:
     ) -> List[OutputData]:
         """List active memories in this namespace with optional metadata filters."""
         args = self._base_args()
-        has_custom_filter = bool(
-            filters and any(k not in ("user_id", "agent_id", "run_id", "category") for k in filters)
+        active_filters = {k: v for k, v in (filters or {}).items() if v is not None}
+        needs_overfetch = len(active_filters) > 1 or any(
+            k not in ("user_id", "agent_id", "run_id", "category") for k in active_filters
         )
-        args["top_k"] = min(100, max(int(limit) * 4, 20)) if has_custom_filter else max(1, int(limit))
+        args["top_k"] = min(100, max(int(limit) * 4, 20)) if needs_overfetch else max(1, int(limit))
         if filters:
             for k in ("user_id", "agent_id", "run_id", "category"):
                 if filters.get(k):
@@ -639,8 +647,14 @@ class TreeDBGraphStore:
         res = self.client.call_tool("memory_graph", args)
         raw_edges = res.get("edges", []) if isinstance(res, dict) else []
         out: List[Dict[str, Any]] = []
-        for e in raw_edges[:limit]:
+        for e in raw_edges:
             if not isinstance(e, dict):
+                continue
+            # Exclude internal auto-generated memory:<id> --mentions--> entity edges.
+            if (
+                str(e.get("relation", "")) == "mentions"
+                and str(e.get("src_entity", "")).startswith("memory:")
+            ):
                 continue
             out.append(
                 {
@@ -649,6 +663,8 @@ class TreeDBGraphStore:
                     "destination": e.get("dst_label") or e.get("dst_entity", ""),
                 }
             )
+            if len(out) >= limit:
+                break
         return out
 
     def get_all(
