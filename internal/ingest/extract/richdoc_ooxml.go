@@ -362,9 +362,13 @@ func (e *RichDocExtractor) extractDOCX(ctx context.Context, f *os.File, size int
 				if inParagraph {
 					inText = true
 				}
-			case "tab":
+			case "tab", "ptab":
 				if inParagraph {
 					paraBuf.WriteByte(' ')
+				}
+			case "noBreakHyphen":
+				if inParagraph {
+					paraBuf.WriteByte('-')
 				}
 			case "cr":
 				if inParagraph {

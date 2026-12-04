@@ -828,6 +828,9 @@ func TestRichDocExtractorDOCXCarriageReturnPreservesSeparation(t *testing.T) {
     <w:p>
       <w:r><w:t>Revenue</w:t><w:cr/><w:t>Forecast</w:t></w:r>
     </w:p>
+    <w:p>
+      <w:r><w:t>risk</w:t><w:noBreakHyphen/><w:t>adjusted</w:t><w:ptab/><w:t>metric</w:t></w:r>
+    </w:p>
   </w:body>
 </w:document>`
 	p := filepath.Join(t.TempDir(), "cr.docx")
@@ -839,11 +842,14 @@ func TestRichDocExtractorDOCXCarriageReturnPreservesSeparation(t *testing.T) {
 		t.Fatalf("Extract cr docx: %v", err)
 	}
 	got := doc.Pages[0].Text
-	if strings.Contains(got, "RevenueForecast") {
-		t.Fatalf("expected <w:cr/> to separate Revenue and Forecast, got: %q", got)
+	if strings.Contains(got, "RevenueForecast") || strings.Contains(got, "riskadjusted") {
+		t.Fatalf("expected <w:cr/> and <w:noBreakHyphen/> to separate words, got: %q", got)
 	}
 	if !strings.Contains(got, "Revenue\nForecast") {
 		t.Fatalf("expected Revenue\\nForecast, got: %q", got)
+	}
+	if !strings.Contains(got, "risk-adjusted metric") {
+		t.Fatalf("expected risk-adjusted metric, got: %q", got)
 	}
 }
 
