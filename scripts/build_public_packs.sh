@@ -13,6 +13,7 @@ OUT_DIR="${OUT_DIR:-./dist/public-packs}"
 WORK_DIR="${WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/treedb_public_packs_XXXXXX")}"
 PACKS="${PACKS:-ietf-rfcs arxiv-classics}"
 PACK_REPO="${PACK_REPO:-snissn/treedb-repo-mcp}"
+ARCHIVE_SUFFIX="${ARCHIVE_SUFFIX:-}"
 CURL_UA="${CURL_UA:-treedb-repo-mcp-pack-builder/1.0 (+https://github.com/snissn/treedb-repo-mcp)}"
 
 if ! command -v "$TREEDB_BIN" >/dev/null 2>&1 && [ ! -x "$TREEDB_BIN" ]; then
@@ -92,9 +93,15 @@ build_ietf_rfcs() {
   echo "[$pack_name] syncing corpus..."
   "$TREEDB_BIN" sync --dir "$corpus_dir" --data-dir "$data_dir" --pdf-ocr=off
   echo "[$pack_name] packing with --emit-remote-layout=true..."
-  "$TREEDB_BIN" pack --dir "$corpus_dir" --data-dir "$data_dir" --out "$pack_dir" \
-    --github-repo "$PACK_REPO" --tag "$pack_name" \
-    --emit-remote-layout=true --sync=false
+  if [ -n "$ARCHIVE_SUFFIX" ]; then
+    "$TREEDB_BIN" pack --dir "$corpus_dir" --data-dir "$data_dir" --out "$pack_dir" \
+      --github-repo "$PACK_REPO" --tag "$pack_name" --archive-suffix "$ARCHIVE_SUFFIX" \
+      --emit-remote-layout=true --sync=false
+  else
+    "$TREEDB_BIN" pack --dir "$corpus_dir" --data-dir "$data_dir" --out "$pack_dir" \
+      --github-repo "$PACK_REPO" --tag "$pack_name" \
+      --emit-remote-layout=true --sync=false
+  fi
   verify_pack_outlines_and_edges "$pack_name" "$corpus_dir" "$data_dir" "$pack_dir"
 }
 
@@ -134,9 +141,15 @@ build_arxiv_classics() {
   echo "[$pack_name] syncing corpus..."
   "$TREEDB_BIN" sync --dir "$corpus_dir" --data-dir "$data_dir" --pdf-ocr=off
   echo "[$pack_name] packing with --emit-remote-layout=true..."
-  "$TREEDB_BIN" pack --dir "$corpus_dir" --data-dir "$data_dir" --out "$pack_dir" \
-    --github-repo "$PACK_REPO" --tag "$pack_name" \
-    --emit-remote-layout=true --sync=false
+  if [ -n "$ARCHIVE_SUFFIX" ]; then
+    "$TREEDB_BIN" pack --dir "$corpus_dir" --data-dir "$data_dir" --out "$pack_dir" \
+      --github-repo "$PACK_REPO" --tag "$pack_name" --archive-suffix "$ARCHIVE_SUFFIX" \
+      --emit-remote-layout=true --sync=false
+  else
+    "$TREEDB_BIN" pack --dir "$corpus_dir" --data-dir "$data_dir" --out "$pack_dir" \
+      --github-repo "$PACK_REPO" --tag "$pack_name" \
+      --emit-remote-layout=true --sync=false
+  fi
   verify_pack_outlines_and_edges "$pack_name" "$corpus_dir" "$data_dir" "$pack_dir"
 }
 
