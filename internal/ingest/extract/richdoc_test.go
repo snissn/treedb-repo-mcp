@@ -837,6 +837,27 @@ func TestRichDocExtractorHTMLBoundedLongParagraphAndLiteralLessThan(t *testing.T
 	if !strings.Contains(got, "For 2 < 3, keep the smaller value.") || !strings.Contains(got, "x<5 holds.") {
 		t.Fatalf("literal '<' lost or mangled: %q", got)
 	}
+
+	// 3. Unicode whitespace (&nbsp;) at inline tag boundaries and <br> inside headings/title/captions.
+	p3 := filepath.Join(t.TempDir(), "nbsp_br.html")
+	htmlNbsp := "<html><head><title>Doc<br>Title</title></head><body><h1>First<br>Second</h1><p>Hello&nbsp;<b>world</b></p><figure><figcaption>Cap<br>One</figcaption></figure></body></html>"
+	if err := os.WriteFile(p3, []byte(htmlNbsp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc3, err := SafeExtract(context.Background(), ext, p3, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("Extract nbsp/br: %v", err)
+	}
+	if doc3.Title != "Doc Title" {
+		t.Fatalf("Title = %q, want %q", doc3.Title, "Doc Title")
+	}
+	if len(doc3.Outline) == 0 || doc3.Outline[0].Title != "First Second" {
+		t.Fatalf("Outline[0] = %+v, want First Second", doc3.Outline)
+	}
+	got3 := doc3.Pages[0].Text
+	if !strings.Contains(got3, "Hello world") || !strings.Contains(got3, "# First Second") || !strings.Contains(got3, "Cap One") {
+		t.Fatalf("nbsp or <br> handling broken: %q", got3)
+	}
 }
 
 func BenchmarkExtractRichDocs(b *testing.B) {

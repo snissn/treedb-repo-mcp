@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -481,8 +482,10 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 		// before checking remaining byte capacity, so repeated spaces don't
 		// prematurely exhaust rem or bloat memory.
 		if dst != &preBuf {
-			leadingSpace := len(decoded) > 0 && isASCIIOrUnicodeSpace(decoded[0])
-			trailingSpace := len(decoded) > 0 && isASCIIOrUnicodeSpace(decoded[len(decoded)-1])
+			firstRune, _ := utf8.DecodeRuneInString(decoded)
+			lastRune, _ := utf8.DecodeLastRuneInString(decoded)
+			leadingSpace := len(decoded) > 0 && unicode.IsSpace(firstRune)
+			trailingSpace := len(decoded) > 0 && unicode.IsSpace(lastRune)
 			collapsed := collapseInlineSpaces(decoded)
 			if collapsed == "" {
 				if leadingSpace && dst.Len() > 0 {
@@ -778,11 +781,24 @@ func extractHTMLContent(raw []byte, pageNum int, maxBytes int64) htmlExtractResu
 				}
 			}
 		case "br":
-			if tableDepth == 1 && inCell {
+			switch {
+			case inTitle:
+				if titleBuf.Len() > 0 {
+					titleBuf.WriteByte(' ')
+				}
+			case headingLevel > 0:
+				if headingBuf.Len() > 0 {
+					headingBuf.WriteByte(' ')
+				}
+			case inCaption || inFigCaption:
+				if captionBuf.Len() > 0 {
+					captionBuf.WriteByte(' ')
+				}
+			case tableDepth == 1 && inCell:
 				cellBuf.WriteByte(' ')
-			} else if inPre {
+			case inPre:
 				preBuf.WriteByte('\n')
-			} else {
+			default:
 				paraBuf.WriteByte('\n')
 			}
 		case "hr":
@@ -1055,10 +1071,6 @@ func isHTMLTagStart(raw []byte, pos int) bool {
 		return (c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z')
 	}
 	return false
-}
-
-func isASCIIOrUnicodeSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
 }
 
 func collapseInlineSpaces(s string) string {
