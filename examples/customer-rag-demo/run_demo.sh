@@ -62,16 +62,7 @@ echo "==> [2/6] Indexing docs + Postgres CRM dump into TreeDB..."
   --facts-key account_id \
   --facts-table accounts
 
-echo "==> [3/6] Building & verifying zero-server HTTP Range tenant pack (--emit-remote-layout=true)..."
-"$BIN" pack \
-  --dir "$CORPUS_DIR" \
-  --data-dir "$DB_DIR" \
-  --emit-remote-layout=true \
-  --out "$PACK_DIR"
-
-"$BIN" verify-pack --dir "$PACK_DIR" --smoke-query "SEC-CMK-409"
-
-echo "==> [4/6] Starting local tenant MCP HTTP server & running Ontology-Grounded ingestion (ontology.json)..."
+echo "==> [3/6] Starting local tenant MCP HTTP server & running Ontology-Grounded ingestion (ontology.json)..."
 PORT=$(python3 - <<'PY'
 import socket
 s = socket.socket()
@@ -116,7 +107,7 @@ else
     --out "$GROUNDED_JSON"
 fi
 
-echo "==> [5/6] Running 3-way 14-query bake-off (TreeDB Ontology-Grounded RAG vs Naive NER GraphRAG vs SQLite FTS5)..."
+echo "==> [4/6] Running 3-way 14-query bake-off (TreeDB Ontology-Grounded RAG vs Naive NER GraphRAG vs SQLite FTS5)..."
 python3 - "$MCP_URL" "$CORPUS_DIR" "$GROUNDED_JSON" <<'PY'
 import json
 import re
@@ -288,6 +279,23 @@ print(
     f"cross-account Globex leakage: TreeDB=False vs Naive NER={naive_acme_leaks_globex}"
 )
 PY
+
+# Stop the live daemon cleanly so the DB lock is released before packing the grounded graph.
+if [ -n "${MCP_PID:-}" ] && kill -0 "$MCP_PID" 2>/dev/null; then
+  kill "$MCP_PID" 2>/dev/null || true
+  wait "$MCP_PID" 2>/dev/null || true
+  MCP_PID=""
+fi
+
+echo ""
+echo "==> [5/6] Building & verifying zero-server HTTP Range tenant pack (including grounded ontology graph)..."
+"$BIN" pack \
+  --dir "$CORPUS_DIR" \
+  --data-dir "$DB_DIR" \
+  --emit-remote-layout=true \
+  --out "$PACK_DIR"
+
+"$BIN" verify-pack --dir "$PACK_DIR" --smoke-query "SEC-CMK-409"
 
 echo ""
 echo "==> [6/6] Copy-paste per-tenant MCP configs & optional Tier-2 LLM hook:"

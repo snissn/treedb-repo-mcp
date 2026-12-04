@@ -412,16 +412,34 @@ def extract_tier1(
                 register_node(rec, surface, rel_path)
 
             # Determine active customer subject for this line:
-            # - If the line is anchored to a document-level customer (e.g. Acme Renewal Brief),
-            #   bind non-customer entities on that line to the document's primary customer
-            #   (preventing comparative clauses like "Unlike Globex, ACME ..." from leaking edges!).
-            # - Otherwise, only bind if the line unambiguously mentions exactly one Customer.
-            line_customers = [rec for _, rec in mentions if rec["type"] == "Customer"]
+            # 1. An explicit single Customer mentioned on the line ALWAYS takes precedence
+            #    over the document heading (prevents cross-account leaks when an Acme brief
+            #    explicitly discusses Globex's ticket/sponsor).
+            # 2. If multiple Customers appear on the same line, only bind to doc_primary_customer
+            #    when it is explicitly present in a comparative clause ("Unlike Globex, ACME ...");
+            #    otherwise skip ambiguous multi-customer lines.
+            # 3. Only fall back to doc_primary_customer when the line names no Customer.
+            seen_cust_ids: dict[str, dict[str, str]] = {}
+            for _, rec in mentions:
+                if rec["type"] == "Customer":
+                    seen_cust_ids[rec["canonical_id"]] = rec
+            unique_line_customers = list(seen_cust_ids.values())
             subject_customer: dict[str, str] | None = None
-            if doc_primary_customer is not None:
+            if len(unique_line_customers) == 1:
+                subject_customer = unique_line_customers[0]
+            elif len(unique_line_customers) > 1:
+                lower_line = line.lower()
+                is_comparative = any(
+                    tok in lower_line for tok in ("unlike ", "versus ", " vs ", " vs. ", "compared to ", " than ")
+                )
+                if (
+                    is_comparative
+                    and doc_primary_customer is not None
+                    and doc_primary_customer["canonical_id"] in seen_cust_ids
+                ):
+                    subject_customer = doc_primary_customer
+            elif doc_primary_customer is not None:
                 subject_customer = doc_primary_customer
-            elif len(line_customers) == 1:
-                subject_customer = line_customers[0]
 
             if subject_customer is None:
                 continue
