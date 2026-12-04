@@ -1504,6 +1504,10 @@ func parsePEP508Spec(rawSpec, path string) (rawDep, bool) {
 			if rawVer == "" {
 				rawVer = "git"
 			}
+		} else if rawVer == "" {
+			// Direct archive/URL reference (e.g. .whl/.tar.gz): preserve non-empty
+			// RawVersion marker so fetch/cache lookup never falls back to DefaultReleaseTag.
+			rawVer = "url"
 		}
 		return rawDep{
 			Ecosystem:    EcosystemPyPI,
@@ -1687,9 +1691,11 @@ func cleanSemverRange(raw string) string {
 	if idx := strings.IndexAny(s, " ,|"); idx >= 0 {
 		s = strings.TrimSpace(s[:idx])
 	}
-	// Never turn an exclusion (!=2.32.0) or exclusive upper bound (<2.32.0)
-	// into an exact resolved version.
-	if strings.HasPrefix(s, "!=") || (strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "<=")) {
+	// Never turn an exclusion (!=2.32.0), exclusive upper bound (<2.32.0),
+	// or exclusive lower bound (>2.32.0) into an exact resolved version.
+	if strings.HasPrefix(s, "!=") ||
+		(strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "<=")) ||
+		(strings.HasPrefix(s, ">") && !strings.HasPrefix(s, ">=")) {
 		return ""
 	}
 	s = strings.TrimLeft(s, "^~>=<!=")
