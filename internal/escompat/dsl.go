@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1473,11 +1474,17 @@ func toBigRat(v any) (*big.Rat, bool) {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return nil, false
 		}
+		if r, ok := new(big.Rat).SetString(strconv.FormatFloat(x, 'g', -1, 64)); ok {
+			return r, true
+		}
 		return new(big.Rat).SetFloat64(x), true
 	case float32:
 		f := float64(x)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return nil, false
+		}
+		if r, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 32)); ok {
+			return r, true
 		}
 		return new(big.Rat).SetFloat64(f), true
 	}
