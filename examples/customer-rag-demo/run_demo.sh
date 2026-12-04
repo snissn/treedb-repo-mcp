@@ -75,7 +75,7 @@ s.close()
 PY
 )
 MCP_URL="http://127.0.0.1:${PORT}/mcp"
-"$BIN" mcp --dir "$CORPUS_DIR" --data-dir "$DB_DIR" --no-github --http "127.0.0.1:${PORT}" >"$WORK_DIR/mcp.log" 2>&1 &
+"$BIN" daemon --dir "$CORPUS_DIR" --data-dir "$DB_DIR" --no-github --no-watch --embed-preset lexical --pdf-ocr=off --http "127.0.0.1:${PORT}" >"$WORK_DIR/mcp.log" 2>&1 &
 MCP_PID=$!
 
 python3 - "$MCP_URL" "$CORPUS_DIR" <<'PY'
@@ -195,6 +195,6 @@ cat <<'EOF'
 }
 
 # Zero-server static HTTP Range pack (e.g. private S3/R2/GitHub Release):
-#   treedb-repo-mcp mcp --pack https://storage.example.com/acme-sales-tenant/manifest.json
+#   treedb-repo-mcp mcp --pack https://storage.example.com/acme-sales-tenant
 EOF
 echo "Demo complete!"

@@ -77,8 +77,8 @@ Captured on Apple Silicon (`darwin/arm64`, `CGO_ENABLED=0`, lexical-only `--embe
 
 ### Zero-Server Static HTTP `Range` Tenant Pack (S3 / R2 / GitHub Release)
 
-Upload the verified `tenant-pack/` directory to any static object store supporting HTTP `Range` requests, then point any MCP client at its manifest URL:
+Upload the verified `tenant-pack/` directory (containing `treedb-index-manifest.json`, `treedb-index-meta-*.tar.zst`, and per-segment `.log` files) to any static object store supporting HTTP `Range` requests, then point any MCP client at its pack base URL:
 
 ```sh
-treedb-repo-mcp mcp --pack https://storage.example.com/acme-sales-tenant/manifest.json
+treedb-repo-mcp mcp --pack https://storage.example.com/acme-sales-tenant
 ```
