@@ -539,7 +539,7 @@ func executeSearchAcrossTargets(
 ) ([]internalHit, bool, error) {
 	// Case 1: top-level rank.rrf with both query and knn -> execute both and RRF fuse.
 	if req.RankRRF && req.Query != nil && req.KNN != nil {
-		lexHits, lexTrunc, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, minNeeded, respMode)
+		lexHits, lexTrunc, err := executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, "lexical", fetchK, minNeeded, respMode, true)
 		if err != nil {
 			return nil, false, err
 		}
@@ -581,7 +581,7 @@ func executeSearchAcrossTargets(
 				if st.HasEmbedder() && len(hc.Queries) == 1 {
 					subMode = "hybrid"
 				}
-				lh, lt, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, minNeeded, respMode)
+				lh, lt, err := executeClauseAcrossTargets(ctx, st, eng, targets, sub, subMode, fetchK, minNeeded, respMode, true)
 				if err != nil {
 					return nil, false, err
 				}
@@ -598,10 +598,10 @@ func executeSearchAcrossTargets(
 			if hc.Queries[0].Kind == QueryKNN && hc.Queries[0].KNN != nil {
 				return executeKNNAcrossTargets(ctx, st, eng, targets, hc.Queries[0].KNN, fetchK, minNeeded, respMode)
 			}
-			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, minNeeded, respMode)
+			return executeClauseAcrossTargets(ctx, st, eng, targets, hc.Queries[0], mode, fetchK, minNeeded, respMode, false)
 		}
 		synthetic := &QueryClause{Kind: QueryMatch, Query: hc.Query, Operator: "or"}
-		return executeClauseAcrossTargets(ctx, st, eng, targets, synthetic, mode, fetchK, minNeeded, respMode)
+		return executeClauseAcrossTargets(ctx, st, eng, targets, synthetic, mode, fetchK, minNeeded, respMode, false)
 	}
 
 	// Case 4: top-level rank.rrf with query only -> Mode: "hybrid" when embedder enabled.
@@ -615,7 +615,7 @@ func executeSearchAcrossTargets(
 		return executeKNNAcrossTargets(ctx, st, eng, targets, req.Query.KNN, fetchK, minNeeded, respMode)
 	}
 
-	return executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, mode, fetchK, minNeeded, respMode)
+	return executeClauseAcrossTargets(ctx, st, eng, targets, req.Query, mode, fetchK, minNeeded, respMode, false)
 }
 
 func fuseRRF(lists [][]internalHit, k int) []internalHit {
@@ -638,6 +638,9 @@ func fuseRRF(lists [][]internalHit, k int) []internalHit {
 				existing.score += contrib
 				if existing.hit.Passage == "" && h.Passage != "" {
 					existing.hit.Passage = h.Passage
+				}
+				if existing.hit.Source == nil && h.Source != nil {
+					existing.hit.Source = h.Source
 				}
 			} else {
 				cp := h
@@ -868,11 +871,13 @@ func executeClauseAcrossTargets(
 	fetchK int,
 	minNeeded int,
 	respMode string,
+	retainAllSources bool,
 ) ([]internalHit, bool, error) {
 	var all []internalHit
 	anyTruncated := false
+	retain := retainAllSources || len(targets) > 1
 	for _, t := range targets {
-		hits, trunc, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, minNeeded, respMode)
+		hits, trunc, err := executeClauseOnTarget(ctx, st, eng, t, clause, mode, fetchK, minNeeded, respMode, retain)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1059,10 +1064,15 @@ func executeClauseOnTarget(
 	fetchK int,
 	minNeeded int,
 	respMode string,
+	retainAllSources bool,
 ) ([]internalHit, bool, error) {
 	plan := buildQueryPlan(clause)
 	if plan.isMatchAll {
-		return scanCollectionHitsFiltered(t.Col, t.Name, maxScanDocsCap, minNeeded, clause)
+		maxDecode := minNeeded
+		if retainAllSources {
+			maxDecode = 0
+		}
+		return scanCollectionHitsFiltered(t.Col, t.Name, maxScanDocsCap, maxDecode, clause)
 	}
 
 	needsPostFilter := clauseNeedsPostFilter(clause)

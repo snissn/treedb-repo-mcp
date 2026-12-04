@@ -1835,23 +1835,23 @@ func lookupRawJSONField(raw []byte, field string) ([]byte, jsonparser.ValueType,
 	if len(raw) == 0 || field == "" {
 		return nil, jsonparser.NotExist, false
 	}
-	if !strings.Contains(field, ".") {
-		val, dt, _, err := jsonparser.Get(raw, field)
+	val, dt, _, err := jsonparser.Get(raw, field)
+	if err == nil && dt != jsonparser.NotExist {
+		return val, dt, true
+	}
+	if strings.Contains(field, ".") {
+		parts := strings.Split(field, ".")
+		val, dt, _, err = jsonparser.Get(raw, parts...)
 		if err == nil && dt != jsonparser.NotExist {
 			return val, dt, true
 		}
-		if err == jsonparser.KeyPathNotFoundError {
-			val, dt, _, err = jsonparser.Get(raw, "meta", field)
-			if err == nil && dt != jsonparser.NotExist {
-				return val, dt, true
-			}
-		}
 		return nil, jsonparser.NotExist, false
 	}
-	parts := strings.Split(field, ".")
-	val, dt, _, err := jsonparser.Get(raw, parts...)
-	if err == nil && dt != jsonparser.NotExist {
-		return val, dt, true
+	if err == jsonparser.KeyPathNotFoundError {
+		val, dt, _, err = jsonparser.Get(raw, "meta", field)
+		if err == nil && dt != jsonparser.NotExist {
+			return val, dt, true
+		}
 	}
 	return nil, jsonparser.NotExist, false
 }
@@ -2022,9 +2022,11 @@ func rawScalarEquals(val []byte, dt jsonparser.ValueType, want any) bool {
 		b, err := jsoncodec.Bool(val, dt)
 		return err == nil && b == wb
 	case jsonparser.Number:
-		if wi, wok := parseInt64Scalar(want); wok {
-			if ai, aok := parseInt64Bytes(val); aok {
-				return ai == wi
+		if _, isStr := want.(string); !isStr {
+			if wi, wok := parseInt64Scalar(want); wok {
+				if ai, aok := parseInt64Bytes(val); aok {
+					return ai == wi
+				}
 			}
 		}
 		return scalarEquals(jsoncodec.RawMessage(val), want)

@@ -157,6 +157,8 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 	}
 
 	nextActionIdx := 0
+	actionDone := make([]bool, len(actions))
+	actionResults := make([]bulkItemResult, len(actions))
 	execErr := writeFn(r.Context(), func(st *store.Store) error {
 		if st == nil || st.ReadOnly() {
 			return errors.New("store is read-only or unavailable")
@@ -201,11 +203,12 @@ func (h *Handler) handleBulk(w http.ResponseWriter, r *http.Request, defaultInde
 					batchEnd++
 				}
 				batch := actions[nextActionIdx:batchEnd]
-				items, fatalErr := executeBulkWriteBatch(r.Context(), col, batch)
-				if fatalErr != nil {
+				batchDone := actionDone[nextActionIdx:batchEnd]
+				batchResults := actionResults[nextActionIdx:batchEnd]
+				if fatalErr := executeBulkWriteBatch(r.Context(), col, batch, batchDone, batchResults); fatalErr != nil {
 					return fatalErr
 				}
-				for i, item := range items {
+				for i, item := range batchResults {
 					if item.Error != nil {
 						resp.Errors = true
 					}
@@ -434,27 +437,36 @@ func lookupExistingIDs(col *collections.Collection, ids [][]byte) ([]bool, error
 	return exists, nil
 }
 
-func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, batch []bulkAction) ([]bulkItemResult, error) {
-	results := make([]bulkItemResult, len(batch))
-	ids := make([][]byte, len(batch))
+func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, batch []bulkAction, done []bool, results []bulkItemResult) error {
+	pendingIdx := make([]int, 0, len(batch))
+	pendingIDs := make([][]byte, 0, len(batch))
 	for i, act := range batch {
-		ids[i] = []byte(act.ID)
+		if done[i] {
+			continue
+		}
+		pendingIdx = append(pendingIdx, i)
+		pendingIDs = append(pendingIDs, []byte(act.ID))
+	}
+	if len(pendingIdx) == 0 {
+		return nil
 	}
 
-	exists, err := lookupExistingIDs(col, ids)
+	exists, err := lookupExistingIDs(col, pendingIDs)
 	if err != nil {
 		if store.IsReopenRequiredError(err) {
-			return nil, err
+			return err
 		}
-		for i, act := range batch {
-			results[i] = bulkItemResult{
+		for _, idx := range pendingIdx {
+			act := batch[idx]
+			results[idx] = bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusInternalServerError,
 				Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
 			}
+			done[idx] = true
 		}
-		return results, nil
+		return nil
 	}
 
 	var (
@@ -466,33 +478,36 @@ func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, bat
 		updateDocs [][]byte
 	)
 
-	for i, act := range batch {
-		if act.Op == "create" && exists[i] {
-			results[i] = bulkItemResult{
+	for pos, idx := range pendingIdx {
+		act := batch[idx]
+		if act.Op == "create" && exists[pos] {
+			results[idx] = bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusConflict,
 				Error:  &esErrorCause{Type: "version_conflict_engine_exception", Reason: fmt.Sprintf("[%s]: document already exists", act.ID)},
 			}
+			done[idx] = true
 			continue
 		}
 		prepared, pErr := prepareESStoredDoc(act.SourceJSON)
 		if pErr != nil {
-			results[i] = bulkItemResult{
+			results[idx] = bulkItemResult{
 				Index:  act.Index,
 				ID:     act.ID,
 				Status: http.StatusBadRequest,
 				Error:  &esErrorCause{Type: "mapper_parsing_exception", Reason: pErr.Error()},
 			}
+			done[idx] = true
 			continue
 		}
-		if exists[i] {
-			updateIdx = append(updateIdx, i)
-			updateIDs = append(updateIDs, ids[i])
+		if exists[pos] {
+			updateIdx = append(updateIdx, idx)
+			updateIDs = append(updateIDs, pendingIDs[pos])
 			updateDocs = append(updateDocs, prepared)
 		} else {
-			insertIdx = append(insertIdx, i)
-			insertIDs = append(insertIDs, ids[i])
+			insertIdx = append(insertIdx, idx)
+			insertIDs = append(insertIDs, pendingIDs[pos])
 			insertDocs = append(insertDocs, prepared)
 		}
 	}
@@ -500,7 +515,7 @@ func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, bat
 	if len(insertIDs) > 0 {
 		if _, err := doccodec.InsertBatchJSON(col, insertIDs, insertDocs); err != nil {
 			if store.IsReopenRequiredError(err) {
-				return nil, err
+				return err
 			}
 			for _, idx := range insertIdx {
 				act := batch[idx]
@@ -510,6 +525,7 @@ func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, bat
 					Status: http.StatusInternalServerError,
 					Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
 				}
+				done[idx] = true
 			}
 		} else {
 			for _, idx := range insertIdx {
@@ -520,6 +536,7 @@ func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, bat
 					Result: "created",
 					Status: http.StatusCreated,
 				}
+				done[idx] = true
 			}
 		}
 	}
@@ -527,7 +544,7 @@ func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, bat
 	if len(updateIDs) > 0 {
 		if _, err := doccodec.UpdateBatchJSON(col, updateIDs, updateDocs); err != nil {
 			if store.IsReopenRequiredError(err) {
-				return nil, err
+				return err
 			}
 			for _, idx := range updateIdx {
 				act := batch[idx]
@@ -537,6 +554,7 @@ func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, bat
 					Status: http.StatusInternalServerError,
 					Error:  &esErrorCause{Type: "internal_server_error", Reason: err.Error()},
 				}
+				done[idx] = true
 			}
 		} else {
 			for _, idx := range updateIdx {
@@ -547,11 +565,12 @@ func executeBulkWriteBatch(ctx context.Context, col *collections.Collection, bat
 					Result: "updated",
 					Status: http.StatusOK,
 				}
+				done[idx] = true
 			}
 		}
 	}
 
-	return results, nil
+	return nil
 }
 
 func executeBulkDeleteBatch(ctx context.Context, col *collections.Collection, batch []bulkAction) ([]bulkItemResult, error) {
