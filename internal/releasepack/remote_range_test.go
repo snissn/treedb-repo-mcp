@@ -392,6 +392,75 @@ func TestFetchRemoteRange_HTTPDualLayoutAndCorpusSnapshot(t *testing.T) {
 			t.Fatalf("expected unsafe asset_name rejection, got: %v", err)
 		}
 	})
+
+	// 5. Existing pre-upgrade cache without .remote-layout-mode marker must
+	// continue serving unpacked baseURL/treedb/... paths on cache hit.
+	t.Run("legacy-unmarked-cache-preserves-unpacked-layout", func(t *testing.T) {
+		var segAssetRequested atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rel := strings.TrimPrefix(r.URL.Path, "/")
+			if rel == ManifestFileName {
+				http.ServeFile(w, r, packRes.ManifestPath)
+				return
+			}
+			if strings.HasPrefix(rel, "treedb-seg-") {
+				segAssetRequested.Add(1)
+				http.NotFound(w, r)
+				return
+			}
+			if strings.HasPrefix(rel, "treedb/") {
+				http.ServeFile(w, r, filepath.Join(dataDir, filepath.FromSlash(rel)))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		cacheDir := t.TempDir()
+		first, err := FetchRemoteRange(ctx, FetchRemoteRangeOptions{
+			FetchOptions: FetchOptions{
+				Spec:                     srv.URL,
+				CacheDir:                 cacheDir,
+				HTTPClient:               srv.Client(),
+				ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
+			},
+		})
+		if err != nil {
+			t.Fatalf("initial unpacked FetchRemoteRange: %v", err)
+		}
+		first.CloseReaders()
+
+		// Simulate pre-upgrade cache by removing the layout mode marker file.
+		if err := os.Remove(filepath.Join(first.PackDir, remoteLayoutModeFileName)); err != nil {
+			t.Fatalf("remove %s: %v", remoteLayoutModeFileName, err)
+		}
+
+		second, err := FetchRemoteRange(ctx, FetchRemoteRangeOptions{
+			FetchOptions: FetchOptions{
+				Spec:                     srv.URL,
+				CacheDir:                 cacheDir,
+				HTTPClient:               srv.Client(),
+				ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
+			},
+		})
+		if err != nil {
+			t.Fatalf("legacy unmarked cache FetchRemoteRange: %v", err)
+		}
+		defer second.CloseReaders()
+		if !second.CacheHit {
+			t.Fatalf("expected cache hit on unmarked legacy cache dir")
+		}
+		if len(second.RangeReaders) == 0 {
+			t.Fatalf("expected remote RangeReaders on legacy cache hit")
+		}
+		buf := make([]byte, 16)
+		if _, err := second.RangeReaders[0].ReadAt(buf, 0); err != nil {
+			t.Fatalf("ReadAt on legacy unmarked cache hit failed (should use baseURL/treedb/...): %v", err)
+		}
+		if segAssetRequested.Load() != 0 {
+			t.Fatalf("legacy unmarked cache must NOT request flat treedb-seg-* paths, got %d requests", segAssetRequested.Load())
+		}
+	})
 }
 
 func assertZeroLocalRemoteFiles(t *testing.T, dir string) {

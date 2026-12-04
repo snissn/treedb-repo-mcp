@@ -357,8 +357,11 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 	cacheHit := false
 	if isRemoteRangeCacheIntact(genDir, m, localEntries) {
 		cacheHit = true
-		if hasPackLayout && readRemoteLayoutMode(genDir) == remoteLayoutModeUnpacked {
-			usePackLayout = false
+		if hasPackLayout {
+			// Caches created before .remote-layout-mode existed always used the
+			// unpacked baseURL/treedb/... layout; only treat a cache hit as
+			// pack-output layout when explicitly marked remoteLayoutModePack.
+			usePackLayout = readRemoteLayoutMode(genDir) == remoteLayoutModePack
 		}
 	} else {
 		if err := os.MkdirAll(targetDir, 0o755); err != nil {
@@ -427,8 +430,8 @@ func fetchRemoteRangeFromHTTPBase(ctx context.Context, rawBase string, opts Fetc
 		if err := os.Rename(tmpDir, genDir); err != nil {
 			if isRemoteRangeCacheIntact(genDir, m, localEntries) {
 				cacheHit = true
-				if hasPackLayout && readRemoteLayoutMode(genDir) == remoteLayoutModeUnpacked {
-					usePackLayout = false
+				if hasPackLayout {
+					usePackLayout = readRemoteLayoutMode(genDir) == remoteLayoutModePack
 				}
 			} else {
 				// Under target lock: replace a corrupted/partial non-intact generation dir.
