@@ -86,12 +86,46 @@ jobs:
               "max_tokens": 1500,
           })
 
-          # 3. Compute 2-hop AST blast radius for the first modified exported symbol.
+          # 3. Compute 2-hop AST blast radius for the first modified callable symbol.
+          import re as _re
+          diff_out = subprocess.check_output(
+              ["git", "diff", "-U0", f"{base_sha}...{pr_sha}"],
+              text=True,
+          )
+          changed_lines_by_file = {}
+          cur_file = None
+          for dline in diff_out.splitlines():
+              if dline.startswith("+++ b/"):
+                  cur_file = dline[6:]
+              elif cur_file and dline.startswith("@@ "):
+                  m = _re.search(r"\+(\d+)(?:,(\d+))?", dline)
+                  if m:
+                      start = int(m.group(1))
+                      count = int(m.group(2)) if m.group(2) is not None else 1
+                      changed_lines_by_file.setdefault(cur_file, []).append(
+                          (start, start + max(count, 1) - 1)
+                      )
+
+          callable_kinds = {"function", "method", "func"}
           first_sym = None
           for hit in (outlines.get("hits") or outlines.get("symbols") or []):
-              if hit.get("name"):
-                  first_sym = hit["name"]
+              kind = str(hit.get("kind") or "").lower()
+              name = hit.get("name")
+              path = hit.get("path") or ""
+              sline = int(hit.get("start_line") or hit.get("line") or 0)
+              eline = int(hit.get("end_line") or sline)
+              if not name or (kind and kind not in callable_kinds):
+                  continue
+              ranges = changed_lines_by_file.get(path) or []
+              if ranges and sline > 0 and any(not (eline < rs or sline > re_) for rs, re_ in ranges):
+                  first_sym = name
                   break
+          if not first_sym:
+              for hit in (outlines.get("hits") or outlines.get("symbols") or []):
+                  kind = str(hit.get("kind") or "").lower()
+                  if hit.get("name") and (not kind or kind in callable_kinds):
+                      first_sym = hit["name"]
+                      break
 
           blast = {}
           if first_sym:

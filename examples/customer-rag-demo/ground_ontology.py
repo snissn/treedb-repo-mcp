@@ -432,19 +432,22 @@ def extract_tier1(
                     seen_cust_ids[rec["canonical_id"]] = rec
             unique_line_customers = list(seen_cust_ids.values())
             subject_customer: dict[str, str] | None = None
+            target_mentions = mentions
             if len(unique_line_customers) == 1:
                 subject_customer = unique_line_customers[0]
             elif len(unique_line_customers) > 1:
                 m_unlike = re.search(r"(?i)\bunlike\b[^,]*,\s*(.+)$", line)
                 if m_unlike:
                     main_clause = m_unlike.group(1)
+                    main_mentions = ontology.find_mentions(main_clause)
                     main_custs = {
                         rec["canonical_id"]: rec
-                        for _, rec in ontology.find_mentions(main_clause)
+                        for _, rec in main_mentions
                         if rec["type"] == "Customer"
                     }
                     if len(main_custs) == 1:
                         subject_customer = next(iter(main_custs.values()))
+                        target_mentions = main_mentions
             elif doc_primary_customer is not None:
                 subject_customer = doc_primary_customer
 
@@ -463,7 +466,7 @@ def extract_tier1(
                     "opted out",
                 )
             )
-            for _, target_rec in mentions:
+            for _, target_rec in target_mentions:
                 if target_rec["type"] == "Customer":
                     continue
                 rel = _TYPE_TO_RELATION.get(target_rec["type"])
