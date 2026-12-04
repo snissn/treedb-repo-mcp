@@ -547,13 +547,26 @@ def extract_tier2_llm(
             if not ok or norm_t is None:
                 rejected.append({"source_file": source_file, "candidate": cand, "reason": reason})
                 continue
-            conf = float(cand.get("confidence", 0.85))
+            try:
+                conf = float(cand.get("confidence", 0.85))
+            except (TypeError, ValueError):
+                rejected.append({"source_file": source_file, "candidate": cand, "reason": "non-numeric confidence"})
+                continue
+            if not (0.0 < conf <= 1.0):
+                rejected.append(
+                    {
+                        "source_file": source_file,
+                        "candidate": cand,
+                        "reason": f"confidence {conf} outside (0, 1]",
+                    }
+                )
+                continue
             accepted.append(
                 {
                     **norm_t,
                     "source_file": source_file,
                     "evidence_span": str(cand.get("evidence_span", ""))[:240],
-                    "confidence": max(0.0, min(1.0, conf)),
+                    "confidence": conf,
                     "extraction_tier": "tier2_llm_validated",
                 }
             )
@@ -675,6 +688,23 @@ def run_pipeline(
             excerpts, ontology, llm_url=llm_url, llm_model=llm_model, api_key=llm_api_key
         )
         for t in tier2_accepted:
+            for endpoint_id, endpoint_type, endpoint_label in (
+                (t["src"], t["src_type"], t.get("src_label") or t["src"]),
+                (t["dst"], t["dst_type"], t.get("dst_label") or t["dst"]),
+            ):
+                entry = nodes.setdefault(
+                    endpoint_id,
+                    {
+                        "canonical_id": endpoint_id,
+                        "type": endpoint_type,
+                        "label": endpoint_label,
+                        "aliases_seen": [],
+                        "sources": [],
+                    },
+                )
+                src_file = t.get("source_file", "")
+                if src_file and src_file not in entry["sources"]:
+                    entry["sources"].append(src_file)
             key = (t["src"], t["relation"], t["dst"])
             if key not in triples_by_key:
                 triples_by_key[key] = t
