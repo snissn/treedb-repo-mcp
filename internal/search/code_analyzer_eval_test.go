@@ -2,7 +2,6 @@ package search_test
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/snissn/treedb-repo-mcp/internal/search"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
@@ -83,7 +83,7 @@ func TestCodeAnalyzerRetrievalEval(t *testing.T) {
 	ids := make([][]byte, 0, len(docs))
 	raws := make([][]byte, 0, len(docs))
 	for _, d := range docs {
-		raw, err := json.Marshal(map[string]any{
+		raw, err := jsoncodec.Marshal(map[string]any{
 			"path":          d.path,
 			"title":         d.title,
 			"heading":       d.title,

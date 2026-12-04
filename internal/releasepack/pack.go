@@ -21,6 +21,7 @@ import (
 	"github.com/snissn/compress/zstd"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 
+	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -270,10 +271,18 @@ func PackPhysicalStore(ctx context.Context, opts PackOptions) (PackResult, error
 
 	textAnalyzer := strings.TrimSpace(opts.TextAnalyzer)
 	textAnalyzerFingerprint := strings.TrimSpace(opts.TextAnalyzerFingerprint)
-	if textAnalyzer == "" {
-		textAnalyzer = string(store.TextAnalyzer)
-		if textAnalyzerFingerprint == "" {
-			textAnalyzerFingerprint = store.TextAnalyzerFingerprint()
+	if textAnalyzer == "" && strings.TrimSpace(opts.DataDir) != "" {
+		if st, err := store.Open(config.Config{
+			DataDir:       strings.TrimSpace(opts.DataDir),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		}, true); err == nil {
+			spec := st.TextAnalyzerFor(st.RepoChunks)
+			_ = st.Close()
+			textAnalyzer = string(spec.Analyzer)
+			if textAnalyzerFingerprint == "" {
+				textAnalyzerFingerprint = store.TextAnalyzerFingerprintFor(spec.Analyzer, spec.Options)
+			}
 		}
 	} else if textAnalyzerFingerprint == "" && textAnalyzer == string(store.TextAnalyzer) {
 		textAnalyzerFingerprint = store.TextAnalyzerFingerprint()
