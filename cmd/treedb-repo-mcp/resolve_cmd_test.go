@@ -212,10 +212,10 @@ func TestResolveCommand_E2E_FetchRemoteRangeAndZeroCloneQuery(t *testing.T) {
 	if !dep.Fetched || dep.ResolvedTag != "v1.2.3" || !dep.RemoteRange {
 		t.Fatalf("unexpected fetched dependency: %+v", dep)
 	}
-	if !strings.Contains(dep.MCPCommand, "treedb-repo-mcp mcp --pack acme/widget@v1.2.3 --remote-range") {
+	if !strings.Contains(dep.MCPCommand, "treedb-repo-mcp mcp --pack 'acme/widget@v1.2.3' --remote-range") {
 		t.Fatalf("unexpected MCPCommand: %q", dep.MCPCommand)
 	}
-	if !strings.Contains(dep.QueryCommand, "treedb-repo-mcp query --pack acme/widget@v1.2.3 --remote-range") {
+	if !strings.Contains(dep.QueryCommand, "treedb-repo-mcp query --pack 'acme/widget@v1.2.3' --remote-range") {
 		t.Fatalf("unexpected QueryCommand: %q", dep.QueryCommand)
 	}
 

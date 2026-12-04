@@ -257,8 +257,9 @@ func formatPackCommands(repo, tag string, remoteRange bool) (mcpCmd, queryCmd st
 	if remoteRange {
 		rrFlag = " --remote-range"
 	}
-	mcpCmd = fmt.Sprintf("treedb-repo-mcp mcp --pack %s%s", spec, rrFlag)
-	queryCmd = fmt.Sprintf("treedb-repo-mcp query --pack %s%s \"<query>\"", spec, rrFlag)
+	quotedSpec := "'" + strings.ReplaceAll(spec, "'", `'\''`) + "'"
+	mcpCmd = fmt.Sprintf("treedb-repo-mcp mcp --pack %s%s", quotedSpec, rrFlag)
+	queryCmd = fmt.Sprintf("treedb-repo-mcp query --pack %s%s \"<query>\"", quotedSpec, rrFlag)
 	return mcpCmd, queryCmd
 }
 

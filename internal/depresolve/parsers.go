@@ -1068,11 +1068,17 @@ func parseTOMLPackageLock(data []byte, ecosystem, path string) []rawDep {
 		if inPkgSource {
 			switch key {
 			case "type":
-				if strings.EqualFold(unquoteSimple(val), "git") {
+				t := strings.ToLower(unquoteSimple(val))
+				switch t {
+				case "git", "directory", "file", "url":
 					curIsGit = true
 				}
 			case "url":
-				curSrc = unquoteSimple(val)
+				u := unquoteSimple(val)
+				if curIsGit && u != "" && !strings.Contains(u, "://") && !strings.HasPrefix(u, ".") && !strings.HasPrefix(u, "/") && !strings.HasPrefix(u, "file:") {
+					u = "file:" + u
+				}
+				curSrc = u
 			case "reference":
 				curGitRef = unquoteSimple(val)
 			case "resolved_reference":
