@@ -39,15 +39,16 @@ Captured on Apple Silicon (`darwin/arm64`), Go `1.26.3` (`CGO_ENABLED=0`), Node 
 
 | Scale (Entities / Rels) | Server | Bulk Populate | add_observations p50 / p95 | search_nodes p50 / p95 | open_nodes p50 / p95 | RSS (MiB) | Disk (MiB) | Correctness |
 |---:|---|---:|---:|---:|---:|---:|---:|---|
-| 1,000 | TreeDB (`--compat=server-memory`) | 0.98 s | 43.73 / 199.35 ms | 0.17 / 0.32 ms | 0.19 / 0.34 ms | 123.3 | 8.16 | PASS (50/50, 50/50) |
-| 1,000 | `@modelcontextprotocol/server-memory` | 0.88 s | 11.71 / 68.67 ms | 3.05 / 4.94 ms | 2.83 / 4.39 ms | 198.8 | 0.30 | PASS (50/50, 50/50) |
-| 10,000 | TreeDB (`--compat=server-memory`) | 6.06 s | 29.93 / 38.16 ms | 0.88 / 9.50 ms | 0.41 / 1.10 ms | 434.6 | 77.39 | PASS (50/50, 50/50) |
-| 10,000 | `@modelcontextprotocol/server-memory` | 7.04 s | 43.73 / 87.20 ms | 19.38 / 22.40 ms | 24.94 / 40.88 ms | 339.6 | 3.03 | PASS (50/50, 50/50) |
-| 25,000 | TreeDB (`--compat=server-memory`) | 37.73 s | 45.47 / 99.32 ms | 1.25 / 3.15 ms | 0.40 / 2.03 ms | 788.2 | 285.55 | PASS (50/50, 50/50) |
+| 1,000 | TreeDB (`--compat=server-memory`) | 0.34 s | 22.80 / 28.66 ms | 1.74 / 4.11 ms | 0.15 / 0.21 ms | 133.9 | 8.09 | PASS (50/50, 50/50) |
+| 1,000 | `@modelcontextprotocol/server-memory` | 0.27 s | 3.21 / 4.47 ms | 2.21 / 3.10 ms | 1.88 / 3.00 ms | 210.6 | 0.30 | PASS (50/50, 50/50) |
+| 10,000 | TreeDB (`--compat=server-memory`) | 7.70 s | 23.89 / 38.22 ms | 17.27 / 21.02 ms | 0.31 / 0.74 ms | 435.2 | 77.41 | PASS (50/50, 50/50) |
+| 10,000 | `@modelcontextprotocol/server-memory` | 5.26 s | 41.90 / 103.49 ms | 21.48 / 41.62 ms | 24.23 / 50.42 ms | 242.4 | 3.03 | PASS (50/50, 50/50) |
+| 25,000 | TreeDB (`--compat=server-memory`) | 16.45 s | 24.64 / 34.32 ms | 45.66 / 54.70 ms | 0.16 / 0.18 ms | 736.5 | 287.46 | PASS (50/50, 50/50) |
 | 25,000 | `@modelcontextprotocol/server-memory` | TIMEOUT (>90s) | — | — | — | — | — | — |
 
 ### Key Takeaways
 
-- **10,000 entities / relations**: With full crash-durable `SyncDurable()` checkpoints on every write and exact non-truncating substring search, TreeDB is **1.5x faster** on incremental `add_observations` p50 (`29.93 ms` vs `43.73 ms`, **2.3x faster p95**), **22x faster** on `search_nodes` p50 (`0.88 ms` vs `19.38 ms`), and **61x faster** on `open_nodes` p50 (`0.41 ms` vs `24.94 ms`), with 100% result accuracy.
-- **25,000 entities / relations**: TreeDB completes bulk ingest in `37.73 s` and maintains `1.25 ms` `search_nodes` p50 and sub-millisecond `open_nodes` (`0.40 ms` p50), while `@modelcontextprotocol/server-memory` exceeds the 90s per-scale budget rewriting its JSON file.
-- **Storage tradeoff**: TreeDB maintains persistent B-tree indexes, secondary edge indexes (`src_entity`), and an in-memory exact lowercase trigram search index backed by durable checkpoints, trading larger initial disk/RAM allocation for indexed lookups and sub-2ms exact substring searches as graph size grows.
+- **100% TreeDB-native (zero Go-heap sidecar indexes):** All entity, edge, and search operations run directly against TreeDB's bounded caches with crash-durable `SyncDurable()` checkpoints on every write and exact non-truncating case-insensitive substring matching (`ScanDocumentsFunc` + zero-alloc raw-JSON prefilter).
+- **10,000 entities / relations**: TreeDB is **1.75x faster** on incremental `add_observations` p50 (`23.89 ms` vs `41.90 ms`, **2.71x faster p95**), **1.24x faster** on exact substring `search_nodes` p50 (`17.27 ms` vs `21.48 ms`, **2.0x faster p95**), and **78x faster** on `open_nodes` p50 (`0.31 ms` vs `24.23 ms`), with 100% result accuracy.
+- **25,000 entities / relations**: TreeDB completes bulk ingest in `16.45 s` and maintains flat O(1)/O(log N) `open_nodes` (`0.16 ms` p50) and crash-durable `add_observations` (`24.64 ms` p50), while `@modelcontextprotocol/server-memory` exceeds the 90s per-scale budget rewriting its JSON file.
+- **Storage tradeoff**: TreeDB maintains persistent B-tree indexes, secondary edge indexes (`src_entity`), and an inverted lexical BM25 index on disk, trading larger initial disk allocation for crash durability and indexed point lookups as graph size grows.

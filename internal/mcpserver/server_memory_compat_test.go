@@ -490,4 +490,15 @@ func TestServerMemoryCompat_SubstringParity(t *testing.T) {
 		t.Fatalf("delete_observations: %s", txt)
 	}
 	assertSearchNames("cat", []string{"cat", "concatenate"})
+
+	// Unicode & escaped quote queries must also match accurately via fallback path.
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "Café", "entityType": "Place", "observations": []string{`serves "espresso"`}},
+		},
+	}); isErr {
+		t.Fatalf("create_entities(unicode): %s", txt)
+	}
+	assertSearchNames("café", []string{"Café"})
+	assertSearchNames(`"espresso"`, []string{"Café"})
 }
