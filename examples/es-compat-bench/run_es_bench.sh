@@ -61,7 +61,7 @@ trap cleanup EXIT
 if [[ -z "${BIN}" ]]; then
   BIN="${WORK_DIR}/treedb-repo-mcp"
   echo "[1/4] Building treedb-repo-mcp (CGO_ENABLED=0)..."
-  (cd "${REPO_ROOT}" && CGO_ENABLED=0 go build -o "${BIN}" ./cmd/treedb-repo-mcp)
+  (cd "${REPO_ROOT}" && GOWORK=off CGO_ENABLED=0 go build -o "${BIN}" ./cmd/treedb-repo-mcp)
 fi
 
 DATA_DIR="${WORK_DIR}/data"
@@ -161,7 +161,7 @@ def dir_mib(path: str) -> float:
     return total / (1024.0 * 1024.0)
 
 def bench_target(label: str, base_url: str, pid: int | None, storage_dir: str | None):
-    index_name = "es_bench_incidents"
+    index_name = f"es_bench_incidents_{int(time.time())}_{os.getpid()}"
     payload = make_bulk_payload(index_name, docs_n)
     t0 = time.perf_counter()
     bulk_resp = post_json(f"{base_url}/_bulk", payload, "application/x-ndjson")
@@ -169,73 +169,83 @@ def bench_target(label: str, base_url: str, pid: int | None, storage_dir: str | 
     if bulk_resp.get("errors"):
         raise RuntimeError(f"{label} bulk errors: {bulk_resp}")
 
-    # Refresh if external ES/OpenSearch
-    if pid is None:
-        try:
-            urllib.request.urlopen(
-                urllib.request.Request(f"{base_url}/{index_name}/_refresh", method="POST"),
-                timeout=10,
-            ).read()
-        except Exception:
-            pass
+    try:
+        # Refresh if external ES/OpenSearch
+        if pid is None:
+            try:
+                urllib.request.urlopen(
+                    urllib.request.Request(f"{base_url}/{index_name}/_refresh", method="POST"),
+                    timeout=10,
+                ).read()
+            except Exception:
+                pass
 
-    patterns = {
-        "match_filter": {
-            "size": 10,
-            "query": {
-                "bool": {
-                    "must": [{"match": {"body": "checkpoint snapshot"}}],
-                    "filter": [{"term": {"category": "storage"}}],
-                }
-            },
-        },
-        "bigint_range": {
-            "size": 10,
-            "query": {
-                "range": {
-                    "snowflake_id": {
-                        "gte": 9007199254740992 + (docs_n // 2),
-                        "lte": 9007199254740992 + (docs_n // 2) + 25,
+        patterns = {
+            "match_filter": {
+                "size": 10,
+                "query": {
+                    "bool": {
+                        "must": [{"match": {"body": "checkpoint snapshot"}}],
+                        "filter": [{"term": {"category": "storage"}}],
                     }
-                }
+                },
             },
-        },
-        "array_range": {
-            "size": 10,
-            "query": {
-                "range": {
-                    "latency_ms": {"gte": 40, "lte": 60}
-                }
+            "bigint_range": {
+                "size": 10,
+                "query": {
+                    "range": {
+                        "snowflake_id": {
+                            "gte": 9007199254740992 + (docs_n // 2),
+                            "lte": 9007199254740992 + (docs_n // 2) + 25,
+                        }
+                    }
+                },
             },
-        },
-    }
+            "array_range": {
+                "size": 10,
+                "query": {
+                    "range": {
+                        "latency_ms": {"gte": 40, "lte": 60}
+                    }
+                },
+            },
+        }
 
-    latencies = {}
-    hits_seen = {}
-    for name, q in patterns.items():
-        q_bytes = json.dumps(q).encode("utf-8")
-        samples_ms = []
-        last_hits = 0
-        for _ in range(queries_n):
-            qs = time.perf_counter()
-            r = post_json(f"{base_url}/{index_name}/_search", q_bytes)
-            samples_ms.append((time.perf_counter() - qs) * 1000.0)
-            last_hits = len(r.get("hits", {}).get("hits", []))
-        samples_ms.sort()
-        p50 = statistics.median(samples_ms)
-        p95 = samples_ms[min(len(samples_ms) - 1, int(len(samples_ms) * 0.95))]
-        latencies[name] = (p50, p95)
-        hits_seen[name] = last_hits
+        latencies = {}
+        hits_seen = {}
+        for name, q in patterns.items():
+            q_bytes = json.dumps(q).encode("utf-8")
+            samples_ms = []
+            last_hits = 0
+            for _ in range(queries_n):
+                qs = time.perf_counter()
+                r = post_json(f"{base_url}/{index_name}/_search", q_bytes)
+                samples_ms.append((time.perf_counter() - qs) * 1000.0)
+                last_hits = len(r.get("hits", {}).get("hits", []))
+            samples_ms.sort()
+            p50 = statistics.median(samples_ms)
+            p95 = samples_ms[min(len(samples_ms) - 1, int(len(samples_ms) * 0.95))]
+            latencies[name] = (p50, p95)
+            hits_seen[name] = last_hits
 
-    return {
-        "label": label,
-        "ingest_docs_per_sec": docs_n / max(ingest_sec, 1e-6),
-        "ingest_sec": ingest_sec,
-        "rss_mib": rss_mib(pid) if pid else None,
-        "disk_mib": dir_mib(storage_dir) if storage_dir else None,
-        "latencies": latencies,
-        "hits": hits_seen,
-    }
+        return {
+            "label": label,
+            "ingest_docs_per_sec": docs_n / max(ingest_sec, 1e-6),
+            "ingest_sec": ingest_sec,
+            "rss_mib": rss_mib(pid) if pid else None,
+            "disk_mib": dir_mib(storage_dir) if storage_dir else None,
+            "latencies": latencies,
+            "hits": hits_seen,
+        }
+    finally:
+        if pid is None:
+            try:
+                urllib.request.urlopen(
+                    urllib.request.Request(f"{base_url}/{index_name}", method="DELETE"),
+                    timeout=10,
+                ).read()
+            except Exception:
+                pass
 
 results = [bench_target("TreeDB (--enable-es-compat)", treedb_url, int(pid_str), data_dir)]
 if es_url:
