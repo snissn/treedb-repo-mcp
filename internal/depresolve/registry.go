@@ -231,8 +231,13 @@ func ResolveGitHubRepo(ecosystem, name, sourceURL string, overrides map[string]s
 
 	// (2) Effective source URL (e.g. Go replace directive or lockfile git URL)
 	// takes precedence over the original module path.
-	if strings.TrimSpace(sourceURL) != "" {
-		if repo, _, ok := ExtractGitHubRepoFromURL(sourceURL); ok {
+	if src := strings.TrimSpace(sourceURL); src != "" {
+		// Local filesystem path dependencies (./, ../, /, file:) must never
+		// fall back to upstream GitHub repos or builtinRepoMap.
+		if strings.HasPrefix(src, ".") || strings.HasPrefix(src, "/") || strings.HasPrefix(src, "file:") {
+			return "", ""
+		}
+		if repo, _, ok := ExtractGitHubRepoFromURL(src); ok {
 			return repo, "direct"
 		}
 		// For an explicit Go replace directive pointing at a non-GitHub host,

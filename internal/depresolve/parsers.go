@@ -1182,6 +1182,13 @@ func ParseCargoTomlFile(path string) ([]rawDep, error) {
 			case "git":
 				subDep.SourceURL = unquoteSimple(val)
 				subDep.GitSource = true
+			case "path":
+				p := unquoteSimple(val)
+				subDep.SourceURL = p
+				subDep.GitSource = true
+				subDep.GitTag = ""
+				subDep.GitRef = p
+				subDep.RawVersion = p
 			case "tag":
 				t := unquoteSimple(val)
 				subDep.GitTag = t
@@ -1201,12 +1208,19 @@ func ParseCargoTomlFile(path string) ([]rawDep, error) {
 			if strings.HasPrefix(val, "{") {
 				rawVer = extractInlineTOMLField(val, "version")
 				srcURL = extractInlineTOMLField(val, "git")
+				pathVal := extractInlineTOMLField(val, "path")
 				gitTag = extractInlineTOMLField(val, "tag")
 				gitRef = extractInlineTOMLField(val, "rev")
 				if gitRef == "" {
 					gitRef = extractInlineTOMLField(val, "branch")
 				}
-				if srcURL != "" {
+				if pathVal != "" {
+					srcURL = pathVal
+					isGit = true
+					gitTag = ""
+					gitRef = pathVal
+					rawVer = pathVal
+				} else if srcURL != "" {
 					isGit = true
 				}
 				if rawVer == "" && gitTag != "" {
@@ -1419,22 +1433,54 @@ func parsePEP508Spec(rawSpec, path string) (rawDep, bool) {
 		return rawDep{}, false
 	}
 	// Handle direct URL reference: `pkg @ git+https://github.com/owner/repo@v1.2.3`
+	// or `pkg @ git+https://github.com/owner/repo@fix/security`.
 	if left, right, ok := strings.Cut(s, "@"); ok {
 		name := stripPEP508Extras(strings.TrimSpace(left))
 		urlPart := strings.TrimSpace(right)
 		if name == "" {
 			return rawDep{}, false
 		}
-		ver := ""
-		if atIdx := strings.LastIndexByte(urlPart, '@'); atIdx > strings.LastIndexByte(urlPart, '/') {
-			ver = strings.TrimSpace(urlPart[atIdx+1:])
+		isGit := strings.HasPrefix(urlPart, "git+") || strings.HasPrefix(urlPart, "git://") || strings.HasPrefix(urlPart, "github:")
+		ref := ""
+		// Find '@' after scheme://host/ so user@host is ignored while
+		// slash-containing refs like @fix/security are preserved intact.
+		searchFrom := 0
+		if schemeIdx := strings.Index(urlPart, "://"); schemeIdx >= 0 {
+			rest := urlPart[schemeIdx+3:]
+			if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+				searchFrom = schemeIdx + 3 + slashIdx + 1
+			}
+		}
+		if searchFrom < len(urlPart) {
+			if atRel := strings.IndexByte(urlPart[searchFrom:], '@'); atRel >= 0 {
+				ref = strings.TrimSpace(urlPart[searchFrom+atRel+1:])
+				if hashIdx := strings.IndexByte(ref, '#'); hashIdx >= 0 {
+					ref = strings.TrimSpace(ref[:hashIdx])
+				}
+			}
+		}
+		gitTag := ""
+		rawVer := ref
+		if isGit {
+			if ref != "" && !strings.Contains(ref, "/") {
+				bare := strings.TrimPrefix(ref, "v")
+				if len(bare) > 0 && bare[0] >= '0' && bare[0] <= '9' && ValidateTag(ref) == nil {
+					gitTag = ref
+				}
+			}
+			if rawVer == "" {
+				rawVer = "git"
+			}
 		}
 		return rawDep{
 			Ecosystem:    EcosystemPyPI,
 			Name:         name,
-			Version:      cleanSemverRange(ver),
-			RawVersion:   ver,
+			Version:      cleanSemverRange(gitTag),
+			RawVersion:   rawVer,
 			SourceURL:    urlPart,
+			GitSource:    isGit,
+			GitTag:       gitTag,
+			GitRef:       ref,
 			LockfilePath: path,
 			Direct:       true,
 		}, true
