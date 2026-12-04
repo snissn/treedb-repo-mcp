@@ -853,3 +853,142 @@ func TestPDFPlainTextHeadingAndBibliographyGuards(t *testing.T) {
 		t.Fatalf("sibling # Appendix A must exit references: heading=%q isRefs=%v", appendixCh.Heading, appendixCh.IsReferences)
 	}
 }
+
+func TestChunkExtractedPDFPhase35Regressions(t *testing.T) {
+	// 1. Numbered bibliography entries under References (including without trailing
+	// period like "2. Jones, B. Second study (2020)") must NOT split into non-ref
+	// sections, while a following "Appendix A" must exit references cleanly.
+	numBibDoc := &extract.ExtractedDoc{
+		Title:            "Numbered Bib Paper",
+		PageCount:        3,
+		ExtractorVersion: "liteparse-v2.21.5",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "1 Introduction\n\nMain body prose before numbered bibliography.",
+			},
+			{
+				PageNum: 2,
+				Text: "References\n" +
+					"1. Smith, A. First study (2019).\n" +
+					"2. Jones, B. Second study (2020)\n" +
+					"3. Plain Numbered Reference Entry\n",
+			},
+			{
+				PageNum: 3,
+				Text:    "Appendix A\nProof details after numbered bibliography.",
+			},
+		},
+	}
+	numBibRes, err := ChunkExtractedPDF("numbered_bib.pdf", "numbered_bib.pdf", numBibDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF numbered_bib: %v", err)
+	}
+	var jonesCh, plainEntryCh, appCh *PDFChunk
+	for i := range numBibRes.Chunks {
+		ch := &numBibRes.Chunks[i]
+		if strings.Contains(ch.Chunk.Text, "Jones, B. Second study (2020)") {
+			jonesCh = ch
+		}
+		if strings.Contains(ch.Chunk.Text, "Plain Numbered Reference Entry") {
+			plainEntryCh = ch
+		}
+		if strings.Contains(ch.Chunk.Text, "Proof details after numbered bibliography") {
+			appCh = ch
+		}
+	}
+	if jonesCh == nil || plainEntryCh == nil || appCh == nil {
+		t.Fatalf("missing expected chunks in numbered_bib (got %d)", len(numBibRes.Chunks))
+	}
+	if jonesCh != plainEntryCh {
+		t.Fatalf("expected numbered bibliography entries to stay in the same References section without splitting")
+	}
+	if !jonesCh.IsReferences || jonesCh.Heading != "References" {
+		t.Fatalf("numbered bibliography chunk: heading=%q isRefs=%v, want References + true", jonesCh.Heading, jonesCh.IsReferences)
+	}
+	if appCh.IsReferences || appCh.Heading != "Appendix A" {
+		t.Fatalf("Appendix A must exit numbered references: heading=%q isRefs=%v", appCh.Heading, appCh.IsReferences)
+	}
+	if _, _, ok := parsePDFHeadingLine("2. Jones, B. Second study (2020)"); ok {
+		t.Fatalf("parsePDFHeadingLine must reject numbered citation line with author initial/year")
+	}
+
+	// 2. Explicit Markdown ATX H1 within the 40-line fullText scan window (e.g.
+	// on page 2 after a cover/preamble page 1) must win over inferPlainTextPDFTitle.
+	coverH1Doc := &extract.ExtractedDoc{
+		PageCount:        2,
+		ExtractorVersion: "lightonocr-v1",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "Technical Memorandum Series\nCover Sheet Preamble",
+			},
+			{
+				PageNum: 2,
+				Text:    "# True Markdown Document Title\n\nBody text starts on page 2.",
+			},
+		},
+	}
+	coverH1Res, err := ChunkExtractedPDF("cover_h1.pdf", "cover_h1.pdf", coverH1Doc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF cover_h1: %v", err)
+	}
+	if coverH1Res.Title != "True Markdown Document Title" {
+		t.Fatalf("Title = %q, want %q", coverH1Res.Title, "True Markdown Document Title")
+	}
+
+	// 3. An unclosed <table> must NOT suppress subsequent headings in buildPDFHeadingIndex / headingAtPDF.
+	unclosedTableDoc := &extract.ExtractedDoc{
+		Title:            "Unclosed Table Paper",
+		PageCount:        2,
+		ExtractorVersion: "lightonocr-v1",
+		Pages: []extract.ExtractedPage{
+			{
+				PageNum: 1,
+				Text:    "# Overview\n\n<table><tr><td>Cell A</td></tr>\nSome unclosed table text.",
+			},
+			{
+				PageNum: 2,
+				Text:    "# Results\n\nExperimental results after unclosed table.",
+			},
+		},
+	}
+	unclosedRes, err := ChunkExtractedPDF("unclosed_table.pdf", "unclosed_table.pdf", unclosedTableDoc, config.Config{
+		PDFChunkSizeRunes:    1500,
+		PDFChunkOverlapRunes: 220,
+	})
+	if err != nil {
+		t.Fatalf("ChunkExtractedPDF unclosed_table: %v", err)
+	}
+	foundResults := false
+	for _, ch := range unclosedRes.Chunks {
+		if strings.Contains(ch.Chunk.Text, "Experimental results after unclosed table") {
+			foundResults = true
+			if ch.Heading != "Results" {
+				t.Fatalf("heading after unclosed <table> = %q, want %q", ch.Heading, "Results")
+			}
+		}
+	}
+	if !foundResults {
+		t.Fatalf("missing Results chunk in unclosed_table test")
+	}
+
+	// 4. Bare-year timeline lists must NOT be misclassified as bibliography chunks,
+	// while real headingless PRL bibliography chunks remain detected.
+	timelineChunk := "[1] Opened the first site in 2019\n[2] Added a second site in 2020\n[3] Closed the pilot in 2021\n"
+	if looksLikeBibliographyChunk(timelineChunk) {
+		t.Fatalf("timeline list with bare years must not be classified as bibliography")
+	}
+	prlBibChunk := "[1] A. Einstein, Sitzungsber. K. Preuss. Akad. Wiss. 1, 688 (1916).\n" +
+		"[2] B. P. Abbott et al. (LIGO Scientific Collaboration), Phys. Rev. Lett. 116, 061102 (2016).\n" +
+		"[3] J. Aasi et al., Classical Quantum Gravity 32, 074001 (2015).\n"
+	if !looksLikeBibliographyChunk(prlBibChunk) {
+		t.Fatalf("real PRL bibliography chunk must still be classified as bibliography")
+	}
+}

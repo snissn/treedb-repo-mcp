@@ -457,6 +457,7 @@ func splitPDFSectionsByHeading(text string) []pdfSectionSpan {
 	inBracketMath := false
 	inHTMLTable := false
 	lastTableCloseByte := lastIndexFoldASCII(text, "</table>")
+	var headingStack []mdHeading
 
 	byteOff := 0
 	runeOff := 0
@@ -533,8 +534,9 @@ func splitPDFSectionsByHeading(text string) []pdfSectionSpan {
 				inBracketMath = true
 			}
 			secHasBody = true
-		} else if lvl, _, ok := parsePDFHeadingLine(line); ok && lvl >= 1 && lvl <= 3 {
-			if secHasBody && byteOff > secStartByte {
+		} else if lvl, title, ok := parsePDFHeadingLineInContext(line, isReferencesStack(headingStack)); ok {
+			pushMDHeading(&headingStack, lvl, title)
+			if lvl >= 1 && lvl <= 3 && secHasBody && byteOff > secStartByte {
 				sections = append(sections, pdfSectionSpan{
 					startByte: secStartByte,
 					endByte:   byteOff,
@@ -544,6 +546,8 @@ func splitPDFSectionsByHeading(text string) []pdfSectionSpan {
 				secStartByte = byteOff
 				secStartRune = runeOff
 				secHasBody = false
+			} else if lvl > 3 {
+				secHasBody = true
 			}
 		} else if trimmed != "" {
 			secHasBody = true
@@ -1034,12 +1038,43 @@ func flattenHTMLTableFragmentWithContext(body, tableHeader string) string {
 	return strings.Join(parts, "\n")
 }
 
-func extractPDFTitleFromText(normPath, page1Text, fullText string) string {
-	// Prefer explicit Markdown ATX H1 when present (OCR/Markdown extracted PDFs).
-	for _, line := range strings.Split(page1Text, "\n") {
+func firstNonRefATXH1(text string, maxLines int) string {
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	lines := strings.Split(text, "\n")
+	if maxLines > 0 && len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	for _, line := range lines {
+		if inFence {
+			if isFenceCloseLine(line, fenceChar, fenceLen) {
+				inFence = false
+			}
+			continue
+		}
+		if ch, n, ok := isFenceOpenLine(line); ok {
+			inFence = true
+			fenceChar = ch
+			fenceLen = n
+			continue
+		}
 		if lvl, title, ok := parseATXHeading(line); ok && lvl == 1 && !IsReferencesHeading(title) {
 			return title
 		}
+	}
+	return ""
+}
+
+func extractPDFTitleFromText(normPath, page1Text, fullText string) string {
+	// Prefer explicit Markdown ATX H1 on page 1 or within the first 40 lines of
+	// fullText (matching extractDocumentTitle's scan window) before plain-text
+	// layout title inference.
+	if title := firstNonRefATXH1(page1Text, 0); title != "" {
+		return title
+	}
+	if title := firstNonRefATXH1(fullText, 40); title != "" {
+		return title
 	}
 	// Fall back to plain-text layout title inference on page 1 (LiteParse digital PDFs).
 	if inferred := inferPlainTextPDFTitle(page1Text); inferred != "" {
@@ -1177,6 +1212,10 @@ func isLikelyPDFAuthorLine(s string) bool {
 // such as LiteParse (e.g. "1 Introduction", "3.2.1 Scaled Dot-Product Attention",
 // "A. Appendix", "References").
 func parsePDFHeadingLine(line string) (int, string, bool) {
+	return parsePDFHeadingLineInContext(line, false)
+}
+
+func parsePDFHeadingLineInContext(line string, inReferences bool) (int, string, bool) {
 	if lvl, title, ok := parseATXHeading(line); ok {
 		return lvl, title, true
 	}
@@ -1221,7 +1260,9 @@ func parsePDFHeadingLine(line string) (int, string, bool) {
 
 	// Numbered section headings: "1 Introduction", "1. Introduction", "3.2.1 Scaled Dot-Product Attention",
 	// "A. Appendix", "A.1. Analysis of Reinforcement Learning".
-	return parseNumberedPDFHeading(trimmed)
+	// Inside an active References section, reject digit-numbered lines (e.g. numbered
+	// bibliography entries) while still allowing lettered appendix headings ("A. Appendix", "A.1 ...").
+	return parseNumberedPDFHeading(trimmed, !inReferences)
 }
 
 func parseAppendixHeadingLine(trimmed string) (string, bool) {
@@ -1324,7 +1365,7 @@ func hasTrailingTOCPageNumber(s string) bool {
 	return dots >= 3
 }
 
-func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
+func parseNumberedPDFHeading(trimmed string, allowNumeric bool) (int, string, bool) {
 	// Split leading token from remainder.
 	spIdx := strings.IndexAny(trimmed, " \t")
 	if spIdx <= 0 {
@@ -1351,6 +1392,10 @@ func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
 	// Reject sentence-ending punctuation so numbered lists, footnotes, and metric sentences
 	// (e.g. "1. First we normalize the activations.", "1.5 Million parameters.") are never split.
 	if strings.HasSuffix(rest, ".") || strings.HasSuffix(rest, ",") || strings.HasSuffix(rest, ";") {
+		return 0, "", false
+	}
+	// Reject numbered citation lines such as "2. Jones, B. Second study (2020)".
+	if containsParenthesizedYear(rest) || hasInvertedAuthorInitialPattern(rest) || (strings.ContainsRune(rest, ',') && hasAuthorInitialPattern(rest)) {
 		return 0, "", false
 	}
 
@@ -1387,6 +1432,10 @@ func parseNumberedPDFHeading(trimmed string) (int, string, bool) {
 		if val > 30 {
 			return 0, "", false
 		}
+	}
+
+	if !allowNumeric && !isAppendixPrefix {
+		return 0, "", false
 	}
 
 	// Reject decimal-leading metrics like "0.12 Average latency" or "0.95 Precision".
@@ -1448,7 +1497,17 @@ type pdfHeadingLineState struct {
 }
 
 type pdfHeadingIndex struct {
-	states []pdfHeadingLineState
+	states             []pdfHeadingLineState
+	lastTableCloseByte int
+}
+
+func isReferencesStack(stack []mdHeading) bool {
+	for _, h := range stack {
+		if IsReferencesHeading(h.text) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildPDFHeadingIndex(fullText string) *pdfHeadingIndex {
@@ -1460,6 +1519,7 @@ func buildPDFHeadingIndex(fullText string) *pdfHeadingIndex {
 	inHTMLTable := false
 	inDollarMath := false
 	inBracketMath := false
+	lastTableCloseByte := lastIndexFoldASCII(fullText, "</table>")
 
 	states = append(states, pdfHeadingLineState{byteOff: 0})
 
@@ -1504,7 +1564,7 @@ func buildPDFHeadingIndex(fullText string) *pdfHeadingIndex {
 			fenceLen = n
 			changed = true
 		} else if containsHTMLTableOpen(line) {
-			if !containsHTMLTableClose(line) {
+			if !containsHTMLTableClose(line) && lastTableCloseByte >= nextOff {
 				inHTMLTable = true
 				changed = true
 			}
@@ -1518,7 +1578,7 @@ func buildPDFHeadingIndex(fullText string) *pdfHeadingIndex {
 				inBracketMath = true
 				changed = true
 			}
-		} else if lvl, title, ok := parsePDFHeadingLine(line); ok {
+		} else if lvl, title, ok := parsePDFHeadingLineInContext(line, isReferencesStack(stack)); ok {
 			pushMDHeading(&stack, lvl, title)
 			changed = true
 		}
@@ -1538,7 +1598,10 @@ func buildPDFHeadingIndex(fullText string) *pdfHeadingIndex {
 		}
 		i = nextOff
 	}
-	return &pdfHeadingIndex{states: states}
+	return &pdfHeadingIndex{
+		states:             states,
+		lastTableCloseByte: lastTableCloseByte,
+	}
 }
 
 func (idx *pdfHeadingIndex) headingAtPDF(startByte int, chunkText string) string {
@@ -1565,8 +1628,14 @@ func (idx *pdfHeadingIndex) headingAtPDF(startByte int, chunkText string) string
 	limit := min(4, len(lines))
 	foundHeading := false
 	lastLevel := 0
+	chunkOff := 0
 	for i := 0; i < limit; i++ {
 		line := lines[i]
+		nextChunkOff := chunkOff + len(line)
+		if nextChunkOff < len(chunkText) && chunkText[nextChunkOff] == '\n' {
+			nextChunkOff++
+		}
+		chunkOff = nextChunkOff
 		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if inFence {
 			if isFenceCloseLine(line, fenceChar, fenceLen) {
@@ -1601,7 +1670,7 @@ func (idx *pdfHeadingIndex) headingAtPDF(startByte int, chunkText string) string
 			continue
 		}
 		if containsHTMLTableOpen(line) {
-			if !containsHTMLTableClose(line) {
+			if !containsHTMLTableClose(line) && idx.lastTableCloseByte >= startByte+nextChunkOff {
 				inHTMLTable = true
 			}
 			continue
@@ -1618,7 +1687,7 @@ func (idx *pdfHeadingIndex) headingAtPDF(startByte int, chunkText string) string
 			}
 			continue
 		}
-		if lvl, title, ok := parsePDFHeadingLine(line); ok {
+		if lvl, title, ok := parsePDFHeadingLineInContext(line, isReferencesStack(stack)); ok {
 			if foundHeading && lvl <= lastLevel {
 				break
 			}
@@ -1775,22 +1844,77 @@ func findBracketCitationStartOffsets(line string) []int {
 }
 
 func entryHasBibliographicSignal(entry string) bool {
-	if containsFourDigitPublicationYear(entry) {
-		return true
-	}
 	low := strings.ToLower(entry)
 	for _, tok := range []string{
 		"et al.", "et al,", "arxiv", "doi:", "http://", "https://",
 		"phys. rev.", "phys rev", "nucl. phys.", "proc.", "proceedings",
 		"pp.", "pages ", "vol.", "lett.", "journal", "report", "preprint",
 		"corr", "j. math.", "astrophys", "classical quantum", "mod. phys.", "ann. phys.",
+		"hep-th/", "hep-ph/", "gr-qc/", "quant-ph/", "astro-ph/",
 	} {
 		if strings.Contains(low, tok) {
 			return true
 		}
 	}
+	if hasInvertedAuthorInitialPattern(entry) {
+		return true
+	}
 	if strings.ContainsRune(entry, ',') && hasAuthorInitialPattern(entry) {
 		return true
+	}
+	if containsParenthesizedYear(entry) {
+		return true
+	}
+	if containsFourDigitPublicationYear(entry) && strings.Count(entry, ",") >= 2 {
+		return true
+	}
+	return false
+}
+
+func containsParenthesizedYear(s string) bool {
+	// Matches parenthesized 4-digit publication years like "(1998)", "(2020)", "(2024a)".
+	n := len(s)
+	for i := 0; i+6 <= n; i++ {
+		if s[i] != '(' {
+			continue
+		}
+		if !((s[i+1] == '1' && s[i+2] == '9') || (s[i+1] == '2' && s[i+2] == '0')) {
+			continue
+		}
+		if s[i+3] < '0' || s[i+3] > '9' || s[i+4] < '0' || s[i+4] > '9' {
+			continue
+		}
+		k := i + 5
+		if k < n && s[k] >= 'a' && s[k] <= 'z' {
+			k++
+		}
+		if k < n && s[k] == ')' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInvertedAuthorInitialPattern(s string) bool {
+	// Matches inverted author-initial citations like "Jones, B." or "Smith, J. R.".
+	n := len(s)
+	for i := 0; i+3 < n; i++ {
+		if s[i] != ',' {
+			continue
+		}
+		k := i + 1
+		if k >= n || (s[k] != ' ' && s[k] != '\t') {
+			continue
+		}
+		for k < n && (s[k] == ' ' || s[k] == '\t') {
+			k++
+		}
+		if k+1 < n && s[k] >= 'A' && s[k] <= 'Z' && s[k+1] == '.' {
+			next := k + 2
+			if next == n || s[next] == ' ' || s[next] == '\t' || s[next] == ',' || s[next] == '-' || s[next] == ')' || s[next] == ';' {
+				return true
+			}
+		}
 	}
 	return false
 }

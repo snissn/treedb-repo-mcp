@@ -1405,13 +1405,15 @@ func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precom
 				baseTopK = dedupeOverfetchTopK(topK)
 			}
 			outerMaxPerFile := 0
+			maskedCap := max(maxPerFile, 1)
 			if overlayDeferRefCollapse {
 				expandedPerParent := max(maxPerFile*3, 6)
 				baseOpts.internalDeferRefCollapse = true
 				baseTopK = max(baseTopK, deferredRefOverfetchTopK(topK, maxPerFile, expandedPerParent))
 				outerMaxPerFile = maxPerFile
+				maskedCap = expandedPerParent
 			}
-			overfetch := min(baseTopK+len(ov.MaskedPaths)*max(maxPerFile, 1)+16, 2000)
+			overfetch := min(baseTopK+len(ov.MaskedPaths)*maskedCap+16, 2000)
 			baseOpts.internalFetchTopK = overfetch
 			baseRes, err := e.searchCodeWithVec(ctx, baseOpts, precomputedVec, scopeVerified, nil)
 			if err != nil {

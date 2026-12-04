@@ -59,8 +59,8 @@ Comparing code vs document asymmetric prefixes at `1500/220`:
 
 | QueryPrefix | Vec MRR@10 | Vec R@5 | Vec nDCG@10 | Hyb MRR@10 | Hyb R@5 | Hyb nDCG@10 |
 |---|---:|---:|---:|---:|---:|---:|
-| `"task: code retrieval | query: "` | 0.9286 | 0.9429 | 0.8148 | 0.9571 | 0.9714 | 0.8213 |
-| **`"task: search result | query: "` (corpus default)** | **0.9429 (+0.0143)** | **0.9714 (+0.0285)** | **0.8259 (+0.0111)** | **0.9571** | **0.9714** | **0.8434 (+0.0221)** |
+| `"task: code retrieval \| query: "` | 0.9286 | 0.9429 | 0.8148 | 0.9571 | 0.9714 | 0.8213 |
+| **`"task: search result \| query: "` (corpus default)** | **0.9429 (+0.0143)** | **0.9714 (+0.0285)** | **0.8259 (+0.0111)** | **0.9571** | **0.9714** | **0.8434 (+0.0221)** |
 
 - **Locked Default:** `CorpusQueryPrefix = "task: search result | query: "` for `embeddinggemma-2` (and `q8`/`256` variants), while `git_repo` keeps `"task: code retrieval | query: "` unchanged.
 
@@ -106,6 +106,8 @@ Evaluated end-to-end against one shared `1500/220` TreeDB index (443 chunks, 41 
 
 ## Reproducing
 
+Run the full chunk-size, `QueryPrefix`, and `embedText` ablation suites:
+
 ```bash
 GOWORK=off CGO_ENABLED=0 go build -trimpath -o /tmp/treedb-repo-mcp ./cmd/treedb-repo-mcp
 python3 benchmarks/pdf-retrieval/run_eval.py \
@@ -114,4 +116,19 @@ python3 benchmarks/pdf-retrieval/run_eval.py \
   --out-json /tmp/pdf_eval_results.json
 ```
 
-Temporary TreeDB directories are deleted automatically on exit unless `--keep-dbs` is passed.
+Temporary TreeDB directories created by `run_eval.py` are deleted automatically on exit unless `--keep-dbs` is passed.
+
+### Reproducing the Ablation 4 `is_references` Multiplier Sweep
+
+To reproduce all 6 sweep points (`1.00`, `0.85`, `0.80`, `0.75`, `0.70`, `0.65`) against one shared `1500/220` TreeDB index without adding dead runtime config knobs:
+
+1. Sync and retain the shared `1500/220` index once in a dedicated work directory:
+   ```bash
+   python3 benchmarks/pdf-retrieval/run_eval.py \
+     --binary /tmp/treedb-repo-mcp \
+     --corpus-dir /tmp/treedb-pdf-corpus \
+     --work-dir /tmp/treedb-pdf-sweep \
+     --suite default --keep-dbs \
+     --out-json /tmp/pdf_eval_mult_0.70.json
+   ```
+2. For each candidate multiplier `M` in `{1.00, 0.85, 0.80, 0.75, 0.70, 0.65}`, set `referencesChunkScoreMultiplier` in `internal/search/search.go`, rebuild `/tmp/treedb-repo-mcp`, and re-run with `--suite default --work-dir /tmp/treedb-pdf-sweep --keep-dbs --out-json /tmp/pdf_eval_mult_${M}.json`. (`run_eval.py` reuses the shared `db_chunk_1500_220` directory after an incremental `sync` freshness check, so only search ranking changes across sweep points.)

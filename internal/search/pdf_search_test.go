@@ -1219,6 +1219,109 @@ func TestPDFSearchDeferredRefCollapseNoStarvationAndOverlayParity(t *testing.T) 
 	}
 }
 
+func TestPDFOverlayMaskedPathsOverfetchAccountsForExpandedCap(t *testing.T) {
+	ctx := context.Background()
+	gitDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", gitDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+
+	// Create 10 markdown files each producing 6 high-TF chunks matching our query token,
+	// plus 1 unchanged PDF with a single lower-TF match.
+	var maskedFiles []string
+	for i := 1; i <= 10; i++ {
+		name := fmt.Sprintf("masked_%02d.md", i)
+		maskedFiles = append(maskedFiles, name)
+		var b strings.Builder
+		for c := 1; c <= 6; c++ {
+			fmt.Fprintf(&b, "# Section %d.%d\n\n", i, c)
+			b.WriteString(strings.Repeat("overlay_mask_budget_token ", 25))
+			b.WriteString("\n\n")
+		}
+		if err := os.WriteFile(filepath.Join(gitDir, name), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "survivor.pdf"), []byte("%PDF-1.7\n%survivor.pdf\n%%EOF\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial with 10 masked files and 1 survivor pdf")
+
+	cfg, err := config.DefaultConfig(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "pdf-overlay-mask-budget-db")
+	cfg.DisableGitHub = true
+	cfg.SetIndexPDFs(true)
+	cfg.ChunkSizeRunes = 400
+	cfg.ChunkOverlapRunes = 1
+	cfg.PDFChunkSizeRunes = 400
+	cfg.PDFChunkOverlapRunes = 1
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ext := multiPDFMockExtractor{
+		docs: map[string]*extract.ExtractedDoc{
+			"survivor.pdf": {
+				Title:            "Survivor Paper",
+				PageCount:        1,
+				ExtractorVersion: "liteparse-v2.21.5",
+				Pages: []extract.ExtractedPage{
+					{
+						PageNum: 1,
+						Text:    "1 Introduction\n\nThis unchanged PDF mentions overlay_mask_budget_token once in main prose.",
+					},
+				},
+			},
+		},
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{PDFExtractor: ext}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Delete all 10 markdown files in commit 2 so they become ov.MaskedPaths at Ref="HEAD".
+	for _, name := range maskedFiles {
+		if err := os.Remove(filepath.Join(gitDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "delete 10 masked files")
+
+	eng := search.NewEngine(st)
+	noDedupe := false
+	resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:            "overlay_mask_budget_token",
+		Ref:              "HEAD",
+		TopK:             1,
+		MaxChunksPerFile: 1,
+		DedupeContent:    &noDedupe,
+	})
+	if err != nil {
+		t.Fatalf("overlay SearchCode: %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "survivor.pdf" {
+		t.Fatalf("expected unchanged survivor.pdf at rank 1 without starvation by 10x6 masked chunks, got %+v", resp.Hits)
+	}
+}
+
 func BenchmarkPDFGetFileContextPageSliceVsFull(b *testing.B) {
 	ctx := context.Background()
 	corpusDir := b.TempDir()

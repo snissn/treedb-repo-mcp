@@ -51,18 +51,24 @@ def ensure_corpus(corpus_manifest: dict, corpus_dir: Path) -> None:
     corpus_dir.mkdir(parents=True, exist_ok=True)
     for doc in corpus_manifest["documents"]:
         dest = corpus_dir / doc["filename"]
+        expected = (doc.get("sha256") or "").strip().lower()
         if dest.exists() and dest.stat().st_size > 1000:
-            got = sha256_file(dest)
-            if doc.get("sha256") and got != doc["sha256"]:
-                print(
-                    f"[warn] {dest.name} sha256={got[:12]} differs from manifest {doc['sha256'][:12]}",
-                    file=sys.stderr,
+            got = sha256_file(dest).lower()
+            if expected and got != expected:
+                raise RuntimeError(
+                    f"cached corpus file {dest} sha256 mismatch: got {got}, expected {expected}"
                 )
             continue
         print(f"[corpus] downloading {doc['filename']} from {doc['url']} ...", file=sys.stderr)
         req = urllib.request.Request(doc["url"], headers={"User-Agent": "treedb-repo-mcp-eval/1.0"})
         with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as out:
             shutil.copyfileobj(resp, out)
+        got = sha256_file(dest).lower()
+        if expected and got != expected:
+            dest.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"downloaded corpus file {dest.name} sha256 mismatch: got {got}, expected {expected}"
+            )
 
 
 def dir_size_bytes(root: Path, exclude_dirs=()) -> int:
@@ -169,6 +175,7 @@ class LocalLlamaServer:
                         return
             except Exception:
                 time.sleep(0.25)
+        self.stop()
         raise RuntimeError("timed out waiting for llama-server /health")
 
     def embed_texts(self, texts, batch_size=16):
@@ -383,8 +390,9 @@ def run_sync(
     embed_url: str,
     query_prefix: str,
     embed_managed: bool = False,
+    clean: bool = True,
 ):
-    if data_dir.exists():
+    if clean and data_dir.exists():
         shutil.rmtree(data_dir)
     cmd = [
         str(binary),
@@ -660,6 +668,7 @@ def main():
     ap.add_argument("--embed-url", type=str, default="", help="Optional existing OpenAI-compatible /v1 embedding URL")
     ap.add_argument("--show-misses", action="store_true", help="Print per-query misses to stderr")
     args = ap.parse_args()
+    args.binary = args.binary.resolve()
 
     corpus_manifest = json.loads((SCRIPT_DIR / "corpus.json").read_text(encoding="utf-8"))
     queries_data = json.loads((SCRIPT_DIR / "queries.json").read_text(encoding="utf-8"))
@@ -670,26 +679,12 @@ def main():
     work_dir = args.work_dir or Path(tempfile.mkdtemp(prefix="treedb_pdf_eval_"))
     work_dir.mkdir(parents=True, exist_ok=True)
     created_work_dir = args.work_dir is None
+    created_db_dirs = set()
+    synced_in_run = set()
 
     llama = None
     embed_url = args.embed_url.strip()
     embed_managed = False
-    if embed_url:
-        print(f"[embed] using external embedding server at {embed_url}", file=sys.stderr)
-    else:
-        # Warm up / locate cached llama-server so one shared Metal process serves all ablations cleanly.
-        llama_bin, gguf_path = find_cached_llama_assets()
-        if llama_bin is None or gguf_path is None:
-            print("[setup] running embed-warmup --preset embeddinggemma-2 ...", file=sys.stderr)
-            subprocess.run([str(args.binary), "embed-warmup", "--preset", "embeddinggemma-2"], check=True)
-            llama_bin, gguf_path = find_cached_llama_assets()
-        if llama_bin and gguf_path:
-            llama = LocalLlamaServer(llama_bin, gguf_path)
-            llama.start()
-            embed_url = llama.base_url
-            print(f"[embed] shared llama-server ready at {embed_url}", file=sys.stderr)
-        else:
-            embed_managed = True
 
     git_sha = ""
     try:
@@ -716,6 +711,23 @@ def main():
     code_prefix = "task: code retrieval | query: "
 
     try:
+        if embed_url:
+            print(f"[embed] using external embedding server at {embed_url}", file=sys.stderr)
+        else:
+            # Warm up / locate cached llama-server so one shared Metal process serves all ablations cleanly.
+            llama_bin, gguf_path = find_cached_llama_assets()
+            if llama_bin is None or gguf_path is None:
+                print("[setup] running embed-warmup --preset embeddinggemma-2 ...", file=sys.stderr)
+                subprocess.run([str(args.binary), "embed-warmup", "--preset", "embeddinggemma-2"], check=True)
+                llama_bin, gguf_path = find_cached_llama_assets()
+            if llama_bin and gguf_path:
+                llama = LocalLlamaServer(llama_bin, gguf_path)
+                llama.start()
+                embed_url = llama.base_url
+                print(f"[embed] shared llama-server ready at {embed_url}", file=sys.stderr)
+            else:
+                embed_managed = True
+
         # 1. Chunk size & overlap ablation
         if args.suite in ("all", "chunk_size"):
             chunk_configs = [
@@ -728,6 +740,8 @@ def main():
             for sz, ov in chunk_configs:
                 label = f"{sz}/{ov}"
                 db_dir = work_dir / f"db_chunk_{sz}_{ov}"
+                if not db_dir.exists():
+                    created_db_dirs.add(db_dir)
                 print(f"[ablation:chunk_size] syncing {label} ...", file=sys.stderr)
                 sync_info = run_sync(
                     args.binary,
@@ -738,7 +752,9 @@ def main():
                     embed_url=embed_url,
                     query_prefix=corpus_prefix,
                     embed_managed=embed_managed,
+                    clean=True,
                 )
+                synced_in_run.add(db_dir)
                 mode_metrics = eval_modes_via_mcp(
                     args.binary,
                     args.corpus_dir,
@@ -775,13 +791,17 @@ def main():
                     for det in mode_metrics["hybrid"]["details"]:
                         if det["rr"] < 1.0:
                             print(f"    [miss/subopt] {det['id']} ({det['category']}) rr={det['rr']} top3={det['top3']}", file=sys.stderr)
-                if not args.keep_dbs and sz != args.default_chunk_size:
+                if not args.keep_dbs and sz != args.default_chunk_size and db_dir in created_db_dirs:
                     shutil.rmtree(db_dir, ignore_errors=True)
+                    created_db_dirs.discard(db_dir)
             results["ablations"]["chunk_size"] = cs_results
 
-        # Ensure default DB exists for prefix / embed_text / default runs
+        # Ensure default DB is freshly synced (incremental when retained from an earlier run
+        # so treedb-repo-mcp checks ChunkConfigFingerprint and rebuilds automatically if stale).
         default_db = work_dir / f"db_chunk_{args.default_chunk_size}_{args.default_chunk_overlap}"
-        if not default_db.exists():
+        if default_db not in synced_in_run:
+            if not default_db.exists():
+                created_db_dirs.add(default_db)
             sync_info = run_sync(
                 args.binary,
                 args.corpus_dir,
@@ -791,7 +811,9 @@ def main():
                 embed_url=embed_url,
                 query_prefix=corpus_prefix,
                 embed_managed=embed_managed,
+                clean=False,
             )
+            synced_in_run.add(default_db)
         else:
             sync_info = None
 
@@ -829,7 +851,9 @@ def main():
                 ("code_retrieval", code_prefix, work_dir / "db_prefix_code"),
                 ("search_result", corpus_prefix, default_db),
             ]:
-                if not db_p.exists():
+                if db_p not in synced_in_run:
+                    if not db_p.exists():
+                        created_db_dirs.add(db_p)
                     run_sync(
                         args.binary,
                         args.corpus_dir,
@@ -839,7 +863,9 @@ def main():
                         embed_url=embed_url,
                         query_prefix=pval,
                         embed_managed=embed_managed,
+                        clean=False,
                     )
+                    synced_in_run.add(db_p)
                 mm = eval_modes_via_mcp(
                     args.binary,
                     args.corpus_dir,
@@ -864,8 +890,9 @@ def main():
                     f"hyb_r5={entry['hybrid']['recall_at_5']:.4f}",
                     file=sys.stderr,
                 )
-                if not args.keep_dbs and db_p != default_db:
+                if not args.keep_dbs and db_p != default_db and db_p in created_db_dirs:
                     shutil.rmtree(db_p, ignore_errors=True)
+                    created_db_dirs.discard(db_p)
             results["ablations"]["query_prefix"] = prefix_runs
 
         # 3. embedText ablation (raw body vs contextual header + HTML table flattening)
@@ -894,7 +921,7 @@ def main():
             if created_work_dir:
                 shutil.rmtree(work_dir, ignore_errors=True)
             else:
-                for p in work_dir.glob("db_*"):
+                for p in created_db_dirs:
                     shutil.rmtree(p, ignore_errors=True)
 
     output_str = json.dumps(results, indent=2)
