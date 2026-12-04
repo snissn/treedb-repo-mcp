@@ -1,6 +1,6 @@
 ---
 name: treedb-doc-corpus
-description: "Navigate local PDF and rich-document corpora (DOCX, XLSX, PPTX, HTML, EPUB, Markdown) with TreeDB MCP in minimal tokens: O(1) TOC and figure/table captions via get_file_context(outline=true), targeted search_code/phrase_search with author/page_min/page_max filters, TreeDB-native citation graphs via doc_graph, bounded page slices via get_file_context(start_page, end_page), and selective include_image=true visual verification only when inspecting figures or tables."
+description: "Navigate local PDF and rich-document corpora (DOCX, XLSX, PPTX, HTML, EPUB, Markdown) with TreeDB MCP in minimal tokens: O(1) TOC and figure/table captions via get_file_context(outline=true), targeted search/phrase_search with author/page_min/page_max filters, TreeDB-native citation graphs via doc_graph, bounded page slices via get_file_context(start_page, end_page), and selective include_image=true visual verification only when inspecting figures or tables."
 ---
 <!-- treedb-managed-skill: treedb-doc-corpus v1 -->
 
@@ -12,7 +12,7 @@ Use `treedb` MCP tools **first** whenever researching, auditing, or synthesizing
 
 1. **Discover mounted corpora (`list_repos`):**
    - Call `list_repos` first to see mounted corpora (`source_kind="corpus"`, `index_pdfs`, `index_rich_docs`) and their canonical names.
-   - Use `search_code(repo=..., path_prefix=..., path_glob="*.pdf")` (omitting `query`) to list corpus files directly from TreeDB's B-tree index without shell `find`.
+   - Use `doc_graph(repo=..., mode="summary")` or `search(repo=..., query="...", response_mode="locations", ext="pdf")` (all available in `--profile=docs`) to discover candidate documents without shell `find`. (In `--profile=full`, `search_code(repo=..., path_glob="*.pdf")` also lists files directly.)
 2. **Step 1 — O(1) Document Outline & Caption Anchors (`get_file_context(outline=true)`):**
    - Before reading any pages of a candidate PDF or rich document, call:
      ```json
@@ -31,7 +31,7 @@ Use `treedb` MCP tools **first** whenever researching, auditing, or synthesizing
      - `doc_graph(repo="<corpus>", mode="cited_by", target="arxiv:1706.03762")` (or `path="papers/base.pdf"`) — documents citing a target.
      - `doc_graph(repo="<corpus>", mode="path", path="papers/a.pdf", target_path="papers/b.pdf")` — shortest citation chain between two documents.
 5. **Step 4 — Bounded Page-Window Reads (`get_file_context(start_page, end_page)`):**
-   - Fetch only the exact page range identified by `outline=true`, `search_code`, or `doc_graph`:
+   - Fetch only the exact page range identified by `outline=true`, `search`, or `doc_graph`:
      ```json
      {"repo": "<corpus>", "path": "papers/example.pdf", "start_page": 4, "end_page": 6}
      ```
