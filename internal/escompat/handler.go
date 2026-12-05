@@ -422,6 +422,12 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 	if fetchK < 50 {
 		fetchK = 50
 	}
+	if clauseHasSelectivePostFilter(req.Query) {
+		fetchK = window * 10
+		if fetchK < 100 {
+			fetchK = 100
+		}
+	}
 	if fetchK > maxResultWindow {
 		fetchK = maxResultWindow
 	}
@@ -1031,6 +1037,42 @@ func defaultOpOr(op string) string {
 	return "or"
 }
 
+func clauseHasSelectivePostFilter(c *QueryClause) bool {
+	if c == nil || c.Kind == QueryMatchAll {
+		return false
+	}
+	switch c.Kind {
+	case QueryBool:
+		if c.Bool == nil {
+			return false
+		}
+		if len(c.Bool.Filter) > 0 || len(c.Bool.MustNot) > 0 {
+			return true
+		}
+		if len(c.Bool.Must) > 1 || len(c.Bool.Should) > 1 {
+			return true
+		}
+		if c.Bool.HasMinimumShouldMatch && c.Bool.MinimumShouldMatch > 0 && len(c.Bool.Should) > 0 {
+			return true
+		}
+		for _, m := range c.Bool.Must {
+			if clauseHasSelectivePostFilter(m) {
+				return true
+			}
+		}
+		for _, s := range c.Bool.Should {
+			if clauseHasSelectivePostFilter(s) {
+				return true
+			}
+		}
+		return false
+	case QueryTerm, QueryTerms, QueryRange, QueryPrefix, QuerySimpleQueryString:
+		return true
+	default:
+		return false
+	}
+}
+
 func clauseNeedsPostFilter(c *QueryClause) bool {
 	if c == nil || c.Kind == QueryMatchAll {
 		return false
@@ -1352,6 +1394,7 @@ func searchESCustomCollection(
 	opts := collections.TextSearchOptions{
 		IndexName:        store.TextIndexName,
 		TopK:             probeK,
+		ResultMode:       collections.TextSearchResultModeScoreOnly,
 		IncludeDocuments: true,
 		DocumentFetchOptions: collections.DocumentFetchOptions{
 			Context: ctx,
