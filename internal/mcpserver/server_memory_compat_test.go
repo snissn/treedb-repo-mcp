@@ -1185,6 +1185,34 @@ func TestServerMemoryCompatNaturalKeysAndLegacyFallback(t *testing.T) {
 		t.Fatalf("unexpected open_nodes(legacy) graph: %+v", legGraph)
 	}
 
+	// An entity whose literal name matches a legacy 24-hex hash suffix must use the
+	// hashed sm_ent_h_ namespace so it coexists cleanly with the legacy record.
+	collidingHexName := hex.EncodeToString(legASum[:12])
+	txt, isErr = callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": collidingHexName, "entityType": "HexName", "observations": []string{"hex-obs"}},
+		},
+	})
+	if isErr {
+		t.Fatalf("create_entities(collidingHexName): %s", txt)
+	}
+	hexNameSum := sha256.Sum256([]byte("ent\x00" + collidingHexName))
+	hexNameID := "sm_ent_h_" + hex.EncodeToString(hexNameSum[:12])
+	if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(hexNameID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected hashed entity doc %q for 24-hex name (err=%v len=%d)", hexNameID, err, len(raw))
+	}
+	txt, isErr = callMCPTool(t, srv, "open_nodes", map[string]any{"names": []string{legAName, collidingHexName}})
+	if isErr {
+		t.Fatalf("open_nodes(legacy + collidingHexName): %s", txt)
+	}
+	var coexistGraph testSMGraph
+	if err := json.Unmarshal([]byte(txt), &coexistGraph); err != nil {
+		t.Fatalf("decode open_nodes(coexist): %v", err)
+	}
+	if len(coexistGraph.Entities) != 2 {
+		t.Fatalf("expected both LegacyAlpha and %s to coexist, got %+v", collidingHexName, coexistGraph.Entities)
+	}
+
 	// Duplicate create_entities ignores legacy entity without creating a natural-key duplicate.
 	txt, isErr = callMCPTool(t, srv, "create_entities", map[string]any{
 		"entities": []map[string]any{

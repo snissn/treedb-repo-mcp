@@ -119,8 +119,21 @@ func legacyServerMemoryEntityID(name string) string {
 	return "sm_ent_" + hex.EncodeToString(sum[:12])
 }
 
+func isLowerHex24(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	for i := 0; i < 24; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func serverMemoryEntityID(name string) string {
-	if len(name) > 0 && len(name) <= 180 && strings.IndexByte(name, 0) < 0 && !strings.HasPrefix(name, "h_") {
+	if len(name) > 0 && len(name) <= 180 && strings.IndexByte(name, 0) < 0 && !strings.HasPrefix(name, "h_") && !isLowerHex24(name) {
 		return "sm_ent_" + name
 	}
 	sum := sha256.Sum256([]byte("ent\x00" + name))
