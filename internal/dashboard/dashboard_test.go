@@ -1226,3 +1226,65 @@ func TestDashboard_TraceAPIsAndDisabledFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardTraceExplorerAndAgentsNoInlineOnclickXSS(t *testing.T) {
+	h := NewStandalone(nil, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard: expected 200, got %d", rec.Code)
+	}
+	html := rec.Body.String()
+
+	// Ensure Trace Explorer and Active Agents never interpolate untrusted IDs
+	// or commands into inline onclick="..." JS strings.
+	forbidden := []string{
+		`onclick="loadTraceTree(`,
+		`onclick="selectTraceSpan(`,
+		`onclick="openTracesForAgent(`,
+		`onclick="copyResumeCommand(`,
+	}
+	for _, bad := range forbidden {
+		if strings.Contains(html, bad) {
+			t.Fatalf("XSS regression: found inline handler %q in dashboard HTML", bad)
+		}
+	}
+
+	// Verify each dynamic renderer function block has zero inline onclick= attributes.
+	renderers := []struct {
+		start string
+		end   string
+	}{
+		{"function renderAgentCard(", "function groupAgentsWithSubagents("},
+		{"function renderTraceRollups(", "function renderTraceList("},
+		{"function renderTraceList(", "async function loadTraceTree("},
+		{"function renderTraceWaterfall(", "function selectTraceSpan("},
+	}
+	for _, r := range renderers {
+		sIdx := strings.Index(html, r.start)
+		if sIdx < 0 {
+			t.Fatalf("missing renderer %q in dashboard HTML", r.start)
+		}
+		eIdx := strings.Index(html[sIdx:], r.end)
+		if eIdx < 0 {
+			t.Fatalf("missing end marker %q after %q", r.end, r.start)
+		}
+		body := html[sIdx : sIdx+eIdx]
+		if strings.Contains(body, "onclick=") {
+			t.Fatalf("XSS regression: inline onclick= found inside %s", r.start)
+		}
+	}
+
+	// Verify delegated click listener and data-* attributes are wired.
+	for _, required := range []string{
+		`addEventListener('click'`,
+		`data-trace-id="${esc(`,
+		`data-span-id="${esc(`,
+		`data-session-id="${esc(`,
+		`data-resume-cmd="${esc(`,
+	} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("expected delegated data-* wiring %q in dashboard HTML", required)
+		}
+	}
+}

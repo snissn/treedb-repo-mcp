@@ -113,6 +113,7 @@ func stripSpanPayloads(rec *SpanRecord) {
 	rec.OutputText = ""
 	rec.ToolArgsJSON = ""
 	rec.ToolResultText = ""
+	rec.ErrorMessage = ""
 	rec.AttributesJSON = ""
 	rec.PayloadStripped = true
 }
@@ -300,14 +301,14 @@ func spanMatchesQuery(rec *SpanRecord, qLow string, includePayloads bool) bool {
 		containsFold(rec.OpName, qLow) ||
 		containsFold(rec.Model, qLow) ||
 		containsFold(rec.ToolName, qLow) ||
-		containsFold(rec.ErrorType, qLow) ||
-		containsFold(rec.ErrorMessage, qLow) {
+		containsFold(rec.ErrorType, qLow) {
 		return true
 	}
 	if !includePayloads {
 		return false
 	}
-	return containsFold(rec.InputText, qLow) ||
+	return containsFold(rec.ErrorMessage, qLow) ||
+		containsFold(rec.InputText, qLow) ||
 		containsFold(rec.OutputText, qLow) ||
 		containsFold(rec.ToolArgsJSON, qLow) ||
 		containsFold(rec.ToolResultText, qLow) ||
@@ -679,10 +680,14 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 			}
 			g, ok := errGroups[et]
 			if !ok {
+				sampleMsg := rec.ErrorMessage
+				if f.scope != nil && f.scope.redactPayloads {
+					sampleMsg = ""
+				}
 				g = &ErrorGroup{
 					ErrorType:     et,
 					SampleTraceID: rec.TraceID,
-					SampleMessage: rec.ErrorMessage,
+					SampleMessage: sampleMsg,
 				}
 				errGroups[et] = g
 			}
@@ -742,36 +747,50 @@ func percentileInt64(sorted []int64, p float64) int64 {
 }
 
 // scanFilteredSpans executes an index-assisted bounded scan of spans in newest-first
-// order, calling visit for each matching SpanRecord up to f.maxScanSpans.
+// order, calling visit for each matching SpanRecord up to f.maxScanSpans without
+// materializing unbounded index posting lists or full time-range slices.
 func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, visit func(*SpanRecord)) (int, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed || s.spansCol == nil {
 		return 0, false, errors.New("traces: store is closed")
 	}
+	if f.sinceNs > 0 && f.untilNs > 0 && f.sinceNs > f.untilNs {
+		return 0, false, nil
+	}
 
-	// 1. Narrow candidates via selective equality secondary indexes when available.
-	var idSets [][][]byte
+	// 1. Probe selective equality secondary indexes with a strict upper bound
+	// (FindByIndexValueLimit) so large posting lists are never materialized.
+	// Any equality index whose complete posting list fits within maxScanSpans
+	// can drive a direct bounded lookup without scanning start_ns_desc.
+	eqLimit := f.maxScanSpans
+	var completeSets [][][]byte
+	emptyResult := false
 	addEqIdx := func(indexName, val string) error {
-		if val == "" {
+		if val == "" || emptyResult {
 			return nil
 		}
-		ids, err := s.spansCol.FindByIndexValue(indexName, val)
+		ids, more, err := s.spansCol.FindByIndexValueLimit(indexName, val, eqLimit)
 		if err != nil {
 			return fmt.Errorf("traces: index %s: %w", indexName, err)
 		}
-		idSets = append(idSets, ids)
+		if len(ids) == 0 {
+			emptyResult = true
+			return nil
+		}
+		if !more {
+			completeSets = append(completeSets, ids)
+		}
 		return nil
 	}
-	if f.scope != nil && f.scope.tenantID != "" {
-		if err := addEqIdx("tenant_id", f.scope.tenantID); err != nil {
-			return 0, false, err
-		}
-	}
+	// Probe most selective indexes first.
 	if err := addEqIdx("session_id", f.sessionID); err != nil {
 		return 0, false, err
 	}
 	if err := addEqIdx("agent_id", f.agentID); err != nil {
+		return 0, false, err
+	}
+	if err := addEqIdx("tool_name", f.toolName); err != nil {
 		return 0, false, err
 	}
 	if err := addEqIdx("repo", f.repo); err != nil {
@@ -780,80 +799,73 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 	if err := addEqIdx("model", f.model); err != nil {
 		return 0, false, err
 	}
-	if err := addEqIdx("tool_name", f.toolName); err != nil {
-		return 0, false, err
+	if f.scope != nil && f.scope.tenantID != "" {
+		if err := addEqIdx("tenant_id", f.scope.tenantID); err != nil {
+			return 0, false, err
+		}
 	}
 	if err := addEqIdx("status", f.status); err != nil {
 		return 0, false, err
 	}
+	if emptyResult {
+		return 0, false, nil
+	}
 
-	var allowedIDs map[string]struct{}
-	if len(idSets) > 0 {
-		candidateIDs := intersectSpanIDs(idSets)
+	if len(completeSets) > 0 {
+		candidateIDs := intersectSpanIDs(completeSets)
 		if len(candidateIDs) == 0 {
 			return 0, false, nil
 		}
-		// Fast path: when equality index intersection is already <= maxScanSpans,
-		// read those candidates directly without scanning start_ns.
-		if len(candidateIDs) <= f.maxScanSpans {
-			reader, err := doccodec.NewReader(s.spansCol)
-			if err != nil {
-				return 0, false, err
-			}
-			defer reader.Close()
+		reader, err := doccodec.NewReader(s.spansCol)
+		if err != nil {
+			return 0, false, err
+		}
+		defer reader.Close()
 
-			var rawBuf, scratch []byte
-			var rec SpanRecord
-			matched := 0
-			for _, id := range candidateIDs {
-				if err := ctx.Err(); err != nil {
-					return matched, false, err
-				}
-				doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
-				rawBuf = buf
-				if err != nil {
-					return matched, false, err
-				}
-				if !found || len(doc) == 0 {
-					continue
-				}
-				if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-					return matched, false, err
-				}
-				if !f.matches(&rec) {
-					continue
-				}
-				matched++
-				visit(&rec)
-			}
-			return matched, false, nil
-		}
-		allowedIDs = make(map[string]struct{}, len(candidateIDs))
+		var rawBuf, scratch []byte
+		var rec SpanRecord
+		matched := 0
 		for _, id := range candidateIDs {
-			allowedIDs[string(id)] = struct{}{}
+			if err := ctx.Err(); err != nil {
+				return matched, false, err
+			}
+			doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
+			rawBuf = buf
+			if err != nil {
+				return matched, false, err
+			}
+			if !found || len(doc) == 0 {
+				continue
+			}
+			if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
+				return matched, false, err
+			}
+			if !f.matches(&rec) {
+				continue
+			}
+			matched++
+			visit(&rec)
 		}
+		return matched, false, nil
 	}
 
-	// 2. Fetch candidate IDs in start_ns ascending order via TreeDB range index
-	// (TreeDB collections index range scans are ascending-only), then iterate in
-	// reverse (newest-first) up to maxScanSpans matching spans.
+	// 2. Stream candidate IDs in newest-first order via the descending timestamp
+	// index (`start_ns_desc = math.MaxInt64 - start_ns`) using bounded
+	// ScanIndexRange so we never materialize the full index into a Go slice.
+	maxInspect := f.maxScanSpans * 5
+	if maxInspect < 50 {
+		maxInspect = 50
+	}
 	opts := collections.IndexRangeOptions{
 		Lower: collections.IndexRangeBound{Unbounded: true},
 		Upper: collections.IndexRangeBound{Unbounded: true},
-	}
-	if f.sinceNs > 0 {
-		opts.Lower = collections.IndexRangeBound{Value: f.sinceNs, Inclusive: true}
+		Limit: maxInspect,
 	}
 	if f.untilNs > 0 {
-		opts.Upper = collections.IndexRangeBound{Value: f.untilNs, Inclusive: true}
+		opts.Lower = collections.IndexRangeBound{Value: startNsDesc(f.untilNs), Inclusive: true}
 	}
-
-	rangeIDs, _, scanErr := s.spansCol.FindByIndexRange("start_ns", opts)
-	if scanErr != nil {
-		return 0, false, fmt.Errorf("traces: scan start_ns: %w", scanErr)
-	}
-	if len(rangeIDs) == 0 {
-		return 0, false, nil
+	if f.sinceNs > 0 {
+		opts.Upper = collections.IndexRangeBound{Value: startNsDesc(f.sinceNs), Inclusive: true}
 	}
 
 	reader, err := doccodec.NewReader(s.spansCol)
@@ -865,48 +877,39 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 	var rawBuf, scratch []byte
 	var rec SpanRecord
 	matched := 0
-	inspected := 0
 	truncated := false
-	maxInspect := f.maxScanSpans * 5
-	if maxInspect < 100000 {
-		maxInspect = 100000
-	}
 
-	for i := len(rangeIDs) - 1; i >= 0; i-- {
+	rangeTruncated, scanErr := s.spansCol.ScanIndexRange("start_ns_desc", opts, func(id []byte) (bool, error) {
 		if err := ctx.Err(); err != nil {
-			return matched, truncated, err
-		}
-		id := rangeIDs[i]
-		if allowedIDs != nil {
-			if _, ok := allowedIDs[string(id)]; !ok {
-				continue
-			}
-		}
-		inspected++
-		if inspected > maxInspect {
-			truncated = true
-			break
+			return false, err
 		}
 		doc, buf, found, err := reader.GetIntoJSON(id, rawBuf)
 		rawBuf = buf
 		if err != nil {
-			return matched, truncated, err
+			return false, err
 		}
 		if !found || len(doc) == 0 {
-			continue
+			return true, nil
 		}
 		if err := s.decodeSpanForScan(ctx, doc, &rec, &scratch, f.needPayloads); err != nil {
-			return matched, truncated, err
+			return false, err
 		}
 		if !f.matches(&rec) {
-			continue
+			return true, nil
 		}
 		if matched >= f.maxScanSpans {
 			truncated = true
-			break
+			return false, nil
 		}
 		matched++
 		visit(&rec)
+		return true, nil
+	})
+	if scanErr != nil {
+		return matched, truncated, fmt.Errorf("traces: scan start_ns_desc: %w", scanErr)
+	}
+	if rangeTruncated {
+		truncated = true
 	}
 	return matched, truncated, nil
 }

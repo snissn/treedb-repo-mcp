@@ -1743,7 +1743,7 @@ let globalWindow = '24h';
 
 function esc(s) {
   return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function debounce(fn, ms) {
@@ -2250,7 +2250,7 @@ function renderAgentCard(a, kids, showRepoLabel) {
     : '';
   const resumeCmd = a.resume_command || (a.session_id ? `agy --resume ${a.session_id}` : '');
   const resumeBtnHTML = resumeCmd
-    ? `<button class="sm" data-resume="${esc(resumeCmd)}" onclick="copyResumeCommand(this)" title="${esc(resumeCmd)}">Copy agy --resume</button>`
+    ? `<button type="button" class="sm" data-action="copy-resume" data-resume-cmd="${esc(resumeCmd)}" title="${esc(resumeCmd)}">Copy agy --resume</button>`
     : '';
 
   return `
@@ -2267,9 +2267,9 @@ function renderAgentCard(a, kids, showRepoLabel) {
         <span>${footParts.join(' · ') || esc(a.status || '—')}</span>
         <span class="ac-actions">
           ${resumeBtnHTML}
-          <button class="sm" data-agent="${esc(a.agent_id)}" data-session="${esc(a.session_id || '')}" onclick="openTracesForAgent(this.dataset.agent, this.dataset.session)">View Traces</button>
-          <button class="sm" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}" onclick="openQuickPushBtn(this)">Msg</button>
-          <button class="sm" data-agent="${esc(a.agent_id)}" onclick="filterByAgent(this.dataset.agent)">Filter</button>
+          <button type="button" class="sm" data-action="view-traces" data-agent-id="${esc(a.agent_id)}" data-session-id="${esc(a.session_id || '')}">View Traces</button>
+          <button type="button" class="sm" data-action="quick-push" data-agent="${esc(a.agent_id)}" data-repo="${esc(a.repo || '')}" data-task="${esc(a.task_ref || '')}" data-hint="${esc(pushHint)}">Msg</button>
+          <button type="button" class="sm" data-action="filter-agent" data-agent-id="${esc(a.agent_id)}">Filter</button>
         </span>
       </div>
       ${doneKidsHTML}
@@ -2891,7 +2891,7 @@ function switchAnalyticsTab(tab) {
 }
 
 function copyResumeCommand(btn) {
-  const cmd = btn && btn.dataset ? (btn.dataset.resume || '') : '';
+  const cmd = btn && btn.dataset ? (btn.dataset.resumeCmd || btn.dataset.resume || '') : '';
   if (!cmd) return;
   const done = () => {
     const prev = btn.textContent;
@@ -2993,7 +2993,7 @@ function renderTraceRollups(r) {
   if (errStrip) {
     const errs = r.top_errors || [];
     errStrip.innerHTML = errs.map(e =>
-      `<button type="button" class="sm" onclick="loadTraceTree('${esc(e.sample_trace_id)}')" title="${esc(e.sample_message || e.error_type)}"><span class="badge b-red">${esc(e.error_type)}</span> &times;${Number(e.count || 0)}</button>`
+      `<button type="button" class="sm" data-action="open-trace" data-trace-id="${esc(e.sample_trace_id)}" title="${esc(e.sample_message || e.error_type)}"><span class="badge b-red">${esc(e.error_type)}</span> &times;${Number(e.count || 0)}</button>`
     ).join(' ');
   }
 }
@@ -3011,7 +3011,7 @@ function renderTraceList(traces, truncated) {
     const stBadge = t.status === 'error' ? `<span class="badge b-red">${esc(t.error_type || 'error')}</span>` : `<span class="badge b-green">ok</span>`;
     const startISO = t.start_ns ? new Date(Number(t.start_ns) / 1e6).toISOString() : '';
     return `
-      <tr onclick="loadTraceTree('${esc(t.trace_id)}')" style="cursor:pointer">
+      <tr data-action="open-trace" data-trace-id="${esc(t.trace_id)}" style="cursor:pointer">
         <td class="mono">${esc(t.trace_id.slice(0, 16))}</td>
         <td><strong>${esc(t.root_op_name || 'trace')}</strong>${t.model ? `<div class="muted mono" style="font-size:11px">${esc(shortModel(t.model))}</div>` : ''}</td>
         <td>${esc(t.agent_id || '—')}${t.repo ? `<div class="muted mono" style="font-size:11px">${esc(t.repo)}</div>` : ''}</td>
@@ -3071,7 +3071,7 @@ function renderTraceWaterfall(tree) {
       const tok = Number(sp.input_tokens || 0) + Number(sp.output_tokens || 0);
       const meta = `${Number(sp.duration_ms || 0)}ms${tok > 0 ? ' · ' + fmtTokens(tok) : ''}${Number(sp.cost_usd || 0) > 0 ? ' · $' + Number(sp.cost_usd).toFixed(4) : ''}`;
       rows.push(`
-        <div class="wf-row" data-span-id="${esc(sp.span_id)}" onclick="selectTraceSpan('${esc(sp.span_id)}')">
+        <div class="wf-row" data-action="select-span" data-span-id="${esc(sp.span_id)}">
           <div class="wf-label" style="padding-left:${depth * 14}px" title="${esc(label)}">${depth > 0 ? '↳ ' : ''}${esc(label)}</div>
           <div class="wf-track"><div class="${barCls}" style="left:${relLeft.toFixed(2)}%;width:${widthPct.toFixed(2)}%"></div></div>
           <div class="wf-meta">${esc(meta)}</div>
@@ -3104,6 +3104,27 @@ function selectTraceSpan(spanId) {
   drawer.innerHTML = `<div class="mono" style="font-size:11.5px;margin-bottom:6px"><strong>${esc(sp.span_id)}</strong> · ${esc(sp.model || sp.tool_name || sp.op_name || '')} · ${Number(sp.duration_ms || 0)} ms</div>${sections.join('')}`;
   drawer.classList.remove('hidden');
 }
+
+// Delegated click handler for Active Agents and Trace Explorer dynamic rows/buttons.
+// Keeps untrusted trace/span/session/agent identifiers out of inline JS onclick handlers.
+document.addEventListener('click', (ev) => {
+  const el = ev.target && ev.target.closest ? ev.target.closest('[data-action]') : null;
+  if (!el) return;
+  const action = el.dataset.action;
+  if (action === 'open-trace') {
+    loadTraceTree(el.dataset.traceId || '');
+  } else if (action === 'select-span') {
+    selectTraceSpan(el.dataset.spanId || '');
+  } else if (action === 'view-traces') {
+    openTracesForAgent(el.dataset.agentId || '', el.dataset.sessionId || '');
+  } else if (action === 'copy-resume') {
+    copyResumeCommand(el);
+  } else if (action === 'quick-push') {
+    openQuickPushBtn(el);
+  } else if (action === 'filter-agent') {
+    filterByAgent(el.dataset.agentId || '');
+  }
+});
 
 function fmtTokens(n) {
   const v = Number(n || 0);

@@ -343,6 +343,162 @@ func TestTraceQuery_CycleSafeAndOrphanTreeReconstruction(t *testing.T) {
 	}
 }
 
+func TestTraceQuery_RedactPayloadsIncludesErrorMessage(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	const secretErr = "private-customer-ssn-12345 in upstream response"
+	if _, err := ts.WriteSpans(ctx, []SpanRecord{
+		{
+			TraceID:        "tr-err-redact",
+			SpanID:         "sp-err-1",
+			Repo:           "snissn/repo-a",
+			OpName:         "tool.call",
+			ToolName:       "fetch_secret",
+			Status:         "error",
+			ErrorType:      "upstream_500",
+			ErrorMessage:   secretErr,
+			StartNs:        base.UnixNano(),
+			DurationMs:     150,
+			TenantID:       "tenant-a",
+			InputText:      "prompt text",
+			OutputText:     "output text",
+			ToolArgsJSON:   `{"k":"v"}`,
+			ToolResultText: "raw result",
+			AttributesJSON: `{"a":1}`,
+		},
+	}); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// 1. Unredacted queries see ErrorMessage, SampleMessage, and can search ErrorMessage.
+	unredactedScope := &SecurityContext{TenantID: "tenant-a", RedactPayloads: false}
+	treePlain, found, err := ts.GetTraceTree(ctx, "tr-err-redact", unredactedScope)
+	if err != nil || !found || treePlain.Roots[0].Span.ErrorMessage != secretErr {
+		t.Fatalf("expected unredacted ErrorMessage, found=%v err=%v", found, err)
+	}
+	rollPlain, err := ts.ComputeRollups(ctx, RollupQuery{
+		SinceNs: base.Add(-time.Minute).UnixNano(),
+		UntilNs: base.Add(time.Minute).UnixNano(),
+		Scope:   unredactedScope,
+	})
+	if err != nil || len(rollPlain.TopErrors) != 1 || rollPlain.TopErrors[0].SampleMessage != secretErr {
+		t.Fatalf("expected unredacted SampleMessage, got %+v err=%v", rollPlain.TopErrors, err)
+	}
+	listPlain, err := ts.ListTraces(ctx, ListTracesQuery{
+		Query: "private-customer-ssn-12345",
+		Scope: unredactedScope,
+	})
+	if err != nil || len(listPlain.Traces) != 1 {
+		t.Fatalf("expected unredacted q= search to match ErrorMessage, got %+v err=%v", listPlain.Traces, err)
+	}
+
+	// 2. RedactPayloads=true strips ErrorMessage from GetTraceTree, clears SampleMessage
+	// in ComputeRollups (while preserving ErrorType/Count/SampleTraceID), and excludes
+	// ErrorMessage from q= search matching.
+	redactedScope := &SecurityContext{TenantID: "tenant-a", RedactPayloads: true}
+	treeRedacted, found, err := ts.GetTraceTree(ctx, "tr-err-redact", redactedScope)
+	if err != nil || !found {
+		t.Fatalf("GetTraceTree redacted: found=%v err=%v", found, err)
+	}
+	sp := treeRedacted.Roots[0].Span
+	if sp.ErrorMessage != "" || sp.InputText != "" || sp.OutputText != "" ||
+		sp.ToolArgsJSON != "" || sp.ToolResultText != "" || sp.AttributesJSON != "" || !sp.PayloadStripped {
+		t.Fatalf("expected ErrorMessage and all payload fields stripped under RedactPayloads=true, got %+v", sp)
+	}
+
+	rollRedacted, err := ts.ComputeRollups(ctx, RollupQuery{
+		SinceNs: base.Add(-time.Minute).UnixNano(),
+		UntilNs: base.Add(time.Minute).UnixNano(),
+		Scope:   redactedScope,
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups redacted: %v", err)
+	}
+	if len(rollRedacted.TopErrors) != 1 {
+		t.Fatalf("expected 1 error group, got %+v", rollRedacted.TopErrors)
+	}
+	eg := rollRedacted.TopErrors[0]
+	if eg.ErrorType != "upstream_500" || eg.Count != 1 || eg.SampleTraceID != "tr-err-redact" || eg.SampleMessage != "" {
+		t.Fatalf("expected redacted ErrorGroup with empty SampleMessage and preserved metadata, got %+v", eg)
+	}
+
+	probe, err := ts.ListTraces(ctx, ListTracesQuery{
+		Query: "private-customer-ssn-12345",
+		Scope: redactedScope,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces redacted probe: %v", err)
+	}
+	if len(probe.Traces) != 0 {
+		t.Fatalf("expected redacted q= search NOT to match ErrorMessage, got %+v", probe.Traces)
+	}
+}
+
+func TestTraceQuery_BoundedIndexScanNoFullEnumeration(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTraceStore(t)
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	const total = 300
+	spans := make([]SpanRecord, 0, total)
+	for i := 0; i < total; i++ {
+		spans = append(spans, SpanRecord{
+			TraceID:    fmt.Sprintf("tr-%04d", i),
+			SpanID:     fmt.Sprintf("sp-%04d", i),
+			Repo:       "snissn/repo-a",
+			Client:     "agy",
+			Status:     "ok",
+			StartNs:    base.Add(time.Duration(i) * time.Second).UnixNano(),
+			DurationMs: 10,
+		})
+	}
+	if _, err := ts.WriteSpans(ctx, spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// 1. High-cardinality equality filters exceeding MaxScanSpans fall back to
+	// bounded newest-first start_ns_desc streaming and return the newest 8 traces.
+	res, err := ts.ListTraces(ctx, ListTracesQuery{
+		Repo:         "snissn/repo-a",
+		Status:       "ok",
+		MaxScanSpans: 8,
+		Limit:        10,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces bounded equality fallback: %v", err)
+	}
+	if !res.Truncated || res.ScannedSpans != 8 || len(res.Traces) != 8 {
+		t.Fatalf("expected truncated=true scanned=8 len=8, got truncated=%v scanned=%d len=%d", res.Truncated, res.ScannedSpans, len(res.Traces))
+	}
+	if res.Traces[0].TraceID != "tr-0299" || res.Traces[7].TraceID != "tr-0292" {
+		t.Fatalf("expected newest 8 traces tr-0299..tr-0292, got first=%s last=%s", res.Traces[0].TraceID, res.Traces[7].TraceID)
+	}
+
+	// 2. Non-matching secondary filter with small MaxScanSpans hits the bounded
+	// inspect cap (50 <= 300) and reports Truncated=true without scanning all 300 spans.
+	noMatch, err := ts.ListTraces(ctx, ListTracesQuery{
+		Client:       "nonexistent-client",
+		MaxScanSpans: 5,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces bounded non-match: %v", err)
+	}
+	if !noMatch.Truncated || noMatch.ScannedSpans != 0 || len(noMatch.Traces) != 0 {
+		t.Fatalf("expected truncated=true scanned=0 len=0, got %+v", noMatch)
+	}
+
+	// 3. Inverted time range short-circuits cleanly.
+	inv, err := ts.ListTraces(ctx, ListTracesQuery{
+		SinceNs: base.Add(100 * time.Second).UnixNano(),
+		UntilNs: base.Add(10 * time.Second).UnixNano(),
+	})
+	if err != nil || len(inv.Traces) != 0 || inv.Truncated {
+		t.Fatalf("expected empty non-truncated result for inverted window, got %+v err=%v", inv, err)
+	}
+}
+
 func BenchmarkTraceQuery_ListAndRollups_10kSpans(b *testing.B) {
 	ctx := context.Background()
 	ts, err := OpenTraceStore(filepath.Join(b.TempDir(), "bench-traces"), TraceStoreOptions{})

@@ -113,6 +113,7 @@ func (s *TraceStore) ensureCollections() error {
 		{Name: "tool_name", Field: "tool_name", ValueType: collections.IndexValueString},
 		{Name: "status", Field: "status", ValueType: collections.IndexValueString},
 		{Name: "start_ns", Field: "start_ns", ValueType: collections.IndexValueInt64},
+		{Name: "start_ns_desc", Field: "start_ns_desc", ValueType: collections.IndexValueInt64},
 		{Name: "tenant_id", Field: "tenant_id", ValueType: collections.IndexValueString},
 	}
 	meta := &collections.CollectionMeta{
@@ -204,6 +205,7 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		}
 		sp.TraceID = tid
 		sp.SpanID = sid
+		sp.StartNsDesc = startNsDesc(sp.StartNs)
 
 		if sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes) {
 			res.Redacted++
