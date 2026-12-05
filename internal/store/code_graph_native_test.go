@@ -371,3 +371,155 @@ func TestNativeCodeGraph_OversizedLosslessEdgeChunkingAndCleanup(t *testing.T) {
 		t.Fatalf("expected 0 callers after deleting oversized parent, got %d", remaining)
 	}
 }
+
+func TestNativeCodeGraph_ReachIndexBuildTruncateInvalidateAndReopen(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open rw: %v", err)
+	}
+
+	pProd := store.EncodeParentID("pkg/graph.go")
+	pTest := store.EncodeParentID("pkg/graph_test.go")
+	mkEdge := func(caller, callee, path, parent string, line int, isTest bool) store.NativeCodeGraphEdge {
+		return store.NativeCodeGraphEdge{
+			CallerName:          caller,
+			CallerLower:         strings.ToLower(caller),
+			CallerQualifiedName: caller,
+			CallerKind:          "func",
+			CallerStartLine:     line - 1,
+			CallerEndLine:       line + 2,
+			CalleeName:          callee,
+			CalleeLower:         strings.ToLower(callee),
+			CalleeQualifiedName: callee,
+			Lang:                "go",
+			Path:                path,
+			TopDir:              "pkg",
+			ParentID:            parent,
+			Line:                line,
+			IsTest:              isTest,
+			Snippet:             callee + "()",
+		}
+	}
+
+	// Graph:
+	//   D1A -> Seed, D1B -> Seed, TestSeed -> Seed
+	//   D2Diamond -> D1A, D2Diamond -> D1B (diamond), D1A -> D1B (cross-tier edge)
+	//   D3Top -> D2Diamond
+	//   Seed -> D1A (cycle back to seed)
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{
+		pProd: {
+			mkEdge("D1A", "Seed", "pkg/graph.go", pProd, 10, false),
+			mkEdge("D1B", "Seed", "pkg/graph.go", pProd, 20, false),
+			mkEdge("D1A", "D1B", "pkg/graph.go", pProd, 25, false),
+			mkEdge("D2Diamond", "D1A", "pkg/graph.go", pProd, 30, false),
+			mkEdge("D2Diamond", "D1B", "pkg/graph.go", pProd, 31, false),
+			mkEdge("D3Top", "D2Diamond", "pkg/graph.go", pProd, 40, false),
+			mkEdge("Seed", "D1A", "pkg/graph.go", pProd, 50, false),
+		},
+		pTest: {
+			mkEdge("TestSeed", "Seed", "pkg/graph_test.go", pTest, 10, true),
+		},
+	}, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+	}
+
+	if err := st.MarkNativeCodeGraphReady(); err != nil {
+		t.Fatalf("MarkNativeCodeGraphReady: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true after MarkNativeCodeGraphReady")
+	}
+
+	view, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	rec, found, err := view.GetCodeGraphReach("seed")
+	_ = view.Close()
+	if err != nil || !found {
+		t.Fatalf("GetCodeGraphReach(seed): found=%v err=%v", found, err)
+	}
+	if rec.Truncated {
+		t.Fatalf("expected Truncated=false for small graph, got true")
+	}
+	// D1: D1A, D1B, TestSeed (3); D2: D2Diamond (1, deduplicated across diamond and excluding D1A & Seed); D3: D3Top (1).
+	if len(rec.D1) != 3 || len(rec.D2) != 1 || len(rec.D3) != 1 {
+		t.Fatalf("unexpected reach tier counts: d1=%d d2=%d d3=%d rec=%+v", len(rec.D1), len(rec.D2), len(rec.D3), rec)
+	}
+	if rec.D2[0].CallerName != "D2Diamond" || rec.D3[0].CallerName != "D3Top" {
+		t.Fatalf("unexpected tier entries: d2=%+v d3=%+v", rec.D2, rec.D3)
+	}
+
+	// Hub truncation cap=3 should bound total entries to 3 and mark Truncated=true.
+	stats, err := st.RebuildCodeGraphReachIndexWithCap(3)
+	if err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndexWithCap(3): %v", err)
+	}
+	if stats.TruncatedSymbols == 0 {
+		t.Fatalf("expected TruncatedSymbols > 0 with cap=3, got %+v", stats)
+	}
+	view, err = st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot cap=3: %v", err)
+	}
+	truncRec, found, err := view.GetCodeGraphReach("seed")
+	_ = view.Close()
+	if err != nil || !found {
+		t.Fatalf("GetCodeGraphReach(seed) cap=3: found=%v err=%v", found, err)
+	}
+	if !truncRec.Truncated {
+		t.Fatalf("expected Truncated=true with cap=3, got false")
+	}
+	if total := len(truncRec.D1) + len(truncRec.D2) + len(truncRec.D3); total != 3 {
+		t.Fatalf("expected total entries == 3 under cap=3, got %d", total)
+	}
+
+	// Rebuild with default cap, compact, reopen read-only, and verify durability.
+	if _, err := st.RebuildCodeGraphReachIndex(); err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndex: %v", err)
+	}
+	if err := st.CompactStorage(context.Background()); err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close rw: %v", err)
+	}
+
+	ro, err := store.Open(cfg, true)
+	if err != nil {
+		t.Fatalf("open ro: %v", err)
+	}
+	if !ro.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true after reopen")
+	}
+	roView, err := ro.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot ro: %v", err)
+	}
+	roRec, found, err := roView.GetCodeGraphReach("seed")
+	_ = roView.Close()
+	_ = ro.Close()
+	if err != nil || !found || len(roRec.D1) != 3 || len(roRec.D2) != 1 || len(roRec.D3) != 1 {
+		t.Fatalf("unexpected ro reach record: found=%v err=%v rec=%+v", found, err, roRec)
+	}
+
+	// Mutating edges must invalidate the reach readiness marker so stale reach entries are never served.
+	rw2, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("reopen rw2: %v", err)
+	}
+	defer func() { _ = rw2.Close() }()
+	if err := rw2.ReplaceFileCodeGraphEdgesBatch(nil, nil, []string{pTest}); err != nil {
+		t.Fatalf("delete pTest: %v", err)
+	}
+	if rw2.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=false immediately after edge mutation")
+	}
+}
