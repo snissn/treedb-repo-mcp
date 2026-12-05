@@ -242,13 +242,14 @@ def _run_treedb_benchmark(
                 vec_hits_ok += 1
 
         # Scoped graph 1-hop traversal latency + exact hit verification
+        graph_limit = max(100, (scale // max(1, num_users)) + 16)
         graph_latencies: List[float] = []
         graph_hits_ok = 0
         for qi in query_indices:
             uid = payloads[qi]["user_id"]
             ent = f"entity_{qi % max(5, num_users)}"
             ts = time.perf_counter()
-            rels = graph.search(filters={"user_id": uid}, entities=[ent], limit=50)
+            rels = graph.search(filters={"user_id": uid}, entities=[ent], limit=graph_limit)
             graph_latencies.append(time.perf_counter() - ts)
             if any(r["destination"] == f"target_{qi}" for r in rels):
                 graph_hits_ok += 1
@@ -368,6 +369,7 @@ def _run_sqlite_json_baseline(
                 vec_hits_ok += 1
 
         # Scoped graph 1-hop traversal: load/scan JSON store
+        graph_limit = max(100, (scale // max(1, num_users)) + 16)
         graph_latencies: List[float] = []
         graph_hits_ok = 0
         for qi in query_indices:
@@ -380,7 +382,7 @@ def _run_sqlite_json_baseline(
                 r
                 for r in loaded.get(uid, [])
                 if r["source"] == ent or r["destination"] == ent
-            ]
+            ][:graph_limit]
             graph_latencies.append(time.perf_counter() - ts)
             if any(r["destination"] == f"target_{qi}" for r in rels):
                 graph_hits_ok += 1
