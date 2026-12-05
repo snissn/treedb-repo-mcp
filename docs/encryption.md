@@ -2,7 +2,7 @@
 
 `treedb-repo-mcp` supports **Tier-2 Envelope Field-Level Encryption** for sensitive `traces-db` span payloads (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) without modifying TreeDB's `mmap` B+Tree engine internals.
 
-When disabled (`TraceStoreOptions.PayloadCipher == nil`), `TraceStore` uses a zero-overhead plaintext fast path. When enabled with `crypto.EnvelopeCipher`, every sensitive payload field is compressed and authenticated-encrypted before persistence while span metadata and columnar `typed_column_part` OLAP rollups remain queryable with **zero decrypt calls**.
+When disabled (`TraceStoreOptions.PayloadCipher == nil`), `TraceStore` uses a zero-overhead plaintext fast path. When enabled with `crypto.EnvelopeCipher`, every sensitive payload field is compressed and authenticated-encrypted before persistence while span metadata and columnar `typed_column_part` OLAP rollups remain queryable with **zero decrypt calls** on redacted and metadata-only rollups (unredacted error samples are decrypted lazily when `RedactPayloads` is false).
 
 ---
 

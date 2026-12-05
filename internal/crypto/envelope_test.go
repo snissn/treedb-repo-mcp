@@ -316,6 +316,29 @@ func TestEnvelopeCipher_RevokeTenantDEKCryptoShredding(t *testing.T) {
 	}
 
 	// Reopen from disk and verify wrapped DEK was permanently scrubbed.
+	rawKeystore, err := os.ReadFile(ksPath)
+	if err != nil {
+		t.Fatalf("ReadFile keystore: %v", err)
+	}
+	if !bytes.Contains(rawKeystore, []byte(`"tenant-a"`)) {
+		t.Fatalf("expected revoked tenant-a record in keystore.json")
+	}
+	// Verify tenant-a's record on disk no longer contains wrapped_dek while tenant-b still does.
+	if got := bytes.Count(rawKeystore, []byte(`"wrapped_dek"`)); got != 1 {
+		t.Fatalf("expected exactly 1 wrapped_dek on disk (tenant-b only), got %d:\n%s", got, rawKeystore)
+	}
+	idxA := bytes.Index(rawKeystore, []byte(`"tenant_id": "tenant-a"`))
+	idxB := bytes.Index(rawKeystore, []byte(`"tenant_id": "tenant-b"`))
+	if idxA < 0 || idxB < 0 || idxA >= idxB {
+		t.Fatalf("expected tenant-a before tenant-b in keystore.json:\n%s", rawKeystore)
+	}
+	if bytes.Contains(rawKeystore[idxA:idxB], []byte(`"wrapped_dek"`)) {
+		t.Fatalf("expected wrapped_dek to be omitted on disk for revoked tenant-a:\n%s", rawKeystore)
+	}
+	if !bytes.Contains(rawKeystore[idxB:], []byte(`"wrapped_dek"`)) {
+		t.Fatalf("expected wrapped_dek to remain on disk for active tenant-b:\n%s", rawKeystore)
+	}
+
 	ks2, err := OpenKeyStore(ksPath, prov, "kek-1")
 	if err != nil {
 		t.Fatalf("reopen KeyStore: %v", err)
@@ -326,6 +349,71 @@ func TestEnvelopeCipher_RevokeTenantDEKCryptoShredding(t *testing.T) {
 	}
 	if _, err := cipher2.Decrypt(ctx, aadA, ctA); !errors.Is(err, ErrKeyRevoked) {
 		t.Fatalf("expected ErrKeyRevoked after reopen, got: %v", err)
+	}
+}
+
+func TestKeyStore_ReviewHardening(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Duplicate normalized KEK IDs rejected in StaticKeyProvider & MultiKeyProvider.
+	k1 := mustRandomKey(t)
+	k2 := mustRandomKey(t)
+	if _, err := NewStaticKeyProvider(map[string][]byte{"kek-1": k1, " kek-1 ": k2}); err == nil {
+		t.Fatalf("expected NewStaticKeyProvider to reject duplicate normalized KEK IDs")
+	}
+	p1, err := NewStaticKeyProvider(map[string][]byte{"kek-1": k1})
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider: %v", err)
+	}
+	if _, err := NewMultiKeyProvider(map[string]KeyProvider{"kek-1": p1, " kek-1 ": p1}); err == nil {
+		t.Fatalf("expected NewMultiKeyProvider to reject duplicate normalized KEK IDs")
+	}
+
+	// 2. RewrapAllDEKs validates destination KEK even when keystore has 0 DEKs.
+	ksPath := filepath.Join(t.TempDir(), "keystore-empty.json")
+	ks, err := OpenKeyStore(ksPath, p1, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore: %v", err)
+	}
+	if _, err := ks.RewrapAllDEKs(ctx, "kek-1", "kek-missing"); err == nil {
+		t.Fatalf("expected RewrapAllDEKs to fail on unknown destination KEK even with 0 DEKs")
+	}
+
+	// 3. Stale keystore handle cannot resurrect a revoked DEK on disk.
+	ksA, err := OpenKeyStore(ksPath, p1, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore A: %v", err)
+	}
+	cipherA, err := NewEnvelopeCipher(ksA, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher A: %v", err)
+	}
+	aad := []byte("tenant-x|tr|sp|input_text")
+	ct, err := cipherA.Encrypt(WithTenantID(ctx, "tenant-x"), aad, []byte("secret-x"))
+	if err != nil {
+		t.Fatalf("Encrypt tenant-x: %v", err)
+	}
+	ksB, err := OpenKeyStore(ksPath, p1, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore B: %v", err)
+	}
+	if _, err := ksB.RevokeTenantDEK(ctx, "tenant-x"); err != nil {
+		t.Fatalf("RevokeTenantDEK B: %v", err)
+	}
+	// Stale handle ksA creates a DEK for tenant-y and persists; must NOT resurrect tenant-x.
+	if _, err := cipherA.Encrypt(WithTenantID(ctx, "tenant-y"), []byte("tenant-y|tr|sp|input_text"), []byte("secret-y")); err != nil {
+		t.Fatalf("Encrypt tenant-y on stale handle: %v", err)
+	}
+	ksCheck, err := OpenKeyStore(ksPath, p1, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore check: %v", err)
+	}
+	cipherCheck, err := NewEnvelopeCipher(ksCheck, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher check: %v", err)
+	}
+	if _, err := cipherCheck.Decrypt(ctx, aad, ct); !errors.Is(err, ErrKeyRevoked) {
+		t.Fatalf("expected tenant-x to remain revoked after stale handle persist, got: %v", err)
 	}
 }
 

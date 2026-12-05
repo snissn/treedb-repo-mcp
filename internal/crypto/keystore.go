@@ -197,10 +197,16 @@ func (ks *KeyStore) createDEKLocked(ctx context.Context, tenantID string) (DEKRe
 		Alg:        AlgorithmAES256GCM,
 		CreatedAt:  time.Now().UTC().UnixNano(),
 	}
+	prevActive, hadPrevActive := ks.activeByTenant[tenantID]
 	ks.byID[keyID] = rec
 	ks.activeByTenant[tenantID] = keyID
 	if err := ks.persistLocked(); err != nil {
 		delete(ks.byID, keyID)
+		if hadPrevActive {
+			ks.activeByTenant[tenantID] = prevActive
+		} else {
+			delete(ks.activeByTenant, tenantID)
+		}
 		return DEKRecord{}, err
 	}
 	return rec.clone(), nil
@@ -361,6 +367,14 @@ func (ks *KeyStore) RewrapAllDEKs(ctx context.Context, oldKEK, newKEK string) (i
 	}
 	prevDefault := ks.defaultKEKID
 	if ks.defaultKEKID == oldKEK {
+		// Validate that the destination KEK is usable before switching the default,
+		// even when there are no existing DEKs to rewrap.
+		if len(updates) == 0 {
+			var probe [KeySize]byte
+			if _, err := ks.provider.WrapDEK(ctx, newKEK, probe[:]); err != nil {
+				return 0, fmt.Errorf("crypto: validate destination kek %q: %w", newKEK, err)
+			}
+		}
 		ks.defaultKEKID = newKEK
 	}
 
@@ -392,25 +406,42 @@ func (ks *KeyStore) RevokeTenantDEK(ctx context.Context, tenantID string) (int, 
 
 	ks.mu.Lock()
 	now := time.Now().UTC().UnixNano()
+	type revokeBackup struct {
+		rec        *DEKRecord
+		oldWrapped []byte
+		oldRevoked int64
+	}
+	var backups []revokeBackup
 	var revokedIDs []string
 	for _, rec := range ks.byID {
 		if rec.TenantID != tenantID {
 			continue
 		}
+		backups = append(backups, revokeBackup{
+			rec:        rec,
+			oldWrapped: rec.WrappedDEK,
+			oldRevoked: rec.RevokedAt,
+		})
 		if !rec.IsRevoked() {
 			revokedIDs = append(revokedIDs, rec.KeyID)
 		}
-		if len(rec.WrappedDEK) > 0 {
-			zeroBytes(rec.WrappedDEK)
-			rec.WrappedDEK = nil
-		}
+		rec.WrappedDEK = nil
 		if rec.RevokedAt == 0 {
 			rec.RevokedAt = now
 		}
 	}
 	if err := ks.persistLocked(); err != nil {
+		for _, b := range backups {
+			b.rec.WrappedDEK = b.oldWrapped
+			b.rec.RevokedAt = b.oldRevoked
+		}
 		ks.mu.Unlock()
 		return 0, err
+	}
+	for _, b := range backups {
+		if len(b.oldWrapped) > 0 {
+			zeroBytes(b.oldWrapped)
+		}
 	}
 	hooks := append([]func(string, []string){}, ks.onRevoke...)
 	ks.mu.Unlock()
@@ -421,7 +452,43 @@ func (ks *KeyStore) RevokeTenantDEK(ctx context.Context, tenantID string) (int, 
 	return len(revokedIDs), nil
 }
 
+// IsKeyRevoked reports whether keyID is known to be revoked in this KeyStore.
+func (ks *KeyStore) IsKeyRevoked(keyID string) bool {
+	if ks == nil {
+		return false
+	}
+	ks.mu.RLock()
+	rec, ok := ks.byID[keyID]
+	revoked := ok && rec.IsRevoked()
+	ks.mu.RUnlock()
+	return revoked
+}
+
 func (ks *KeyStore) persistLocked() error {
+	// Never resurrect a DEK that another handle already revoked on disk.
+	if existingRaw, err := os.ReadFile(ks.path); err == nil && len(existingRaw) > 0 {
+		var diskKS KeyStore
+		diskKS.byID = make(map[string]*DEKRecord)
+		diskKS.activeByTenant = make(map[string]string)
+		if diskKS.loadJSON(existingRaw) == nil {
+			for id, diskRec := range diskKS.byID {
+				if diskRec.IsRevoked() {
+					if localRec, ok := ks.byID[id]; ok {
+						if len(localRec.WrappedDEK) > 0 {
+							zeroBytes(localRec.WrappedDEK)
+							localRec.WrappedDEK = nil
+						}
+						if localRec.RevokedAt == 0 {
+							localRec.RevokedAt = diskRec.RevokedAt
+						}
+					} else {
+						ks.byID[id] = diskRec
+					}
+				}
+			}
+		}
+	}
+
 	deks := make([]DEKRecord, 0, len(ks.byID))
 	for _, rec := range ks.byID {
 		deks = append(deks, rec.clone())
@@ -476,6 +543,13 @@ func (ks *KeyStore) persistLocked() error {
 		return fmt.Errorf("crypto: atomic rename keystore: %w", err)
 	}
 	cleanup = false
+	if dirF, err := os.Open(dir); err == nil {
+		syncErr := dirF.Sync()
+		_ = dirF.Close()
+		if syncErr != nil {
+			return fmt.Errorf("crypto: sync keystore dir: %w", syncErr)
+		}
+	}
 	return nil
 }
 

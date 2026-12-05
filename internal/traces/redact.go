@@ -75,6 +75,19 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:cut] + TruncationMarker
 }
 
+func legacyPayloadAAD(dst []byte, traceID, spanID, field string) []byte {
+	dst = strconv.AppendInt(dst[:0], int64(len(traceID)), 10)
+	dst = append(dst, ':')
+	dst = append(dst, traceID...)
+	dst = append(dst, ':')
+	dst = strconv.AppendInt(dst, int64(len(spanID)), 10)
+	dst = append(dst, ':')
+	dst = append(dst, spanID...)
+	dst = append(dst, ':')
+	dst = append(dst, field...)
+	return dst
+}
+
 func payloadAAD(dst []byte, tenantID, traceID, spanID, field string) []byte {
 	dst = strconv.AppendInt(dst[:0], int64(len(tenantID)), 10)
 	dst = append(dst, ':')
@@ -181,6 +194,18 @@ func decryptSpanPayloads(ctx context.Context, cipher PayloadCipher, rec *SpanRec
 				*field = CryptoShreddedPlaceholder
 				return nil
 			}
+			// Backward-compatible fallback for spans encrypted before tenant_id was
+			// prepended to AAD (legacy format: <len(traceID)>:<traceID>:<len(spanID)>:<spanID>:<field>).
+			if rec.TenantID == "" {
+				aad = legacyPayloadAAD(aad, rec.TraceID, rec.SpanID, name)
+				if pt2, err2 := cipher.Decrypt(ctx, aad, ct); err2 == nil {
+					*field = string(pt2)
+					return nil
+				} else if errors.Is(err2, crypto.ErrKeyRevoked) {
+					*field = CryptoShreddedPlaceholder
+					return nil
+				}
+			}
 			return fmt.Errorf("traces: decrypt %s: %w", name, err)
 		}
 		*field = string(pt)
@@ -224,6 +249,14 @@ func decryptSpanField(ctx context.Context, cipher PayloadCipher, tenantID, trace
 	if err != nil {
 		if errors.Is(err, crypto.ErrKeyRevoked) {
 			return CryptoShreddedPlaceholder, nil
+		}
+		if tenantID == "" {
+			aad = legacyPayloadAAD(aadBuf[:0], traceID, spanID, fieldName)
+			if pt2, err2 := cipher.Decrypt(ctx, aad, ct); err2 == nil {
+				return string(pt2), nil
+			} else if errors.Is(err2, crypto.ErrKeyRevoked) {
+				return CryptoShreddedPlaceholder, nil
+			}
 		}
 		return "", fmt.Errorf("traces: decrypt %s: %w", fieldName, err)
 	}

@@ -213,7 +213,12 @@ func NewFileKeyProviderWithKEKID(path, expectedKEKID string) (*FileKeyProvider, 
 	if path == "" {
 		return nil, fmt.Errorf("%w: empty keyfile path", ErrInvalidKey)
 	}
-	info, err := os.Stat(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("crypto: open keyfile %q: %w", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("crypto: stat keyfile %q: %w", path, err)
 	}
@@ -223,7 +228,7 @@ func NewFileKeyProviderWithKEKID(path, expectedKEKID string) (*FileKeyProvider, 
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		return nil, fmt.Errorf("%w: keyfile %q has insecure permissions %04o (require 0600 / no group or world access)", ErrInvalidKey, path, perm)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("crypto: read keyfile %q: %w", path, err)
 	}
@@ -291,6 +296,9 @@ func NewStaticKeyProvider(keys map[string][]byte) (*StaticKeyProvider, error) {
 		if id == "" {
 			return nil, fmt.Errorf("%w: empty kek_id", ErrInvalidKey)
 		}
+		if _, dup := aeads[id]; dup {
+			return nil, fmt.Errorf("%w: duplicate normalized kek_id %q", ErrInvalidKey, id)
+		}
 		aead, err := newGCMFromKey(key)
 		if err != nil {
 			return nil, fmt.Errorf("crypto: kek %q: %w", id, err)
@@ -344,6 +352,9 @@ func NewMultiKeyProvider(providers map[string]KeyProvider) (*MultiKeyProvider, e
 		id = strings.TrimSpace(id)
 		if id == "" || prov == nil {
 			return nil, fmt.Errorf("%w: invalid provider entry %q", ErrInvalidKey, id)
+		}
+		if _, dup := cp[id]; dup {
+			return nil, fmt.Errorf("%w: duplicate normalized kek_id %q", ErrInvalidKey, id)
 		}
 		cp[id] = prov
 	}

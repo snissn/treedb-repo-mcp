@@ -359,9 +359,14 @@ func buildGCMAAD(dst, header, callerAAD []byte) []byte {
 }
 
 func (c *EnvelopeCipher) getOrUnwrapAEADBytes(ctx context.Context, keyIDBytes []byte) (cipher.AEAD, error) {
+	keyID := string(keyIDBytes)
+	if c.ks.IsKeyRevoked(keyID) {
+		c.EvictKey(keyID)
+		return nil, fmt.Errorf("%w: dek %q revoked", ErrKeyRevoked, keyID)
+	}
 	now := c.opts.Now()
 	c.mu.Lock()
-	if ent, ok := c.cache[string(keyIDBytes)]; ok {
+	if ent, ok := c.cache[keyID]; ok {
 		if now.Before(ent.expiresAt) {
 			c.lru.MoveToFront(ent.elem)
 			aead := ent.aead
@@ -371,10 +376,14 @@ func (c *EnvelopeCipher) getOrUnwrapAEADBytes(ctx context.Context, keyIDBytes []
 		c.removeEntryLocked(ent)
 	}
 	c.mu.Unlock()
-	return c.unwrapAndCacheAEAD(ctx, string(keyIDBytes))
+	return c.unwrapAndCacheAEAD(ctx, keyID)
 }
 
 func (c *EnvelopeCipher) getOrUnwrapAEAD(ctx context.Context, keyID string) (cipher.AEAD, error) {
+	if c.ks.IsKeyRevoked(keyID) {
+		c.EvictKey(keyID)
+		return nil, fmt.Errorf("%w: dek %q revoked", ErrKeyRevoked, keyID)
+	}
 	now := c.opts.Now()
 	c.mu.Lock()
 	if ent, ok := c.cache[keyID]; ok {
