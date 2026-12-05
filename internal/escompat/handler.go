@@ -450,6 +450,9 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request, rawIndex 
 		if allHits[i].Index != allHits[j].Index {
 			return allHits[i].Index < allHits[j].Index
 		}
+		if allHits[i].ScanOrder > 0 && allHits[j].ScanOrder > 0 && allHits[i].ScanOrder != allHits[j].ScanOrder {
+			return allHits[i].ScanOrder < allHits[j].ScanOrder
+		}
 		return allHits[i].ID < allHits[j].ID
 	})
 

@@ -1835,6 +1835,53 @@ func TestTrackTotalHitsExactCoveredRange(t *testing.T) {
 			t.Fatalf("expected HTTP 400 for %s, got %d (%s)", badBody, rec.Code, rec.Body.String())
 		}
 	}
+
+	// Regression: pagination with track_total_hits:false must preserve
+	// deterministic index scan order when field values are not ordered like
+	// document IDs (no duplicate or omitted hits across pages).
+	const pageIdx = "es_track_total_hits_page_order"
+	recPC, respPC := doJSONReq(t, h, http.MethodPut, "/"+pageIdx, `{
+		"mappings": {"properties": {"val": {"type": "integer"}}}
+	}`)
+	if recPC.Code != http.StatusOK || respPC["acknowledged"] != true {
+		t.Fatalf("PUT /%s failed: status=%d body=%s", pageIdx, recPC.Code, recPC.Body.String())
+	}
+	pageBulk := strings.Join([]string{
+		`{"index":{"_index":"` + pageIdx + `","_id":"a"}}`,
+		`{"val":100}`,
+		`{"index":{"_index":"` + pageIdx + `","_id":"b"}}`,
+		`{"val":1}`,
+		`{"index":{"_index":"` + pageIdx + `","_id":"c"}}`,
+		`{"val":50}`,
+		"",
+	}, "\n")
+	recPB, respPB := doJSONReq(t, h, http.MethodPost, "/_bulk", pageBulk)
+	if recPB.Code != http.StatusOK || respPB["errors"] != false {
+		t.Fatalf("bulk failed: status=%d body=%s", recPB.Code, recPB.Body.String())
+	}
+	wantPages := []struct {
+		from     int
+		wantID   string
+		wantTot  int
+		wantRel  string
+	}{
+		{from: 0, wantID: "b", wantTot: 1, wantRel: "gte"},
+		{from: 1, wantID: "c", wantTot: 2, wantRel: "gte"},
+		{from: 2, wantID: "a", wantTot: 3, wantRel: "eq"},
+	}
+	for _, wp := range wantPages {
+		body := fmt.Sprintf(`{"from":%d,"size":1,"track_total_hits":false,"query":{"range":{"val":{"gte":1,"lte":100}}}}`, wp.from)
+		recP, respP := doJSONReq(t, h, http.MethodPost, "/"+pageIdx+"/_search", body)
+		if recP.Code != http.StatusOK {
+			t.Fatalf("page from=%d failed: status=%d body=%s", wp.from, recP.Code, recP.Body.String())
+		}
+		hitsP := extractHits(respP)
+		totP := respP["hits"].(map[string]any)["total"].(map[string]any)
+		if len(hitsP) != 1 || hitsP[0]["_id"] != wp.wantID || int(totP["value"].(float64)) != wp.wantTot || totP["relation"] != wp.wantRel {
+			t.Fatalf("page from=%d got hits=%+v total=%+v, want id=%q total=%d (%s)",
+				wp.from, hitsP, totP, wp.wantID, wp.wantTot, wp.wantRel)
+		}
+	}
 }
 
 func containsString(ss []string, want string) bool {
