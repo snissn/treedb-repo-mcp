@@ -1067,8 +1067,13 @@ func (s *Service) SearchPoints(ctx context.Context, colName string, req SearchPo
 		widerK := max(limit*32, 512)
 		if widerK > topK {
 			if vResp2, vErr2 := s.runVectorSearch(ctx, col, req.Vector, widerK, max(widerK*2, 256)); vErr2 == nil && len(vResp2.Results) > 0 {
-				return s.materializeVectorHits(ctx, col, rec.Metric, req.Vector, vResp2.Results, req.Filters, limit)
+				if widerRes, wErr := s.materializeVectorHits(ctx, col, rec.Metric, req.Vector, vResp2.Results, req.Filters, limit); wErr == nil {
+					results = widerRes
+				}
 			}
+		}
+		if len(results) < limit {
+			return s.exactFilteredVectorSearch(ctx, col, rec.Metric, req.Vector, req.Filters, limit)
 		}
 	}
 
@@ -1788,24 +1793,7 @@ func (s *Service) GraphSearch(ctx context.Context, req GraphSearchRequest) ([]Gr
 	// Scoped scan fallback when query text is provided and secondary-index exact entity lookups
 	// yielded fewer results than limit (e.g., partial substring match on entity or relationship).
 	if len(out) < limit && (len(queryTerms) > 0 || len(lookupEntities) == 0) {
-		scopeIDs, usedIdx, err := s.lookupEdgeIDsByFilters(scope, flat, userID, agentID, runID)
-		if err != nil {
-			return nil, err
-		}
-		if !usedIdx {
-			_, err = s.graphCol.ScanDocumentIDsFunc(4096, func(id []byte) (bool, error) {
-				scopeIDs = append(scopeIDs, append([]byte(nil), id...))
-				return true, nil
-			})
-			if err != nil {
-				return nil, err
-			}
-		}
-		if len(scopeIDs) > 0 {
-			docs, err := s.fetchGraphEdgeDocs(ctx, scopeIDs)
-			if err != nil {
-				return nil, err
-			}
+		appendMatchingDocs := func(docs []GraphEdgeDocument) {
 			for _, doc := range docs {
 				if !matchesEdgeFilters(doc, flat) {
 					continue
@@ -1825,7 +1813,54 @@ func (s *Service) GraphSearch(ctx context.Context, req GraphSearchRequest) ([]Gr
 					DestinationType: doc.DestinationType,
 				})
 				if len(out) >= limit {
-					break
+					return
+				}
+			}
+		}
+
+		scopeIDs, usedIdx, err := s.lookupEdgeIDsByFilters(scope, flat, userID, agentID, runID)
+		if err != nil {
+			return nil, err
+		}
+		if usedIdx {
+			if len(scopeIDs) > 0 {
+				docs, err := s.fetchGraphEdgeDocs(ctx, scopeIDs)
+				if err != nil {
+					return nil, err
+				}
+				appendMatchingDocs(docs)
+			}
+		} else {
+			const batchSize = 256
+			chunk := make([][]byte, 0, batchSize)
+			flushChunk := func() (bool, error) {
+				if len(chunk) == 0 {
+					return true, nil
+				}
+				docs, fErr := s.fetchGraphEdgeDocs(ctx, chunk)
+				if fErr != nil {
+					return false, fErr
+				}
+				chunk = chunk[:0]
+				appendMatchingDocs(docs)
+				return len(out) < limit, nil
+			}
+			_, scanErr := s.graphCol.ScanDocumentIDsFunc(math.MaxInt, func(id []byte) (bool, error) {
+				if ctx != nil && ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				chunk = append(chunk, append([]byte(nil), id...))
+				if len(chunk) >= batchSize {
+					return flushChunk()
+				}
+				return true, nil
+			})
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			if len(out) < limit && len(chunk) > 0 {
+				if _, err := flushChunk(); err != nil {
+					return nil, err
 				}
 			}
 		}
