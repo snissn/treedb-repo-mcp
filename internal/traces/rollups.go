@@ -107,10 +107,10 @@ func shouldUseColumnarRollups(q RollupQuery, sinceNs, nowNs int64) bool {
 	if q.ForceColumnar {
 		return true
 	}
-	// Client has no B+Tree equality index, so row_scan's 5*maxScanSpans
-	// timestamp inspection budget could miss selective client matches in busy
-	// short windows; retain columnar dictionary scanning for client filters.
-	if strings.TrimSpace(q.Client) != "" {
+	// Client and Scope.AllowedRepos have no B+Tree equality index, so row_scan's
+	// 5*maxScanSpans timestamp inspection budget could miss selective matches in
+	// busy short windows; retain columnar dictionary scanning for those filters.
+	if strings.TrimSpace(q.Client) != "" || (q.Scope != nil && len(q.Scope.AllowedRepos) > 0) {
 		return true
 	}
 	if sinceNs <= 0 {
