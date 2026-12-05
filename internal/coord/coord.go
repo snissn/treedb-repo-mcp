@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
@@ -62,6 +63,8 @@ type MessageRecord struct {
 	Broadcast          bool             `json:"broadcast,omitempty"`
 	Subject            string           `json:"subject,omitempty"`
 	Body               string           `json:"body"`
+	Truncated          bool             `json:"truncated,omitempty"`
+	OriginalRunes      int              `json:"original_runes,omitempty"`
 	Repo               string           `json:"repo,omitempty"`
 	RepoLower          string           `json:"repo_lower,omitempty"`
 	TaskRef            string           `json:"task_ref,omitempty"`
@@ -921,7 +924,10 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 	from := trimRunes(in.FromAgentID, 120)
 	to := trimRunes(in.ToAgentID, 120)
 	subject := trimRunes(in.Subject, 200)
-	body := trimRunes(in.Body, 4000)
+	const maxMessageBodyRunes = 16000
+	origBodyRunes := utf8.RuneCountInString(strings.TrimSpace(in.Body))
+	body := trimRunes(in.Body, maxMessageBodyRunes)
+	bodyTruncated := origBodyRunes > maxMessageBodyRunes
 	if from == "" {
 		return MessageRecord{}, errors.New("from_agent_id is required")
 	}
@@ -961,6 +967,10 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 	}()
 	if err != nil {
 		return rec, err
+	}
+	if bodyTruncated {
+		rec.Truncated = true
+		rec.OriginalRunes = origBodyRunes
 	}
 	if err := s.flushUnlocked(); err != nil {
 		return rec, err
@@ -1552,10 +1562,12 @@ func leaseOwnedByIdentity(rec LeaseRecord, agentID, rawSessionID, callerSess str
 	}
 	if strings.EqualFold(rec.HolderAgentID, agentID) {
 		// Exact holder agent matches unless the caller explicitly presented a
-		// different session than the lease's recorded canonical HolderSessionID.
+		// different canonical session than the lease's recorded canonical
+		// HolderSessionID. Auto-generated non-canonical transport IDs (e.g.
+		// "mcp_*") when session_id is omitted must not lock out the holder.
 		if holderCanon != "" {
 			rawTrim := strings.TrimSpace(rawSessionID)
-			if rawTrim != "" && !strings.EqualFold(rawTrim, holderCanon) {
+			if rawTrim != "" && !strings.HasPrefix(strings.ToLower(rawTrim), "mcp_") && !strings.EqualFold(rawTrim, holderCanon) {
 				return false
 			}
 		}

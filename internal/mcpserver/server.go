@@ -1325,6 +1325,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "heartbeat":
+			if aid == "" && strings.TrimSpace(params.LeaseID) != "" {
+				if rec, iErr := coordSvc.InspectLeaseByID(ctx, params.LeaseID); iErr == nil && rec != nil {
+					aid = rec.HolderAgentID
+				}
+			}
 			res, err := coordSvc.HeartbeatLease(ctx, coord.HeartbeatLeaseInput{
 				Resource:   params.Resource,
 				AgentID:    aid,
@@ -1341,6 +1346,11 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "release":
+			if aid == "" && strings.TrimSpace(params.LeaseID) != "" {
+				if rec, iErr := coordSvc.InspectLeaseByID(ctx, params.LeaseID); iErr == nil && rec != nil {
+					aid = rec.HolderAgentID
+				}
+			}
 			res, err := coordSvc.ReleaseLease(ctx, coord.ReleaseLeaseInput{
 				Resource:  params.Resource,
 				AgentID:   aid,
@@ -1402,6 +1412,15 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				Limit:   params.Limit,
 			})
 			return jsonToolResult(map[string]any{"leases": items, "count": len(items)})
+		case "check_paths":
+			conflicts := coordSvc.CheckLeasePaths(ctx, params.Repo, params.OwnedPaths, aid)
+			return jsonToolResult(map[string]any{
+				"ok":        len(conflicts) == 0,
+				"repo":      params.Repo,
+				"paths":     params.OwnedPaths,
+				"conflicts": conflicts,
+				"count":     len(conflicts),
+			})
 		default:
 			return errToolResult(fmt.Sprintf("unknown agent_lease action %q (want acquire, heartbeat, release, override, inspect, or list)", params.Action))
 		}
