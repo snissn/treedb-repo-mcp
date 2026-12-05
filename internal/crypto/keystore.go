@@ -99,11 +99,12 @@ type KeyStore struct {
 	coord    *keyStorePathCoord
 	seenGen  atomic.Uint64
 
-	mu             sync.RWMutex
-	defaultKEKID   string
-	byID           map[string]*DEKRecord
-	activeByTenant map[string]string
-	onRevoke       []func(tenantID string, keyIDs []string)
+	mu                 sync.RWMutex
+	defaultKEKID       string
+	lastDiskDefaultKEK string
+	byID               map[string]*DEKRecord
+	activeByTenant     map[string]string
+	onRevoke           []func(tenantID string, keyIDs []string)
 }
 
 // OpenKeyStore loads an existing wrapped DEK keystore at path or initializes a
@@ -151,6 +152,7 @@ func OpenKeyStore(path string, provider KeyProvider, defaultKEKID string) (*KeyS
 	if err := ks.loadJSON(raw); err != nil {
 		return nil, fmt.Errorf("crypto: decode keystore %q: %w", path, err)
 	}
+	ks.lastDiskDefaultKEK = ks.defaultKEKID
 	// Caller-specified defaultKEKID takes precedence when non-empty.
 	ks.defaultKEKID = defaultKEKID
 	return ks, nil
@@ -636,8 +638,11 @@ func (ks *KeyStore) mergeDiskStateLocked(preserveLocalIDs map[string]struct{}, p
 	if err := diskKS.loadJSON(existingRaw); err != nil {
 		return fmt.Errorf("crypto: decode refreshed keystore %q: %w", ks.path, err)
 	}
-	if !preserveLocalDefault && diskKS.defaultKEKID != "" {
+	if !preserveLocalDefault && diskKS.defaultKEKID != "" && diskKS.defaultKEKID != ks.lastDiskDefaultKEK {
 		ks.defaultKEKID = diskKS.defaultKEKID
+	}
+	if diskKS.defaultKEKID != "" {
+		ks.lastDiskDefaultKEK = diskKS.defaultKEKID
 	}
 	for id, diskRec := range diskKS.byID {
 		if diskRec.IsRevoked() {
@@ -742,6 +747,7 @@ func (ks *KeyStore) persistWithCoordLocked(preserveLocalIDs map[string]struct{},
 			return fmt.Errorf("crypto: sync keystore dir: %w", syncErr)
 		}
 	}
+	ks.lastDiskDefaultKEK = ks.defaultKEKID
 	if ks.coord != nil {
 		ks.seenGen.Store(ks.coord.gen.Add(1))
 	}
