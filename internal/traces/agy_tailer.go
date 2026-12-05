@@ -478,6 +478,7 @@ func (t *AGYTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	dirtyCursors := false
+	var firstErr error
 	for _, ent := range entries {
 		if ctx.Err() != nil {
 			break
@@ -498,9 +499,6 @@ func (t *AGYTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 
 		cur, _ := t.cursors.Get(convID)
 		fileStats, newCur, changed, err := t.tailOneFile(ctx, convID, transcriptPath, cur)
-		if err != nil {
-			return total, err
-		}
 		total.LinesRead += fileStats.LinesRead
 		total.BytesRead += fileStats.BytesRead
 		total.SpansShipped += fileStats.SpansShipped
@@ -509,14 +507,17 @@ func (t *AGYTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 			t.cursors.Set(convID, newCur)
 			dirtyCursors = true
 		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 
 	if dirtyCursors {
-		if err := t.cursors.Save(); err != nil {
-			return total, err
+		if saveErr := t.cursors.Save(); saveErr != nil && firstErr == nil {
+			return total, saveErr
 		}
 	}
-	return total, nil
+	return total, firstErr
 }
 
 type agyToolCall struct {
@@ -586,6 +587,57 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 	prevStepNs := cur.LastStepNs
 	var scratch []byte
 
+	// Checkpoint acknowledged batches so a later transient POST failure (e.g. HTTP 429)
+	// never replays already-accepted prefix batches on the next polling pass.
+	ackedCur := cur
+	ackedChanged := false
+	pendingAckOffset := false
+	var (
+		ackedDeltaInput     int64
+		ackedDeltaOutput    int64
+		ackedDeltaCacheRead int64
+		ackedPrevStepNs     int64
+		ackedPres           agyPresenceState
+		ackedRotated        bool
+		ackedSawDisplayName bool
+		ackedSawPrompt      bool
+		ackedSawActiveRepo  bool
+	)
+
+	commitAckedMeta := func(base FileCursor, offset int64) FileCursor {
+		next := base
+		next.Offset = offset
+		next.LastStepNs = ackedPrevStepNs
+		if ackedRotated {
+			next.TokenInputTotal = ackedDeltaInput
+			next.TokenOutputTotal = ackedDeltaOutput
+			next.TokenCacheRead = ackedDeltaCacheRead
+			if ackedSawDisplayName {
+				next.DisplayName = ackedPres.DisplayName
+			} else {
+				next.DisplayName = ""
+			}
+			if ackedSawPrompt {
+				next.LatestPromptPreview = ackedPres.LatestPromptPreview
+			} else {
+				next.LatestPromptPreview = ""
+			}
+			if ackedSawActiveRepo {
+				next.ActiveRepo = ackedPres.ActiveRepo
+			} else {
+				next.ActiveRepo = ""
+			}
+		} else {
+			next.TokenInputTotal = cur.TokenInputTotal + ackedDeltaInput
+			next.TokenOutputTotal = cur.TokenOutputTotal + ackedDeltaOutput
+			next.TokenCacheRead = cur.TokenCacheRead + ackedDeltaCacheRead
+			next.DisplayName = ackedPres.DisplayName
+			next.LatestPromptPreview = ackedPres.LatestPromptPreview
+			next.ActiveRepo = ackedPres.ActiveRepo
+		}
+		return next
+	}
+
 	flushBatch := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -595,10 +647,25 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 		}
 		stats.SpansShipped += len(batch)
 		batch = batch[:0]
+		ackedDeltaInput = deltaInput
+		ackedDeltaOutput = deltaOutput
+		ackedDeltaCacheRead = deltaCacheRead
+		ackedPrevStepNs = prevStepNs
+		ackedPres = pres
+		ackedRotated = resetForRotation
+		ackedSawDisplayName = sawDisplayName
+		ackedSawPrompt = sawPromptPreview
+		ackedSawActiveRepo = sawActiveRepo
+		pendingAckOffset = true
 		return nil
 	}
 
 	scanRes, err := ScanCompleteLines(transcriptPath, cur, t.maxLineBytes, func(lineOffset int64, line []byte) error {
+		if pendingAckOffset {
+			ackedCur = commitAckedMeta(ackedCur, lineOffset)
+			ackedChanged = true
+			pendingAckOffset = false
+		}
 		if !resetForRotation && lineOffset == 0 && cur.Offset > 0 {
 			resetForRotation = true
 			prevStepNs = 0
@@ -676,9 +743,25 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 		return nil
 	})
 	if err != nil {
+		if ackedChanged {
+			ackedCur.Inode = scanRes.Cursor.Inode
+			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
+			ackedCur.Size = scanRes.Cursor.Size
+			return stats, ackedCur, true, err
+		}
 		return stats, cur, false, err
 	}
 	if err := flushBatch(); err != nil {
+		if pendingAckOffset {
+			ackedCur = commitAckedMeta(scanRes.Cursor, scanRes.Cursor.Offset)
+			ackedChanged = true
+		}
+		if ackedChanged {
+			ackedCur.Inode = scanRes.Cursor.Inode
+			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
+			ackedCur.Size = scanRes.Cursor.Size
+			return stats, ackedCur, true, err
+		}
 		return stats, cur, false, err
 	}
 
