@@ -819,9 +819,9 @@ func (s *TraceStore) scanFilteredSpans(ctx context.Context, f spanScanFilter, vi
 			return 0, false, err
 		}
 	}
-	if err := addEqIdx("status", f.status); err != nil {
-		return 0, false, err
-	}
+	// Note: status matching is case-insensitive (strings.EqualFold in matches()),
+	// so skip exact-value index probing on "status" to preserve mixed-case queries
+	// (e.g. Status: "ERROR" matching stored "error").
 	if emptyResult {
 		return 0, false, nil
 	}
