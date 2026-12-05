@@ -206,6 +206,11 @@ func (ks *KeyStore) CreateDEK(ctx context.Context, tenantID string) (DEKRecord, 
 
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+	if ks.coord != nil {
+		ks.coord.mu.Lock()
+		defer ks.coord.mu.Unlock()
+		ks.mergeDiskStateLocked(nil, "", false)
+	}
 	return ks.createDEKLocked(ctx, tenantID)
 }
 
@@ -235,7 +240,7 @@ func (ks *KeyStore) createDEKLocked(ctx context.Context, tenantID string) (DEKRe
 	prevActive, hadPrevActive := ks.activeByTenant[tenantID]
 	ks.byID[keyID] = rec
 	ks.activeByTenant[tenantID] = keyID
-	if err := ks.persistLocked(map[string]struct{}{keyID: {}}, false); err != nil {
+	if err := ks.persistWithCoordLocked(map[string]struct{}{keyID: {}}, tenantID, false); err != nil {
 		delete(ks.byID, keyID)
 		if hadPrevActive {
 			ks.activeByTenant[tenantID] = prevActive
@@ -312,6 +317,11 @@ func (ks *KeyStore) GetOrCreateActiveDEK(ctx context.Context, tenantID string) (
 	// Slow path: acquire write lock and double-check before creating.
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+	if ks.coord != nil {
+		ks.coord.mu.Lock()
+		defer ks.coord.mu.Unlock()
+		ks.mergeDiskStateLocked(nil, "", false)
+	}
 	if keyID, ok := ks.activeByTenant[tenantID]; ok {
 		if rec, exists := ks.byID[keyID]; exists {
 			if rec.IsRevoked() {
@@ -365,6 +375,11 @@ func (ks *KeyStore) RewrapAllDEKs(ctx context.Context, oldKEK, newKEK string) (i
 
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+	if ks.coord != nil {
+		ks.coord.mu.Lock()
+		defer ks.coord.mu.Unlock()
+		ks.mergeDiskStateLocked(nil, "", false)
+	}
 
 	type rewrappedEntry struct {
 		rec        *DEKRecord
@@ -421,7 +436,7 @@ func (ks *KeyStore) RewrapAllDEKs(ctx context.Context, oldKEK, newKEK string) (i
 	for _, u := range updates {
 		preserveIDs[u.rec.KeyID] = struct{}{}
 	}
-	if err := ks.persistLocked(preserveIDs, ks.defaultKEKID == newKEK); err != nil {
+	if err := ks.persistWithCoordLocked(preserveIDs, "", ks.defaultKEKID == newKEK); err != nil {
 		for _, p := range prev {
 			p.rec.KEKID = p.oldKEK
 			p.rec.WrappedDEK = p.oldWrapped
@@ -449,6 +464,10 @@ func (ks *KeyStore) RevokeTenantDEK(ctx context.Context, tenantID string) (int, 
 	ks.refreshIfStale()
 
 	ks.mu.Lock()
+	if ks.coord != nil {
+		ks.coord.mu.Lock()
+		ks.mergeDiskStateLocked(nil, "", false)
+	}
 	now := time.Now().UTC().UnixNano()
 	type revokeBackup struct {
 		rec        *DEKRecord
@@ -474,13 +493,19 @@ func (ks *KeyStore) RevokeTenantDEK(ctx context.Context, tenantID string) (int, 
 			rec.RevokedAt = now
 		}
 	}
-	if err := ks.persistLocked(nil, false); err != nil {
+	if err := ks.persistWithCoordLocked(nil, "", false); err != nil {
 		for _, b := range backups {
 			b.rec.WrappedDEK = b.oldWrapped
 			b.rec.RevokedAt = b.oldRevoked
 		}
+		if ks.coord != nil {
+			ks.coord.mu.Unlock()
+		}
 		ks.mu.Unlock()
 		return 0, err
+	}
+	if ks.coord != nil {
+		ks.coord.mu.Unlock()
 	}
 	for _, b := range backups {
 		if len(b.oldWrapped) > 0 {
@@ -524,7 +549,7 @@ func (ks *KeyStore) refreshIfStale() {
 	}
 	ks.mu.Lock()
 	ks.coord.mu.Lock()
-	ks.mergeDiskStateLocked(nil, false)
+	ks.mergeDiskStateLocked(nil, "", false)
 	ks.seenGen.Store(ks.coord.gen.Load())
 	ks.coord.mu.Unlock()
 	ks.mu.Unlock()
@@ -532,10 +557,10 @@ func (ks *KeyStore) refreshIfStale() {
 
 // mergeDiskStateLocked merges both live and revoked DEK records, committed KEK
 // rotations, defaultKEKID updates, and active tenant mappings from disk into ks.
-// Locally staged mutations in preserveLocalIDs (and defaultKEKID when
-// preserveLocalDefault is true) are retained over older disk values.
-// Caller must hold ks.mu and ks.coord.mu.
-func (ks *KeyStore) mergeDiskStateLocked(preserveLocalIDs map[string]struct{}, preserveLocalDefault bool) {
+// Locally staged mutations in preserveLocalIDs (and active mapping for
+// preserveLocalTenant, or defaultKEKID when preserveLocalDefault is true) are
+// retained over older disk values. Caller must hold ks.mu and ks.coord.mu.
+func (ks *KeyStore) mergeDiskStateLocked(preserveLocalIDs map[string]struct{}, preserveLocalTenant string, preserveLocalDefault bool) {
 	existingRaw, err := os.ReadFile(ks.path)
 	if err != nil || len(existingRaw) == 0 {
 		return
@@ -575,19 +600,18 @@ func (ks *KeyStore) mergeDiskStateLocked(preserveLocalIDs map[string]struct{}, p
 		}
 	}
 	for tenant, diskKeyID := range diskKS.activeByTenant {
-		if _, ok := ks.activeByTenant[tenant]; !ok {
-			ks.activeByTenant[tenant] = diskKeyID
+		if tenant == preserveLocalTenant {
+			continue
 		}
+		ks.activeByTenant[tenant] = diskKeyID
 	}
 }
 
-func (ks *KeyStore) persistLocked(preserveLocalIDs map[string]struct{}, preserveLocalDefault bool) error {
-	if ks.coord != nil {
-		ks.coord.mu.Lock()
-		defer ks.coord.mu.Unlock()
-	}
-	// Preserve live DEKs, KEK rotations, and revocations written by other handles.
-	ks.mergeDiskStateLocked(preserveLocalIDs, preserveLocalDefault)
+// persistWithCoordLocked merges any disk updates and writes ks atomically.
+// Caller must hold ks.mu and (when non-nil) ks.coord.mu.
+func (ks *KeyStore) persistWithCoordLocked(preserveLocalIDs map[string]struct{}, preserveLocalTenant string, preserveLocalDefault bool) error {
+	// Preserve live DEKs, KEK rotations, active mappings, and revocations written by other handles.
+	ks.mergeDiskStateLocked(preserveLocalIDs, preserveLocalTenant, preserveLocalDefault)
 
 	deks := make([]DEKRecord, 0, len(ks.byID))
 	for _, rec := range ks.byID {

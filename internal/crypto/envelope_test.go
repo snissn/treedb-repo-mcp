@@ -523,6 +523,19 @@ func TestKeyStore_ReviewHardening(t *testing.T) {
 	if got, err := cVerify.Decrypt(ctx, aadRot, ctRot); err != nil || string(got) != "rotated-secret" {
 		t.Fatalf("Decrypt after cross-handle KEK rotation + CreateDEK: got=%q err=%v", got, err)
 	}
+
+	// 6. Cross-handle active DEK rotation is propagated to other handles and preserved on disk.
+	recNew, err := rB.CreateDEK(ctx, "tenant-rot")
+	if err != nil {
+		t.Fatalf("rB CreateDEK(tenant-rot): %v", err)
+	}
+	gotActive, err := rA.GetActiveDEK(ctx, "tenant-rot")
+	if err != nil {
+		t.Fatalf("rA GetActiveDEK(tenant-rot): %v", err)
+	}
+	if gotActive.KeyID != recNew.KeyID {
+		t.Fatalf("rA active key_id = %s, want rotated %s", gotActive.KeyID, recNew.KeyID)
+	}
 }
 
 func TestFileKeyProvider_FailClosedPermissions(t *testing.T) {
