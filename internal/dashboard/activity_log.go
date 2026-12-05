@@ -262,13 +262,19 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 			case "done", "failed":
 				toolNames = []string{"embed_backfill_complete"}
 			}
+			eventLimit := limit
+			if statusFilter == "done" && eventLimit < 500 {
+				eventLimit = 500
+			}
 			for _, toolName := range toolNames {
 				evs, err := cs.ListEvents(telemetry.EventFilter{
 					Tool:       toolName,
 					Repo:       repoFilter,
+					AgentID:    agentFilter,
+					Query:      textFilter,
 					ErrorsOnly: statusFilter == "failed",
 					SinceUnix:  sinceUnix,
-					Limit:      limit,
+					Limit:      eventLimit,
 				})
 				if err != nil {
 					continue
