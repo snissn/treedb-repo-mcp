@@ -1014,20 +1014,38 @@ func ShredTenantInKeyStore(ctx context.Context, path, tenantID string) (int, err
 	if strings.TrimSpace(tenantID) == "" {
 		return 0, errors.New("crypto: tenant_id is required")
 	}
-	raw, err := os.ReadFile(path)
+	coord := getKeyStorePathCoord(path)
+	coord.mu.Lock()
+	unlockFile, lockErr := lockKeyStoreFile(path + ".lock")
+	if lockErr != nil {
+		coord.mu.Unlock()
+		return 0, lockErr
+	}
+	raw, statInfo, err := readFileWithStat(path)
+	curGen := coord.gen.Load()
+	unlockFile()
+	coord.mu.Unlock()
 	if err != nil {
 		return 0, fmt.Errorf("crypto: read keystore %q: %w", path, err)
 	}
 	ks := &KeyStore{
 		path:           path,
 		provider:       noOpDeniedProvider{},
+		coord:          coord,
 		byID:           make(map[string]*DEKRecord),
 		activeByTenant: make(map[string]string),
+	}
+	ks.seenGen.Store(curGen)
+	if statInfo != nil && statInfo.Size() > 0 {
+		ks.lastFileSize.Store(statInfo.Size())
+		ks.lastModUnixNano.Store(statInfo.ModTime().UnixNano())
+		ks.hasSnapshot.Store(true)
 	}
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := ks.loadJSON(raw); err != nil {
 			return 0, fmt.Errorf("crypto: decode keystore %q: %w", path, err)
 		}
+		ks.lastDiskDefaultKEK = ks.defaultKEKID
 	}
 	return ks.RevokeTenantDEK(ctx, tenantID)
 }
