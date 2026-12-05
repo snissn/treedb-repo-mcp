@@ -295,3 +295,149 @@ func TestRunSetupEmitTemplatesIdempotentAndDryRun(t *testing.T) {
 		t.Fatalf("expected explicit --client codex to also configure HOME codex config: err=%v content=%s", err, string(codexCfg))
 	}
 }
+
+func TestSetupCmd_OTLPTemplatesIdempotentAndMalformedGuard(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	claudeDir := filepath.Join(home, ".claude")
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeSettingsPath := filepath.Join(claudeDir, "settings.json")
+	codexConfigPath := filepath.Join(codexDir, "config.toml")
+
+	// Seed existing valid configs with unrelated keys to verify non-destructive merge.
+	initClaude := "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"CUSTOM_FLAG\": \"keep\"\n  }\n}\n"
+	initCodex := "model = \"gpt-5-codex\"\n\n[mcp_servers.other]\nurl = \"http://example.com\"\n"
+	if err := os.WriteFile(claudeSettingsPath, []byte(initClaude), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexConfigPath, []byte(initCodex), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dry-run writes nothing to either file.
+	if err := runSetup([]string{
+		"--client", "claude,codex",
+		"--url", "http://192.168.0.185:7337/mcp",
+		"--emit-otlp",
+		"--no-directive",
+		"--no-skills",
+		"--dry-run",
+	}); err != nil {
+		t.Fatalf("runSetup --emit-otlp --dry-run: %v", err)
+	}
+	gotClaudeDry, _ := os.ReadFile(claudeSettingsPath)
+	if string(gotClaudeDry) != initClaude {
+		t.Fatalf("--dry-run modified Claude settings.json: %s", string(gotClaudeDry))
+	}
+	gotCodexDry, _ := os.ReadFile(codexConfigPath)
+	if string(gotCodexDry) != initCodex {
+		t.Fatalf("--dry-run modified Codex config.toml: %s", string(gotCodexDry))
+	}
+
+	// 2. Real run twice -> verify idempotency and exact OTLP keys for both Claude & Codex.
+	for pass := 1; pass <= 2; pass++ {
+		if err := runSetup([]string{
+			"--client", "claude,codex",
+			"--url", "http://192.168.0.185:7337/mcp",
+			"--emit-otlp",
+			"--no-directive",
+			"--no-skills",
+		}); err != nil {
+			t.Fatalf("runSetup --emit-otlp pass %d: %v", pass, err)
+		}
+	}
+
+	rawClaude, err := os.ReadFile(claudeSettingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claudeObj map[string]any
+	if err := json.Unmarshal(rawClaude, &claudeObj); err != nil {
+		t.Fatalf("parse merged Claude settings.json: %v", err)
+	}
+	if claudeObj["theme"] != "dark" {
+		t.Fatalf("expected Claude theme=dark preserved, got %v", claudeObj["theme"])
+	}
+	envMap, ok := claudeObj["env"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected Claude env object, got %T", claudeObj["env"])
+	}
+	if envMap["CUSTOM_FLAG"] != "keep" {
+		t.Fatalf("expected CUSTOM_FLAG=keep preserved, got %v", envMap["CUSTOM_FLAG"])
+	}
+	if envMap["OTEL_EXPORTER_OTLP_ENDPOINT"] != "http://192.168.0.185:7337" {
+		t.Fatalf("OTEL_EXPORTER_OTLP_ENDPOINT = %v, want http://192.168.0.185:7337", envMap["OTEL_EXPORTER_OTLP_ENDPOINT"])
+	}
+	if envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] != "http/protobuf" {
+		t.Fatalf("OTEL_EXPORTER_OTLP_PROTOCOL = %v, want http/protobuf", envMap["OTEL_EXPORTER_OTLP_PROTOCOL"])
+	}
+	if envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] != "1" {
+		t.Fatalf("CLAUDE_CODE_ENABLE_TELEMETRY = %v, want 1", envMap["CLAUDE_CODE_ENABLE_TELEMETRY"])
+	}
+
+	rawCodex, err := os.ReadFile(codexConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexStr := string(rawCodex)
+	if !strings.Contains(codexStr, `model = "gpt-5-codex"`) || !strings.Contains(codexStr, "[mcp_servers.other]") {
+		t.Fatalf("expected existing Codex config preserved: %s", codexStr)
+	}
+	if strings.Count(codexStr, "[otel]") != 1 {
+		t.Fatalf("expected exactly one [otel] block, got:\n%s", codexStr)
+	}
+	wantExporter := `exporter = { otlp-http = { endpoint = "http://192.168.0.185:7337/v1/logs", protocol = "json" } }`
+	wantTraceExporter := `trace_exporter = { otlp-http = { endpoint = "http://192.168.0.185:7337/v1/traces", protocol = "json" } }`
+	if !strings.Contains(codexStr, wantExporter) {
+		t.Fatalf("Codex config missing logs exporter %q:\n%s", wantExporter, codexStr)
+	}
+	if !strings.Contains(codexStr, wantTraceExporter) {
+		t.Fatalf("Codex config missing trace_exporter %q:\n%s", wantTraceExporter, codexStr)
+	}
+
+	// 3. Malformed Claude settings.json fails closed and leaves file unmodified.
+	badClaude := `{"theme": "dark", "env": [broken`
+	if err := os.WriteFile(claudeSettingsPath, []byte(badClaude), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{
+		"--client", "claude",
+		"--url", "http://192.168.0.185:7337/mcp",
+		"--emit-otlp",
+		"--no-directive",
+		"--no-skills",
+	}); err == nil {
+		t.Fatalf("expected error on malformed Claude settings.json")
+	}
+	afterBadClaude, _ := os.ReadFile(claudeSettingsPath)
+	if string(afterBadClaude) != badClaude {
+		t.Fatalf("malformed Claude settings.json was modified! got: %s", string(afterBadClaude))
+	}
+
+	// 4. Malformed Codex config.toml fails closed and leaves file unmodified.
+	badCodex := "[otel\nexporter = \"unclosed\n"
+	if err := os.WriteFile(codexConfigPath, []byte(badCodex), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSetup([]string{
+		"--client", "codex",
+		"--url", "http://192.168.0.185:7337/mcp",
+		"--emit-otlp",
+		"--no-directive",
+		"--no-skills",
+	}); err == nil {
+		t.Fatalf("expected error on malformed Codex config.toml")
+	}
+	afterBadCodex, _ := os.ReadFile(codexConfigPath)
+	if string(afterBadCodex) != badCodex {
+		t.Fatalf("malformed Codex config.toml was modified! got: %s", string(afterBadCodex))
+	}
+}

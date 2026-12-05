@@ -83,6 +83,7 @@ func runSetup(args []string) error {
 	noSkills := fs.Bool("no-skills", false, "Skip installing bundled treedb-repo-mcp-search, treedb-agent-memory & treedb-doc-corpus skills")
 	forceSkills := fs.Bool("force-skills", false, "Overwrite existing user-customized SKILL.md files with bundled TreeDB skills")
 	emitTemplatesDir := fs.String("emit-templates", "", "Emit drop-in IDE rule templates (.cursor/rules/treedb.mdc, CLAUDE.md, AGENTS.md) into <dir>")
+	emitOTLP := fs.Bool("emit-otlp", false, "Non-destructively configure OTLP trace/log export for Claude Code (~/.claude/settings.json) and Codex CLI (~/.codex/config.toml)")
 	dryRun := fs.Bool("dry-run", false, "Print planned configuration changes without writing files")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -147,8 +148,22 @@ func runSetup(args []string) error {
 			}
 		case "codex":
 			p := filepath.Join(home, ".codex", "config.toml")
+			if *emitOTLP {
+				if raw, err := os.ReadFile(p); err == nil {
+					if err := validateCodexTOML(string(raw)); err != nil {
+						return fmt.Errorf("malformed Codex config %s: %w (fix or back up the file before re-running --emit-otlp)", p, err)
+					}
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+			}
 			if err := upsertCodexTOMLMCP(p, url, regArg, *dryRun); err != nil {
 				return err
+			}
+			if *emitOTLP {
+				if err := upsertCodexTOMLOTLP(p, resolveOTLPBaseURL(url), *dryRun); err != nil {
+					return err
+				}
 			}
 			if !*noDirective {
 				if err := ensureDirectiveFile(filepath.Join(home, ".codex", "AGENTS.md"), directive, *dryRun); err != nil {
@@ -163,6 +178,12 @@ func runSetup(args []string) error {
 		case "claude":
 			p := filepath.Join(home, ".claude.json")
 			entry := jsonMCPEntry(url, regArg, true)
+			if *emitOTLP {
+				settingsPath := filepath.Join(home, ".claude", "settings.json")
+				if err := upsertClaudeOTLPSettings(settingsPath, resolveOTLPBaseURL(url), *dryRun); err != nil {
+					return err
+				}
+			}
 			if err := upsertJSONMCPServer(p, "treedb", entry, *dryRun); err != nil {
 				return err
 			}
@@ -497,4 +518,340 @@ func ensureDirectiveFile(path, directive string, dryRun bool) error {
 	}
 	fmt.Printf("  added TreeDB directive to %s\n", path)
 	return nil
+}
+
+func resolveOTLPBaseURL(httpURL string) string {
+	u := strings.TrimSpace(httpURL)
+	if u == "" {
+		return "http://127.0.0.1:7337"
+	}
+	u = strings.TrimRight(u, "/")
+	u = strings.TrimSuffix(u, "/mcp")
+	return strings.TrimRight(u, "/")
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".treedb-setup-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
+	root := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil {
+		if strings.TrimSpace(string(raw)) != "" {
+			parsed, pErr := jsoncodec.DecodeMap(raw)
+			if pErr != nil {
+				return fmt.Errorf("malformed Claude settings %s: %w (fix or back up the file before re-running --emit-otlp)", path, pErr)
+			}
+			if parsed != nil {
+				root = parsed
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	var envMap map[string]any
+	if existingEnv, exists := root["env"]; exists && existingEnv != nil {
+		m, ok := existingEnv.(map[string]any)
+		if !ok {
+			return fmt.Errorf("malformed Claude settings %s: \"env\" must be a JSON object, got %T (fix or back up the file before re-running --emit-otlp)", path, existingEnv)
+		}
+		envMap = m
+	} else {
+		envMap = map[string]any{}
+		root["env"] = envMap
+	}
+
+	if envMap["OTEL_EXPORTER_OTLP_ENDPOINT"] == otlpBase &&
+		envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] == "http/protobuf" &&
+		envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1" {
+		if dryRun {
+			fmt.Printf("[dry-run] Claude OTLP env already up to date in %s\n", path)
+		}
+		return nil
+	}
+	if dryRun {
+		fmt.Printf("[dry-run] merge Claude OTLP env (OTEL_EXPORTER_OTLP_ENDPOINT=%s) in %s\n", otlpBase, path)
+		return nil
+	}
+
+	envMap["OTEL_EXPORTER_OTLP_ENDPOINT"] = otlpBase
+	envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
+	envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] = "1"
+
+	out, err := jsoncodec.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	if err := writeFileAtomic(path, out, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  updated %s (Claude OTLP env -> %s)\n", path, otlpBase)
+	return nil
+}
+
+// validateCodexTOML performs strict structural validation of a Codex config.toml
+// so malformed files fail closed without modification.
+func validateCodexTOML(raw string) error {
+	lines := strings.Split(raw, "\n")
+	bracketDepth := 0
+	braceDepth := 0
+	for i, line := range lines {
+		lineNo := i + 1
+		clean, err := stripTOMLCommentAndCheckQuotes(line)
+		if err != nil {
+			return fmt.Errorf("line %d: %w", lineNo, err)
+		}
+		trimmed := strings.TrimSpace(clean)
+		if trimmed == "" {
+			continue
+		}
+		if bracketDepth == 0 && braceDepth == 0 {
+			if strings.HasPrefix(trimmed, "[") {
+				if strings.HasPrefix(trimmed, "[[") {
+					if !strings.HasSuffix(trimmed, "]]") || strings.TrimSpace(trimmed[2:len(trimmed)-2]) == "" {
+						return fmt.Errorf("line %d: malformed TOML array table header %q", lineNo, trimmed)
+					}
+					continue
+				}
+				if !strings.HasSuffix(trimmed, "]") || strings.TrimSpace(trimmed[1:len(trimmed)-1]) == "" {
+					return fmt.Errorf("line %d: malformed TOML table header %q", lineNo, trimmed)
+				}
+				continue
+			}
+			eqIdx := strings.IndexByte(trimmed, '=')
+			if eqIdx <= 0 {
+				return fmt.Errorf("line %d: expected key = value assignment, got %q", lineNo, trimmed)
+			}
+			key := strings.TrimSpace(trimmed[:eqIdx])
+			val := strings.TrimSpace(trimmed[eqIdx+1:])
+			if key == "" || val == "" {
+				return fmt.Errorf("line %d: incomplete TOML assignment %q", lineNo, trimmed)
+			}
+			bd, brd, dErr := updateTOMLDelimiterDepth(val, 0, 0)
+			if dErr != nil {
+				return fmt.Errorf("line %d: %w", lineNo, dErr)
+			}
+			bracketDepth = bd
+			braceDepth = brd
+			continue
+		}
+		bd, brd, dErr := updateTOMLDelimiterDepth(trimmed, bracketDepth, braceDepth)
+		if dErr != nil {
+			return fmt.Errorf("line %d: %w", lineNo, dErr)
+		}
+		bracketDepth = bd
+		braceDepth = brd
+	}
+	if bracketDepth != 0 || braceDepth != 0 {
+		return fmt.Errorf("unclosed TOML delimiter (brackets=%d braces=%d)", bracketDepth, braceDepth)
+	}
+	return nil
+}
+
+func stripTOMLCommentAndCheckQuotes(line string) (string, error) {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			return line[:i], nil
+		}
+	}
+	if inDouble || inSingle {
+		return "", fmt.Errorf("unclosed string literal")
+	}
+	return line, nil
+}
+
+func updateTOMLDelimiterDepth(s string, bracketDepth, braceDepth int) (int, int, error) {
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '[':
+			bracketDepth++
+		case ']':
+			bracketDepth--
+			if bracketDepth < 0 {
+				return 0, 0, fmt.Errorf("unexpected ']'")
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			braceDepth--
+			if braceDepth < 0 {
+				return 0, 0, fmt.Errorf("unexpected '}'")
+			}
+		}
+	}
+	return bracketDepth, braceDepth, nil
+}
+
+func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
+	existing := ""
+	if raw, err := os.ReadFile(path); err == nil {
+		existing = string(raw)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if strings.TrimSpace(existing) != "" {
+		if err := validateCodexTOML(existing); err != nil {
+			return fmt.Errorf("malformed Codex config %s: %w (fix or back up the file before re-running --emit-otlp)", path, err)
+		}
+	}
+
+	exporterLine := fmt.Sprintf("exporter = { otlp-http = { endpoint = %q, protocol = \"json\" } }", otlpBase+"/v1/logs")
+	traceExporterLine := fmt.Sprintf("trace_exporter = { otlp-http = { endpoint = %q, protocol = \"json\" } }", otlpBase+"/v1/traces")
+
+	if dryRun {
+		fmt.Printf("[dry-run] ensure [otel] exporter (/v1/logs) and trace_exporter (/v1/traces) in %s\n", path)
+		return nil
+	}
+
+	var updated string
+	if hasCodexTOMLSection(existing, "[otel]") {
+		lines := strings.Split(existing, "\n")
+		out := make([]string, 0, len(lines)+2)
+		inOtel := false
+		wroteKeys := false
+		flushOtelKeys := func() {
+			if !wroteKeys {
+				out = append(out, exporterLine, traceExporterLine)
+				wroteKeys = true
+			}
+		}
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "[otel]" {
+				inOtel = true
+				out = append(out, line)
+				continue
+			}
+			if inOtel && strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+				flushOtelKeys()
+				inOtel = false
+				out = append(out, line)
+				continue
+			}
+			if inOtel {
+				if eq := strings.IndexByte(trimmed, '='); eq > 0 {
+					k := strings.TrimSpace(trimmed[:eq])
+					if k == "exporter" || k == "trace_exporter" {
+						continue
+					}
+				}
+			}
+			out = append(out, line)
+		}
+		if inOtel {
+			flushOtelKeys()
+		}
+		updated = strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
+	} else {
+		block := "[otel]\n" + exporterLine + "\n" + traceExporterLine + "\n"
+		sep := ""
+		if strings.TrimSpace(existing) != "" {
+			sep = "\n\n"
+		}
+		updated = strings.TrimRight(existing, "\n") + sep + block
+	}
+
+	if updated == existing {
+		return nil
+	}
+	if err := writeFileAtomic(path, []byte(updated), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  updated %s ([otel] -> %s/v1/logs & %s/v1/traces)\n", path, otlpBase, otlpBase)
+	return nil
+}
+
+func hasCodexTOMLSection(raw, header string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.TrimSpace(line) == header {
+			return true
+		}
+	}
+	return false
 }

@@ -1255,6 +1255,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 		"memory_recall":     true,
 		"memory_graph":      true,
 		"memory_pack":       true,
+		"search_traces":     true,
+		"get_trace":         true,
 		"status":            true,
 	}
 	localWriteTools := map[string]bool{
@@ -1320,8 +1322,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 			t.Fatalf("unexpected/unclassified tool %q in tools/list", tool.Name)
 		}
 	}
-	if readOnlyCount != 16 {
-		t.Fatalf("expected 16 pure read-only tools, got %d", readOnlyCount)
+	if readOnlyCount != 18 {
+		t.Fatalf("expected 18 pure read-only tools, got %d", readOnlyCount)
 	}
 
 	// Verify code-only mode (6 tools) stays < 6000 B and all 6 tools carry readOnly annotations.
