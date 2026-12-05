@@ -130,8 +130,10 @@ func (q *IngestQueue) Enqueue(spans []SpanRecord) (enqueued int, dropped int, er
 		return 0, 0, nil
 	}
 
-	q.mu.RLock()
-	defer q.mu.RUnlock()
+	// Serialize producers across the capacity check and non-blocking send loop
+	// so default-mode (DropOnFull=false) batch acceptance is strictly all-or-nothing.
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.closed {
 		return 0, len(spans), ErrQueueClosed
 	}
