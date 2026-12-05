@@ -1090,6 +1090,22 @@ func TestServerMemoryCompatNaturalKeysAndLegacyFallback(t *testing.T) {
 		t.Fatalf("expected hashed entity doc %q for h_-prefixed name (err=%v len=%d)", hID, err, len(raw))
 	}
 
+	// Names with trailing/leading whitespace route to the hashed branch so ID
+	// consumers that trim whitespace cannot confuse "Alpha" and "Alpha ".
+	wsName := "service-000001 "
+	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": wsName, "entityType": "Service", "observations": []string{"obs-ws"}},
+		},
+	}); isErr {
+		t.Fatalf("create_entities(wsName): %s", txt)
+	}
+	wsSum := sha256.Sum256([]byte("ent\x00" + wsName))
+	wsID := "sm_ent_h_" + hex.EncodeToString(wsSum[:12])
+	if raw, err := doccodec.GetJSON(st.AgentMemories, []byte(wsID)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected hashed entity doc %q for trailing-whitespace name (err=%v len=%d)", wsID, err, len(raw))
+	}
+
 	// 2. Create normal and hashed relations.
 	txt, isErr = callMCPTool(t, srv, "create_relations", map[string]any{
 		"relations": []map[string]any{

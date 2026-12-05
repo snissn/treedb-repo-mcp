@@ -133,7 +133,11 @@ func isLowerHex24(s string) bool {
 }
 
 func serverMemoryEntityID(name string) string {
-	if len(name) > 0 && len(name) <= 180 && strings.IndexByte(name, 0) < 0 && !strings.HasPrefix(name, "h_") && !isLowerHex24(name) {
+	if len(name) > 0 && len(name) <= 180 &&
+		strings.IndexByte(name, 0) < 0 &&
+		!strings.HasPrefix(name, "h_") &&
+		!isLowerHex24(name) &&
+		strings.TrimSpace(name) == name {
 		return "sm_ent_" + name
 	}
 	sum := sha256.Sum256([]byte("ent\x00" + name))
@@ -150,7 +154,8 @@ func serverMemoryRelationID(from, relType, to string) string {
 		!strings.ContainsAny(from, "\x00\x1f") &&
 		!strings.ContainsAny(relType, "\x00\x1f") &&
 		!strings.ContainsAny(to, "\x00\x1f") &&
-		!strings.HasPrefix(from, "h_") {
+		!strings.HasPrefix(from, "h_") &&
+		strings.TrimSpace(to) == to {
 		return "sm_rel_" + from + "\x1f" + relType + "\x1f" + to
 	}
 	sum := sha256.Sum256([]byte("rel\x00" + from + "\x00" + relType + "\x00" + to))
