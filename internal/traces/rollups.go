@@ -82,15 +82,13 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 		scope:        cs,
 	}
 
-	// Columnar fast path: eligible when typed_column_part sidecars are active,
-	// adaptive window routing selects columnar (span > 24h or ForceColumnar),
+	// Columnar fast path: eligible when typed_column_part sidecars are active
 	// and Stage 0 RLS Scope does not require array-valued ACLGroups matching.
 	// Never uses unsafe unfiltered metadata-direct shortcuts when Scope != nil:
 	// every row is checked against Scope predicates on projected columns.
-	canColumnar := s.columnarEnabled &&
-		shouldUseColumnarRollups(q, sinceNs, nowNs) &&
-		(cs == nil || len(cs.aclGroups) == 0)
-	if canColumnar {
+	columnarEligible := s.columnarEnabled && (cs == nil || len(cs.aclGroups) == 0)
+	useColumnarFirst := shouldUseColumnarRollups(q, sinceNs, nowNs)
+	if columnarEligible && useColumnarFirst {
 		colRes, fallback, err := s.computeRollupsColumnar(ctx, f)
 		if err != nil {
 			return res, err
@@ -100,7 +98,23 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 		}
 	}
 
-	return s.computeRollupsRowScan(ctx, f)
+	rowRes, err := s.computeRollupsRowScan(ctx, f)
+	if err != nil {
+		return rowRes, err
+	}
+	// If the short-window row_scan shortcut exhausted its 5*maxScanSpans
+	// timestamp inspection budget before reaching maxScanSpans matching spans,
+	// fall back to columnar dictionary scanning to preserve exact filtered completeness.
+	if columnarEligible && !useColumnarFirst && rowRes.Truncated && rowRes.TotalSpans < maxScan {
+		colRes, fallback, colErr := s.computeRollupsColumnar(ctx, f)
+		if colErr != nil {
+			return res, colErr
+		}
+		if !fallback {
+			return colRes, nil
+		}
+	}
+	return rowRes, nil
 }
 
 func shouldUseColumnarRollups(q RollupQuery, sinceNs, nowNs int64) bool {
