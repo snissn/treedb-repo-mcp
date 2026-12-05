@@ -94,10 +94,13 @@ func getKeyStorePathCoord(path string) *keyStorePathCoord {
 // temp-file rename writes, supporting zero-downtime KEK rotation and instant
 // per-tenant crypto-shredding.
 type KeyStore struct {
-	path     string
-	provider KeyProvider
-	coord    *keyStorePathCoord
-	seenGen  atomic.Uint64
+	path            string
+	provider        KeyProvider
+	coord           *keyStorePathCoord
+	seenGen         atomic.Uint64
+	lastFileSize    atomic.Int64
+	lastModUnixNano atomic.Int64
+	hasSnapshot     atomic.Bool
 
 	mu                 sync.RWMutex
 	defaultKEKID       string
@@ -137,9 +140,15 @@ func OpenKeyStore(path string, provider KeyProvider, defaultKEKID string) (*KeyS
 
 	coord.mu.Lock()
 	raw, err := os.ReadFile(path)
+	statInfo, statErr := os.Stat(path)
 	curGen := coord.gen.Load()
 	coord.mu.Unlock()
 	ks.seenGen.Store(curGen)
+	if statErr == nil && statInfo != nil && statInfo.Size() > 0 {
+		ks.lastFileSize.Store(statInfo.Size())
+		ks.lastModUnixNano.Store(statInfo.ModTime().UnixNano())
+		ks.hasSnapshot.Store(true)
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ks, nil
@@ -584,32 +593,51 @@ func (ks *KeyStore) checkKeyNotRevoked(keyID string) error {
 }
 
 // refreshIfStale synchronizes in-memory state with persisted changes written
-// by other KeyStore handles targeting the same path. On the common uncontended
-// path this is a single atomic generation comparison (0 syscalls, 0 allocs).
+// by other KeyStore handles in the same process (via coord.gen) or in external
+// processes such as the operator CLI (via os.Stat size/mtime detection).
 // It intentionally does not invoke onRevoke callbacks so callers holding
 // external locks (e.g., EnvelopeCipher.mu) can never deadlock; EnvelopeCipher
 // checks checkKeyNotRevoked / GetDEKByID on every lookup and evicts revoked keys.
-// seenGen is only advanced after a successful merge so transient read/decode
-// errors fail closed and are retried on subsequent lookups.
+// seenGen and stat metadata are only advanced after a successful merge so
+// transient read/decode errors fail closed and are retried on subsequent lookups.
 func (ks *KeyStore) refreshIfStale() error {
 	if ks == nil || ks.coord == nil {
 		return nil
 	}
-	if ks.coord.gen.Load() == ks.seenGen.Load() {
-		return nil
+	sameGen := ks.coord.gen.Load() == ks.seenGen.Load()
+	if sameGen {
+		info, statErr := os.Stat(ks.path)
+		if statErr != nil {
+			if os.IsNotExist(statErr) && !ks.hasSnapshot.Load() && ks.coord.gen.Load() == 0 {
+				return nil
+			}
+			// Snapshot disappeared or became unreadable: fail closed.
+			return fmt.Errorf("crypto: stat keystore %q: %w", ks.path, statErr)
+		}
+		if ks.hasSnapshot.Load() &&
+			info.Size() == ks.lastFileSize.Load() &&
+			info.ModTime().UnixNano() == ks.lastModUnixNano.Load() {
+			return nil
+		}
 	}
 	ks.mu.Lock()
 	ks.coord.mu.Lock()
 	err := ks.mergeDiskStateLocked(nil, "", false)
-	if err == nil && ks.coord.gen.Load() > 0 {
-		// Ensure a committed keystore snapshot actually exists on disk before
-		// advancing seenGen so external deletion/truncation fails closed.
-		if info, statErr := os.Stat(ks.path); statErr != nil || info.Size() == 0 {
+	var info os.FileInfo
+	if err == nil {
+		var statErr error
+		info, statErr = os.Stat(ks.path)
+		if (ks.coord.gen.Load() > 0 || ks.hasSnapshot.Load()) && (statErr != nil || info.Size() == 0) {
 			err = fmt.Errorf("crypto: keystore %q missing or empty after committed update", ks.path)
 		}
 	}
 	if err == nil {
 		ks.seenGen.Store(ks.coord.gen.Load())
+		if info != nil && info.Size() > 0 {
+			ks.lastFileSize.Store(info.Size())
+			ks.lastModUnixNano.Store(info.ModTime().UnixNano())
+			ks.hasSnapshot.Store(true)
+		}
 	}
 	ks.coord.mu.Unlock()
 	ks.mu.Unlock()
@@ -748,6 +776,11 @@ func (ks *KeyStore) persistWithCoordLocked(preserveLocalIDs map[string]struct{},
 		}
 	}
 	ks.lastDiskDefaultKEK = ks.defaultKEKID
+	if info, statErr := os.Stat(ks.path); statErr == nil && info.Size() > 0 {
+		ks.lastFileSize.Store(info.Size())
+		ks.lastModUnixNano.Store(info.ModTime().UnixNano())
+		ks.hasSnapshot.Store(true)
+	}
 	if ks.coord != nil {
 		ks.seenGen.Store(ks.coord.gen.Add(1))
 	}
