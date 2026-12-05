@@ -1574,7 +1574,7 @@ func (s *Store) ensureCollections() error {
 				break
 			}
 		}
-		if !hasTrigram && !s.readOnly {
+		if !hasTrigram && !s.readOnly && s.durabilityProfile != treedb.ProfileCommandWALDurable {
 			if _, _, err := s.AgentMemories.CreateTextIndex(smTrigramTextIndexDef()); err != nil {
 				return fmt.Errorf("create %q text index %q: %w", ColAgentMemories, SMTrigramTextIndexName, err)
 			}
