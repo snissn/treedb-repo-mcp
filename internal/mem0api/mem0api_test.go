@@ -458,3 +458,113 @@ func TestConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestReviewRegressions(t *testing.T) {
+	dataDir := t.TempDir()
+	st := openTestStore(t, dataDir, false)
+	defer st.Close()
+
+	h, err := mem0api.NewHandler(st)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// 1. Storage ownership check: recreating "foo" with dim=3 must NOT clobber live "foo_g2" (dim=3).
+	code, _ := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name": "foo_g2", "vector_size": 3, "metric": "cosine",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create foo_g2 status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/foo_g2/upsert", map[string]any{
+		"points": []map[string]any{
+			{"id": "live1", "vector": []float32{1, 0, 0}, "payload": map[string]any{"owner": "foo_g2"}},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("upsert foo_g2 status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name": "foo", "vector_size": 2, "metric": "cosine",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create foo(dim=2) status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodDelete, "/api/v1/mem0/collections/foo", nil)
+	if code != http.StatusOK {
+		t.Fatalf("delete foo status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name": "foo", "vector_size": 3, "metric": "cosine",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("recreate foo(dim=3) status=%d", code)
+	}
+	code, pt := doJSON(t, srv, http.MethodGet, "/api/v1/mem0/collections/foo_g2/points/live1", nil)
+	if code != http.StatusOK || pt["payload"].(map[string]any)["owner"] != "foo_g2" {
+		t.Fatalf("foo_g2 data was clobbered: status=%d body=%v", code, pt)
+	}
+
+	// 2. Non-cosine L2 metric selects true nearest neighbor ([1,1] beats [100,0] for query [1,0]).
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name": "l2_col", "vector_size": 2, "metric": "l2",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create l2_col status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/l2_col/upsert", map[string]any{
+		"points": []map[string]any{
+			{"id": "far_collinear", "vector": []float32{100, 0}, "payload": map[string]any{"k": "far"}},
+			{"id": "near_diag", "vector": []float32{1, 1}, "payload": map[string]any{"k": "near"}},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("upsert l2_col status=%d", code)
+	}
+	code, sResp := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/l2_col/search", map[string]any{
+		"vector": []float32{1, 0}, "limit": 1,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("search l2_col status=%d", code)
+	}
+	hits := sResp["results"].([]any)
+	if len(hits) != 1 || hits[0].(map[string]any)["id"] != "near_diag" {
+		t.Fatalf("L2 search returned %v, want near_diag", hits)
+	}
+
+	// 3. Partial-filter graph get_all and delete_all include all matching scopes.
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/add", map[string]any{
+		"filters":   map[string]any{"user_id": "alice"},
+		"relations": []map[string]any{{"source": "Alice", "relationship": "likes", "destination": "Go"}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("graph add user scope status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/add", map[string]any{
+		"filters":   map[string]any{"user_id": "alice", "run_id": "r1"},
+		"relations": []map[string]any{{"source": "Alice", "relationship": "uses", "destination": "TreeDB"}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("graph add run scope status=%d", code)
+	}
+	code, gAll := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/get_all", map[string]any{
+		"filters": map[string]any{"user_id": "alice"},
+	})
+	if code != http.StatusOK || len(gAll["relations"].([]any)) != 2 {
+		t.Fatalf("partial-filter get_all got %v, want 2 relations", gAll)
+	}
+	code, gDel := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/delete_all", map[string]any{
+		"filters": map[string]any{"user_id": "alice"},
+	})
+	if code != http.StatusOK || int(gDel["deleted"].(float64)) != 2 {
+		t.Fatalf("partial-filter delete_all got %v, want deleted=2", gDel)
+	}
+	code, gAll = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/get_all", map[string]any{
+		"filters": map[string]any{"user_id": "alice", "run_id": "r1"},
+	})
+	if code != http.StatusOK || len(gAll["relations"].([]any)) != 0 {
+		t.Fatalf("run_id=r1 relation survived partial delete_all: %v", gAll)
+	}
+}

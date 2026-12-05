@@ -348,11 +348,24 @@ func (s *Service) CreateCollection(ctx context.Context, req CreateCollectionRequ
 		}, nil
 	}
 
+	usedStorage := make(map[string]bool)
+	if s.regCol != nil {
+		_ = doccodec.ForEachJSON(s.regCol, 256, func(_, jsonDoc []byte) error {
+			if existingRec, decErr := decodeCollectionRecord(jsonDoc); decErr == nil && existingRec.StorageName != "" {
+				usedStorage[existingRec.StorageName] = true
+			}
+			return nil
+		})
+	}
+
 	var storageName string
 	for gen := 1; gen <= 1000; gen++ {
 		cand := safeVectorStorageName(name, gen)
+		if usedStorage[cand] {
+			continue
+		}
 		if existingCol, openErr := s.mgr.OpenCollection(cand); openErr == nil {
-			// Reuse an emptied collection only if dimensions match.
+			// Reuse an unowned, emptied collection only if dimensions match.
 			meta := existingCol.MetaView()
 			if len(meta.VectorIndexes) > 0 && meta.VectorIndexes[0].Dimensions == req.VectorSize {
 				if _, err := clearCollectionDocs(existingCol); err != nil {
@@ -999,6 +1012,13 @@ func (s *Service) SearchPoints(ctx context.Context, colName string, req SearchPo
 		limit = maxSearchLimit
 	}
 
+	// TreeDB's column_graph native HNSW index uses cosine similarity. For non-cosine
+	// metrics (l2, dot), score candidates directly using the requested metric so
+	// nearest neighbors are exact rather than cosine-biased.
+	if rec.Metric != "cosine" {
+		return s.exactFilteredVectorSearch(ctx, col, rec.Metric, req.Vector, req.Filters, limit)
+	}
+
 	hasFilters := len(req.Filters) > 0
 	topK := limit
 	if hasFilters {
@@ -1512,13 +1532,9 @@ func (s *Service) lookupEdgeIDsByFilters(scope string, flat map[string]string, u
 	if len(flat) == 0 {
 		return nil, false, nil
 	}
-	// Try exact scope first; if empty and single/partial filter, try user_id/agent_id/run_id index.
-	if scope != "" {
-		ids, err := s.graphCol.FindByIndexValue("scope", scope)
-		if err == nil && len(ids) > 0 {
-			return ids, true, nil
-		}
-	}
+	// Use the broad native secondary index (user_id / agent_id / run_id) so partial
+	// filters like {"user_id": "alice"} include both exact-scope edges and edges
+	// with additional scope keys (e.g. {"user_id": "alice", "run_id": "r1"}).
 	if userID != "" {
 		ids, err := s.graphCol.FindByIndexValue("user_id", userID)
 		if err == nil {
@@ -1536,9 +1552,6 @@ func (s *Service) lookupEdgeIDsByFilters(scope string, flat map[string]string, u
 		if err == nil {
 			return ids, true, nil
 		}
-	}
-	if scope != "" {
-		return nil, true, nil
 	}
 	return nil, false, nil
 }
