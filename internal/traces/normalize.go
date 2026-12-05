@@ -1081,6 +1081,13 @@ func decodeJSONLogRecord(raw []byte, scratch *[]byte) (otlpLogRecord, error) {
 }
 
 func decodeJSONAttributes(raw []byte, dst []otlpAttr, scratch *[]byte) ([]otlpAttr, error) {
+	return decodeJSONAttributesDepth(raw, dst, scratch, 0)
+}
+
+func decodeJSONAttributesDepth(raw []byte, dst []otlpAttr, scratch *[]byte, depth int) ([]otlpAttr, error) {
+	if depth > maxProtoDepth {
+		return dst, fmt.Errorf("%w: max AnyValue depth exceeded", jsoncodec.ErrInvalidJSON)
+	}
 	err := jsoncodec.DecodeArray(raw, func(elem []byte, edt jsonparser.ValueType) error {
 		if edt != jsonparser.Object {
 			return nil
@@ -1094,7 +1101,7 @@ func decodeJSONAttributes(raw []byte, dst []otlpAttr, scratch *[]byte) ([]otlpAt
 				return err
 			case "value":
 				if dt == jsonparser.Object {
-					av, err := decodeJSONAnyValue(v, scratch, 0)
+					av, err := decodeJSONAnyValue(v, scratch, depth)
 					if err != nil {
 						return err
 					}
@@ -1183,7 +1190,7 @@ func decodeJSONAnyValue(raw []byte, scratch *[]byte, depth int) (otlpAttr, error
 					if string(ak) == "values" && adt == jsonparser.Array {
 						var kvs []otlpAttr
 						var aerr error
-						kvs, aerr = decodeJSONAttributes(av, kvs, scratch)
+						kvs, aerr = decodeJSONAttributesDepth(av, kvs, scratch, depth+1)
 						if aerr != nil {
 							return aerr
 						}
