@@ -491,14 +491,16 @@ func TestServerMemoryCompat_SubstringParity(t *testing.T) {
 	}
 	assertSearchNames("cat", []string{"cat", "concatenate"})
 
-	// Unicode & escaped quote queries must also match accurately via fallback path.
+	// Unicode, Kelvin-sign ASCII case-folding, & escaped quote queries must match accurately.
 	if txt, isErr := callMCPTool(t, srv, "create_entities", map[string]any{
 		"entities": []map[string]any{
 			{"name": "Café", "entityType": "Place", "observations": []string{`serves "espresso"`}},
+			{"name": "\u212aelvin", "entityType": "Unit", "observations": []string{"temperature"}},
 		},
 	}); isErr {
 		t.Fatalf("create_entities(unicode): %s", txt)
 	}
 	assertSearchNames("café", []string{"Café"})
 	assertSearchNames(`"espresso"`, []string{"Café"})
+	assertSearchNames("kelvin", []string{"\u212aelvin"})
 }

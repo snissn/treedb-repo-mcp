@@ -809,6 +809,15 @@ func isSafeASCIIFoldQuery(q string) bool {
 	return true
 }
 
+func isAllASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func asciiContainsFold(haystack, lowerNeedle []byte) bool {
 	n := len(lowerNeedle)
 	if n == 0 {
@@ -877,7 +886,7 @@ func (s *Server) handleSMSearchNodes(args jsoncodec.RawMessage) toolCallResult {
 		if mErr != nil || len(raw) == 0 {
 			return true, nil
 		}
-		if useRawPreFilter && !bytes.Contains(raw, jsonUnicodeEscape) && !asciiContainsFold(raw, qLowerBytes) {
+		if useRawPreFilter && isAllASCIIBytes(raw) && !bytes.Contains(raw, jsonUnicodeEscape) && !asciiContainsFold(raw, qLowerBytes) {
 			return true, nil
 		}
 		var memRec memory.MemoryRecord
