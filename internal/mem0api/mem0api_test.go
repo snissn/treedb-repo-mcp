@@ -604,4 +604,32 @@ func TestReviewRegressions(t *testing.T) {
 	if code != http.StatusOK || len(gAll2["relations"].([]any)) != 1 {
 		t.Fatalf("delimiter scope 2 lost its relation: %v", gAll2)
 	}
+
+	// 5. Reject invalid empty/null graph filter on delete_all (must NOT wipe other tenants).
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/delete_all", map[string]any{
+		"filters": map[string]any{"user_id": ""},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("empty graph filter delete_all status=%d, want 400", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/delete_all", map[string]any{
+		"filters": map[string]any{"user_id": nil},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("null graph filter delete_all status=%d, want 400", code)
+	}
+	code, gAllSurvive := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/get_all", map[string]any{
+		"filters": map[string]any{"user_id": "alice", "z": "x"},
+	})
+	if code != http.StatusOK || len(gAllSurvive["relations"].([]any)) != 1 {
+		t.Fatalf("invalid delete_all wiped tenant data: %v", gAllSurvive)
+	}
+
+	// 6. Metric mismatch on existing collection returns 409 Conflict.
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name": "l2_col", "vector_size": 2, "metric": "dot",
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("mismatched metric create status=%d, want 409", code)
+	}
 }

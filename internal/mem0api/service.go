@@ -335,6 +335,9 @@ func (s *Service) CreateCollection(ctx context.Context, req CreateCollectionRequ
 		if existing.VectorSize != req.VectorSize {
 			return CollectionInfo{}, fmt.Errorf("%w: collection %q already exists with vector_size=%d (requested %d)", ErrConflict, name, existing.VectorSize, req.VectorSize)
 		}
+		if existing.Metric != metric {
+			return CollectionInfo{}, fmt.Errorf("%w: collection %q already exists with metric=%q (requested %q)", ErrConflict, name, existing.Metric, metric)
+		}
 		col, openErr := s.mgr.OpenCollection(existing.StorageName)
 		if openErr != nil {
 			return CollectionInfo{}, openErr
@@ -1472,16 +1475,19 @@ func valueIContains(val, target any) bool {
 
 // ---- Graph Store methods (mem0_graph_edges) ----
 
-func normalizeGraphFilters(filters map[string]any) (scope string, flat map[string]string, userID, agentID, runID string) {
+func normalizeGraphFilters(filters map[string]any) (scope string, flat map[string]string, userID, agentID, runID string, err error) {
 	if len(filters) == 0 {
-		return "", nil, "", "", ""
+		return "", nil, "", "", "", nil
 	}
 	flat = make(map[string]string, len(filters))
 	keys := make([]string, 0, len(filters))
-	for k, v := range filters {
-		k = strings.TrimSpace(k)
-		if k == "" || v == nil {
-			continue
+	for rawKey, v := range filters {
+		k := strings.TrimSpace(rawKey)
+		if k == "" {
+			return "", nil, "", "", "", fmt.Errorf("%w: graph filter key cannot be empty", ErrInvalidInput)
+		}
+		if v == nil {
+			return "", nil, "", "", "", fmt.Errorf("%w: graph filter %q cannot be null", ErrInvalidInput, k)
 		}
 		var sv string
 		if s, ok := v.(string); ok {
@@ -1490,13 +1496,10 @@ func normalizeGraphFilters(filters map[string]any) (scope string, flat map[strin
 			sv = strings.TrimSpace(fmt.Sprintf("%v", v))
 		}
 		if sv == "" {
-			continue
+			return "", nil, "", "", "", fmt.Errorf("%w: graph filter %q cannot be empty", ErrInvalidInput, k)
 		}
 		flat[k] = sv
 		keys = append(keys, k)
-	}
-	if len(keys) == 0 {
-		return "", nil, "", "", ""
 	}
 	sort.Strings(keys)
 	parts := make([]string, len(keys))
@@ -1504,7 +1507,7 @@ func normalizeGraphFilters(filters map[string]any) (scope string, flat map[strin
 		v := flat[k]
 		parts[i] = fmt.Sprintf("%d:%s=%d:%s", len(k), k, len(v), v)
 	}
-	return strings.Join(parts, ";"), flat, flat["user_id"], flat["agent_id"], flat["run_id"]
+	return strings.Join(parts, ";"), flat, flat["user_id"], flat["agent_id"], flat["run_id"], nil
 }
 
 func graphEdgeID(scope, srcLower, relLower, dstLower string) string {
@@ -1573,7 +1576,10 @@ func (s *Service) GraphAdd(ctx context.Context, req GraphAddRequest) ([]GraphRel
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	scope, flat, userID, agentID, runID := normalizeGraphFilters(req.Filters)
+	scope, flat, userID, agentID, runID, err := normalizeGraphFilters(req.Filters)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().Unix()
 
 	reader, err := doccodec.NewReader(s.graphCol)
@@ -1705,7 +1711,10 @@ func (s *Service) GraphSearch(ctx context.Context, req GraphSearchRequest) ([]Gr
 		limit = maxGraphLimit
 	}
 
-	scope, flat, userID, agentID, runID := normalizeGraphFilters(req.Filters)
+	scope, flat, userID, agentID, runID, err := normalizeGraphFilters(req.Filters)
+	if err != nil {
+		return nil, err
+	}
 
 	var lookupEntities []string
 	seenEnt := make(map[string]struct{})
@@ -1892,7 +1901,10 @@ func (s *Service) GraphGetAll(ctx context.Context, req GraphGetAllRequest) ([]Gr
 	if limit > maxGraphLimit {
 		limit = maxGraphLimit
 	}
-	scope, flat, userID, agentID, runID := normalizeGraphFilters(req.Filters)
+	scope, flat, userID, agentID, runID, err := normalizeGraphFilters(req.Filters)
+	if err != nil {
+		return nil, err
+	}
 
 	ids, usedIdx, err := s.lookupEdgeIDsByFilters(scope, flat, userID, agentID, runID)
 	if err != nil {
@@ -1945,7 +1957,10 @@ func (s *Service) GraphDeleteAll(ctx context.Context, req GraphDeleteAllRequest)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	scope, flat, userID, agentID, runID := normalizeGraphFilters(req.Filters)
+	scope, flat, userID, agentID, runID, err := normalizeGraphFilters(req.Filters)
+	if err != nil {
+		return 0, err
+	}
 	if len(flat) == 0 {
 		deleted, err := clearCollectionDocs(s.graphCol)
 		if err != nil {
