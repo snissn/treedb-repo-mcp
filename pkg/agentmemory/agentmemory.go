@@ -171,6 +171,7 @@ func Open(opts Options) (*Engine, error) {
 		mcp:   mcpSrv,
 	}
 	mcpSrv.SetOnMutation(eng.touchWrite)
+	mcpSrv.SetMutationTracker(eng.beginWrite)
 
 	effectiveInterval := opts.AutoCompactInterval
 	if effectiveInterval == 0 {

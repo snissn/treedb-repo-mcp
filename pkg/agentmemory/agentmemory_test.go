@@ -389,6 +389,76 @@ func TestAgentMemoryAutoCompact_DefersDuringIdleWindowAndMCPMutations(t *testing
 	}, "auto-compaction after idle window elapsed")
 }
 
+func TestAgentMemoryAutoCompact_ReadOnlyCoordPollingDoesNotDefer(t *testing.T) {
+	ctx := context.Background()
+	dataDir := filepath.Join(t.TempDir(), "auto-compact-ro-poll")
+
+	seedEng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open seed: %v", err)
+	}
+	generateMemoryDebt(t, ctx, seedEng)
+	if err := seedEng.Close(); err != nil {
+		t.Fatalf("Close seed: %v", err)
+	}
+
+	eng, err := agentmemory.Open(agentmemory.Options{
+		DataDir: dataDir,
+		Embedding: agentmemory.EmbeddingConfig{
+			Provider:   "hashing",
+			Model:      "hashing-test",
+			Dimensions: 16,
+		},
+		AutoCompactInterval: 25 * time.Millisecond,
+		AutoCompactIdleMin:  250 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer eng.Close()
+
+	// Continuously poll read-only coordination tools faster than AutoCompactIdleMin;
+	// background auto-compaction must still trigger once the initial quiet window elapses.
+	stopPoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			case <-ticker.C:
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent_message","arguments":{"action":"inbox","agent_id":"poller"}}}`))
+				req.Header.Set("Content-Type", "application/json")
+				eng.MCPHandler().ServeHTTP(rec, req)
+
+				rec2 := httptest.NewRecorder()
+				req2 := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_lease","arguments":{"action":"list"}}}`))
+				req2.Header.Set("Content-Type", "application/json")
+				eng.MCPHandler().ServeHTTP(rec2, req2)
+			}
+		}
+	}()
+
+	waitForCondition(t, 10*time.Second, func() bool {
+		return eng.AutoCompactRuns() >= 1
+	}, "auto-compaction while read-only coord tools are polled")
+
+	close(stopPoll)
+	<-pollDone
+}
+
 func TestAgentMemoryAutoCompact_DisabledWhenNegative(t *testing.T) {
 	ctx := context.Background()
 	dataDir := filepath.Join(t.TempDir(), "auto-compact-disabled")
