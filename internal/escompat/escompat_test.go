@@ -1510,6 +1510,43 @@ func TestHugeBigRatRangeFallback(t *testing.T) {
 	if len(hits3) != 2 || hits3[0]["_id"] != "neg" || hits3[1]["_id"] != "small" {
 		t.Fatalf("expected hits [neg, small], got %+v", hits3)
 	}
+
+	// Mapped double strict boundary rounding: 0.99999999999999999 rounds to 1.0
+	// in float64, so lt: 1 must still include it via inclusive index scan +
+	// exact big.Rat post-filter, while excluding 1.0 itself.
+	recD, respD := doJSONReq(t, h, http.MethodPut, "/es_double_round", `{
+		"mappings": {"properties": {"val": {"type": "double"}}}
+	}`)
+	if recD.Code != http.StatusOK || respD["acknowledged"] != true {
+		t.Fatalf("PUT /es_double_round failed: status=%d body=%s", recD.Code, recD.Body.String())
+	}
+	bulkD := strings.Join([]string{
+		`{"index":{"_index":"es_double_round","_id":"below"}}`,
+		`{"val":0.99999999999999999}`,
+		`{"index":{"_index":"es_double_round","_id":"exact"}}`,
+		`{"val":1}`,
+		`{"index":{"_index":"es_double_round","_id":"above"}}`,
+		`{"val":1.00000000000000001}`,
+		"",
+	}, "\n")
+	recDB, respDB := doJSONReq(t, h, http.MethodPost, "/_bulk", bulkD)
+	if recDB.Code != http.StatusOK || respDB["errors"] != false {
+		t.Fatalf("double bulk failed: status=%d body=%s", recDB.Code, recDB.Body.String())
+	}
+	recLT, respLT := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"range":{"val":{"lt":1}}}}`)
+	if recLT.Code != http.StatusOK {
+		t.Fatalf("double lt search failed: status=%d body=%s", recLT.Code, recLT.Body.String())
+	}
+	if hitsLT := extractHits(respLT); len(hitsLT) != 1 || hitsLT[0]["_id"] != "below" {
+		t.Fatalf("expected [below] for val < 1, got %+v", hitsLT)
+	}
+	recGT, respGT := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"range":{"val":{"gt":1}}}}`)
+	if recGT.Code != http.StatusOK {
+		t.Fatalf("double gt search failed: status=%d body=%s", recGT.Code, recGT.Body.String())
+	}
+	if hitsGT := extractHits(respGT); len(hitsGT) != 1 || hitsGT[0]["_id"] != "above" {
+		t.Fatalf("expected [above] for val > 1, got %+v", hitsGT)
+	}
 }
 
 func containsString(ss []string, want string) bool {

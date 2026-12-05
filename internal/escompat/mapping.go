@@ -915,10 +915,12 @@ func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bo
 			return collections.IndexRangeOptions{}, false, false
 		}
 		if !exact {
-			applyLower(math.Nextafter(f, math.Inf(-1)), true)
-		} else {
-			applyLower(f, false)
+			f = math.Nextafter(f, math.Inf(-1))
 		}
+		// Keep the boundary key inclusive in the index scan because a stored
+		// decimal slightly above f (e.g. 1.00000000000000001) rounds to f in
+		// float64; the exact big.Rat post-filter enforces strict inequality.
+		applyLower(f, true)
 	}
 	if rb.HasLTE {
 		f, exact, ok := toFiniteFloat(rb.LTE, rb.parsedLTE)
@@ -936,13 +938,15 @@ func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bo
 			return collections.IndexRangeOptions{}, false, false
 		}
 		if !exact {
-			applyUpper(math.Nextafter(f, math.Inf(1)), true)
-		} else {
-			applyUpper(f, false)
+			f = math.Nextafter(f, math.Inf(1))
 		}
+		// Keep the boundary key inclusive in the index scan because a stored
+		// decimal slightly below f (e.g. 0.99999999999999999) rounds to f in
+		// float64; the exact big.Rat post-filter enforces strict inequality.
+		applyUpper(f, true)
 	}
 
-	if hasLower && hasUpper && (lowerVal > upperVal || (lowerVal == upperVal && (!lowerInc || !upperInc))) {
+	if hasLower && hasUpper && lowerVal > upperVal {
 		return collections.IndexRangeOptions{}, true, true
 	}
 
