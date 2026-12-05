@@ -1046,7 +1046,7 @@ func smTrigramTextIndexDef() collections.TextIndexDefinition {
 		Fields: []collections.TextIndexField{
 			{Field: "title", Weight: 1.0},
 			{Field: "tags_text", Weight: 1.0},
-			{Field: "body", Weight: 1.0},
+			{Field: "observations", Weight: 1.0},
 		},
 	}
 }
