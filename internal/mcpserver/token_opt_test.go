@@ -194,9 +194,9 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list full: %v", err)
 	}
-	t.Logf("wire tools/list full (28 tools): %d B", len(fullResp))
-	if len(fullResp) >= 25000 {
-		t.Fatalf("expected compact full tools/list <25000 B, got %d B", len(fullResp))
+	t.Logf("wire tools/list full (30 tools): %d B", len(fullResp))
+	if len(fullResp) >= 27000 {
+		t.Fatalf("expected compact full tools/list <27000 B, got %d B", len(fullResp))
 	}
 
 	srv.SetCodeOnly(true)

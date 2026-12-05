@@ -138,8 +138,8 @@ func TestDaemonRealtimeWatchAndMCPTransports(t *testing.T) {
 		"method":  "tools/list",
 	})
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 28 {
-		t.Fatalf("expected 28 MCP tools, got %d", len(tools))
+	if len(tools) != 30 {
+		t.Fatalf("expected 30 MCP tools, got %d", len(tools))
 	}
 	foundCodeGraph := false
 	for _, rawTool := range tools {
@@ -1214,8 +1214,8 @@ func TestMCPToolAnnotationsAll27Tools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if len(rawList) >= 25000 {
-		t.Fatalf("expected full 28-tool tools/list < 25000 B, got %d B", len(rawList))
+	if len(rawList) >= 27000 {
+		t.Fatalf("expected full 30-tool tools/list < 27000 B, got %d B", len(rawList))
 	}
 
 	type ann struct {
