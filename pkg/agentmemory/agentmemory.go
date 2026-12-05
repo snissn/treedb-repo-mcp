@@ -170,6 +170,8 @@ func Open(opts Options) (*Engine, error) {
 		coord: coordSvc,
 		mcp:   mcpSrv,
 	}
+	svc.SetMutationTracker(eng.beginWrite)
+	coordSvc.SetMutationTracker(eng.beginWrite)
 	mcpSrv.SetOnMutation(eng.touchWrite)
 	mcpSrv.SetMutationTracker(eng.beginWrite)
 

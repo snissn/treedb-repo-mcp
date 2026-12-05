@@ -383,6 +383,21 @@ func TestAgentMemoryAutoCompact_DefersDuringIdleWindowAndMCPMutations(t *testing
 		t.Fatalf("expected auto-compact deferred during idle window after MCP mutation, got runs=%d", runs)
 	}
 
+	// Direct MemoryService() mutation (mirroring standalone dashboard writes)
+	// must also reset the quiet window via the shared service boundary.
+	if _, err := eng.MemoryService().Retain(ctx, agentmemory.RetainInput{
+		Namespace: "global",
+		Kind:      "fact",
+		Title:     "Dashboard direct service write",
+		Body:      "Direct MemoryService write resets idle compaction window.",
+	}); err != nil {
+		t.Fatalf("MemoryService().Retain: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if runs := eng.AutoCompactRuns(); runs != 0 {
+		t.Fatalf("expected auto-compact deferred during idle window after direct MemoryService write, got runs=%d", runs)
+	}
+
 	// Once idle longer than AutoCompactIdleMin, auto-compaction triggers.
 	waitForCondition(t, 10*time.Second, func() bool {
 		return eng.AutoCompactRuns() >= 1
