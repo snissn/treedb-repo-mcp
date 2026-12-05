@@ -1244,7 +1244,9 @@ func (s *Server) flushSMWritesLocked() error {
 	if s.store.ReadOnly() {
 		return nil
 	}
-	return s.store.SyncDurable()
+	err := s.store.SyncDurable()
+	s.notifyMutation()
+	return err
 }
 
 func (s *Server) loadAllSMEntitiesLocked() ([]serverMemoryEntity, error) {

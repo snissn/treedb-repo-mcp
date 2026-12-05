@@ -105,6 +105,46 @@ type Server struct {
 	ghRefreshMu       sync.Mutex
 	ghRefreshInflight map[string]*ghRefreshCall
 	ghRefreshLastOK   map[string]time.Time
+	onMutation        atomic.Pointer[func()]
+}
+
+// SetOnMutation registers an optional callback invoked when a mutating MCP
+// tool modifies the underlying store (e.g. memory_retain, memory_link,
+// memory_invalidate, memory_consolidate, or server-memory compat writes).
+func (s *Server) SetOnMutation(fn func()) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.onMutation.Store(nil)
+		return
+	}
+	s.onMutation.Store(&fn)
+}
+
+func (s *Server) notifyMutation() {
+	if s == nil {
+		return
+	}
+	if fn := s.onMutation.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
+
+func isMutatingMemoryTool(name string) bool {
+	switch name {
+	case "memory_retain",
+		"memory_invalidate",
+		"memory_link",
+		"memory_handoff",
+		"memory_consolidate",
+		"register_turn",
+		"agent_message",
+		"agent_lease":
+		return true
+	default:
+		return false
+	}
 }
 
 // SetCodeOnly toggles compact code-only tool exposure (6 core code tools in single-repo mode).
@@ -627,6 +667,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.R
 		s.runtimeMu.RLock()
 		res = s.dispatchToolInner(ctx, name, args)
 		s.runtimeMu.RUnlock()
+	}
+	if !res.IsError && isMutatingMemoryTool(name) {
+		s.notifyMutation()
 	}
 	s.recordToolTelemetry(ctx, name, args, res, time.Since(start))
 	s.attachPiggybackMessages(ctx, name, args, &res)
