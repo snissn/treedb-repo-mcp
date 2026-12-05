@@ -77,6 +77,9 @@ func getKeyStorePathCoord(path string) *keyStorePathCoord {
 	if abs, err := filepath.Abs(clean); err == nil {
 		clean = abs
 	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		clean = filepath.Join(dir, filepath.Base(clean))
+	}
 	keyStoreCoordsMu.Lock()
 	defer keyStoreCoordsMu.Unlock()
 	c, ok := keyStoreCoords[clean]
@@ -209,7 +212,8 @@ func (ks *KeyStore) CreateDEK(ctx context.Context, tenantID string) (DEKRecord, 
 	if ks.coord != nil {
 		ks.coord.mu.Lock()
 		defer ks.coord.mu.Unlock()
-		if err := ks.mergeDiskStateLocked(nil, "", false); err != nil {
+		preserveDefault := ks.coord.gen.Load() == ks.seenGen.Load()
+		if err := ks.mergeDiskStateLocked(nil, "", preserveDefault); err != nil {
 			return DEKRecord{}, err
 		}
 	}
@@ -242,7 +246,7 @@ func (ks *KeyStore) createDEKLocked(ctx context.Context, tenantID string) (DEKRe
 	prevActive, hadPrevActive := ks.activeByTenant[tenantID]
 	ks.byID[keyID] = rec
 	ks.activeByTenant[tenantID] = keyID
-	if err := ks.persistWithCoordLocked(map[string]struct{}{keyID: {}}, tenantID, false); err != nil {
+	if err := ks.persistWithCoordLocked(map[string]struct{}{keyID: {}}, tenantID, true); err != nil {
 		delete(ks.byID, keyID)
 		if hadPrevActive {
 			ks.activeByTenant[tenantID] = prevActive
@@ -326,7 +330,8 @@ func (ks *KeyStore) GetOrCreateActiveDEK(ctx context.Context, tenantID string) (
 	if ks.coord != nil {
 		ks.coord.mu.Lock()
 		defer ks.coord.mu.Unlock()
-		if err := ks.mergeDiskStateLocked(nil, "", false); err != nil {
+		preserveDefault := ks.coord.gen.Load() == ks.seenGen.Load()
+		if err := ks.mergeDiskStateLocked(nil, "", preserveDefault); err != nil {
 			return DEKRecord{}, err
 		}
 	}
@@ -594,6 +599,13 @@ func (ks *KeyStore) refreshIfStale() error {
 	ks.mu.Lock()
 	ks.coord.mu.Lock()
 	err := ks.mergeDiskStateLocked(nil, "", false)
+	if err == nil && ks.coord.gen.Load() > 0 {
+		// Ensure a committed keystore snapshot actually exists on disk before
+		// advancing seenGen so external deletion/truncation fails closed.
+		if info, statErr := os.Stat(ks.path); statErr != nil || info.Size() == 0 {
+			err = fmt.Errorf("crypto: keystore %q missing or empty after committed update", ks.path)
+		}
+	}
 	if err == nil {
 		ks.seenGen.Store(ks.coord.gen.Load())
 	}

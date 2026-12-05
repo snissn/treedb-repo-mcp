@@ -525,6 +525,14 @@ func TestKeyStore_ReviewHardening(t *testing.T) {
 	}
 
 	// 6. Cross-handle active DEK rotation is propagated to other handles and preserved on disk.
+	rStale, err := OpenKeyStore(ksPath3, pBoth, "kek-v2")
+	if err != nil {
+		t.Fatalf("OpenKeyStore rStale: %v", err)
+	}
+	cStale, err := NewEnvelopeCipher(rStale, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher cStale: %v", err)
+	}
 	recNew, err := rB.CreateDEK(ctx, "tenant-rot")
 	if err != nil {
 		t.Fatalf("rB CreateDEK(tenant-rot): %v", err)
@@ -536,12 +544,12 @@ func TestKeyStore_ReviewHardening(t *testing.T) {
 	if gotActive.KeyID != recNew.KeyID {
 		t.Fatalf("rA active key_id = %s, want rotated %s", gotActive.KeyID, recNew.KeyID)
 	}
-	cipherActiveID, err := rC.ActiveKeyID(ctx, "tenant-rot")
+	cipherActiveID, err := cStale.ActiveKeyID(ctx, "tenant-rot")
 	if err != nil {
-		t.Fatalf("rC ActiveKeyID(tenant-rot): %v", err)
+		t.Fatalf("cStale ActiveKeyID(tenant-rot): %v", err)
 	}
 	if cipherActiveID != recNew.KeyID {
-		t.Fatalf("rC ActiveKeyID = %s, want rotated %s", cipherActiveID, recNew.KeyID)
+		t.Fatalf("cStale ActiveKeyID = %s, want rotated %s", cipherActiveID, recNew.KeyID)
 	}
 }
 
