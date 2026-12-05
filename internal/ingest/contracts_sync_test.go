@@ -26,10 +26,7 @@ func registerRoutes(r Router) {
 	r.POST("/api/v1/orders", CreateOrder)
 }
 `
-	clientV1 := `export async function loadUser(id: string) {
-	return fetch("/api/v1/users/" + id);
-}
-`
+	clientV1 := "export async function loadUser(id: string) {\n\treturn fetch(`/api/v1/users/${id}`);\n}\n"
 	if err := os.WriteFile(serverPath, []byte(serverV1), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -59,9 +56,9 @@ func registerRoutes(r Router) {
 		t.Fatalf("expected 2 files indexed, got %+v", stats)
 	}
 
-	serverContracts, err := st.GetFileContracts("server.go")
+	serverContracts, err := st.ListFileContracts("server.go")
 	if err != nil {
-		t.Fatalf("GetFileContracts(server.go): %v", err)
+		t.Fatalf("ListFileContracts(server.go): %v", err)
 	}
 	if len(serverContracts) != 2 {
 		t.Fatalf("expected 2 contracts for server.go, got %d: %+v", len(serverContracts), serverContracts)
@@ -139,7 +136,7 @@ func registerRoutes(r Router) {
 	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
 		t.Fatalf("SyncRepo after clearing routes: %v", err)
 	}
-	if got, err := st.GetFileContracts("server.go"); err != nil || len(got) != 0 {
+	if got, err := st.ListFileContracts("server.go"); err != nil || len(got) != 0 {
 		t.Fatalf("expected 0 contracts for server.go after clearing routes, got %+v (err=%v)", got, err)
 	}
 	if got, err := st.LookupContractsByID(newID, contracts.RoleProvider); err != nil || len(got) != 0 {
@@ -157,7 +154,7 @@ func registerRoutes(r Router) {
 	if statsDel.FilesDeleted != 1 {
 		t.Fatalf("expected 1 deleted file, got %+v", statsDel)
 	}
-	if got, err := st.GetFileContracts("client.ts"); err != nil || len(got) != 0 {
+	if got, err := st.ListFileContracts("client.ts"); err != nil || len(got) != 0 {
 		t.Fatalf("expected 0 contracts for deleted client.ts, got %+v (err=%v)", got, err)
 	}
 	if got, err := st.LookupContractsByID(usersID, contracts.RoleConsumer); err != nil || len(got) != 0 {

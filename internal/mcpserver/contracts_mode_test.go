@@ -45,10 +45,7 @@ func register(r Router) {
 
 	// Repo 2: TypeScript frontend calling /api/v1/users/:id
 	frontendDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(frontendDir, "api.ts"), []byte(`export async function fetchUser(id: string) {
-	return fetch("/api/v1/users/" + id);
-}
-`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(frontendDir, "api.ts"), []byte("export async function fetchUser(id: string) {\n\treturn fetch(`/api/v1/users/${id}`);\n}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfgFront, err := config.DefaultConfig(frontendDir)
