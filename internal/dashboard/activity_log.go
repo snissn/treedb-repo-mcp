@@ -255,12 +255,20 @@ func (h *Handler) handleActivityLog(w http.ResponseWriter, r *http.Request) {
 			cs := h.md.ControlStore()
 			qLow := strings.ToLower(textFilter)
 			agentLow := strings.ToLower(agentFilter)
-			for _, toolName := range []string{"embed_backfill_start", "embed_backfill_complete"} {
+			toolNames := []string{"embed_backfill_start", "embed_backfill_complete"}
+			switch statusFilter {
+			case "working":
+				toolNames = []string{"embed_backfill_start"}
+			case "done", "failed":
+				toolNames = []string{"embed_backfill_complete"}
+			}
+			for _, toolName := range toolNames {
 				evs, err := cs.ListEvents(telemetry.EventFilter{
-					Tool:      toolName,
-					Repo:      repoFilter,
-					SinceUnix: sinceUnix,
-					Limit:     limit,
+					Tool:       toolName,
+					Repo:       repoFilter,
+					ErrorsOnly: statusFilter == "failed",
+					SinceUnix:  sinceUnix,
+					Limit:      limit,
 				})
 				if err != nil {
 					continue

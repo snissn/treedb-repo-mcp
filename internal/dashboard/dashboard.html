@@ -1875,34 +1875,37 @@
         <span id="embedTelemetrySummary" class="embed-idle">Idle · no active GPU embedding backfill</span>
       </div>
     </div>
-    <div id="embedTelemetryBody" class="hidden">
-      <div class="embed-grid">
-        <div class="embed-card" id="embedActiveCard">
-          <div class="embed-card-title"><span>Active Backfills</span><span id="embedActiveCount" class="muted">0 active</span></div>
-          <div id="embedActiveList"></div>
+    <details id="embedTelemetryDetails" class="hidden">
+      <summary class="muted" id="embedTelemetryToggle" style="font-size:12px;cursor:pointer">Show recent GPU embedding runs &amp; throughput</summary>
+      <div id="embedTelemetryBody">
+        <div class="embed-grid">
+          <div class="embed-card" id="embedActiveCard">
+            <div class="embed-card-title"><span>Active Backfills</span><span id="embedActiveCount" class="muted">0 active</span></div>
+            <div id="embedActiveList"></div>
+          </div>
+          <div class="embed-card" id="embedSparkCard">
+            <div class="embed-card-title"><span>Throughput (chunks/sec)</span><span id="embedSparkLatest" class="mono muted">—</span></div>
+            <div id="embedSparkWrap"></div>
+            <div class="embed-spark-meta" id="embedSparkMeta"></div>
+          </div>
         </div>
-        <div class="embed-card" id="embedSparkCard">
-          <div class="embed-card-title"><span>Throughput (chunks/sec)</span><span id="embedSparkLatest" class="mono muted">—</span></div>
-          <div id="embedSparkWrap"></div>
-          <div class="embed-spark-meta" id="embedSparkMeta"></div>
+        <div class="table-wrap" id="embedRecentWrap" style="margin-top:10px">
+          <table>
+            <thead>
+              <tr>
+                <th>Repository</th>
+                <th>Stage</th>
+                <th class="num">Chunks</th>
+                <th class="num">Duration</th>
+                <th class="num">Avg chunks/sec</th>
+                <th>Completed</th>
+              </tr>
+            </thead>
+            <tbody id="embedRecentBody"></tbody>
+          </table>
         </div>
       </div>
-      <div class="table-wrap" id="embedRecentWrap" style="margin-top:10px">
-        <table>
-          <thead>
-            <tr>
-              <th>Repository</th>
-              <th>Stage</th>
-              <th class="num">Chunks</th>
-              <th class="num">Duration</th>
-              <th class="num">Avg chunks/sec</th>
-              <th>Completed</th>
-            </tr>
-          </thead>
-          <tbody id="embedRecentBody"></tbody>
-        </table>
-      </div>
-    </div>
+    </details>
   </section>
 
   <section class="panel" id="computePanel">
@@ -4660,8 +4663,9 @@ function fmtEmbedDuration(ms) {
   if (n < 1000) return `${Math.max(0, Math.round(n))}ms`;
   const sec = n / 1000;
   if (sec < 60) return `${sec.toFixed(1)}s`;
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
+  const totalSec = Math.round(sec);
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
   return `${mins}m ${rem}s`;
 }
 
@@ -4721,6 +4725,7 @@ function buildEmbedThroughputSVG(samples) {
 
 function renderEmbeddingTelemetry(telem) {
   const summaryEl = document.getElementById('embedTelemetrySummary');
+  const detailsEl = document.getElementById('embedTelemetryDetails');
   const bodyEl = document.getElementById('embedTelemetryBody');
   const activeCard = document.getElementById('embedActiveCard');
   const activeCountEl = document.getElementById('embedActiveCount');
@@ -4731,7 +4736,7 @@ function renderEmbeddingTelemetry(telem) {
   const sparkMetaEl = document.getElementById('embedSparkMeta');
   const recentWrap = document.getElementById('embedRecentWrap');
   const recentBody = document.getElementById('embedRecentBody');
-  if (!summaryEl || !bodyEl) return;
+  if (!summaryEl || !bodyEl || !detailsEl) return;
 
   const active = (telem && Array.isArray(telem.active)) ? telem.active : [];
   const samples = (telem && Array.isArray(telem.samples)) ? telem.samples : [];
@@ -4739,14 +4744,16 @@ function renderEmbeddingTelemetry(telem) {
 
   if (active.length === 0 && samples.length === 0 && recent.length === 0) {
     summaryEl.textContent = 'Idle · no active GPU embedding backfill';
-    bodyEl.classList.add('hidden');
+    detailsEl.classList.add('hidden');
+    detailsEl.open = false;
     return;
   }
 
-  bodyEl.classList.remove('hidden');
+  detailsEl.classList.remove('hidden');
   if (active.length > 0) {
     const totalRate = active.reduce((acc, a) => acc + Number(a.chunks_per_sec || 0), 0);
     summaryEl.textContent = `${active.length} active backfill(s) · ${totalRate.toFixed(1)} chunks/sec · ${recent.length} recent run(s)`;
+    detailsEl.open = true;
   } else {
     summaryEl.textContent = `Idle · ${recent.length} recent completed run(s)`;
   }

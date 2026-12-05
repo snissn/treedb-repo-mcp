@@ -58,9 +58,9 @@ func TestEmbedTelemetryTracker_LifecycleAndRingBuffers(t *testing.T) {
 		t.Fatalf("unexpected VRAM fields: %+v", snap.Samples[1])
 	}
 
-	durMs, avgRate := tr.Complete("org/alpha", "code", 200, nil, t0.Add(8*time.Second))
-	if durMs != 8000 || avgRate != 25.0 {
-		t.Fatalf("expected durMs=8000 avgRate=25.0, got durMs=%d avgRate=%v", durMs, avgRate)
+	durMs, resolvedChunks, avgRate := tr.Complete("org/alpha", "code", 200, nil, t0.Add(8*time.Second))
+	if durMs != 8000 || resolvedChunks != 200 || avgRate != 25.0 {
+		t.Fatalf("expected durMs=8000 resolvedChunks=200 avgRate=25.0, got durMs=%d resolvedChunks=%d avgRate=%v", durMs, resolvedChunks, avgRate)
 	}
 
 	snap = tr.Snapshot(t0.Add(9 * time.Second))
@@ -113,7 +113,7 @@ func TestMultiDaemonEmbedTelemetry_ActivityLogAndConcurrency(t *testing.T) {
 
 	md.RecordEmbedBackfillStart("org/alpha", "code")
 	md.RecordEmbedBackfillProgress("org/alpha", "code", 40, 100)
-	md.RecordEmbedBackfillComplete("org/alpha", "code", 100, nil)
+	md.RecordEmbedBackfillComplete("org/alpha", "code", 0, nil)
 
 	md.RecordEmbedBackfillStart("org/beta", "github")
 	md.RecordEmbedBackfillComplete("org/beta", "github", 12, errors.New("gpu oom"))
@@ -131,6 +131,15 @@ func TestMultiDaemonEmbedTelemetry_ActivityLogAndConcurrency(t *testing.T) {
 	}
 	if len(doneEvs) != 2 {
 		t.Fatalf("expected 2 embed_backfill_complete events, got %d", len(doneEvs))
+	}
+	foundResolved := false
+	for _, ev := range doneEvs {
+		if ev.Repo == "org/alpha" && ev.Hits == 40 {
+			foundResolved = true
+		}
+	}
+	if !foundResolved {
+		t.Fatalf("expected org/alpha completion event to record resolved chunks=40, got %+v", doneEvs)
 	}
 
 	// Concurrent reads + writes must be race-free under -race.

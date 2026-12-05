@@ -213,13 +213,13 @@ func (t *embedTelemetryTracker) Progress(repo, stage string, done, total, queueD
 	t.mu.Unlock()
 }
 
-func (t *embedTelemetryTracker) Complete(repo, stage string, chunks int, err error, now time.Time) (int64, float64) {
+func (t *embedTelemetryTracker) Complete(repo, stage string, chunks int, err error, now time.Time) (int64, int, float64) {
 	if t == nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
-		return 0, 0
+		return 0, 0, 0
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -269,7 +269,7 @@ func (t *embedTelemetryTracker) Complete(repo, stage string, chunks int, err err
 	}
 	t.hasData.Store(true)
 	t.mu.Unlock()
-	return durationMs, avgRate
+	return durationMs, chunks, avgRate
 }
 
 func (t *embedTelemetryTracker) Snapshot(now time.Time) EmbedTelemetrySnapshot {
@@ -386,8 +386,8 @@ func (m *MultiDaemon) RecordEmbedBackfillComplete(repo, stage string, chunks int
 	if m == nil {
 		return
 	}
-	durationMs, _ := m.embedTracker().Complete(repo, stage, chunks, err, time.Now().UTC())
-	m.recordEmbedActivity("embed_backfill_complete", repo, stage, chunks, durationMs, err)
+	durationMs, resolvedChunks, _ := m.embedTracker().Complete(repo, stage, chunks, err, time.Now().UTC())
+	m.recordEmbedActivity("embed_backfill_complete", repo, stage, resolvedChunks, durationMs, err)
 }
 
 func (m *MultiDaemon) recordEmbedActivity(tool, repo, stage string, chunks int, durationMs int64, err error) {
