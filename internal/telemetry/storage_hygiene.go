@@ -521,6 +521,9 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		TypedStorageDebt:          snap.TypedStorageDebt,
 		OrphanedDirs:              orphans,
 	}
+	if snap.ScanError != "" {
+		out.Errors = append(out.Errors, "dir_scan: "+snap.ScanError)
+	}
 	if snap.ColumnAssetGCError != "" {
 		out.Errors = append(out.Errors, "column_asset_gc: "+snap.ColumnAssetGCError)
 	}

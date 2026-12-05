@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
@@ -63,7 +64,11 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 }
 
 func payloadAAD(dst []byte, traceID, spanID, field string) []byte {
-	dst = append(dst[:0], traceID...)
+	dst = strconv.AppendInt(dst[:0], int64(len(traceID)), 10)
+	dst = append(dst, ':')
+	dst = append(dst, traceID...)
+	dst = append(dst, ':')
+	dst = strconv.AppendInt(dst, int64(len(spanID)), 10)
 	dst = append(dst, ':')
 	dst = append(dst, spanID...)
 	dst = append(dst, ':')
@@ -77,6 +82,7 @@ func encryptSpanPayloads(ctx context.Context, cipher PayloadCipher, alg, keyID s
 	}
 	var aadBuf [128]byte
 	aad := aadBuf[:0]
+	encrypted := false
 	encField := func(name string, field *string) error {
 		if *field == "" {
 			return nil
@@ -87,6 +93,7 @@ func encryptSpanPayloads(ctx context.Context, cipher PayloadCipher, alg, keyID s
 			return fmt.Errorf("traces: encrypt %s: %w", name, err)
 		}
 		*field = base64.StdEncoding.EncodeToString(ct)
+		encrypted = true
 		return nil
 	}
 	if err := encField("input_text", &rec.InputText); err != nil {
@@ -106,6 +113,11 @@ func encryptSpanPayloads(ctx context.Context, cipher PayloadCipher, alg, keyID s
 	}
 	if err := encField("attributes_json", &rec.AttributesJSON); err != nil {
 		return err
+	}
+	if !encrypted {
+		rec.PayloadEncAlg = ""
+		rec.PayloadKeyID = ""
+		return nil
 	}
 	if alg == "" {
 		alg = "aead"

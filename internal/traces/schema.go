@@ -3,6 +3,7 @@ package traces
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -140,14 +141,17 @@ type CompactStats struct {
 	DurationMs          int64                        `json:"duration_ms"`
 }
 
-// SpanKey builds the canonical primary key for a span in the `spans` collection.
+// SpanKey builds the unambiguous length-prefixed primary key for a span in the
+// `spans` collection (`<len(traceID)>:<traceID>:<spanID>`).
 func SpanKey(traceID, spanID string) []byte {
-	return appendSpanKey(make([]byte, 0, len(traceID)+1+len(spanID)), traceID, spanID)
+	return appendSpanKey(make([]byte, 0, len(traceID)+len(spanID)+12), traceID, spanID)
 }
 
 func appendSpanKey(dst []byte, traceID, spanID string) []byte {
+	dst = strconv.AppendInt(dst, int64(len(traceID)), 10)
+	dst = append(dst, ':')
 	dst = append(dst, traceID...)
-	dst = append(dst, '/')
+	dst = append(dst, ':')
 	dst = append(dst, spanID...)
 	return dst
 }

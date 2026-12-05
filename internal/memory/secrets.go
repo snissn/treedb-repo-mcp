@@ -37,10 +37,16 @@ func containsAnyLiteral(s string, lits []string) bool {
 // mayContainGenericSecretKeyword performs a zero-allocation ASCII
 // case-insensitive pre-filter for genericSecretAssignRe. Every branch of
 // genericSecretAssignRe contains one of: "key", "token", "secret", "pass", "bearer".
+// Any non-ASCII byte returns true so Unicode simple case folds (e.g. U+212A 'K'
+// or U+017F 'ſ') never bypass the regexp.
 func mayContainGenericSecretKeyword(s string) bool {
 	n := len(s)
 	for i := 0; i < n; i++ {
-		c := s[i] | 0x20
+		b := s[i]
+		if b >= 0x80 {
+			return true
+		}
+		c := b | 0x20
 		switch c {
 		case 'k':
 			if i+3 <= n && (s[i+1]|0x20) == 'e' && (s[i+2]|0x20) == 'y' {
@@ -69,7 +75,11 @@ func mayContainGenericSecretKeyword(s string) bool {
 
 var genericSecretAssignRe = regexp.MustCompile(`(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|bearer)["']?\s*(?:[:=]|\s+)\s*["']?([A-Za-z0-9+/=._!@#$%^&*-]{16,})["']?`)
 
+var quotedSecretAssignRe = regexp.MustCompile(`(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|bearer)["']?\s*[:=]\s*(?:"((?:[^"\\\r\n]|\\.)+)"|'((?:[^'\\\r\n]|\\.)+)')`)
+
 var pemPrivateKeyBlockRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+
+var pemIncompletePrivateKeyBlockRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`)
 
 const redactedReplacement = "[REDACTED]"
 
@@ -84,9 +94,15 @@ func RedactSecrets(raw string) (string, bool) {
 	cur := raw
 	changed := false
 
-	if strings.Contains(cur, "PRIVATE KEY-----") && pemPrivateKeyBlockRe.FindStringIndex(cur) != nil {
-		cur = pemPrivateKeyBlockRe.ReplaceAllString(cur, redactedReplacement)
-		changed = true
+	if strings.Contains(cur, "PRIVATE KEY-----") {
+		if pemPrivateKeyBlockRe.FindStringIndex(cur) != nil {
+			cur = pemPrivateKeyBlockRe.ReplaceAllString(cur, redactedReplacement)
+			changed = true
+		}
+		if strings.Contains(cur, "PRIVATE KEY-----") && pemIncompletePrivateKeyBlockRe.FindStringIndex(cur) != nil {
+			cur = pemIncompletePrivateKeyBlockRe.ReplaceAllString(cur, redactedReplacement)
+			changed = true
+		}
 	}
 	for _, rule := range secretRules {
 		if !containsAnyLiteral(cur, rule.literals) {
@@ -98,6 +114,37 @@ func RedactSecrets(raw string) (string, bool) {
 		}
 	}
 	if mayContainGenericSecretKeyword(cur) {
+		if matches := quotedSecretAssignRe.FindAllStringSubmatchIndex(cur, -1); len(matches) > 0 {
+			var b strings.Builder
+			last := 0
+			for _, m := range matches {
+				if len(m) < 6 {
+					continue
+				}
+				valStart, valEnd := m[2], m[3]
+				if valStart < 0 {
+					valStart, valEnd = m[4], m[5]
+				}
+				if valStart < 0 || valEnd <= valStart || valStart < last {
+					continue
+				}
+				val := strings.TrimSpace(cur[valStart:valEnd])
+				if val == "" || isLikelyPlaceholder(val) {
+					continue
+				}
+				if b.Cap() == 0 {
+					b.Grow(len(cur))
+				}
+				b.WriteString(cur[last:valStart])
+				b.WriteString(redactedReplacement)
+				last = valEnd
+				changed = true
+			}
+			if last > 0 {
+				b.WriteString(cur[last:])
+				cur = b.String()
+			}
+		}
 		if matches := genericSecretAssignRe.FindAllStringSubmatchIndex(cur, -1); len(matches) > 0 {
 			var b strings.Builder
 			last := 0
@@ -165,7 +212,7 @@ func ScanSecrets(fields ...string) error {
 
 func isLikelyPlaceholder(val string) bool {
 	lower := strings.ToLower(val)
-	for _, marker := range []string{"example", "placeholder", "changeme", "your_", "redacted", "dummy", "xxxxxx", "000000", "test_only"} {
+	for _, marker := range []string{"example", "placeholder", "changeme", "your_", "your-", "redacted", "dummy", "xxxxxx", "000000", "test_only"} {
 		if strings.Contains(lower, marker) {
 			return true
 		}

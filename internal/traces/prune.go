@@ -18,9 +18,9 @@ import (
 
 // Prune runs two-tier sliding-window TTL maintenance on traces-db:
 //   - Tier 1 (RawPayloadTTL, default 14d): strips heavy payload fields
-//     (input_text, output_text, tool_args_json, tool_result_text, attributes_json)
-//     on spans older than RawPayloadTTL while preserving typed metadata/token/cost
-//     fields for long-term rollups.
+//     (input_text, output_text, tool_args_json, tool_result_text, error_message,
+//     attributes_json) on spans older than RawPayloadTTL while preserving typed
+//     metadata/error_type/token/cost fields for long-term rollups.
 //   - Tier 2 (MetadataTTL, default 90d): deletes expired SpanRecord documents
 //     older than MetadataTTL.
 func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, error) {
@@ -67,6 +67,9 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 			if err != nil {
 				return res, fmt.Errorf("traces: prune tier-2 delete: %w", err)
 			}
+			if n > 0 {
+				s.pruneMutationGen.Add(1)
+			}
 			res.DeletedSpans += n
 		}
 	}
@@ -102,6 +105,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 					if _, err := doccodec.UpdateBatchJSON(s.spansCol, updIDs, updDocs); err != nil {
 						return fmt.Errorf("traces: prune tier-1 update: %w", err)
 					}
+					s.pruneMutationGen.Add(1)
 					res.StrippedPayloads += len(updIDs)
 					updIDs = updIDs[:0]
 					updDocs = updDocs[:0]
@@ -128,14 +132,17 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 						_ = reader.Close()
 						return res, err
 					}
-					if rec.PayloadStripped || !hasStrippablePayload(&rec) {
+					if !hasStrippablePayload(&rec) {
 						continue
 					}
 					rec.InputText = ""
 					rec.OutputText = ""
 					rec.ToolArgsJSON = ""
 					rec.ToolResultText = ""
+					rec.ErrorMessage = ""
 					rec.AttributesJSON = ""
+					rec.PayloadEncAlg = ""
+					rec.PayloadKeyID = ""
 					rec.PayloadStripped = true
 
 					raw, err := jsoncodec.Marshal(&rec)
@@ -162,7 +169,7 @@ func (s *TraceStore) Prune(ctx context.Context, now time.Time) (PruneResult, err
 		}
 	}
 
-	if res.StrippedPayloads > 0 || res.DeletedSpans > 0 {
+	if res.StrippedPayloads > 0 || res.DeletedSpans > 0 || s.pruneMutationGen.Load() > s.pruneSyncedGen.Load() {
 		if err := s.syncDurable(); err != nil {
 			return res, fmt.Errorf("traces: prune sync: %w", err)
 		}
@@ -175,6 +182,7 @@ func hasStrippablePayload(rec *SpanRecord) bool {
 		rec.OutputText != "" ||
 		rec.ToolArgsJSON != "" ||
 		rec.ToolResultText != "" ||
+		rec.ErrorMessage != "" ||
 		rec.AttributesJSON != ""
 }
 
@@ -273,6 +281,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 	}
 
 	const maxAttempts = 8
+	var leafGCErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -323,8 +332,9 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 		s.syncMu.Lock()
 		compactRes, compactErr := s.manager.CompactStorage(ctx, opts)
 		recheckPlan := false
+		leafGCErr = nil
 		if compactErr == nil && ctx.Err() == nil {
-			recheckPlan = s.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
+			recheckPlan, leafGCErr = s.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
 		}
 		s.syncMu.Unlock()
 		if recheckPlan && ctx.Err() == nil {
@@ -378,28 +388,28 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 		stats.ReclaimedBytes = stats.BeforeBytes - stats.AfterBytes
 	}
 	stats.DurationMs = time.Since(start).Milliseconds()
-	return stats, nil
+	return stats, leafGCErr
 }
 
-func (s *TraceStore) settleRetiringLeafGenerationsLocked(ctx context.Context, storage *backenddb.CompactStorageStats) bool {
+func (s *TraceStore) settleRetiringLeafGenerationsLocked(ctx context.Context, storage *backenddb.CompactStorageStats) (bool, error) {
 	if s == nil || s.backend == nil || storage == nil {
-		return false
+		return false, nil
 	}
 	if storage.RemainingDebt.LeafGCGenerations == 0 &&
 		storage.RemainingDebt.LeafGCBytes == 0 &&
 		storage.LeafGenerationGC.GenerationsRetiring == 0 {
-		return false
+		return false, nil
 	}
 	gcStats, err := s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
 		ConvergeFallback:           true,
 		DetachSealedCurrentWriters: true,
 	})
 	if err != nil {
-		return false
+		return false, fmt.Errorf("traces: leaf generation gc: %w", err)
 	}
 	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
 	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
 	storage.LeafGenerationGC.FilesDeleted += gcStats.FilesDeleted
 	storage.LeafGenerationGC.BytesDeleted += gcStats.BytesDeleted
-	return true
+	return true, nil
 }

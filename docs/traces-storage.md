@@ -7,7 +7,7 @@
 In multi-repo daemon mode (`repos.toml` / `repos.json`):
 
 ```toml
-# Optional: defaults to sibling "traces-db" next to repos.toml (or control_db_dir)
+# Optional: defaults to sibling "traces-db" next to control_db_dir (or repos.toml)
 traces_db_dir = "/path/to/traces-db"
 
 # Optional: set true (or pass --disable-traces-db to `treedb-repo-mcp daemon`) to disable traces-db
@@ -25,7 +25,7 @@ disable_traces_db = false
 
 The multi-repo daemon maintenance loop runs `TraceStore.Prune` (daily) and `TraceStore.CompactIfNeeded` (hourly):
 
-- **Tier 1 (`RawPayloadTTL`, default `14d`):** strips heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `attributes_json`) while preserving typed metadata, token counts, latency, and `cost_usd` for long-term rollups.
+- **Tier 1 (`RawPayloadTTL`, default `14d`):** strips heavy payload fields (`input_text`, `output_text`, `tool_args_json`, `tool_result_text`, `error_message`, `attributes_json`) while preserving typed metadata, `error_type`, token counts, latency, and `cost_usd` for long-term rollups.
 - **Tier 2 (`MetadataTTL`, default `90d`):** deletes expired `SpanRecord` documents and reclaims dead value-log and leaf-log space via `CompactIfNeeded`.
 - **Dashboard storage hygiene:** `traces-db` is registered in `/api/dashboard` (`storage_hygiene.databases`) alongside `control-db`, `global-memory`, and mounted repository databases.
 

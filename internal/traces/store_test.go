@@ -373,6 +373,9 @@ func TestTraceStore_TwoTierTTLPruneAndReclaim(t *testing.T) {
 			SpanID:         fmt.Sprintf("s-mid-%02d", i),
 			StartNs:        now.Add(-20 * 24 * time.Hour).UnixNano(),
 			Model:          "claude-sonnet-4-5",
+			Status:         "error",
+			ErrorType:      "timeout",
+			ErrorMessage:   "stack trace: " + bigPayload,
 			InputTokens:    200,
 			OutputTokens:   80,
 			CostUSD:        0.02,
@@ -423,10 +426,13 @@ func TestTraceStore_TwoTierTTLPruneAndReclaim(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("mid span missing after Tier-1 prune: ok=%v err=%v", ok, err)
 	}
-	if mid.InputText != "" || mid.OutputText != "" || mid.ToolArgsJSON != "" || mid.ToolResultText != "" || mid.AttributesJSON != "" {
+	if mid.InputText != "" || mid.OutputText != "" || mid.ToolArgsJSON != "" || mid.ToolResultText != "" || mid.ErrorMessage != "" || mid.AttributesJSON != "" {
 		t.Fatalf("mid span payloads not stripped: %+v", mid)
 	}
-	if mid.InputTokens != 200 || mid.OutputTokens != 80 || mid.CostUSD != 0.02 || mid.Model != "claude-sonnet-4-5" {
+	if !mid.PayloadStripped {
+		t.Fatalf("expected mid.PayloadStripped=true after Tier-1 prune")
+	}
+	if mid.InputTokens != 200 || mid.OutputTokens != 80 || mid.CostUSD != 0.02 || mid.Model != "claude-sonnet-4-5" || mid.ErrorType != "timeout" {
 		t.Fatalf("mid span metadata not preserved: %+v", mid)
 	}
 
@@ -518,7 +524,20 @@ func TestTraceStore_10kScaleMemoryAndDiskFootprint(t *testing.T) {
 	runtime.GC()
 	var mBefore runtime.MemStats
 	runtime.ReadMemStats(&mBefore)
+	var peakMu sync.Mutex
 	var peakHeapAlloc, peakHeapInuse uint64
+	samplePeak := func() {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		peakMu.Lock()
+		if m.HeapAlloc > peakHeapAlloc {
+			peakHeapAlloc = m.HeapAlloc
+		}
+		if m.HeapInuse > peakHeapInuse {
+			peakHeapInuse = m.HeapInuse
+		}
+		peakMu.Unlock()
+	}
 
 	const totalSpans = 10_000
 	const batchSize = 250
@@ -555,25 +574,44 @@ func TestTraceStore_10kScaleMemoryAndDiskFootprint(t *testing.T) {
 		if _, err := ts.WriteSpans(ctx, batch); err != nil {
 			t.Fatalf("WriteSpans(off=%d): %v", off, err)
 		}
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		if m.HeapAlloc > peakHeapAlloc {
-			peakHeapAlloc = m.HeapAlloc
-		}
-		if m.HeapInuse > peakHeapInuse {
-			peakHeapInuse = m.HeapInuse
-		}
+		samplePeak()
 	}
 	if err := ts.SyncDurable(); err != nil {
 		t.Fatalf("SyncDurable: %v", err)
 	}
+	samplePeak()
 
 	beforeDisk := ts.InspectStorageHygiene(ctx)
+
+	// Sample peak heap continuously through Prune and CompactIfNeeded before forced GC.
+	stopSampler := make(chan struct{})
+	var samplerWG sync.WaitGroup
+	samplerWG.Add(1)
+	go func() {
+		defer samplerWG.Done()
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopSampler:
+				return
+			case <-ticker.C:
+				samplePeak()
+			}
+		}
+	}()
+
 	pr, err := ts.Prune(ctx, now)
+	samplePeak()
 	if err != nil {
+		close(stopSampler)
+		samplerWG.Wait()
 		t.Fatalf("Prune: %v", err)
 	}
 	cs, err := ts.CompactIfNeeded(ctx)
+	samplePeak()
+	close(stopSampler)
+	samplerWG.Wait()
 	if err != nil {
 		t.Fatalf("CompactIfNeeded: %v", err)
 	}
@@ -583,7 +621,7 @@ func TestTraceStore_10kScaleMemoryAndDiskFootprint(t *testing.T) {
 	var mAfter runtime.MemStats
 	runtime.ReadMemStats(&mAfter)
 
-	t.Logf("10k-span ingest+prune: beforeDisk=%d B (%.1f B/span, idx=%d leaf=%d vlog=%d) afterDisk=%d B reclaimed=%d B (compactReclaimed=%d B, stripped=%d deleted=%d) heapBefore=%d MiB peakHeapAlloc=%d MiB peakHeapInuse=%d MiB heapAfter=%d MiB",
+	t.Logf("10k-span ingest+prune+compact: beforeDisk=%d B (%.1f B/span, idx=%d leaf=%d vlog=%d) afterDisk=%d B reclaimed=%d B (compactReclaimed=%d B, stripped=%d deleted=%d) heapBefore=%d MiB peakHeapAlloc=%d MiB peakHeapInuse=%d MiB retainedHeapAfterGC=%d MiB",
 		beforeDisk.TotalBytes, float64(beforeDisk.TotalBytes)/float64(totalSpans),
 		beforeDisk.IndexDBBytes, beforeDisk.LeafLogBytes, beforeDisk.ValueLogBytes,
 		afterDisk.TotalBytes, beforeDisk.TotalBytes-afterDisk.TotalBytes, cs.ReclaimedBytes,
@@ -647,7 +685,9 @@ func BenchmarkTraceStoreWriteSpans(b *testing.B) {
 			if elapsed > 0 {
 				b.ReportMetric(float64(seq)/elapsed, "spans/sec")
 			}
-			_ = ts.SyncDurable()
+			if err := ts.SyncDurable(); err != nil {
+				b.Fatalf("SyncDurable: %v", err)
+			}
 			hyg := ts.InspectStorageHygiene(ctx)
 			if seq > 0 {
 				b.ReportMetric(float64(hyg.TotalBytes)/float64(seq), "disk_B/span")
@@ -673,5 +713,310 @@ func assertNoSubstringOnDisk(t *testing.T, root string, needle []byte) {
 	})
 	if err != nil {
 		t.Fatalf("walk %s: %v", root, err)
+	}
+}
+
+func TestTraceStore_SpanKeyNoCollision(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().UnixNano()
+	pairs := []struct {
+		traceID string
+		spanID  string
+		body    string
+	}{
+		{"a/b", "c", "slash-trace-ab-span-c"},
+		{"a", "b/c", "slash-trace-a-span-bc"},
+		{"a:b", "c", "colon-trace-ab-span-c"},
+		{"a", "b:c", "colon-trace-a-span-bc"},
+	}
+	records := make([]traces.SpanRecord, 0, len(pairs))
+	for i, p := range pairs {
+		records = append(records, traces.SpanRecord{
+			TraceID:   p.traceID,
+			SpanID:    p.spanID,
+			StartNs:   now + int64(i),
+			InputText: p.body,
+		})
+	}
+	res, err := ts.WriteSpans(ctx, records)
+	if err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if res.Accepted != len(pairs) {
+		t.Fatalf("Accepted = %d, want %d", res.Accepted, len(pairs))
+	}
+
+	for _, p := range pairs {
+		got, ok, err := ts.GetSpan(ctx, p.traceID, p.spanID)
+		if err != nil || !ok {
+			t.Fatalf("GetSpan(%q, %q): ok=%v err=%v", p.traceID, p.spanID, ok, err)
+		}
+		if got.TraceID != p.traceID || got.SpanID != p.spanID || got.InputText != p.body {
+			t.Fatalf("GetSpan(%q, %q) collision: got (%q, %q, %q)", p.traceID, p.spanID, got.TraceID, got.SpanID, got.InputText)
+		}
+	}
+}
+
+type recordingAADCipher struct {
+	mu          sync.Mutex
+	encryptAADs []string
+	decryptAADs []string
+	inner       xorTestCipher
+}
+
+func (c *recordingAADCipher) Encrypt(ctx context.Context, aad, plaintext []byte) ([]byte, error) {
+	c.mu.Lock()
+	c.encryptAADs = append(c.encryptAADs, string(aad))
+	c.mu.Unlock()
+	return c.inner.Encrypt(ctx, aad, plaintext)
+}
+
+func (c *recordingAADCipher) Decrypt(ctx context.Context, aad, ciphertext []byte) ([]byte, error) {
+	c.mu.Lock()
+	c.decryptAADs = append(c.decryptAADs, string(aad))
+	c.mu.Unlock()
+	return c.inner.Decrypt(ctx, aad, ciphertext)
+}
+
+func TestTraceStore_PayloadAADUnambiguous(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	cipher := &recordingAADCipher{inner: xorTestCipher{key: 0x3C}}
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{
+		PayloadCipher: cipher,
+		PayloadEncAlg: "xor-rec-v1",
+		PayloadKeyID:  "key-1",
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().UnixNano()
+	_, err = ts.WriteSpans(ctx, []traces.SpanRecord{
+		{TraceID: "a:b", SpanID: "c", StartNs: now, InputText: "payload-1"},
+		{TraceID: "a", SpanID: "b:c", StartNs: now + 1, InputText: "payload-2"},
+	})
+	if err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if len(cipher.encryptAADs) != 2 {
+		t.Fatalf("encryptAADs = %v, want 2 entries", cipher.encryptAADs)
+	}
+	if cipher.encryptAADs[0] == cipher.encryptAADs[1] {
+		t.Fatalf("ambiguous AAD collision between (a:b, c) and (a, b:c): both produced %q", cipher.encryptAADs[0])
+	}
+
+	got1, ok, err := ts.GetSpan(ctx, "a:b", "c")
+	if err != nil || !ok || got1.InputText != "payload-1" {
+		t.Fatalf("GetSpan(a:b, c) = (%+v, %v, %v)", got1, ok, err)
+	}
+	got2, ok, err := ts.GetSpan(ctx, "a", "b:c")
+	if err != nil || !ok || got2.InputText != "payload-2" {
+		t.Fatalf("GetSpan(a, b:c) = (%+v, %v, %v)", got2, ok, err)
+	}
+	if len(cipher.decryptAADs) != 2 || cipher.decryptAADs[0] != cipher.encryptAADs[0] || cipher.decryptAADs[1] != cipher.encryptAADs[1] {
+		t.Fatalf("decryptAADs=%v did not match encryptAADs=%v", cipher.decryptAADs, cipher.encryptAADs)
+	}
+}
+
+func TestTraceStore_EncryptionMetadataConsistency(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().UnixNano()
+
+	// 1. Plaintext store must clear caller-supplied PayloadEncAlg/PayloadKeyID
+	// so reads never fail expecting a cipher.
+	plainDir := filepath.Join(t.TempDir(), "plain-meta")
+	plainStore, err := traces.OpenTraceStore(plainDir, traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore(plain): %v", err)
+	}
+	defer plainStore.Close()
+
+	_, err = plainStore.WriteSpans(ctx, []traces.SpanRecord{{
+		TraceID:       "t-spoof",
+		SpanID:        "s-spoof",
+		StartNs:       now,
+		PayloadEncAlg: "aead",
+		PayloadKeyID:  "caller-spoof-key",
+		InputText:     "plaintext content",
+	}})
+	if err != nil {
+		t.Fatalf("WriteSpans(plain): %v", err)
+	}
+	gotPlain, ok, err := plainStore.GetSpan(ctx, "t-spoof", "s-spoof")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(plain) failed despite nil cipher: ok=%v err=%v", ok, err)
+	}
+	if gotPlain.PayloadEncAlg != "" || gotPlain.PayloadKeyID != "" {
+		t.Fatalf("plaintext write retained encryption metadata: alg=%q key=%q", gotPlain.PayloadEncAlg, gotPlain.PayloadKeyID)
+	}
+	if gotPlain.InputText != "plaintext content" {
+		t.Fatalf("plaintext InputText = %q", gotPlain.InputText)
+	}
+
+	// 2. Encrypted store sets encryption metadata only when payload fields are
+	// actually encrypted, and clears stale caller metadata when no payload exists.
+	encDir := filepath.Join(t.TempDir(), "enc-meta")
+	encStore, err := traces.OpenTraceStore(encDir, traces.TraceStoreOptions{
+		PayloadCipher: xorTestCipher{key: 0x42},
+		PayloadEncAlg: "xor-v1",
+		PayloadKeyID:  "kms-1",
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore(enc): %v", err)
+	}
+	defer encStore.Close()
+
+	_, err = encStore.WriteSpans(ctx, []traces.SpanRecord{
+		{
+			TraceID:       "t-enc-empty",
+			SpanID:        "s-empty",
+			StartNs:       now,
+			PayloadEncAlg: "caller-spoof",
+			PayloadKeyID:  "caller-key",
+		},
+		{
+			TraceID:   "t-enc-full",
+			SpanID:    "s-full",
+			StartNs:   now + 1,
+			InputText: "secret prompt",
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteSpans(enc): %v", err)
+	}
+	gotEmpty, ok, err := encStore.GetSpan(ctx, "t-enc-empty", "s-empty")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(empty): ok=%v err=%v", ok, err)
+	}
+	if gotEmpty.PayloadEncAlg != "" || gotEmpty.PayloadKeyID != "" {
+		t.Fatalf("empty-payload span unexpectedly recorded enc metadata: alg=%q key=%q", gotEmpty.PayloadEncAlg, gotEmpty.PayloadKeyID)
+	}
+	gotFull, ok, err := encStore.GetSpan(ctx, "t-enc-full", "s-full")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(full): ok=%v err=%v", ok, err)
+	}
+	if gotFull.PayloadEncAlg != "xor-v1" || gotFull.PayloadKeyID != "kms-1" || gotFull.InputText != "secret prompt" {
+		t.Fatalf("encrypted span mismatch: %+v", gotFull)
+	}
+}
+
+func TestTraceStore_CallerPayloadStrippedCannotBypassTier1(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{
+		RawPayloadTTL: 14 * 24 * time.Hour,
+		MetadataTTL:   90 * 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	_, err = ts.WriteSpans(ctx, []traces.SpanRecord{{
+		TraceID:         "t-bypass",
+		SpanID:          "s-bypass",
+		StartNs:         now.Add(-20 * 24 * time.Hour).UnixNano(),
+		PayloadStripped: true,
+		InputText:       "must still be stripped",
+		ErrorMessage:    "verbose error dump",
+		ErrorType:       "rate_limit",
+	}})
+	if err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	before, ok, err := ts.GetSpan(ctx, "t-bypass", "s-bypass")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(before): ok=%v err=%v", ok, err)
+	}
+	if before.PayloadStripped {
+		t.Fatalf("expected PayloadStripped cleared on fresh write with non-empty payload")
+	}
+
+	pr, err := ts.Prune(ctx, now)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if pr.StrippedPayloads != 1 {
+		t.Fatalf("StrippedPayloads = %d, want 1", pr.StrippedPayloads)
+	}
+	after, ok, err := ts.GetSpan(ctx, "t-bypass", "s-bypass")
+	if err != nil || !ok {
+		t.Fatalf("GetSpan(after): ok=%v err=%v", ok, err)
+	}
+	if !after.PayloadStripped || after.InputText != "" || after.ErrorMessage != "" || after.ErrorType != "rate_limit" {
+		t.Fatalf("unexpected span after Tier-1 prune: %+v", after)
+	}
+}
+
+func TestOpenTraceStore_RetentionTierValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		opts traces.TraceStoreOptions
+	}{
+		{
+			name: "equal_explicit",
+			opts: traces.TraceStoreOptions{
+				RawPayloadTTL: 30 * 24 * time.Hour,
+				MetadataTTL:   30 * 24 * time.Hour,
+			},
+		},
+		{
+			name: "inverted_explicit",
+			opts: traces.TraceStoreOptions{
+				RawPayloadTTL: 60 * 24 * time.Hour,
+				MetadataTTL:   30 * 24 * time.Hour,
+			},
+		},
+		{
+			name: "default_raw_exceeds_explicit_metadata",
+			opts: traces.TraceStoreOptions{
+				MetadataTTL: 7 * 24 * time.Hour,
+			},
+		},
+		{
+			name: "explicit_raw_equals_default_metadata",
+			opts: traces.TraceStoreOptions{
+				RawPayloadTTL: traces.DefaultMetadataTTL,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, err := traces.OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), tc.opts)
+			if err == nil {
+				_ = ts.Close()
+				t.Fatalf("expected retention validation error for %+v", tc.opts)
+			}
+			if !strings.Contains(err.Error(), "RawPayloadTTL") || !strings.Contains(err.Error(), "MetadataTTL") {
+				t.Fatalf("expected clear retention error mentioning RawPayloadTTL and MetadataTTL, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestTraceStore_InspectStorageHygienePreservesScanError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "traces-db")
+	ts, err := traces.OpenTraceStore(dir, traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	snap := ts.InspectStorageHygiene(canceledCtx)
+	if snap.ScanError == "" {
+		t.Fatalf("expected ScanError to be populated on canceled directory scan, got %+v", snap)
 	}
 }

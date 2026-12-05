@@ -41,6 +41,9 @@ type TraceStore struct {
 
 	tmplEnc             collections.TemplateV1Encoder
 	leafPackUnsupported atomic.Bool
+	pruneMutationGen    atomic.Uint64
+	pruneSyncedGen      atomic.Uint64
+	syncDurableHook     func() error // optional test hook for syncDurable failure injection
 }
 
 // OpenTraceStore opens or creates a dedicated TreeDB trace store at dir.
@@ -49,6 +52,9 @@ func OpenTraceStore(dir string, opts TraceStoreOptions) (*TraceStore, error) {
 		return nil, errors.New("traces: traces_db_dir is required")
 	}
 	opts = opts.withDefaults()
+	if opts.RawPayloadTTL >= opts.MetadataTTL {
+		return nil, fmt.Errorf("traces: invalid retention tiers: RawPayloadTTL (%s) must be less than MetadataTTL (%s)", opts.RawPayloadTTL, opts.MetadataTTL)
+	}
 	dbDir := filepath.Join(dir, "db")
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		return nil, fmt.Errorf("traces: create dir: %w", err)
@@ -202,10 +208,16 @@ func (s *TraceStore) WriteSpans(ctx context.Context, spans []SpanRecord) (WriteR
 		if sanitizeSpanPayloads(&sp, s.opts.MaxPayloadBytes) {
 			res.Redacted++
 		}
+		if hasStrippablePayload(&sp) {
+			sp.PayloadStripped = false
+		}
 		if s.opts.PayloadCipher != nil {
 			if err := encryptSpanPayloads(ctx, s.opts.PayloadCipher, s.opts.PayloadEncAlg, s.opts.PayloadKeyID, &sp); err != nil {
 				return res, err
 			}
+		} else {
+			sp.PayloadEncAlg = ""
+			sp.PayloadKeyID = ""
 		}
 
 		raw, err := jsoncodec.Marshal(&sp)
@@ -390,11 +402,25 @@ func (s *TraceStore) syncDurable() error {
 	}
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
+	mutGen := s.pruneMutationGen.Load()
+	if s.syncDurableHook != nil {
+		if err := s.syncDurableHook(); err != nil {
+			return err
+		}
+	}
 	if err := s.flushAllWithRetry(); err != nil {
 		return err
 	}
 	if s.backend != nil {
-		return s.backend.Checkpoint()
+		if err := s.backend.Checkpoint(); err != nil {
+			return err
+		}
+	}
+	for {
+		cur := s.pruneSyncedGen.Load()
+		if cur >= mutGen || s.pruneSyncedGen.CompareAndSwap(cur, mutGen) {
+			break
+		}
 	}
 	return nil
 }
@@ -482,6 +508,7 @@ func (s *TraceStore) InspectStorageHygiene(ctx context.Context) store.StorageHyg
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
 	}
 	if walkErr != nil {
+		snap.ScanError = walkErr.Error()
 		return snap
 	}
 

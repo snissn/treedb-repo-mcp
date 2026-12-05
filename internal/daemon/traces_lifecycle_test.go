@@ -82,8 +82,30 @@ func TestMultiDaemon_TraceStoreLifecycleAndDisable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMultiWithRegistry(disabled): %v", err)
 	}
-	defer md2.Close()
 	if md2.TraceStore() != nil {
+		_ = md2.Close()
 		t.Fatalf("expected TraceStore() == nil when DisableTracesDB=true")
+	}
+	if err := md2.Close(); err != nil {
+		t.Fatalf("Close(md2): %v", err)
+	}
+
+	// 3. When ControlDBDir is configured in a separate directory from repos.toml,
+	// default traces-db is derived as a sibling of ControlDBDir (not repos.toml).
+	writableRoot := filepath.Join(tmp, "writable-state")
+	customControlDir := filepath.Join(writableRoot, "control-db")
+	reg3 := reg
+	reg3.ControlDBDir = customControlDir
+	md3, err := NewMultiWithRegistry(regPath, reg3, resolved, sock, httpAddr, Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry(custom control_db_dir): %v", err)
+	}
+	defer md3.Close()
+	if md3.TraceStore() == nil {
+		t.Fatalf("expected TraceStore to open next to control_db_dir")
+	}
+	wantControlSibling := filepath.Join(writableRoot, "traces-db")
+	if filepath.Clean(md3.TraceStore().Dir()) != filepath.Clean(wantControlSibling) {
+		t.Fatalf("TraceStore.Dir() = %q, want %q", md3.TraceStore().Dir(), wantControlSibling)
 	}
 }

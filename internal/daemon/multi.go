@@ -525,10 +525,10 @@ func NewMultiWithRegistry(registryPath string, reg config.RegistryConfig, config
 	if !opts.DisableTracesDB && !reg.DisableTracesDB {
 		tracesDir := strings.TrimSpace(config.ExpandHomePath(reg.TracesDBDir))
 		if tracesDir == "" {
-			if md.registryPath != "" {
-				tracesDir = filepath.Join(filepath.Dir(config.ExpandHomePath(md.registryPath)), "traces-db")
-			} else if controlDir != "" {
+			if controlDir != "" {
 				tracesDir = filepath.Join(filepath.Dir(controlDir), "traces-db")
+			} else if md.registryPath != "" {
+				tracesDir = filepath.Join(filepath.Dir(config.ExpandHomePath(md.registryPath)), "traces-db")
 			}
 		}
 		if tracesDir != "" {
