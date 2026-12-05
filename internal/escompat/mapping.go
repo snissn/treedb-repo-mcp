@@ -500,6 +500,7 @@ func tryIndexedESCustomQuery(
 	col *collections.Collection,
 	indexName string,
 	maxDecodeHits int,
+	exactCountCap int,
 	clause *QueryClause,
 ) ([]internalHit, int, bool, bool, error) {
 	if col == nil || clause == nil || clause.Kind == QueryMatchAll {
@@ -514,6 +515,13 @@ func tryIndexedESCustomQuery(
 	}
 
 	if plan.exactCovered && maxDecodeHits > 0 {
+		countCap := exactCountCap
+		if countCap <= 0 || countCap > maxExactCoveredIndexCountCap {
+			countCap = maxExactCoveredIndexCountCap
+		}
+		if countCap < maxDecodeHits {
+			countCap = maxDecodeHits
+		}
 		// ScanIndexRange already deduplicates document IDs for multi-key /
 		// AllowArrayValuesInIndex collections. Maintain a fixed-K max-heap of
 		// the lexicographically smallest IDs so topHeap[0] is the largest ID in
@@ -526,7 +534,7 @@ func tryIndexedESCustomQuery(
 		scanOpts := plan.opts
 		scanOpts.BorrowIDs = true
 		_, err := col.ScanIndexRange(plan.indexName, scanOpts, func(id []byte) (bool, error) {
-			if totalCount >= maxExactCoveredIndexCountCap {
+			if totalCount >= countCap {
 				truncated = true
 				return false, nil
 			}
