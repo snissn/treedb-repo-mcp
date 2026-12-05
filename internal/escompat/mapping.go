@@ -651,7 +651,7 @@ func buildIndexScanPlan(col *collections.Collection, clause *QueryClause) (index
 			cand := indexScanPlan{
 				indexName:    idx.Name,
 				opts:         opts,
-				exactCovered: isSingleDrivingClause(clause, drv),
+				exactCovered: idx.ValueType != collections.IndexValueDouble && isSingleDrivingClause(clause, drv),
 				priority:     3,
 			}
 			if !found || cand.priority > best.priority {
@@ -677,7 +677,11 @@ func buildIndexScanPlan(col *collections.Collection, clause *QueryClause) (index
 				opts, empty, ok = int64RangeOptions(drv.Range)
 				exact = ok
 			case collections.IndexValueDouble:
-				opts, empty, exact, ok = doubleRangeOptions(drv.Range)
+				opts, empty, ok = doubleRangeOptions(drv.Range)
+				// Stored JSON decimals round to float64 in double indexes (e.g.
+				// 0.99999999999999999 rounds to 1.0), so double ranges must stay
+				// on the verified path for exact big.Rat comparison.
+				exact = false
 			case collections.IndexValueString:
 				opts, empty, ok = stringRangeOptions(drv.Range)
 				exact = ok
@@ -935,9 +939,9 @@ func ratFloorCeilInt64(r *big.Rat) (floor int64, ceil int64, exactInt bool) {
 	}
 }
 
-func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bool, bool) {
+func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bool) {
 	if rb == nil || (!rb.HasGT && !rb.HasGTE && !rb.HasLT && !rb.HasLTE) {
-		return collections.IndexRangeOptions{}, false, false, false
+		return collections.IndexRangeOptions{}, false, false
 	}
 	var (
 		hasLower bool
@@ -947,7 +951,6 @@ func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bo
 		upperVal float64
 		upperInc bool
 	)
-	exactBounds := true
 
 	applyLower := func(v float64, inc bool) {
 		if !hasLower || v > lowerVal || (v == lowerVal && !inc && lowerInc) {
@@ -985,18 +988,17 @@ func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bo
 	if rb.HasGTE {
 		f, exact, ok := toFiniteFloat(rb.GTE, rb.parsedGTE)
 		if !ok {
-			return collections.IndexRangeOptions{}, false, false, false
+			return collections.IndexRangeOptions{}, false, false
 		}
 		if !exact {
 			f = math.Nextafter(f, math.Inf(-1))
-			exactBounds = false
 		}
 		applyLower(f, true)
 	}
 	if rb.HasGT {
 		f, exact, ok := toFiniteFloat(rb.GT, rb.parsedGT)
 		if !ok {
-			return collections.IndexRangeOptions{}, false, false, false
+			return collections.IndexRangeOptions{}, false, false
 		}
 		if !exact {
 			f = math.Nextafter(f, math.Inf(-1))
@@ -1004,24 +1006,22 @@ func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bo
 		// Keep the boundary key inclusive in the index scan because a stored
 		// decimal slightly above f (e.g. 1.00000000000000001) rounds to f in
 		// float64; the exact big.Rat post-filter enforces strict inequality.
-		exactBounds = false
 		applyLower(f, true)
 	}
 	if rb.HasLTE {
 		f, exact, ok := toFiniteFloat(rb.LTE, rb.parsedLTE)
 		if !ok {
-			return collections.IndexRangeOptions{}, false, false, false
+			return collections.IndexRangeOptions{}, false, false
 		}
 		if !exact {
 			f = math.Nextafter(f, math.Inf(1))
-			exactBounds = false
 		}
 		applyUpper(f, true)
 	}
 	if rb.HasLT {
 		f, exact, ok := toFiniteFloat(rb.LT, rb.parsedLT)
 		if !ok {
-			return collections.IndexRangeOptions{}, false, false, false
+			return collections.IndexRangeOptions{}, false, false
 		}
 		if !exact {
 			f = math.Nextafter(f, math.Inf(1))
@@ -1029,12 +1029,11 @@ func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bo
 		// Keep the boundary key inclusive in the index scan because a stored
 		// decimal slightly below f (e.g. 0.99999999999999999) rounds to f in
 		// float64; the exact big.Rat post-filter enforces strict inequality.
-		exactBounds = false
 		applyUpper(f, true)
 	}
 
 	if hasLower && hasUpper && lowerVal > upperVal {
-		return collections.IndexRangeOptions{}, true, exactBounds, true
+		return collections.IndexRangeOptions{}, true, true
 	}
 
 	var opts collections.IndexRangeOptions
@@ -1048,7 +1047,7 @@ func doubleRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bo
 	} else {
 		opts.Upper = collections.IndexRangeBound{Unbounded: true}
 	}
-	return opts, false, exactBounds, true
+	return opts, false, true
 }
 
 func stringRangeOptions(rb *RangeBound) (collections.IndexRangeOptions, bool, bool) {

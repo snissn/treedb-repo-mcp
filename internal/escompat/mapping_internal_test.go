@@ -80,16 +80,16 @@ func TestBuildIndexScanPlanExactCovered(t *testing.T) {
 			wantExactCovered: true,
 		},
 		{
-			name:             "single_double_exact_term",
+			name:             "single_double_term_not_exact_covered",
 			body:             `{"query":{"term":{"score":1.5}}}`,
 			wantOK:           true,
-			wantExactCovered: true,
+			wantExactCovered: false,
 		},
 		{
-			name:             "single_double_exact_inclusive_range",
+			name:             "single_double_inclusive_range_not_exact_covered",
 			body:             `{"query":{"range":{"score":{"gte":1.5,"lte":2.5}}}}`,
 			wantOK:           true,
-			wantExactCovered: true,
+			wantExactCovered: false,
 		},
 		{
 			name:             "single_double_strict_lt_not_exact_covered",

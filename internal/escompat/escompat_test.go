@@ -830,7 +830,7 @@ func TestSearchTotalRelationGTEWhenTruncated(t *testing.T) {
 	h := escompat.NewHandler(escompat.Options{Config: cfg, Store: st, Engine: eng})
 
 	var b strings.Builder
-	const totalDocs = 65
+	const totalDocs = 120
 	for i := 0; i < totalDocs; i++ {
 		fmt.Fprintf(&b, "{\"index\":{\"_index\":\"es_trunc\",\"_id\":\"doc_%03d\"}}\n", i)
 		fmt.Fprintf(&b, "{\"title\":\"Item %d\",\"body\":\"quantum entanglement benchmark payload %d\"}\n", i, i)
@@ -840,7 +840,7 @@ func TestSearchTotalRelationGTEWhenTruncated(t *testing.T) {
 		t.Fatalf("bulk index failed: status=%d body=%s", recBulk.Code, recBulk.Body.String())
 	}
 
-	// size=10 -> initial fetchK=50 < 65 -> truncated, so relation must be "gte".
+	// size=10 with field-scoped match (post-filter) -> initial fetchK=100 < 120 -> truncated, so relation must be "gte".
 	recTrunc, respTrunc := doJSONReq(t, h, http.MethodPost, "/es_trunc/_search", `{
 		"size": 10,
 		"query": {"match": {"body": "quantum"}}
@@ -852,11 +852,11 @@ func TestSearchTotalRelationGTEWhenTruncated(t *testing.T) {
 	if totalObj["relation"] != "gte" {
 		t.Fatalf("expected hits.total.relation=\"gte\" when truncated, got %+v", totalObj)
 	}
-	if int(totalObj["value"].(float64)) != 50 {
-		t.Fatalf("expected hits.total.value=50 (fetchK cap), got %+v", totalObj)
+	if int(totalObj["value"].(float64)) != 100 {
+		t.Fatalf("expected hits.total.value=100 (fetchK cap), got %+v", totalObj)
 	}
 
-	// size=100 -> fetchK=400 > 65 -> not truncated, so relation must be "eq" and value=65.
+	// size=100 -> fetchK=1000 > 120 -> not truncated, so relation must be "eq" and value=120.
 	recExact, respExact := doJSONReq(t, h, http.MethodPost, "/es_trunc/_search", `{
 		"size": 100,
 		"query": {"match": {"body": "quantum"}}
@@ -1546,6 +1546,20 @@ func TestHugeBigRatRangeFallback(t *testing.T) {
 	}
 	if hitsGT := extractHits(respGT); len(hitsGT) != 1 || hitsGT[0]["_id"] != "above" {
 		t.Fatalf("expected [above] for val > 1, got %+v", hitsGT)
+	}
+	recTerm, respTerm := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"term":{"val":1}}}`)
+	if recTerm.Code != http.StatusOK {
+		t.Fatalf("double term search failed: status=%d body=%s", recTerm.Code, recTerm.Body.String())
+	}
+	if hitsTerm := extractHits(respTerm); len(hitsTerm) != 1 || hitsTerm[0]["_id"] != "exact" {
+		t.Fatalf("expected [exact] for term val=1, got %+v", hitsTerm)
+	}
+	recGTE, respGTE := doJSONReq(t, h, http.MethodPost, "/es_double_round/_search", `{"size":10,"query":{"range":{"val":{"gte":1}}}}`)
+	if recGTE.Code != http.StatusOK {
+		t.Fatalf("double gte search failed: status=%d body=%s", recGTE.Code, recGTE.Body.String())
+	}
+	if hitsGTE := extractHits(respGTE); len(hitsGTE) != 2 || hitsGTE[0]["_id"] != "above" || hitsGTE[1]["_id"] != "exact" {
+		t.Fatalf("expected [above, exact] for val >= 1, got %+v", hitsGTE)
 	}
 }
 
