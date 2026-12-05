@@ -235,7 +235,7 @@ func (ks *KeyStore) createDEKLocked(ctx context.Context, tenantID string) (DEKRe
 	prevActive, hadPrevActive := ks.activeByTenant[tenantID]
 	ks.byID[keyID] = rec
 	ks.activeByTenant[tenantID] = keyID
-	if err := ks.persistLocked(); err != nil {
+	if err := ks.persistLocked(map[string]struct{}{keyID: {}}, false); err != nil {
 		delete(ks.byID, keyID)
 		if hadPrevActive {
 			ks.activeByTenant[tenantID] = prevActive
@@ -417,7 +417,11 @@ func (ks *KeyStore) RewrapAllDEKs(ctx context.Context, oldKEK, newKEK string) (i
 		ks.defaultKEKID = newKEK
 	}
 
-	if err := ks.persistLocked(); err != nil {
+	preserveIDs := make(map[string]struct{}, len(updates))
+	for _, u := range updates {
+		preserveIDs[u.rec.KeyID] = struct{}{}
+	}
+	if err := ks.persistLocked(preserveIDs, ks.defaultKEKID == newKEK); err != nil {
 		for _, p := range prev {
 			p.rec.KEKID = p.oldKEK
 			p.rec.WrappedDEK = p.oldWrapped
@@ -470,7 +474,7 @@ func (ks *KeyStore) RevokeTenantDEK(ctx context.Context, tenantID string) (int, 
 			rec.RevokedAt = now
 		}
 	}
-	if err := ks.persistLocked(); err != nil {
+	if err := ks.persistLocked(nil, false); err != nil {
 		for _, b := range backups {
 			b.rec.WrappedDEK = b.oldWrapped
 			b.rec.RevokedAt = b.oldRevoked
@@ -508,6 +512,9 @@ func (ks *KeyStore) IsKeyRevoked(keyID string) bool {
 // refreshIfStale synchronizes in-memory state with persisted changes written
 // by other KeyStore handles targeting the same path. On the common uncontended
 // path this is a single atomic generation comparison (0 syscalls, 0 allocs).
+// It intentionally does not invoke onRevoke callbacks so callers holding
+// external locks (e.g., EnvelopeCipher.mu) can never deadlock; EnvelopeCipher
+// checks IsKeyRevoked / GetDEKByID on every lookup and evicts revoked keys.
 func (ks *KeyStore) refreshIfStale() {
 	if ks == nil || ks.coord == nil {
 		return
@@ -517,41 +524,34 @@ func (ks *KeyStore) refreshIfStale() {
 	}
 	ks.mu.Lock()
 	ks.coord.mu.Lock()
-	newlyRevokedByTenant := ks.mergeDiskStateLocked()
+	ks.mergeDiskStateLocked(nil, false)
 	ks.seenGen.Store(ks.coord.gen.Load())
 	ks.coord.mu.Unlock()
-	var hooks []func(string, []string)
-	if len(newlyRevokedByTenant) > 0 && len(ks.onRevoke) > 0 {
-		hooks = append([]func(string, []string){}, ks.onRevoke...)
-	}
 	ks.mu.Unlock()
-
-	for tenantID, keyIDs := range newlyRevokedByTenant {
-		for _, fn := range hooks {
-			fn(tenantID, keyIDs)
-		}
-	}
 }
 
-// mergeDiskStateLocked merges both live and revoked DEK records and active
-// tenant mappings from disk into ks. Caller must hold ks.mu and ks.coord.mu.
-// Returns any key IDs newly observed as revoked, grouped by tenant ID.
-func (ks *KeyStore) mergeDiskStateLocked() map[string][]string {
+// mergeDiskStateLocked merges both live and revoked DEK records, committed KEK
+// rotations, defaultKEKID updates, and active tenant mappings from disk into ks.
+// Locally staged mutations in preserveLocalIDs (and defaultKEKID when
+// preserveLocalDefault is true) are retained over older disk values.
+// Caller must hold ks.mu and ks.coord.mu.
+func (ks *KeyStore) mergeDiskStateLocked(preserveLocalIDs map[string]struct{}, preserveLocalDefault bool) {
 	existingRaw, err := os.ReadFile(ks.path)
 	if err != nil || len(existingRaw) == 0 {
-		return nil
+		return
 	}
 	var diskKS KeyStore
 	diskKS.byID = make(map[string]*DEKRecord)
 	diskKS.activeByTenant = make(map[string]string)
 	if diskKS.loadJSON(existingRaw) != nil {
-		return nil
+		return
 	}
-	var newlyRevoked map[string][]string
+	if !preserveLocalDefault && diskKS.defaultKEKID != "" {
+		ks.defaultKEKID = diskKS.defaultKEKID
+	}
 	for id, diskRec := range diskKS.byID {
 		if diskRec.IsRevoked() {
 			if localRec, ok := ks.byID[id]; ok {
-				wasActive := !localRec.IsRevoked()
 				if len(localRec.WrappedDEK) > 0 {
 					zeroBytes(localRec.WrappedDEK)
 					localRec.WrappedDEK = nil
@@ -559,18 +559,18 @@ func (ks *KeyStore) mergeDiskStateLocked() map[string][]string {
 				if localRec.RevokedAt == 0 {
 					localRec.RevokedAt = diskRec.RevokedAt
 				}
-				if wasActive {
-					if newlyRevoked == nil {
-						newlyRevoked = make(map[string][]string)
-					}
-					newlyRevoked[localRec.TenantID] = append(newlyRevoked[localRec.TenantID], id)
-				}
 			} else {
 				ks.byID[id] = diskRec
 			}
 		} else {
-			if _, ok := ks.byID[id]; !ok {
+			if localRec, ok := ks.byID[id]; !ok {
 				ks.byID[id] = diskRec
+			} else if !localRec.IsRevoked() {
+				if _, preserve := preserveLocalIDs[id]; !preserve {
+					// Incorporate committed updates (e.g., cross-handle KEK rotation).
+					localRec.KEKID = diskRec.KEKID
+					localRec.WrappedDEK = append([]byte(nil), diskRec.WrappedDEK...)
+				}
 			}
 		}
 	}
@@ -579,16 +579,15 @@ func (ks *KeyStore) mergeDiskStateLocked() map[string][]string {
 			ks.activeByTenant[tenant] = diskKeyID
 		}
 	}
-	return newlyRevoked
 }
 
-func (ks *KeyStore) persistLocked() error {
+func (ks *KeyStore) persistLocked(preserveLocalIDs map[string]struct{}, preserveLocalDefault bool) error {
 	if ks.coord != nil {
 		ks.coord.mu.Lock()
 		defer ks.coord.mu.Unlock()
 	}
-	// Preserve live DEKs and revocations written by other open handles.
-	ks.mergeDiskStateLocked()
+	// Preserve live DEKs, KEK rotations, and revocations written by other handles.
+	ks.mergeDiskStateLocked(preserveLocalIDs, preserveLocalDefault)
 
 	deks := make([]DEKRecord, 0, len(ks.byID))
 	for _, rec := range ks.byID {

@@ -475,6 +475,54 @@ func TestKeyStore_ReviewHardening(t *testing.T) {
 	if _, err := cA.Encrypt(WithTenantID(ctx, "tenant-live-a"), aadLiveA, []byte("blocked")); !errors.Is(err, ErrKeyRevoked) {
 		t.Fatalf("expected cA Encrypt to fail with ErrKeyRevoked after hB revoked tenant-live-a, got: %v", err)
 	}
+
+	// 5. Cross-handle KEK rotation is preserved when another handle creates a new DEK.
+	ksPath3 := filepath.Join(t.TempDir(), "keystore-cross-rewrap.json")
+	kekV1 := mustRandomKey(t)
+	kekV2 := mustRandomKey(t)
+	pBoth, err := NewStaticKeyProvider(map[string][]byte{"kek-v1": kekV1, "kek-v2": kekV2})
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider(both): %v", err)
+	}
+	rA, err := OpenKeyStore(ksPath3, pBoth, "kek-v1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore rA: %v", err)
+	}
+	rC, err := NewEnvelopeCipher(rA, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher rC: %v", err)
+	}
+	aadRot := []byte("tenant-rot|tr|sp|input_text")
+	ctRot, err := rC.Encrypt(WithTenantID(ctx, "tenant-rot"), aadRot, []byte("rotated-secret"))
+	if err != nil {
+		t.Fatalf("Encrypt tenant-rot: %v", err)
+	}
+	rB, err := OpenKeyStore(ksPath3, pBoth, "kek-v1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore rB: %v", err)
+	}
+	if n, err := rB.RewrapAllDEKs(ctx, "kek-v1", "kek-v2"); err != nil || n != 1 {
+		t.Fatalf("rB RewrapAllDEKs: n=%d err=%v", n, err)
+	}
+	// Handle rA creates an unrelated DEK; must NOT revert tenant-rot back to kek-v1.
+	if _, err := rA.CreateDEK(ctx, "tenant-other"); err != nil {
+		t.Fatalf("rA CreateDEK: %v", err)
+	}
+	pV2Only, err := NewStaticKeyProvider(map[string][]byte{"kek-v2": kekV2})
+	if err != nil {
+		t.Fatalf("NewStaticKeyProvider(v2): %v", err)
+	}
+	rVerify, err := OpenKeyStore(ksPath3, pV2Only, "kek-v2")
+	if err != nil {
+		t.Fatalf("OpenKeyStore verify: %v", err)
+	}
+	cVerify, err := NewEnvelopeCipher(rVerify, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher verify: %v", err)
+	}
+	if got, err := cVerify.Decrypt(ctx, aadRot, ctRot); err != nil || string(got) != "rotated-secret" {
+		t.Fatalf("Decrypt after cross-handle KEK rotation + CreateDEK: got=%q err=%v", got, err)
+	}
 }
 
 func TestFileKeyProvider_FailClosedPermissions(t *testing.T) {
