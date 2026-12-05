@@ -918,7 +918,10 @@ func (s *Server) handleSMSearchNodes(args jsoncodec.RawMessage) toolCallResult {
 				}
 				raw, nextBuf, found, gErr := reader.GetIntoJSON(hit.DocumentID, rawBuf)
 				rawBuf = nextBuf
-				if gErr != nil || !found || len(raw) == 0 {
+				if gErr != nil {
+					return errToolResult("search nodes: " + gErr.Error())
+				}
+				if !found || len(raw) == 0 {
 					continue
 				}
 				var memRec memory.MemoryRecord
