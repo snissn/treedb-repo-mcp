@@ -16,6 +16,7 @@ import json
 import math
 import os
 import queue
+import select
 import shutil
 import signal
 import subprocess
@@ -48,6 +49,8 @@ class StdioMCPClient:
             bufsize=0,
             start_new_session=True,
         )
+        assert self.proc.stdin is not None
+        os.set_blocking(self.proc.stdin.fileno(), False)
         self._next_id = 1
         self._lines: queue.Queue[bytes | None] = queue.Queue()
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
@@ -61,17 +64,35 @@ class StdioMCPClient:
         finally:
             self._lines.put(None)
 
-    def _send(self, payload: dict[str, Any]) -> None:
+    def _send(self, payload: dict[str, Any], deadline: float | None = None) -> None:
         assert self.proc.stdin is not None
         data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-        self.proc.stdin.write(data)
-        self.proc.stdin.flush()
+        fd = self.proc.stdin.fileno()
+        view = memoryview(data)
+        sent = 0
+        while sent < len(data):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ScaleTimeoutError("timed out writing request to server stdin")
+            else:
+                remaining = None
+            _, writable, _ = select.select([], [fd], [], remaining)
+            if not writable:
+                raise ScaleTimeoutError("timed out writing request to server stdin")
+            try:
+                n = os.write(fd, view[sent:])
+            except BlockingIOError:
+                continue
+            if n <= 0:
+                raise BrokenPipeError("server stdin closed during write")
+            sent += n
 
-    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    def notify(self, method: str, params: dict[str, Any] | None = None, deadline: float | None = None) -> None:
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             msg["params"] = params
-        self._send(msg)
+        self._send(msg, deadline=deadline)
 
     def request(
         self,
@@ -87,7 +108,8 @@ class StdioMCPClient:
                 "id": req_id,
                 "method": method,
                 "params": params,
-            }
+            },
+            deadline=deadline,
         )
         while True:
             remaining = deadline - time.monotonic()
@@ -307,7 +329,7 @@ def run_single_server(
             },
             deadline=deadline,
         )
-        client.notify("notifications/initialized")
+        client.notify("notifications/initialized", deadline=deadline)
 
         # Reset the per-scale benchmark budget after handshake so cold npx boot doesn't skew timeout.
         deadline = time.monotonic() + timeout_sec
