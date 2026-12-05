@@ -1,0 +1,186 @@
+package search_test
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/snissn/treedb-repo-mcp/internal/config"
+	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
+	"github.com/snissn/treedb-repo-mcp/internal/search"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+func openContractSearchStore(t *testing.T) *store.Store {
+	t.Helper()
+	repoDir := t.TempDir()
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	cfg.DisableWatch = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestMatchContracts_SingleRepoAndWildcard(t *testing.T) {
+	st := openContractSearchStore(t)
+
+	goSrc := []byte(`package api
+func initRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/users/{id}", getUser)
+	mux.HandleFunc("/v1/health", healthCheck)
+	mux.HandleFunc("POST /v1/orphan", orphanHandler)
+}
+`)
+	tsSrc := []byte(`
+export async function load(id: string) {
+  await fetch(` + "`${API_URL}/v1/users/${id}`" + `);
+  await axios.get('/v1/health');
+  await fetch('/v1/missing', { method: 'DELETE' });
+}
+`)
+
+	if err := st.ReplaceFileContracts("api/routes.go", ingestcontracts.ExtractHTTP("go", "api/routes.go", goSrc, nil)); err != nil {
+		t.Fatalf("ReplaceFileContracts(go): %v", err)
+	}
+	if err := st.ReplaceFileContracts("web/client.ts", ingestcontracts.ExtractHTTP("typescript", "web/client.ts", tsSrc, nil)); err != nil {
+		t.Fatalf("ReplaceFileContracts(ts): %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	report, err := eng.MatchContracts("acme/monorepo")
+	if err != nil {
+		t.Fatalf("MatchContracts: %v", err)
+	}
+
+	if report.TotalProviders != 3 || report.TotalConsumers != 3 {
+		t.Fatalf("totals = (%d prov, %d cons), want (3, 3)", report.TotalProviders, report.TotalConsumers)
+	}
+	if len(report.Bridges) != 2 {
+		t.Fatalf("expected 2 bridges (exact + ANY wildcard), got %d: %+v", len(report.Bridges), report.Bridges)
+	}
+	if len(report.UnmatchedProviders) != 1 || report.UnmatchedProviders[0].Path != "/v1/orphan" {
+		t.Fatalf("expected 1 unmatched provider (/v1/orphan), got %+v", report.UnmatchedProviders)
+	}
+	if len(report.UnmatchedConsumers) != 1 || report.UnmatchedConsumers[0].Path != "/v1/missing" {
+		t.Fatalf("expected 1 unmatched consumer (/v1/missing), got %+v", report.UnmatchedConsumers)
+	}
+
+	byPath := make(map[string]search.ContractBridge)
+	for _, b := range report.Bridges {
+		byPath[b.Path] = b
+	}
+	if b, ok := byPath["/v1/users/{param}"]; !ok || b.MatchKind != "exact" || b.CrossRepo {
+		t.Fatalf("unexpected exact bridge: %+v", b)
+	}
+	if b, ok := byPath["/v1/health"]; !ok || b.MatchKind != "any_method" || b.Method != "GET" {
+		t.Fatalf("unexpected ANY wildcard bridge: %+v", b)
+	}
+}
+
+func TestCrossRepoContractBridges_AndLookupContract(t *testing.T) {
+	backendStore := openContractSearchStore(t)
+	frontendStore := openContractSearchStore(t)
+	pythonWorkerStore := openContractSearchStore(t)
+
+	// Repo B (Go backend): provides GET /v1/users/{id}, ANY /v1/events, and subtree /v1/tools/
+	backendSrc := []byte(`package server
+func mount(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/users/{id}", getUser)
+	mux.HandleFunc("/v1/events", handleEvents)
+	mux.HandleFunc("POST /v1/tools/", runTool)
+}
+`)
+	if err := backendStore.ReplaceFileContracts("server/routes.go", ingestcontracts.ExtractHTTP("go", "server/routes.go", backendSrc, nil)); err != nil {
+		t.Fatalf("backend ReplaceFileContracts: %v", err)
+	}
+
+	// Repo A (TS frontend): consumes GET /v1/users/:userId and POST /v1/tools/:name
+	frontendSrc := []byte(`
+export async function run(userId: string, tool: string) {
+  await fetch(` + "`${API_URL}/v1/users/${userId}`" + `);
+  await fetch(` + "`/v1/tools/${tool}`" + `, { method: 'POST' });
+}
+`)
+	if err := frontendStore.ReplaceFileContracts("src/api.ts", ingestcontracts.ExtractHTTP("typescript", "src/api.ts", frontendSrc, nil)); err != nil {
+		t.Fatalf("frontend ReplaceFileContracts: %v", err)
+	}
+
+	// Repo C (Python worker): consumes POST /v1/events (matches ANY provider) and exposes its own internal route
+	workerSrc := []byte(`
+@app.get("/internal/ping")
+def ping():
+    return "ok"
+
+def publish():
+    requests.post("https://backend.svc/v1/events")
+    httpx.get("http://localhost:8000/internal/ping")
+`)
+	if err := pythonWorkerStore.ReplaceFileContracts("worker/main.py", ingestcontracts.ExtractHTTP("python", "worker/main.py", workerSrc, nil)); err != nil {
+		t.Fatalf("worker ReplaceFileContracts: %v", err)
+	}
+
+	stores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: backendStore},
+		{Repo: "acme/frontend", Store: frontendStore},
+		{Repo: "acme/worker", Store: pythonWorkerStore},
+	}
+
+	// CrossRepoOnly=true should link frontend->backend and worker->backend, excluding worker's self-call /internal/ping.
+	report, err := search.CrossRepoContractBridges(stores, search.CrossRepoMatchOptions{
+		CrossRepoOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges: %v", err)
+	}
+	if len(report.Bridges) != 3 {
+		t.Fatalf("expected 3 cross-repo bridges (exact, any_method, subtree), got %d: %+v", len(report.Bridges), report.Bridges)
+	}
+
+	seenKinds := make(map[string]search.ContractBridge)
+	for _, b := range report.Bridges {
+		if !b.CrossRepo {
+			t.Fatalf("expected CrossRepo=true on bridge %+v", b)
+		}
+		seenKinds[b.MatchKind] = b
+	}
+	if b, ok := seenKinds["exact"]; !ok || b.Provider.Repo != "acme/backend" || b.Consumer.Repo != "acme/frontend" {
+		t.Fatalf("missing/wrong exact cross-repo bridge: %+v", seenKinds)
+	}
+	if b, ok := seenKinds["any_method"]; !ok || b.Provider.Repo != "acme/backend" || b.Consumer.Repo != "acme/worker" || b.Method != "POST" {
+		t.Fatalf("missing/wrong any_method cross-repo bridge: %+v", seenKinds)
+	}
+	if b, ok := seenKinds["subtree"]; !ok || b.Provider.Repo != "acme/backend" || b.Consumer.Repo != "acme/frontend" || b.Path != "/v1/tools/{param}" {
+		t.Fatalf("missing/wrong subtree cross-repo bridge: %+v", seenKinds)
+	}
+
+	// LookupContract by canonical ID across all stores.
+	lookup, err := search.LookupContract(stores, "", "http::POST::/v1/events")
+	if err != nil {
+		t.Fatalf("LookupContract(POST /v1/events): %v", err)
+	}
+	if len(lookup.Providers) != 1 || lookup.Providers[0].Repo != "acme/backend" {
+		t.Fatalf("expected 1 ANY provider from acme/backend, got %+v", lookup.Providers)
+	}
+	if len(lookup.Consumers) != 1 || lookup.Consumers[0].Repo != "acme/worker" {
+		t.Fatalf("expected 1 POST consumer from acme/worker, got %+v", lookup.Consumers)
+	}
+	if len(lookup.Bridges) != 1 || lookup.Bridges[0].MatchKind != "any_method" {
+		t.Fatalf("expected 1 any_method bridge in lookup, got %+v", lookup.Bridges)
+	}
+
+	// LookupContract for subtree child path finds parent subtree provider.
+	subLookup, err := search.LookupContract(stores, "POST", "/v1/tools/:name")
+	if err != nil {
+		t.Fatalf("LookupContract(subtree): %v", err)
+	}
+	if len(subLookup.Providers) != 1 || !subLookup.Providers[0].Subtree || len(subLookup.Bridges) != 1 {
+		t.Fatalf("expected subtree provider + bridge, got %+v", subLookup)
+	}
+}
