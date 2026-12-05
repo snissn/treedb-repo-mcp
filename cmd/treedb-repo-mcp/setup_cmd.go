@@ -618,72 +618,81 @@ func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
 	return nil
 }
 
-// validateCodexTOML performs strict structural validation of a Codex config.toml
-// so malformed files fail closed without modification.
-func validateCodexTOML(raw string) error {
-	lines := strings.Split(raw, "\n")
-	bracketDepth := 0
-	braceDepth := 0
-	for i, line := range lines {
-		lineNo := i + 1
-		clean, err := stripTOMLCommentAndCheckQuotes(line)
-		if err != nil {
-			return fmt.Errorf("line %d: %w", lineNo, err)
-		}
-		trimmed := strings.TrimSpace(clean)
-		if trimmed == "" {
-			continue
-		}
-		if bracketDepth == 0 && braceDepth == 0 {
-			if strings.HasPrefix(trimmed, "[") {
-				if strings.HasPrefix(trimmed, "[[") {
-					if !strings.HasSuffix(trimmed, "]]") || strings.TrimSpace(trimmed[2:len(trimmed)-2]) == "" {
-						return fmt.Errorf("line %d: malformed TOML array table header %q", lineNo, trimmed)
-					}
-					continue
-				}
-				if !strings.HasSuffix(trimmed, "]") || strings.TrimSpace(trimmed[1:len(trimmed)-1]) == "" {
-					return fmt.Errorf("line %d: malformed TOML table header %q", lineNo, trimmed)
-				}
-				continue
-			}
-			eqIdx := strings.IndexByte(trimmed, '=')
-			if eqIdx <= 0 {
-				return fmt.Errorf("line %d: expected key = value assignment, got %q", lineNo, trimmed)
-			}
-			key := strings.TrimSpace(trimmed[:eqIdx])
-			val := strings.TrimSpace(trimmed[eqIdx+1:])
-			if key == "" || val == "" {
-				return fmt.Errorf("line %d: incomplete TOML assignment %q", lineNo, trimmed)
-			}
-			bd, brd, dErr := updateTOMLDelimiterDepth(val, 0, 0)
-			if dErr != nil {
-				return fmt.Errorf("line %d: %w", lineNo, dErr)
-			}
-			bracketDepth = bd
-			braceDepth = brd
-			continue
-		}
-		bd, brd, dErr := updateTOMLDelimiterDepth(trimmed, bracketDepth, braceDepth)
-		if dErr != nil {
-			return fmt.Errorf("line %d: %w", lineNo, dErr)
-		}
-		bracketDepth = bd
-		braceDepth = brd
-	}
-	if bracketDepth != 0 || braceDepth != 0 {
-		return fmt.Errorf("unclosed TOML delimiter (brackets=%d braces=%d)", bracketDepth, braceDepth)
-	}
-	return nil
+type tomlLineScanner struct {
+	inMultilineDouble bool
+	inMultilineSingle bool
+	bracketDepth      int
+	braceDepth        int
 }
 
-func stripTOMLCommentAndCheckQuotes(line string) (string, error) {
+type tomlScannedLine struct {
+	startedInMultiline bool
+	startedDepth       int
+	clean              string
+	closedMultiline    bool
+}
+
+func (s *tomlLineScanner) scanLine(line string) (tomlScannedLine, error) {
+	line = strings.TrimSuffix(line, "\r")
+	res := tomlScannedLine{
+		startedInMultiline: s.inMultilineDouble || s.inMultilineSingle,
+		startedDepth:       s.bracketDepth + s.braceDepth,
+	}
+	var b strings.Builder
 	inDouble := false
 	inSingle := false
 	escaped := false
+
 	for i := 0; i < len(line); i++ {
 		c := line[i]
+		if s.inMultilineDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' && i+2 < len(line) && line[i+1] == '"' && line[i+2] == '"' {
+				run := 3
+				for i+run < len(line) && line[i+run] == '"' {
+					run++
+				}
+				if run > 5 {
+					return res, fmt.Errorf("too many consecutive quotes in multiline basic string")
+				}
+				s.inMultilineDouble = false
+				if !res.startedInMultiline {
+					b.WriteString(`"""`)
+				} else {
+					res.closedMultiline = true
+				}
+				i += run - 1
+			}
+			continue
+		}
+		if s.inMultilineSingle {
+			if c == '\'' && i+2 < len(line) && line[i+1] == '\'' && line[i+2] == '\'' {
+				run := 3
+				for i+run < len(line) && line[i+run] == '\'' {
+					run++
+				}
+				if run > 5 {
+					return res, fmt.Errorf("too many consecutive quotes in multiline literal string")
+				}
+				s.inMultilineSingle = false
+				if !res.startedInMultiline {
+					b.WriteString(`'''`)
+				} else {
+					res.closedMultiline = true
+				}
+				i += run - 1
+			}
+			continue
+		}
 		if inDouble {
+			b.WriteByte(c)
 			if escaped {
 				escaped = false
 				continue
@@ -698,27 +707,177 @@ func stripTOMLCommentAndCheckQuotes(line string) (string, error) {
 			continue
 		}
 		if inSingle {
+			b.WriteByte(c)
 			if c == '\'' {
 				inSingle = false
 			}
 			continue
 		}
 		switch c {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
 		case '#':
-			return line[:i], nil
+			res.clean = b.String()
+			return res, nil
+		case '"':
+			if i+2 < len(line) && line[i+1] == '"' && line[i+2] == '"' {
+				s.inMultilineDouble = true
+				b.WriteString(`"""`)
+				i += 2
+				continue
+			}
+			inDouble = true
+			b.WriteByte(c)
+		case '\'':
+			if i+2 < len(line) && line[i+1] == '\'' && line[i+2] == '\'' {
+				s.inMultilineSingle = true
+				b.WriteString(`'''`)
+				i += 2
+				continue
+			}
+			inSingle = true
+			b.WriteByte(c)
+		case '[':
+			s.bracketDepth++
+			b.WriteByte(c)
+		case ']':
+			s.bracketDepth--
+			if s.bracketDepth < 0 {
+				return res, fmt.Errorf("unexpected ']'")
+			}
+			b.WriteByte(c)
+		case '{':
+			s.braceDepth++
+			b.WriteByte(c)
+		case '}':
+			s.braceDepth--
+			if s.braceDepth < 0 {
+				return res, fmt.Errorf("unexpected '}'")
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
 		}
 	}
 	if inDouble || inSingle {
-		return "", fmt.Errorf("unclosed string literal")
+		return res, fmt.Errorf("unclosed string literal")
 	}
-	return line, nil
+	res.clean = b.String()
+	return res, nil
 }
 
-func updateTOMLDelimiterDepth(s string, bracketDepth, braceDepth int) (int, int, error) {
+func splitTOMLKeyPath(raw string) ([]string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, fmt.Errorf("empty TOML key path")
+	}
+	var segs []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			return nil, fmt.Errorf("trailing '.' in TOML key path %q", raw)
+		}
+		var seg strings.Builder
+		switch s[i] {
+		case '"':
+			i++
+			escaped := false
+			closed := false
+			for i < len(s) {
+				c := s[i]
+				i++
+				if escaped {
+					seg.WriteByte(c)
+					escaped = false
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					continue
+				}
+				if c == '"' {
+					closed = true
+					break
+				}
+				seg.WriteByte(c)
+			}
+			if !closed {
+				return nil, fmt.Errorf("unclosed quoted key in %q", raw)
+			}
+		case '\'':
+			i++
+			closed := false
+			for i < len(s) {
+				c := s[i]
+				i++
+				if c == '\'' {
+					closed = true
+					break
+				}
+				seg.WriteByte(c)
+			}
+			if !closed {
+				return nil, fmt.Errorf("unclosed literal key in %q", raw)
+			}
+		default:
+			start := i
+			for i < len(s) && s[i] != '.' && s[i] != ' ' && s[i] != '\t' {
+				c := s[i]
+				if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+					return nil, fmt.Errorf("invalid bare key character %q in %q", c, raw)
+				}
+				i++
+			}
+			if i == start {
+				return nil, fmt.Errorf("empty key segment in %q", raw)
+			}
+			seg.WriteString(s[start:i])
+		}
+		segs = append(segs, seg.String())
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i < len(s) {
+			if s[i] != '.' {
+				return nil, fmt.Errorf("expected '.' in TOML key path %q", raw)
+			}
+			i++
+			if i >= len(s) {
+				return nil, fmt.Errorf("trailing '.' in TOML key path %q", raw)
+			}
+		}
+	}
+	return segs, nil
+}
+
+func parseTOMLTableHeader(trimmed string) (segs []string, isArray bool, ok bool, err error) {
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, false, false, nil
+	}
+	if strings.HasPrefix(trimmed, "[[") {
+		if !strings.HasSuffix(trimmed, "]]") {
+			return nil, true, true, fmt.Errorf("malformed TOML array table header %q", trimmed)
+		}
+		inner := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+		segs, err = splitTOMLKeyPath(inner)
+		if err != nil {
+			return nil, true, true, fmt.Errorf("malformed TOML array table header %q: %w", trimmed, err)
+		}
+		return segs, true, true, nil
+	}
+	if !strings.HasSuffix(trimmed, "]") {
+		return nil, false, true, fmt.Errorf("malformed TOML table header %q", trimmed)
+	}
+	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	segs, err = splitTOMLKeyPath(inner)
+	if err != nil {
+		return nil, false, true, fmt.Errorf("malformed TOML table header %q: %w", trimmed, err)
+	}
+	return segs, false, true, nil
+}
+
+func findTopLevelTOMLEquals(s string) int {
 	inDouble := false
 	inSingle := false
 	escaped := false
@@ -749,23 +908,129 @@ func updateTOMLDelimiterDepth(s string, bracketDepth, braceDepth int) (int, int,
 			inDouble = true
 		case '\'':
 			inSingle = true
-		case '[':
-			bracketDepth++
-		case ']':
-			bracketDepth--
-			if bracketDepth < 0 {
-				return 0, 0, fmt.Errorf("unexpected ']'")
-			}
-		case '{':
-			braceDepth++
-		case '}':
-			braceDepth--
-			if braceDepth < 0 {
-				return 0, 0, fmt.Errorf("unexpected '}'")
-			}
+		case '=':
+			return i
 		}
 	}
-	return bracketDepth, braceDepth, nil
+	return -1
+}
+
+func canonicalTOMLPath(segs []string) string {
+	return strings.Join(segs, "\x00")
+}
+
+func isOtelRootSection(segs []string) bool {
+	return len(segs) == 1 && segs[0] == "otel"
+}
+
+func isConflictingOtelSubtable(segs []string) bool {
+	return len(segs) >= 2 && segs[0] == "otel" && (segs[1] == "exporter" || segs[1] == "trace_exporter")
+}
+
+// validateCodexTOML performs strict structural validation of a Codex config.toml
+// so malformed files fail closed without modification.
+func validateCodexTOML(raw string) error {
+	lines := strings.Split(raw, "\n")
+	var scanner tomlLineScanner
+	var currentTable []string
+	currentScope := ""
+	definedTables := make(map[string]bool)
+	arrayCounts := make(map[string]int)
+	scopeKeys := make(map[string]map[string]bool)
+	assignedFullKeys := make(map[string]bool)
+
+	for i, line := range lines {
+		lineNo := i + 1
+		scanned, err := scanner.scanLine(line)
+		if err != nil {
+			return fmt.Errorf("line %d: %w", lineNo, err)
+		}
+		trimmed := strings.TrimSpace(scanned.clean)
+		if scanned.startedInMultiline {
+			if scanned.startedDepth == 0 && scanned.closedMultiline && trimmed != "" {
+				return fmt.Errorf("line %d: unexpected trailing content %q after multiline string", lineNo, trimmed)
+			}
+			continue
+		}
+		if trimmed == "" || scanned.startedDepth > 0 {
+			continue
+		}
+		if segs, isArray, ok, hErr := parseTOMLTableHeader(trimmed); ok {
+			if hErr != nil {
+				return fmt.Errorf("line %d: %w", lineNo, hErr)
+			}
+			canon := canonicalTOMLPath(segs)
+			if isArray {
+				if definedTables[canon] {
+					return fmt.Errorf("line %d: array table %s conflicts with existing table", lineNo, trimmed)
+				}
+				idx := arrayCounts[canon]
+				arrayCounts[canon] = idx + 1
+				currentTable = segs
+				currentScope = fmt.Sprintf("%s#%d", canon, idx)
+				continue
+			}
+			if definedTables[canon] {
+				return fmt.Errorf("line %d: duplicate TOML table header %s", lineNo, trimmed)
+			}
+			for prefixLen := 1; prefixLen <= len(segs); prefixLen++ {
+				prefix := canonicalTOMLPath(segs[:prefixLen])
+				if assignedFullKeys[prefix] {
+					return fmt.Errorf("line %d: TOML table %s conflicts with existing key %s", lineNo, trimmed, strings.Join(segs[:prefixLen], "."))
+				}
+			}
+			definedTables[canon] = true
+			currentTable = segs
+			currentScope = canon
+			continue
+		}
+
+		eqIdx := findTopLevelTOMLEquals(trimmed)
+		if eqIdx <= 0 {
+			return fmt.Errorf("line %d: expected key = value assignment, got %q", lineNo, trimmed)
+		}
+		keyRaw := strings.TrimSpace(trimmed[:eqIdx])
+		val := strings.TrimSpace(trimmed[eqIdx+1:])
+		if keyRaw == "" || val == "" {
+			return fmt.Errorf("line %d: incomplete TOML assignment %q", lineNo, trimmed)
+		}
+		keySegs, kErr := splitTOMLKeyPath(keyRaw)
+		if kErr != nil {
+			return fmt.Errorf("line %d: %w", lineNo, kErr)
+		}
+		relCanon := canonicalTOMLPath(keySegs)
+		if scopeKeys[currentScope] == nil {
+			scopeKeys[currentScope] = make(map[string]bool)
+		}
+		if scopeKeys[currentScope][relCanon] {
+			return fmt.Errorf("line %d: duplicate TOML key %q", lineNo, keyRaw)
+		}
+		scopeKeys[currentScope][relCanon] = true
+
+		fullSegs := make([]string, 0, len(currentTable)+len(keySegs))
+		fullSegs = append(fullSegs, currentTable...)
+		fullSegs = append(fullSegs, keySegs...)
+		fullCanon := canonicalTOMLPath(fullSegs)
+		if !strings.Contains(currentScope, "#") {
+			if definedTables[fullCanon] {
+				return fmt.Errorf("line %d: TOML key %s conflicts with table [%s]", lineNo, strings.Join(fullSegs, "."), strings.Join(fullSegs, "."))
+			}
+			prefixWithSep := fullCanon + "\x00"
+			for tbl := range definedTables {
+				if strings.HasPrefix(tbl, prefixWithSep) {
+					return fmt.Errorf("line %d: TOML key %s conflicts with subtable [%s]", lineNo, strings.Join(fullSegs, "."), strings.ReplaceAll(tbl, "\x00", "."))
+				}
+			}
+			assignedFullKeys[fullCanon] = true
+		}
+	}
+	if scanner.inMultilineDouble || scanner.inMultilineSingle {
+		return fmt.Errorf("unclosed multiline string literal")
+	}
+	if scanner.bracketDepth != 0 || scanner.braceDepth != 0 {
+		return fmt.Errorf("unclosed TOML delimiter (brackets=%d braces=%d)", scanner.bracketDepth, scanner.braceDepth)
+	}
+	return nil
 }
 
 func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
@@ -784,57 +1049,17 @@ func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
 	exporterLine := fmt.Sprintf("exporter = { otlp-http = { endpoint = %q, protocol = \"json\" } }", otlpBase+"/v1/logs")
 	traceExporterLine := fmt.Sprintf("trace_exporter = { otlp-http = { endpoint = %q, protocol = \"json\" } }", otlpBase+"/v1/traces")
 
+	updated, err := mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine)
+	if err != nil {
+		return fmt.Errorf("failed to merge [otel] into Codex config %s: %w", path, err)
+	}
+	if err := validateCodexTOML(updated); err != nil {
+		return fmt.Errorf("refusing to write invalid Codex config %s: %w", path, err)
+	}
+
 	if dryRun {
 		fmt.Printf("[dry-run] ensure [otel] exporter (/v1/logs) and trace_exporter (/v1/traces) in %s\n", path)
 		return nil
-	}
-
-	var updated string
-	if hasCodexTOMLSection(existing, "[otel]") {
-		lines := strings.Split(existing, "\n")
-		out := make([]string, 0, len(lines)+2)
-		inOtel := false
-		wroteKeys := false
-		flushOtelKeys := func() {
-			if !wroteKeys {
-				out = append(out, exporterLine, traceExporterLine)
-				wroteKeys = true
-			}
-		}
-		for _, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "[otel]" {
-				inOtel = true
-				out = append(out, line)
-				continue
-			}
-			if inOtel && strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-				flushOtelKeys()
-				inOtel = false
-				out = append(out, line)
-				continue
-			}
-			if inOtel {
-				if eq := strings.IndexByte(trimmed, '='); eq > 0 {
-					k := strings.TrimSpace(trimmed[:eq])
-					if k == "exporter" || k == "trace_exporter" {
-						continue
-					}
-				}
-			}
-			out = append(out, line)
-		}
-		if inOtel {
-			flushOtelKeys()
-		}
-		updated = strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
-	} else {
-		block := "[otel]\n" + exporterLine + "\n" + traceExporterLine + "\n"
-		sep := ""
-		if strings.TrimSpace(existing) != "" {
-			sep = "\n\n"
-		}
-		updated = strings.TrimRight(existing, "\n") + sep + block
 	}
 
 	if updated == existing {
@@ -847,11 +1072,107 @@ func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
 	return nil
 }
 
-func hasCodexTOMLSection(raw, header string) bool {
-	for _, line := range strings.Split(raw, "\n") {
-		if strings.TrimSpace(line) == header {
-			return true
-		}
+func mergeCodexTOMLOTLP(existing, exporterLine, traceExporterLine string) (string, error) {
+	if strings.TrimSpace(existing) == "" {
+		return "[otel]\n" + exporterLine + "\n" + traceExporterLine + "\n", nil
 	}
-	return false
+
+	lines := strings.Split(existing, "\n")
+	out := make([]string, 0, len(lines)+4)
+	var scanner tomlLineScanner
+	inOtel := false
+	skipSection := false
+	skipAssignment := false
+	sawOtelSection := false
+	wroteOtelKeys := false
+
+	flushOtelKeys := func() {
+		if wroteOtelKeys {
+			return
+		}
+		// Keep any trailing blank lines after the inserted keys so section spacing stays clean.
+		trailingBlanks := 0
+		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+			out = out[:len(out)-1]
+			trailingBlanks++
+		}
+		out = append(out, exporterLine, traceExporterLine)
+		for i := 0; i < trailingBlanks; i++ {
+			out = append(out, "")
+		}
+		wroteOtelKeys = true
+	}
+
+	for _, line := range lines {
+		scanned, err := scanner.scanLine(line)
+		if err != nil {
+			return "", err
+		}
+		if skipAssignment {
+			if !scanner.inMultilineDouble && !scanner.inMultilineSingle && scanner.bracketDepth == 0 && scanner.braceDepth == 0 {
+				skipAssignment = false
+			}
+			continue
+		}
+		if !scanned.startedInMultiline && scanned.startedDepth == 0 {
+			trimmed := strings.TrimSpace(scanned.clean)
+			if segs, isArray, ok, hErr := parseTOMLTableHeader(trimmed); ok {
+				if hErr != nil {
+					return "", hErr
+				}
+				if inOtel {
+					flushOtelKeys()
+					inOtel = false
+				}
+				if !isArray && isOtelRootSection(segs) {
+					skipSection = false
+					inOtel = true
+					sawOtelSection = true
+					out = append(out, line)
+					continue
+				}
+				if isConflictingOtelSubtable(segs) {
+					skipSection = true
+					continue
+				}
+				skipSection = false
+				out = append(out, line)
+				continue
+			}
+			if skipSection {
+				continue
+			}
+			if inOtel && trimmed != "" {
+				if eq := findTopLevelTOMLEquals(trimmed); eq > 0 {
+					keySegs, kErr := splitTOMLKeyPath(trimmed[:eq])
+					if kErr == nil && len(keySegs) > 0 && (keySegs[0] == "exporter" || keySegs[0] == "trace_exporter") {
+						if scanner.inMultilineDouble || scanner.inMultilineSingle || scanner.bracketDepth > 0 || scanner.braceDepth > 0 {
+							skipAssignment = true
+						}
+						continue
+					}
+				}
+			}
+			if strings.TrimSpace(line) == "" && len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+				continue
+			}
+		}
+		if skipSection {
+			continue
+		}
+		out = append(out, line)
+	}
+	if inOtel {
+		flushOtelKeys()
+	}
+
+	joined := strings.TrimRight(strings.Join(out, "\n"), "\n")
+	if sawOtelSection {
+		return joined + "\n", nil
+	}
+	block := "[otel]\n" + exporterLine + "\n" + traceExporterLine + "\n"
+	if strings.TrimSpace(joined) == "" {
+		return block, nil
+	}
+	return joined + "\n\n" + block, nil
 }

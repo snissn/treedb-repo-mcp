@@ -334,6 +334,148 @@ func TestAGYTailer_MultiMBIncrementalMemoryAndSeek(t *testing.T) {
 	}
 }
 
+func TestAGYTailer_CumulativePresenceTokensAcrossScansAndRestart(t *testing.T) {
+	t.Parallel()
+
+	brainDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "cursors.json")
+	convID := "22222222-3333-4444-5555-666666666666"
+	logDir := filepath.Join(brainDir, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(logDir, "transcript.jsonl")
+
+	var (
+		mu         sync.Mutex
+		heartbeats []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/agents/heartbeat" {
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				mu.Lock()
+				heartbeats = append(heartbeats, m)
+				mu.Unlock()
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	// 1. First scan: 1000 input tokens, 200 output tokens, 400 cache read tokens.
+	line1 := `{"step_index":0,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":"2026-12-04T16:00:00Z","repo":"snissn/treedb-repo-mcp","content":"Investigate cumulative tokens"}` + "\n"
+	line2 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T16:00:02Z","model":"gemini-4-neon-high","input_tokens":1000,"output_tokens":200,"cache_read_tokens":400,"content":"First reply"}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(line1+line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tailer1, err := NewAGYTailer(AGYTailerOptions{
+		BrainDir:   brainDir,
+		Endpoint:   srv.URL,
+		CursorFile: cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewAGYTailer(1): %v", err)
+	}
+	ctx := context.Background()
+	if _, err := tailer1.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(1): %v", err)
+	}
+
+	mu.Lock()
+	if len(heartbeats) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 heartbeat after scan 1, got %d", len(heartbeats))
+	}
+	hb1 := heartbeats[0]
+	mu.Unlock()
+	if got := hb1["token_input_total"]; got != float64(1000) {
+		t.Fatalf("hb1 token_input_total = %v, want 1000", got)
+	}
+	if got := hb1["token_output_total"]; got != float64(200) {
+		t.Fatalf("hb1 token_output_total = %v, want 200", got)
+	}
+	if got := hb1["token_cache_read"]; got != float64(400) {
+		t.Fatalf("hb1 token_cache_read = %v, want 400", got)
+	}
+
+	// 2. Append 100 input tokens, 50 output tokens, 25 cache read tokens and restart tailer from persisted cursor.
+	line3 := `{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T16:00:05Z","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":50,"cache_read_tokens":25,"content":"Second reply"}` + "\n"
+	f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(line3); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	tailer2, err := NewAGYTailer(AGYTailerOptions{
+		BrainDir:   brainDir,
+		Endpoint:   srv.URL,
+		CursorFile: cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewAGYTailer(2): %v", err)
+	}
+	if _, err := tailer2.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+
+	mu.Lock()
+	if len(heartbeats) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 heartbeats after scan 2, got %d", len(heartbeats))
+	}
+	hb2 := heartbeats[1]
+	mu.Unlock()
+	if got := hb2["token_input_total"]; got != float64(1100) {
+		t.Fatalf("hb2 token_input_total = %v, want cumulative 1100", got)
+	}
+	if got := hb2["token_output_total"]; got != float64(250) {
+		t.Fatalf("hb2 token_output_total = %v, want cumulative 250", got)
+	}
+	if got := hb2["token_cache_read"]; got != float64(425) {
+		t.Fatalf("hb2 token_cache_read = %v, want cumulative 425", got)
+	}
+	if got := hb2["active_repo"]; got != "snissn/treedb-repo-mcp" {
+		t.Fatalf("hb2 active_repo = %v, want snissn/treedb-repo-mcp preserved across restart", got)
+	}
+	if got := hb2["latest_prompt_preview"]; got != "Investigate cumulative tokens" {
+		t.Fatalf("hb2 latest_prompt_preview = %v, want preserved across restart", got)
+	}
+
+	// 3. File truncation/rotation resets offset and cumulative totals to 0 before adding new deltas.
+	rotatedLine := `{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T16:05:00Z","model":"gemini-4-neon-high","input_tokens":40,"output_tokens":10,"cache_read_tokens":5,"content":"Fresh after rotation"}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(rotatedLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tailer2.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(3) after truncation: %v", err)
+	}
+
+	mu.Lock()
+	if len(heartbeats) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected 3 heartbeats after rotation, got %d", len(heartbeats))
+	}
+	hb3 := heartbeats[2]
+	mu.Unlock()
+	if got := hb3["token_input_total"]; got != float64(40) {
+		t.Fatalf("hb3 token_input_total after rotation = %v, want reset 40", got)
+	}
+	if got := hb3["token_output_total"]; got != float64(10) {
+		t.Fatalf("hb3 token_output_total after rotation = %v, want reset 10", got)
+	}
+	if got := hb3["token_cache_read"]; got != float64(5) {
+		t.Fatalf("hb3 token_cache_read after rotation = %v, want reset 5", got)
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

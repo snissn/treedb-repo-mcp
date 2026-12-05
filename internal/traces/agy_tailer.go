@@ -45,13 +45,17 @@ const (
 // FileCursor tracks incremental streaming progress for a single append-only log file.
 // It is kept modular and self-contained for reuse by future session-ingest tailers (#83).
 type FileCursor struct {
-	Offset      int64  `json:"offset"`
-	Inode       uint64 `json:"inode,omitempty"`
-	ModTimeNs   int64  `json:"mod_time_ns,omitempty"`
-	Size        int64  `json:"size,omitempty"`
-	LastStepNs  int64  `json:"last_step_ns,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
-	ActiveRepo  string `json:"active_repo,omitempty"`
+	Offset              int64  `json:"offset"`
+	Inode               uint64 `json:"inode,omitempty"`
+	ModTimeNs           int64  `json:"mod_time_ns,omitempty"`
+	Size                int64  `json:"size,omitempty"`
+	LastStepNs          int64  `json:"last_step_ns,omitempty"`
+	DisplayName         string `json:"display_name,omitempty"`
+	LatestPromptPreview string `json:"latest_prompt_preview,omitempty"`
+	ActiveRepo          string `json:"active_repo,omitempty"`
+	TokenInputTotal     int64  `json:"token_input_total,omitempty"`
+	TokenOutputTotal    int64  `json:"token_output_total,omitempty"`
+	TokenCacheRead      int64  `json:"token_cache_read,omitempty"`
 }
 
 // CursorStore persists a map of session/file cursors atomically as compact JSON.
@@ -111,8 +115,16 @@ func (cs *CursorStore) Load() error {
 				fc.LastStepNs, fErr = jsoncodec.Int64(fv, fdt)
 			case "display_name":
 				fc.DisplayName, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "latest_prompt_preview":
+				fc.LatestPromptPreview, fErr = jsoncodec.String(fv, fdt, &scratch)
 			case "active_repo":
 				fc.ActiveRepo, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "token_input_total":
+				fc.TokenInputTotal, fErr = jsoncodec.Int64(fv, fdt)
+			case "token_output_total":
+				fc.TokenOutputTotal, fErr = jsoncodec.Int64(fv, fdt)
+			case "token_cache_read":
+				fc.TokenCacheRead, fErr = jsoncodec.Int64(fv, fdt)
 			}
 			return fErr
 		}); err != nil {
@@ -230,6 +242,12 @@ func ScanCompleteLines(path string, cur FileCursor, maxLineBytes int, fn func(li
 	if (cur.Inode != 0 && inode != 0 && cur.Inode != inode) || size < cur.Offset {
 		res.Cursor.Offset = 0
 		res.Cursor.LastStepNs = 0
+		res.Cursor.DisplayName = ""
+		res.Cursor.LatestPromptPreview = ""
+		res.Cursor.ActiveRepo = ""
+		res.Cursor.TokenInputTotal = 0
+		res.Cursor.TokenOutputTotal = 0
+		res.Cursor.TokenCacheRead = 0
 		res.Rotated = true
 	}
 	res.Cursor.Inode = inode
@@ -549,10 +567,20 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 	agentID := agyAgentID(convID)
 
 	pres := agyPresenceState{
-		DisplayName: cur.DisplayName,
-		ActiveRepo:  cur.ActiveRepo,
-		Status:      "working",
+		DisplayName:         cur.DisplayName,
+		LatestPromptPreview: cur.LatestPromptPreview,
+		ActiveRepo:          cur.ActiveRepo,
+		Status:              "working",
 	}
+	var (
+		deltaInput       int64
+		deltaOutput      int64
+		deltaCacheRead   int64
+		sawDisplayName   bool
+		sawPromptPreview bool
+		sawActiveRepo    bool
+		resetForRotation bool
+	)
 
 	batch := make([]otlpJSONSpan, 0, t.batchSize)
 	prevStepNs := cur.LastStepNs
@@ -571,6 +599,13 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 	}
 
 	scanRes, err := ScanCompleteLines(transcriptPath, cur, t.maxLineBytes, func(lineOffset int64, line []byte) error {
+		if !resetForRotation && lineOffset == 0 && cur.Offset > 0 {
+			resetForRotation = true
+			prevStepNs = 0
+			pres.DisplayName = ""
+			pres.LatestPromptPreview = ""
+			pres.ActiveRepo = ""
+		}
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) == 0 {
 			return nil
@@ -596,9 +631,11 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 		// Update presence metadata from this line.
 		if parsed.Repo != "" {
 			pres.ActiveRepo = parsed.Repo
+			sawActiveRepo = true
 		}
 		if parsed.DisplayName != "" {
 			pres.DisplayName = redactAndClip(parsed.DisplayName, 80)
+			sawDisplayName = true
 		}
 		if parsed.Model != "" {
 			pres.Model = parsed.Model
@@ -608,9 +645,9 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 		} else {
 			pres.Status = "working"
 		}
-		pres.InputTokens += parsed.InputTokens
-		pres.OutputTokens += parsed.OutputTokens
-		pres.CacheReadTokens += parsed.CacheReadTokens
+		deltaInput += parsed.InputTokens
+		deltaOutput += parsed.OutputTokens
+		deltaCacheRead += parsed.CacheReadTokens
 
 		promptCandidate := parsed.Prompt
 		if promptCandidate == "" && (strings.EqualFold(parsed.Source, "USER") || strings.EqualFold(parsed.Type, "USER_INPUT")) {
@@ -619,8 +656,10 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 		if promptCandidate != "" {
 			preview := redactAndClip(promptCandidate, 160)
 			pres.LatestPromptPreview = preview
+			sawPromptPreview = true
 			if pres.DisplayName == "" {
 				pres.DisplayName = redactAndClip(promptCandidate, 60)
+				sawDisplayName = true
 			}
 		}
 
@@ -643,12 +682,35 @@ func (t *AGYTailer) tailOneFile(ctx context.Context, convID, transcriptPath stri
 		return stats, cur, false, err
 	}
 
+	if scanRes.Rotated {
+		pres.InputTokens = deltaInput
+		pres.OutputTokens = deltaOutput
+		pres.CacheReadTokens = deltaCacheRead
+		if !sawDisplayName {
+			pres.DisplayName = ""
+		}
+		if !sawPromptPreview {
+			pres.LatestPromptPreview = ""
+		}
+		if !sawActiveRepo {
+			pres.ActiveRepo = ""
+		}
+	} else {
+		pres.InputTokens = cur.TokenInputTotal + deltaInput
+		pres.OutputTokens = cur.TokenOutputTotal + deltaOutput
+		pres.CacheReadTokens = cur.TokenCacheRead + deltaCacheRead
+	}
+
 	stats.LinesRead = scanRes.LinesRead
 	stats.BytesRead = scanRes.BytesRead
 	newCur := scanRes.Cursor
 	newCur.LastStepNs = prevStepNs
 	newCur.DisplayName = pres.DisplayName
+	newCur.LatestPromptPreview = pres.LatestPromptPreview
 	newCur.ActiveRepo = pres.ActiveRepo
+	newCur.TokenInputTotal = pres.InputTokens
+	newCur.TokenOutputTotal = pres.OutputTokens
+	newCur.TokenCacheRead = pres.CacheReadTokens
 
 	changed := scanRes.LinesRead > 0 || scanRes.BytesRead > 0 || scanRes.Rotated || newCur.Offset != cur.Offset || newCur.Inode != cur.Inode
 	if scanRes.LinesRead > 0 {

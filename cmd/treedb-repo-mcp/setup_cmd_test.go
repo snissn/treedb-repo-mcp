@@ -441,3 +441,251 @@ func TestSetupCmd_OTLPTemplatesIdempotentAndMalformedGuard(t *testing.T) {
 		t.Fatalf("malformed Codex config.toml was modified! got: %s", string(afterBadCodex))
 	}
 }
+
+func TestSetupCmd_CodexTOMLOtelMergeCommentsSubtablesAndMultilineStrings(t *testing.T) {
+	const otlpURL = "http://192.168.0.185:7337/mcp"
+	const wantExporter = `exporter = { otlp-http = { endpoint = "http://192.168.0.185:7337/v1/logs", protocol = "json" } }`
+	const wantTraceExporter = `trace_exporter = { otlp-http = { endpoint = "http://192.168.0.185:7337/v1/traces", protocol = "json" } }`
+
+	t.Run("inline_comment_on_otel_header", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		codexConfigPath := filepath.Join(home, ".codex", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(codexConfigPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initial := strings.Join([]string{
+			`model = "gpt-5-codex"`,
+			``,
+			`[otel] # telemetry`,
+			`environment = "dev"`,
+			`exporter = "none"`,
+			``,
+			`[mcp_servers.other]`,
+			`url = "http://example.com"`,
+			``,
+		}, "\n")
+		if err := os.WriteFile(codexConfigPath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for pass := 1; pass <= 2; pass++ {
+			if err := runSetup([]string{
+				"--client", "codex",
+				"--url", otlpURL,
+				"--emit-otlp",
+				"--no-directive",
+				"--no-skills",
+			}); err != nil {
+				t.Fatalf("pass %d failed: %v", pass, err)
+			}
+		}
+
+		raw, err := os.ReadFile(codexConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(raw)
+		if err := validateCodexTOML(got); err != nil {
+			t.Fatalf("merged TOML failed validation: %v\n%s", err, got)
+		}
+		if strings.Count(got, "[otel]") != 1 {
+			t.Fatalf("expected exactly one [otel] header (no duplicate appended), got:\n%s", got)
+		}
+		if !strings.Contains(got, "[otel] # telemetry") {
+			t.Fatalf("expected [otel] # telemetry header preserved, got:\n%s", got)
+		}
+		if !strings.Contains(got, `environment = "dev"`) || !strings.Contains(got, wantExporter) || !strings.Contains(got, wantTraceExporter) {
+			t.Fatalf("missing expected [otel] keys:\n%s", got)
+		}
+		if strings.Contains(got, `exporter = "none"`) {
+			t.Fatalf("old exporter line should be replaced:\n%s", got)
+		}
+	})
+
+	t.Run("existing_otel_exporter_and_trace_exporter_subtables", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			initial string
+		}{
+			{
+				name: "with_otel_header_and_subtables",
+				initial: strings.Join([]string{
+					`model = "gpt-5-codex"`,
+					``,
+					`[otel] # telemetry`,
+					`environment = "prod"`,
+					``,
+					`[otel.exporter.otlp-http]`,
+					`endpoint = "http://old.local:4318/v1/logs"`,
+					`protocol = "json"`,
+					``,
+					`[otel.trace_exporter.otlp-http]`,
+					`endpoint = "http://old.local:4318/v1/traces"`,
+					`protocol = "json"`,
+					``,
+					`[otel.resource]`,
+					`service = "codex-cli"`,
+					``,
+				}, "\n"),
+			},
+			{
+				name: "only_subtables_without_otel_header",
+				initial: strings.Join([]string{
+					`model = "gpt-5-codex"`,
+					``,
+					`[otel.exporter.otlp-http]`,
+					`endpoint = "http://old.local:4318/v1/logs"`,
+					``,
+					`[otel.trace_exporter.otlp-http]`,
+					`endpoint = "http://old.local:4318/v1/traces"`,
+					``,
+					`[otel.resource]`,
+					`service = "codex-cli"`,
+					``,
+				}, "\n"),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				codexConfigPath := filepath.Join(home, ".codex", "config.toml")
+				if err := os.MkdirAll(filepath.Dir(codexConfigPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(codexConfigPath, []byte(tc.initial), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				for pass := 1; pass <= 2; pass++ {
+					if err := runSetup([]string{
+						"--client", "codex",
+						"--url", otlpURL,
+						"--emit-otlp",
+						"--no-directive",
+						"--no-skills",
+					}); err != nil {
+						t.Fatalf("pass %d failed: %v", pass, err)
+					}
+				}
+
+				raw, err := os.ReadFile(codexConfigPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := string(raw)
+				if err := validateCodexTOML(got); err != nil {
+					t.Fatalf("merged TOML failed validation: %v\n%s", err, got)
+				}
+				if strings.Count(got, "[otel]") != 1 {
+					t.Fatalf("expected exactly one [otel] header, got:\n%s", got)
+				}
+				if strings.Contains(got, "[otel.exporter") || strings.Contains(got, "[otel.trace_exporter") {
+					t.Fatalf("conflicting exporter subtables were not removed:\n%s", got)
+				}
+				if !strings.Contains(got, "[otel.resource]") || !strings.Contains(got, `service = "codex-cli"`) {
+					t.Fatalf("unrelated [otel.resource] subtable should be preserved:\n%s", got)
+				}
+				if !strings.Contains(got, wantExporter) || !strings.Contains(got, wantTraceExporter) {
+					t.Fatalf("missing expected inline exporters:\n%s", got)
+				}
+			})
+		}
+	})
+
+	t.Run("multiline_developer_instructions_string", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		codexConfigPath := filepath.Join(home, ".codex", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(codexConfigPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initial := strings.Join([]string{
+			`model = "gpt-5-codex"`,
+			`developer_instructions = """`,
+			`Always follow repo conventions.`,
+			`Do not be fooled by a fake header inside a multiline string:`,
+			`[otel]`,
+			`exporter = "fake"`,
+			`"""`,
+			`literal_note = '''`,
+			`Line 1`,
+			`[otel.exporter.otlp-http]`,
+			`'''`,
+			``,
+		}, "\n")
+		if err := os.WriteFile(codexConfigPath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for pass := 1; pass <= 2; pass++ {
+			if err := runSetup([]string{
+				"--client", "codex",
+				"--url", otlpURL,
+				"--emit-otlp",
+				"--no-directive",
+				"--no-skills",
+			}); err != nil {
+				t.Fatalf("pass %d failed on valid multiline TOML: %v", pass, err)
+			}
+		}
+
+		raw, err := os.ReadFile(codexConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(raw)
+		if err := validateCodexTOML(got); err != nil {
+			t.Fatalf("merged TOML failed validation: %v\n%s", err, got)
+		}
+		// The fake [otel] inside developer_instructions must remain untouched AND a real [otel] section must be appended.
+		if !strings.Contains(got, "Do not be fooled by a fake header inside a multiline string:\n[otel]\nexporter = \"fake\"\n\"\"\"") {
+			t.Fatalf("multiline developer_instructions was corrupted:\n%s", got)
+		}
+		if !strings.Contains(got, "'''\n") || !strings.Contains(got, "Line 1\n[otel.exporter.otlp-http]\n'''") {
+			t.Fatalf("multiline literal_note was corrupted:\n%s", got)
+		}
+		if !strings.Contains(got, wantExporter) || !strings.Contains(got, wantTraceExporter) {
+			t.Fatalf("expected real [otel] exporters appended:\n%s", got)
+		}
+	})
+
+	t.Run("unclosed_multiline_string_fails_closed", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		codexConfigPath := filepath.Join(home, ".codex", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(codexConfigPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bad := "developer_instructions = \"\"\"\nunclosed multiline string\n"
+		if err := os.WriteFile(codexConfigPath, []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{
+			"--client", "codex",
+			"--url", otlpURL,
+			"--emit-otlp",
+			"--no-directive",
+			"--no-skills",
+		}); err == nil {
+			t.Fatalf("expected error on unclosed multiline string")
+		}
+		after, _ := os.ReadFile(codexConfigPath)
+		if string(after) != bad {
+			t.Fatalf("unclosed multiline config.toml was modified:\n%s", string(after))
+		}
+	})
+
+	t.Run("validator_rejects_duplicate_and_conflicting_otel_tables", func(t *testing.T) {
+		dupOtel := "[otel]\nenvironment = \"dev\"\n\n[otel]\n" + wantExporter + "\n"
+		if err := validateCodexTOML(dupOtel); err == nil {
+			t.Fatalf("expected validateCodexTOML to reject duplicate [otel] tables")
+		}
+		conflictSubtable := "[otel]\n" + wantExporter + "\n\n[otel.exporter.otlp-http]\nendpoint = \"http://x\"\n"
+		if err := validateCodexTOML(conflictSubtable); err == nil {
+			t.Fatalf("expected validateCodexTOML to reject conflicting inline exporter + [otel.exporter.otlp-http]")
+		}
+	})
+}
