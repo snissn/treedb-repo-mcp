@@ -26,6 +26,10 @@ const (
 	ExecutionPathTypedColumnPartQuantile = "typed_column_part_scan"
 )
 
+// defaultMaxScanSpans is a package-internal test hook that always equals
+// DefaultMaxScanSpans in production.
+var defaultMaxScanSpans = DefaultMaxScanSpans
+
 // ComputeRollups aggregates token, cache-hit, cost, latency percentile, and top
 // error group KPIs over a time window while enforcing Stage 0 RLS Scope.
 //
@@ -54,10 +58,9 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 		}
 		sinceNs = time.Now().UTC().Add(-win).UnixNano()
 	}
-	explicitMaxScan := q.MaxScanSpans
-	maxScan := explicitMaxScan
+	maxScan := q.MaxScanSpans
 	if maxScan <= 0 {
-		maxScan = DefaultMaxScanSpans
+		maxScan = defaultMaxScanSpans
 	}
 
 	cs := compileScope(q.Scope)
@@ -80,7 +83,7 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	// every row is checked against Scope predicates on projected columns.
 	canColumnar := s.columnarEnabled && (cs == nil || len(cs.aclGroups) == 0)
 	if canColumnar {
-		colRes, fallback, err := s.computeRollupsColumnar(ctx, f, explicitMaxScan)
+		colRes, fallback, err := s.computeRollupsColumnar(ctx, f)
 		if err != nil {
 			return res, err
 		}
@@ -136,7 +139,7 @@ type columnarRollupWorkerAcc struct {
 	errGroups         map[string]*columnarErrGroupAcc
 }
 
-func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilter, explicitMaxScan int) (TraceRollups, bool, error) {
+func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilter) (TraceRollups, bool, error) {
 	res := TraceRollups{TopErrors: []ErrorGroup{}}
 
 	s.mu.RLock()
@@ -500,10 +503,11 @@ func (s *TraceStore) computeRollupsColumnar(ctx context.Context, f spanScanFilte
 		totalTracesEst += len(acc.traceHashes)
 	}
 
-	// If caller explicitly specified MaxScanSpans and the window contains more
-	// matching spans than that cap, fall back to newest-first row-scan to
-	// preserve exact newest-N truncation semantics.
-	if explicitMaxScan > 0 && res.TotalSpans > explicitMaxScan {
+	// If the window contains more matching spans than the effective scan cap
+	// (f.maxScanSpans, defaulting to DefaultMaxScanSpans), fall back to
+	// newest-first row-scan to preserve exact newest-N truncation semantics and
+	// Truncated=true parity with computeRollupsRowScan.
+	if f.maxScanSpans > 0 && res.TotalSpans > f.maxScanSpans {
 		return res, true, nil
 	}
 

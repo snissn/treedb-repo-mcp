@@ -270,8 +270,9 @@ func BenchmarkTracesWedge(b *testing.B) {
 			b.Fatalf("rowStore parity %s: %v", win.name, err)
 		}
 		colCheck, err := colStore.ComputeRollups(ctx, RollupQuery{
-			SinceNs: sinceNs,
-			UntilNs: untilNs,
+			SinceNs:      sinceNs,
+			UntilNs:      untilNs,
+			MaxScanSpans: totalSpans + 100,
 		})
 		if err != nil {
 			b.Fatalf("colStore parity %s: %v", win.name, err)
@@ -318,8 +319,9 @@ func BenchmarkTracesWedge(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				var err error
 				last, err = colStore.ComputeRollups(ctx, RollupQuery{
-					SinceNs: sinceNs,
-					UntilNs: untilNs,
+					SinceNs:      sinceNs,
+					UntilNs:      untilNs,
+					MaxScanSpans: totalSpans + 100,
 				})
 				if err != nil {
 					b.Fatalf("ComputeRollups columnar %s: %v", win.name, err)

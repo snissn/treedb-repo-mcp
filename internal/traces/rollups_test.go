@@ -47,6 +47,9 @@ func assertRollupParity(t *testing.T, label string, got, want TraceRollups) {
 	if got.P95LatencyMs != want.P95LatencyMs {
 		t.Fatalf("%s P95LatencyMs=%v, want %v", label, got.P95LatencyMs, want.P95LatencyMs)
 	}
+	if got.Truncated != want.Truncated {
+		t.Fatalf("%s Truncated=%v, want %v", label, got.Truncated, want.Truncated)
+	}
 	if len(got.TopErrors) != len(want.TopErrors) {
 		t.Fatalf("%s TopErrors len=%d (%+v), want %d (%+v)", label, len(got.TopErrors), got.TopErrors, len(want.TopErrors), want.TopErrors)
 	}
@@ -469,4 +472,306 @@ func TestTraceStore_ColumnarAndBM25Reopen(t *testing.T) {
 	if encStore.BM25Enabled() {
 		t.Fatalf("expected BM25Enabled=false when PayloadCipher != nil")
 	}
+}
+
+func TestTraceQuery_BM25PreservesMetadataAndNonIndexedMatches(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "bm25-meta-db"), TraceStoreOptions{
+		EnableBM25: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	if !ts.BM25Enabled() {
+		t.Fatalf("expected BM25Enabled=true")
+	}
+
+	_, err = ts.WriteSpans(ctx, []SpanRecord{
+		{
+			TraceID:      "tr-meta-unique-777",
+			SpanID:       "sp-meta-1",
+			SessionID:    "sess-alpha-99",
+			Repo:         "snissn/gomap",
+			Model:        "claude-sonnet-4-6",
+			ToolName:     "custom_tool_zephyr",
+			Status:       "ok",
+			StartNs:      base.Add(-10 * time.Minute).UnixNano(),
+			DurationMs:   120,
+			InputText:    "ordinary user prompt text",
+			OutputText:   "ordinary assistant response",
+			ToolArgsJSON: `{"arg_key":"needle_in_tool_args_88"}`,
+		},
+		{
+			TraceID:      "tr-bm25-prompt-888",
+			SpanID:       "sp-bm25-2",
+			Repo:         "snissn/gomap",
+			Model:        "gpt-5",
+			Status:       "error",
+			ErrorType:    "timeout",
+			ErrorMessage: "upstream deadline_exceeded_omega",
+			StartNs:      base.Add(-5 * time.Minute).UnixNano(),
+			DurationMs:   300,
+			InputText:    "investigate quasar_prompt_needle_55 in leaf cache",
+			OutputText:   "failed",
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// Metadata query on trace_id must fall back cleanly and return the trace.
+	traceRes, err := ts.ListTraces(ctx, ListTracesQuery{Query: "tr-meta-unique-777"})
+	if err != nil {
+		t.Fatalf("ListTraces trace_id: %v", err)
+	}
+	if traceRes.BM25Used {
+		t.Fatalf("expected BM25Used=false for trace_id metadata query")
+	}
+	if len(traceRes.Traces) != 1 || traceRes.Traces[0].TraceID != "tr-meta-unique-777" {
+		t.Fatalf("expected [tr-meta-unique-777], got %+v", traceRes.Traces)
+	}
+
+	// Metadata query on tool_name must fall back cleanly and return the trace.
+	toolRes, err := ts.ListTraces(ctx, ListTracesQuery{Query: "custom_tool_zephyr"})
+	if err != nil {
+		t.Fatalf("ListTraces tool_name: %v", err)
+	}
+	if toolRes.BM25Used {
+		t.Fatalf("expected BM25Used=false for tool_name metadata query")
+	}
+	if len(toolRes.Traces) != 1 || toolRes.Traces[0].TraceID != "tr-meta-unique-777" {
+		t.Fatalf("expected [tr-meta-unique-777], got %+v", toolRes.Traces)
+	}
+
+	// Non-indexed payload field (tool_args_json) must also fall back and match.
+	argsRes, err := ts.ListTraces(ctx, ListTracesQuery{Query: "needle_in_tool_args_88"})
+	if err != nil {
+		t.Fatalf("ListTraces tool_args_json: %v", err)
+	}
+	if argsRes.BM25Used {
+		t.Fatalf("expected BM25Used=false for tool_args_json query")
+	}
+	if len(argsRes.Traces) != 1 || argsRes.Traces[0].TraceID != "tr-meta-unique-777" {
+		t.Fatalf("expected [tr-meta-unique-777], got %+v", argsRes.Traces)
+	}
+
+	// Indexed prompt and error_message needles must still take the fast BM25 path.
+	promptRes, err := ts.ListTraces(ctx, ListTracesQuery{Query: "quasar_prompt_needle_55"})
+	if err != nil {
+		t.Fatalf("ListTraces prompt needle: %v", err)
+	}
+	if !promptRes.BM25Used {
+		t.Fatalf("expected BM25Used=true for prompt needle")
+	}
+	if len(promptRes.Traces) != 1 || promptRes.Traces[0].TraceID != "tr-bm25-prompt-888" {
+		t.Fatalf("expected [tr-bm25-prompt-888], got %+v", promptRes.Traces)
+	}
+
+	errRes, err := ts.ListTraces(ctx, ListTracesQuery{Query: "deadline_exceeded_omega"})
+	if err != nil {
+		t.Fatalf("ListTraces error needle: %v", err)
+	}
+	if !errRes.BM25Used {
+		t.Fatalf("expected BM25Used=true for error needle")
+	}
+	if len(errRes.Traces) != 1 || errRes.Traces[0].TraceID != "tr-bm25-prompt-888" {
+		t.Fatalf("expected [tr-bm25-prompt-888], got %+v", errRes.Traces)
+	}
+}
+
+func TestTraceQuery_BM25OutOfScopeHighScoreDoesNotHideInScopeMatch(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "bm25-scope-db"), TraceStoreOptions{
+		EnableBM25: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	if !ts.BM25Enabled() {
+		t.Fatalf("expected BM25Enabled=true")
+	}
+
+	_, err = ts.WriteSpans(ctx, []SpanRecord{
+		{
+			TraceID:    "tr-tenant-b-high-1",
+			SpanID:     "sp-b-1",
+			TenantID:   "tenant-b",
+			Repo:       "snissn/other",
+			Status:     "ok",
+			StartNs:    base.Add(-1 * time.Minute).UnixNano(),
+			DurationMs: 50,
+			InputText:  "hyperion_shared_needle hyperion_shared_needle hyperion_shared_needle hyperion_shared_needle",
+		},
+		{
+			TraceID:    "tr-tenant-b-high-2",
+			SpanID:     "sp-b-2",
+			TenantID:   "tenant-b",
+			Repo:       "snissn/other",
+			Status:     "ok",
+			StartNs:    base.Add(-2 * time.Minute).UnixNano(),
+			DurationMs: 60,
+			InputText:  "hyperion_shared_needle hyperion_shared_needle hyperion_shared_needle",
+		},
+		{
+			TraceID:    "tr-tenant-a-low-1",
+			SpanID:     "sp-a-1",
+			TenantID:   "tenant-a",
+			Repo:       "snissn/gomap",
+			Status:     "ok",
+			StartNs:    base.Add(-5 * time.Minute).UnixNano(),
+			DurationMs: 100,
+			InputText:  "background context with many extra words about storage engines and one mention of hyperion_shared_needle at the end",
+		},
+		{
+			TraceID:    "tr-tenant-a-low-2",
+			SpanID:     "sp-a-2",
+			TenantID:   "tenant-a",
+			Repo:       "snissn/gomap",
+			Status:     "ok",
+			StartNs:    base.Add(-6 * time.Minute).UnixNano(),
+			DurationMs: 110,
+			InputText:  "another long context document discussing checkpoints and snapshots with hyperion_shared_needle mentioned once",
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// With MaxScanSpans=1, Tenant B's higher-scoring span saturates BM25 TopK=1.
+	// Tenant A must still find its in-scope match via clean fallback.
+	res1, err := ts.ListTraces(ctx, ListTracesQuery{
+		Query:        "hyperion_shared_needle",
+		Scope:        &SecurityContext{TenantID: "tenant-a"},
+		MaxScanSpans: 1,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces MaxScanSpans=1: %v", err)
+	}
+	if res1.BM25Used {
+		t.Fatalf("expected BM25Used=false when out-of-scope hit saturated TopK=1")
+	}
+	if len(res1.Traces) != 1 || res1.Traces[0].TraceID != "tr-tenant-a-low-1" {
+		t.Fatalf("expected [tr-tenant-a-low-1], got %+v", res1.Traces)
+	}
+
+	// With MaxScanSpans=3, BM25 TopK=3 returns 2 Tenant B spans + 1 Tenant A span
+	// (matched=1 < maxScanSpans=3). Fallback must run without duplicating or
+	// dropping the second Tenant A span.
+	res3, err := ts.ListTraces(ctx, ListTracesQuery{
+		Query:        "hyperion_shared_needle",
+		Scope:        &SecurityContext{TenantID: "tenant-a"},
+		MaxScanSpans: 3,
+	})
+	if err != nil {
+		t.Fatalf("ListTraces MaxScanSpans=3: %v", err)
+	}
+	if res3.BM25Used {
+		t.Fatalf("expected BM25Used=false when TopK=3 saturated with out-of-scope spans")
+	}
+	if len(res3.Traces) != 2 {
+		t.Fatalf("expected 2 tenant-a traces, got %d (%+v)", len(res3.Traces), res3.Traces)
+	}
+	if res3.Traces[0].TraceID != "tr-tenant-a-low-1" || res3.Traces[1].TraceID != "tr-tenant-a-low-2" {
+		t.Fatalf("unexpected tenant-a traces: %+v", res3.Traces)
+	}
+	if res3.Traces[0].SpanCount != 1 || res3.Traces[1].SpanCount != 1 {
+		t.Fatalf("unexpected SpanCount (possible duplicate visit): %+v", res3.Traces)
+	}
+}
+
+func TestRollups_DefaultMaxScanSpansHonoredInColumnar(t *testing.T) {
+	prevDefault := defaultMaxScanSpans
+	defaultMaxScanSpans = 20
+	t.Cleanup(func() { defaultMaxScanSpans = prevDefault })
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	rowStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "row-cap-db"), TraceStoreOptions{
+		DisableColumnar: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore row: %v", err)
+	}
+	defer rowStore.Close()
+
+	colStore, err := OpenTraceStore(filepath.Join(t.TempDir(), "col-cap-db"), TraceStoreOptions{
+		DisableColumnar: false,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore col: %v", err)
+	}
+	defer colStore.Close()
+
+	batch := make([]SpanRecord, 35)
+	for i := range batch {
+		batch[i] = SpanRecord{
+			TraceID:     fmt.Sprintf("tr-cap-%03d", i/2),
+			SpanID:      fmt.Sprintf("sp-cap-%03d", i),
+			Repo:        "snissn/gomap",
+			Client:      "agy",
+			Model:       "claude-sonnet-4-6",
+			Status:      "ok",
+			StartNs:     base.Add(-time.Duration(i) * time.Minute).UnixNano(),
+			DurationMs:  int64(50 + i*10),
+			InputTokens: int64(100 + i),
+			CostUSD:     0.001 * float64(i+1),
+		}
+	}
+	if _, err := rowStore.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("rowStore.WriteSpans: %v", err)
+	}
+	if _, err := colStore.WriteSpans(ctx, batch); err != nil {
+		t.Fatalf("colStore.WriteSpans: %v", err)
+	}
+
+	// Default MaxScanSpans=0 must honor defaultMaxScanSpans identically across
+	// row-scan and columnar stores (capped at 20 with Truncated=true).
+	defaultQ := RollupQuery{
+		SinceNs: base.Add(-2 * time.Hour).UnixNano(),
+		UntilNs: base.Add(time.Hour).UnixNano(),
+	}
+	wantTrunc, err := rowStore.ComputeRollups(ctx, defaultQ)
+	if err != nil {
+		t.Fatalf("rowStore default ComputeRollups: %v", err)
+	}
+	gotTrunc, err := colStore.ComputeRollups(ctx, defaultQ)
+	if err != nil {
+		t.Fatalf("colStore default ComputeRollups: %v", err)
+	}
+	if !wantTrunc.Truncated || !gotTrunc.Truncated {
+		t.Fatalf("expected Truncated=true for both stores, got row=%v col=%v", wantTrunc.Truncated, gotTrunc.Truncated)
+	}
+	if gotTrunc.TotalSpans != 20 {
+		t.Fatalf("expected TotalSpans=20, got %d", gotTrunc.TotalSpans)
+	}
+	assertRollupParity(t, "default_max_scan_truncated", gotTrunc, wantTrunc)
+
+	// Explicit MaxScanSpans above the window count must stay on the columnar path.
+	fullQ := RollupQuery{
+		SinceNs:      base.Add(-2 * time.Hour).UnixNano(),
+		UntilNs:      base.Add(time.Hour).UnixNano(),
+		MaxScanSpans: 50,
+	}
+	wantFull, err := rowStore.ComputeRollups(ctx, fullQ)
+	if err != nil {
+		t.Fatalf("rowStore full ComputeRollups: %v", err)
+	}
+	gotFull, err := colStore.ComputeRollups(ctx, fullQ)
+	if err != nil {
+		t.Fatalf("colStore full ComputeRollups: %v", err)
+	}
+	if !gotFull.ColumnarAggUsed {
+		t.Fatalf("expected ColumnarAggUsed=true when MaxScanSpans covers window, got path=%q", gotFull.ExecutionPath)
+	}
+	if gotFull.Truncated || gotFull.TotalSpans != 35 {
+		t.Fatalf("expected Truncated=false TotalSpans=35, got truncated=%v total=%d", gotFull.Truncated, gotFull.TotalSpans)
+	}
+	assertRollupParity(t, "explicit_max_scan_full", gotFull, wantFull)
 }

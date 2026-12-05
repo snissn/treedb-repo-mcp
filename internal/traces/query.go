@@ -291,6 +291,21 @@ func (f *spanScanFilter) matchesStructured(rec *SpanRecord) bool {
 	return true
 }
 
+func (f *spanScanFilter) hasStructuredFilters() bool {
+	if f.scope != nil && (f.scope.tenantID != "" || len(f.scope.allowedRepos) > 0 || len(f.scope.aclGroups) > 0) {
+		return true
+	}
+	return f.sinceNs > 0 ||
+		f.untilNs > 0 ||
+		f.agentID != "" ||
+		f.sessionID != "" ||
+		f.repo != "" ||
+		f.client != "" ||
+		f.model != "" ||
+		f.toolName != "" ||
+		f.status != ""
+}
+
 func (f *spanScanFilter) matches(rec *SpanRecord) bool {
 	if !f.matchesStructured(rec) {
 		return false
@@ -683,7 +698,9 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 		return 0, false, false, nil
 	}
 	if len(resp.Results) == 0 {
-		return 0, false, true, nil
+		// Fall back to scanFilteredSpans so metadata-only queries (trace_id,
+		// tool_name, model, etc.) and non-indexed payload fields still match.
+		return 0, false, false, nil
 	}
 
 	reader, err := doccodec.NewReader(s.spansCol)
@@ -694,8 +711,50 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 
 	var rawBuf, scratch []byte
 	var rec SpanRecord
+	topKSaturated := len(resp.Results) >= topK
+	hasFilters := f.hasStructuredFilters()
+
+	// collections.TextSearchOptions does not support pre-filter predicates. When
+	// structured filters are active and SearchText saturated its TopK cap, higher-
+	// scoring out-of-scope spans may have displaced in-scope matches. Buffer
+	// matches and fall back cleanly to scanFilteredSpans if we cannot satisfy
+	// f.maxScanSpans in-scope matches without invoking visit prematurely.
+	if topKSaturated && hasFilters {
+		buffered := make([]SpanRecord, 0, min(len(resp.Results), f.maxScanSpans))
+		for _, hit := range resp.Results {
+			if err := ctx.Err(); err != nil {
+				return 0, false, false, err
+			}
+			doc, buf, found, err := reader.GetIntoJSON(hit.DocumentID, rawBuf)
+			rawBuf = buf
+			if err != nil {
+				return 0, false, false, err
+			}
+			if !found || len(doc) == 0 {
+				continue
+			}
+			if err := decodeSpanMetadataWithScratch(doc, &rec, &scratch); err != nil {
+				return 0, false, false, err
+			}
+			if !f.matchesStructured(&rec) {
+				continue
+			}
+			if len(buffered) >= f.maxScanSpans {
+				break
+			}
+			buffered = append(buffered, rec)
+		}
+		if len(buffered) < f.maxScanSpans {
+			return 0, false, false, nil
+		}
+		for i := range buffered {
+			visit(&buffered[i])
+		}
+		return len(buffered), true, true, nil
+	}
+
 	matched := 0
-	truncated := len(resp.Results) >= topK
+	truncated := topKSaturated
 	for _, hit := range resp.Results {
 		if err := ctx.Err(); err != nil {
 			return matched, truncated, true, err
@@ -720,6 +779,11 @@ func (s *TraceStore) scanBM25Spans(ctx context.Context, rawQuery string, f spanS
 		}
 		matched++
 		visit(&rec)
+	}
+	if matched == 0 {
+		// No in-scope BM25 hits: fall back to scanFilteredSpans so metadata-only
+		// and non-indexed payload queries still return exact matches.
+		return 0, false, false, nil
 	}
 	return matched, truncated, true, nil
 }
