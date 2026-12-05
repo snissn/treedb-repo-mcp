@@ -968,4 +968,69 @@ func TestServerMemoryCompat_TrigramSchemaNoBoilerplateAndLegacyCompat(t *testing
 			t.Fatalf("unexpected legacy entity decode: %+v", g.Entities)
 		}
 	}
+
+	// Verify reopening a pre-trigram store with legacy JSON-Body records backfills
+	// sm_trigrams over body so search_nodes finds observation-only queries on both
+	// legacy and newly created Wave-9 records.
+	legacyDir := filepath.Join(t.TempDir(), "sm-legacy-backfill")
+	legacyCfg := config.Config{
+		DataDir:           legacyDir,
+		DisableGitHub:     true,
+		DisableWatch:      true,
+		DurabilityProfile: config.DurabilityProfileNoWALFast,
+	}
+	stPre, err := store.OpenForMemory(legacyCfg, false, true)
+	if err != nil {
+		t.Fatalf("OpenForMemory(pre-trigram): %v", err)
+	}
+	if _, err := stPre.AgentMemories.DropTextIndex(store.SMTrigramTextIndexName); err != nil {
+		_ = stPre.Close()
+		t.Fatalf("DropTextIndex(%s): %v", store.SMTrigramTextIndexName, err)
+	}
+	if _, err := doccodec.InsertJSON(stPre.AgentMemories, []byte(legacyID), legacyRaw); err != nil {
+		_ = stPre.Close()
+		t.Fatalf("InsertJSON(pre-trigram legacy): %v", err)
+	}
+	if err := stPre.Close(); err != nil {
+		t.Fatalf("stPre.Close: %v", err)
+	}
+
+	stReopen, err := store.OpenForMemory(legacyCfg, false, true)
+	if err != nil {
+		t.Fatalf("OpenForMemory(reopen backfill): %v", err)
+	}
+	defer stReopen.Close()
+	if !stReopen.HasSMTrigramIndex() {
+		t.Fatalf("expected sm_trigrams to be backfilled on reopen")
+	}
+	srvReopen := mcpserver.NewServerMemoryCompat(stReopen, memory.NewService(stReopen))
+	if txt, isErr := callMCPTool(t, srvReopen, "search_nodes", map[string]any{"query": "legacy-obs-2"}); isErr {
+		t.Fatalf("search_nodes(legacy-obs-2): %s", txt)
+	} else {
+		var g testSMGraph
+		if err := json.Unmarshal([]byte(txt), &g); err != nil {
+			t.Fatalf("decode search_nodes(legacy-obs-2): %v", err)
+		}
+		if len(g.Entities) != 1 || g.Entities[0].Name != "LegacyNode" {
+			t.Fatalf("search_nodes(legacy-obs-2) = %+v, want [LegacyNode]", g.Entities)
+		}
+	}
+	if txt, isErr := callMCPTool(t, srvReopen, "create_entities", map[string]any{
+		"entities": []map[string]any{
+			{"name": "Wave9Node", "entityType": "Service", "observations": []string{"wave9-post-backfill-obs"}},
+		},
+	}); isErr {
+		t.Fatalf("create_entities(Wave9Node): %s", txt)
+	}
+	if txt, isErr := callMCPTool(t, srvReopen, "search_nodes", map[string]any{"query": "wave9-post-backfill-obs"}); isErr {
+		t.Fatalf("search_nodes(wave9-post-backfill-obs): %s", txt)
+	} else {
+		var g testSMGraph
+		if err := json.Unmarshal([]byte(txt), &g); err != nil {
+			t.Fatalf("decode search_nodes(wave9-post-backfill-obs): %v", err)
+		}
+		if len(g.Entities) != 1 || g.Entities[0].Name != "Wave9Node" {
+			t.Fatalf("search_nodes(wave9-post-backfill-obs) = %+v, want [Wave9Node]", g.Entities)
+		}
+	}
 }
