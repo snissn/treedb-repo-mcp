@@ -233,8 +233,7 @@ func (ks *KeyStore) CreateDEK(ctx context.Context, tenantID string) (DEKRecord, 
 			return DEKRecord{}, lockErr
 		}
 		defer unlockFile()
-		preserveDefault := ks.coord.gen.Load() == ks.seenGen.Load()
-		if _, err := ks.mergeDiskStateLocked(nil, "", preserveDefault); err != nil {
+		if _, err := ks.mergeDiskStateLocked(nil, "", false); err != nil {
 			return DEKRecord{}, err
 		}
 	}
@@ -356,8 +355,7 @@ func (ks *KeyStore) GetOrCreateActiveDEK(ctx context.Context, tenantID string) (
 			return DEKRecord{}, lockErr
 		}
 		defer unlockFile()
-		preserveDefault := ks.coord.gen.Load() == ks.seenGen.Load()
-		if _, err := ks.mergeDiskStateLocked(nil, "", preserveDefault); err != nil {
+		if _, err := ks.mergeDiskStateLocked(nil, "", false); err != nil {
 			return DEKRecord{}, err
 		}
 	}
