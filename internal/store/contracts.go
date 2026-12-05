@@ -2,8 +2,8 @@ package store
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -12,9 +12,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 
 	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
+	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
 
 // ColHTTPContracts is the native TreeDB BSON collection storing extracted HTTP
@@ -164,7 +166,7 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 		} else if found {
 			if payload, uErr := contractUnwrapBSON(oldRaw); uErr == nil {
 				var oldManifest contractFileManifest
-				if jErr := json.Unmarshal(payload, &oldManifest); jErr == nil {
+				if jErr := decodeContractFileManifest(payload, &oldManifest); jErr == nil {
 					for _, sk := range oldManifest.SecondaryKeys {
 						staleSet[string(sk)] = sk
 					}
@@ -211,7 +213,7 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 			kBytes := []byte(kStr)
 			secondaryKeys = append(secondaryKeys, kBytes)
 			newKeySet[kStr] = struct{}{}
-			rawJSON, mErr := json.Marshal(group)
+			rawJSON, mErr := jsoncodec.Marshal(group)
 			if mErr != nil {
 				return fmt.Errorf("store: marshal contract id index: %w", mErr)
 			}
@@ -222,7 +224,7 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 			kBytes := []byte(kStr)
 			secondaryKeys = append(secondaryKeys, kBytes)
 			newKeySet[kStr] = struct{}{}
-			rawJSON, mErr := json.Marshal(group)
+			rawJSON, mErr := jsoncodec.Marshal(group)
 			if mErr != nil {
 				return fmt.Errorf("store: marshal contract path index: %w", mErr)
 			}
@@ -234,7 +236,7 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 			Contracts:     normRecs,
 			SecondaryKeys: secondaryKeys,
 		}
-		manifestJSON, mErr := json.Marshal(manifest)
+		manifestJSON, mErr := jsoncodec.Marshal(manifest)
 		if mErr != nil {
 			return fmt.Errorf("store: marshal contract file manifest: %w", mErr)
 		}
@@ -318,7 +320,7 @@ func (s *Store) ListFileContracts(filePath string) ([]HTTPContract, error) {
 		return nil, err
 	}
 	var manifest contractFileManifest
-	if err := json.Unmarshal(payload, &manifest); err != nil {
+	if err := decodeContractFileManifest(payload, &manifest); err != nil {
 		return nil, err
 	}
 	return manifest.Contracts, nil
@@ -429,7 +431,7 @@ func (s *Store) scanAllContractsLocked(col *collections.Collection, role ingestc
 				return true, nil
 			}
 			var manifest contractFileManifest
-			if jErr := json.Unmarshal(payload, &manifest); jErr != nil {
+			if jErr := decodeContractFileManifest(payload, &manifest); jErr != nil {
 				return true, nil
 			}
 			for _, c := range manifest.Contracts {
@@ -472,7 +474,7 @@ func scanContractGroupsByPrefix(
 				return true, nil
 			}
 			var group []HTTPContract
-			if jErr := json.Unmarshal(payload, &group); jErr != nil {
+			if jErr := decodeHTTPContracts(payload, &group); jErr != nil {
 				return true, nil
 			}
 			for _, c := range group {
@@ -644,4 +646,95 @@ func contractUnwrapBSON(doc []byte) ([]byte, error) {
 		return nil, errors.New("store: http_contracts BSON payload length mismatch")
 	}
 	return doc[12 : 12+pLen], nil
+}
+
+func decodeHTTPContract(data []byte, out *HTTPContract, scratch *[]byte) error {
+	*out = HTTPContract{}
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "contract_id":
+			out.ContractID, err = jsoncodec.String(val, dt, scratch)
+		case "method":
+			out.Method, err = jsoncodec.String(val, dt, scratch)
+		case "path":
+			out.Path, err = jsoncodec.String(val, dt, scratch)
+		case "raw_path":
+			out.RawPath, err = jsoncodec.String(val, dt, scratch)
+		case "param_names":
+			out.ParamNames, err = jsoncodec.StringSlice(val, dt, scratch)
+		case "role":
+			var roleStr string
+			roleStr, err = jsoncodec.String(val, dt, scratch)
+			out.Role = ingestcontracts.Role(roleStr)
+		case "framework":
+			out.Framework, err = jsoncodec.String(val, dt, scratch)
+		case "lang":
+			out.Lang, err = jsoncodec.String(val, dt, scratch)
+		case "file_path":
+			out.FilePath, err = jsoncodec.String(val, dt, scratch)
+		case "line":
+			out.Line, err = jsoncodec.Int(val, dt)
+		case "symbol_name":
+			out.SymbolName, err = jsoncodec.String(val, dt, scratch)
+		case "handler_name":
+			out.HandlerName, err = jsoncodec.String(val, dt, scratch)
+		case "confidence":
+			out.Confidence, err = jsoncodec.Float64(val, dt)
+		case "subtree":
+			out.Subtree, err = jsoncodec.Bool(val, dt)
+		}
+		return err
+	})
+}
+
+func decodeHTTPContracts(data []byte, out *[]HTTPContract) error {
+	*out = nil
+	var scratch []byte
+	return jsoncodec.DecodeArray(data, func(val []byte, dt jsonparser.ValueType) error {
+		if dt == jsonparser.Null {
+			return nil
+		}
+		var rec HTTPContract
+		if err := decodeHTTPContract(val, &rec, &scratch); err != nil {
+			return err
+		}
+		*out = append(*out, rec)
+		return nil
+	})
+}
+
+func decodeContractFileManifest(data []byte, out *contractFileManifest) error {
+	*out = contractFileManifest{}
+	var scratch []byte
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		var err error
+		switch string(key) {
+		case "file_path":
+			out.FilePath, err = jsoncodec.String(val, dt, &scratch)
+		case "contracts":
+			if dt != jsonparser.Null {
+				err = decodeHTTPContracts(val, &out.Contracts)
+			}
+		case "secondary_keys":
+			if dt != jsonparser.Null {
+				err = jsoncodec.DecodeArray(val, func(ev []byte, edt jsonparser.ValueType) error {
+					if edt == jsonparser.Null {
+						return nil
+					}
+					b64, sErr := jsoncodec.String(ev, edt, &scratch)
+					if sErr != nil {
+						return sErr
+					}
+					raw, dErr := base64.StdEncoding.DecodeString(b64)
+					if dErr != nil {
+						return dErr
+					}
+					out.SecondaryKeys = append(out.SecondaryKeys, raw)
+					return nil
+				})
+			}
+		}
+		return err
+	})
 }
