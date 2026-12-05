@@ -351,8 +351,9 @@ def run_single_server(
             res = client.call_tool("search_nodes", {"query": query}, deadline=deadline)
             search_ms.append((time.perf_counter() - t1) * 1000.0)
             graph = extract_graph_payload(res)
-            names = {e.get("name") for e in graph.get("entities", []) if isinstance(e, dict)}
-            if expected_name in names:
+            ents = [e for e in graph.get("entities", []) if isinstance(e, dict)]
+            rels = [r for r in graph.get("relations", []) if isinstance(r, dict)]
+            if len(ents) == 1 and ents[0].get("name") == expected_name and len(rels) == 0:
                 search_hits += 1
 
         # 4. open_nodes (point lookups + exact-hit & mutation verification).
@@ -365,11 +366,14 @@ def run_single_server(
             res = client.call_tool("open_nodes", {"names": [expected_name]}, deadline=deadline)
             open_ms.append((time.perf_counter() - t1) * 1000.0)
             graph = extract_graph_payload(res)
-            matched = [
-                e for e in graph.get("entities", [])
-                if isinstance(e, dict) and e.get("name") == expected_name
-            ]
-            if matched and expected_obs in (matched[0].get("observations") or []):
+            ents = [e for e in graph.get("entities", []) if isinstance(e, dict)]
+            rels = [r for r in graph.get("relations", []) if isinstance(r, dict)]
+            if (
+                len(ents) == 1
+                and ents[0].get("name") == expected_name
+                and expected_obs in (ents[0].get("observations") or [])
+                and len(rels) == 0
+            ):
                 open_hits += 1
 
         rss_mib = process_tree_rss_mib(client.proc.pid)
