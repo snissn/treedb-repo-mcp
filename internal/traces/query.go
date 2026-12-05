@@ -659,6 +659,7 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	traceIDs := make(map[string]struct{})
 	durations := make([]int64, 0, 256)
 	errGroups := make(map[string]*ErrorGroup)
+	var sampleDecErr error
 
 	_, truncated, err := s.scanFilteredSpans(ctx, f, func(rec *SpanRecord) {
 		res.TotalSpans++
@@ -683,6 +684,17 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 				sampleMsg := rec.ErrorMessage
 				if f.scope != nil && f.scope.redactPayloads {
 					sampleMsg = ""
+				} else if sampleMsg != "" && rec.PayloadEncAlg != "" {
+					if s.opts.PayloadCipher == nil {
+						sampleMsg = ""
+					} else if sampleDecErr == nil {
+						dec, decErr := decryptSpanField(ctx, s.opts.PayloadCipher, rec.TraceID, rec.SpanID, "error_message", sampleMsg)
+						if decErr != nil {
+							sampleDecErr = decErr
+						} else {
+							sampleMsg = dec
+						}
+					}
 				}
 				g = &ErrorGroup{
 					ErrorType:     et,
@@ -696,6 +708,9 @@ func (s *TraceStore) ComputeRollups(ctx context.Context, q RollupQuery) (TraceRo
 	})
 	if err != nil {
 		return res, err
+	}
+	if sampleDecErr != nil {
+		return res, sampleDecErr
 	}
 
 	res.TotalTraces = len(traceIDs)
@@ -996,6 +1011,10 @@ func decodeSpanMetadataWithScratch(raw []byte, rec *SpanRecord, scratch *[]byte)
 			rec.ACLGroups, err = jsoncodec.StringSlice(val, dt, scratch)
 		case "sensitivity":
 			rec.Sensitivity, err = jsoncodec.String(val, dt, scratch)
+		case "payload_enc_alg":
+			rec.PayloadEncAlg, err = jsoncodec.String(val, dt, scratch)
+		case "payload_key_id":
+			rec.PayloadKeyID, err = jsoncodec.String(val, dt, scratch)
 		}
 		return err
 	})

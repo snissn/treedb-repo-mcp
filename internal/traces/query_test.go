@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 )
 
 func openTestTraceStore(t *testing.T) *TraceStore {
@@ -599,4 +601,198 @@ func BenchmarkTraceQuery_ListAndRollups_10kSpans(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestTraceQuery_BackfillsLegacyMissingStartNsDesc(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "legacy-traces-db")
+
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore initial: %v", err)
+	}
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	t1 := base.Add(-10 * time.Minute).UnixNano()
+	t2 := base.Add(-5 * time.Minute).UnixNano()
+
+	// Insert raw legacy span JSON lacking "start_ns_desc" directly into spans.
+	legacyDoc1 := fmt.Sprintf(
+		`{"trace_id":"tr-legacy-1","span_id":"sp-legacy-1","agent_id":"agent-legacy","repo":"snissn/repo-a","op_name":"llm.chat","status":"ok","start_ns":%d,"duration_ms":110,"input_tokens":200,"output_tokens":50,"input_text":"legacy prompt 1"}`,
+		t1,
+	)
+	legacyDoc2 := fmt.Sprintf(
+		`{"trace_id":"tr-legacy-2","span_id":"sp-legacy-2","agent_id":"agent-legacy","repo":"snissn/repo-b","op_name":"tool.call","status":"error","error_type":"timeout","error_message":"legacy timeout","start_ns":%d,"duration_ms":250,"input_tokens":300,"output_tokens":75}`,
+		t2,
+	)
+	if _, err := doccodec.InsertJSON(ts.spansCol, SpanKey("tr-legacy-1", "sp-legacy-1"), []byte(legacyDoc1)); err != nil {
+		t.Fatalf("InsertJSON legacy 1: %v", err)
+	}
+	if _, err := doccodec.InsertJSON(ts.spansCol, SpanKey("tr-legacy-2", "sp-legacy-2"), []byte(legacyDoc2)); err != nil {
+		t.Fatalf("InsertJSON legacy 2: %v", err)
+	}
+	if err := ts.Close(); err != nil {
+		t.Fatalf("Close initial: %v", err)
+	}
+
+	// Reopen: OpenTraceStore must backfill start_ns_desc for pre-existing legacy docs.
+	reopened, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	listRes, err := reopened.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces after backfill: %v", err)
+	}
+	if len(listRes.Traces) != 2 {
+		t.Fatalf("expected 2 backfilled traces in unfiltered ListTraces, got %d (%+v)", len(listRes.Traces), listRes.Traces)
+	}
+	if listRes.Traces[0].TraceID != "tr-legacy-2" || listRes.Traces[1].TraceID != "tr-legacy-1" {
+		t.Fatalf("unexpected trace order after backfill: %+v", listRes.Traces)
+	}
+
+	rollRes, err := reopened.ComputeRollups(ctx, RollupQuery{
+		SinceNs: base.Add(-1 * time.Hour).UnixNano(),
+		UntilNs: base.Add(1 * time.Hour).UnixNano(),
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups after backfill: %v", err)
+	}
+	if rollRes.TotalSpans != 2 || rollRes.TotalTraces != 2 || rollRes.ErrorSpans != 1 {
+		t.Fatalf("unexpected rollups after backfill: %+v", rollRes)
+	}
+	if rollRes.InputTokens != 500 || rollRes.OutputTokens != 125 {
+		t.Fatalf("unexpected rollup token totals after backfill: in=%d out=%d", rollRes.InputTokens, rollRes.OutputTokens)
+	}
+
+	// Verify full span payload was preserved untouched by backfill.
+	got, found, err := reopened.GetSpan(ctx, "tr-legacy-1", "sp-legacy-1")
+	if err != nil || !found {
+		t.Fatalf("GetSpan tr-legacy-1: found=%v err=%v", found, err)
+	}
+	if got.InputText != "legacy prompt 1" || got.StartNsDesc != startNsDesc(t1) {
+		t.Fatalf("unexpected backfilled span: input=%q start_ns_desc=%d want=%d", got.InputText, got.StartNsDesc, startNsDesc(t1))
+	}
+
+	// Reopen a second time to verify idempotency and marker fast-path.
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close reopened: %v", err)
+	}
+	reopened2, err := OpenTraceStore(dir, TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore second reopen: %v", err)
+	}
+	defer reopened2.Close()
+
+	listRes2, err := reopened2.ListTraces(ctx, ListTracesQuery{Limit: 10})
+	if err != nil || len(listRes2.Traces) != 2 {
+		t.Fatalf("ListTraces on second reopen: len=%d err=%v", len(listRes2.Traces), err)
+	}
+}
+
+type xorQueryTestCipher struct {
+	key byte
+}
+
+func (c xorQueryTestCipher) Encrypt(_ context.Context, aad, plaintext []byte) ([]byte, error) {
+	out := make([]byte, len(plaintext))
+	mask := c.key
+	for _, b := range aad {
+		mask ^= b
+	}
+	for i, b := range plaintext {
+		out[i] = b ^ mask ^ byte(i)
+	}
+	return out, nil
+}
+
+func (c xorQueryTestCipher) Decrypt(ctx context.Context, aad, ciphertext []byte) ([]byte, error) {
+	return c.Encrypt(ctx, aad, ciphertext)
+}
+
+func TestTraceQuery_RollupsDecryptErrorSampleWithCipher(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "cipher-rollups-db")
+	cipher := xorQueryTestCipher{key: 0x5a}
+
+	ts, err := OpenTraceStore(dir, TraceStoreOptions{
+		PayloadCipher: cipher,
+		PayloadEncAlg: "xor-test",
+		PayloadKeyID:  "k1",
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	_, err = ts.WriteSpans(ctx, []SpanRecord{
+		{
+			TraceID:      "tr-enc-1",
+			SpanID:       "sp-enc-1",
+			AgentID:      "agent-enc",
+			Status:       "error",
+			ErrorType:    "timeout",
+			ErrorMessage: "upstream deadline exceeded",
+			StartNs:      base.Add(-5 * time.Minute).UnixNano(),
+			DurationMs:   300,
+			InputText:    "sensitive prompt",
+		},
+		{
+			TraceID:      "tr-enc-2",
+			SpanID:       "sp-enc-2",
+			AgentID:      "agent-enc",
+			Status:       "error",
+			ErrorType:    "rate_limit",
+			ErrorMessage: "429 retry after 30s",
+			StartNs:      base.Add(-2 * time.Minute).UnixNano(),
+			DurationMs:   120,
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+
+	// RedactPayloads=false: SampleMessage must be decrypted plaintext.
+	rollPlain, err := ts.ComputeRollups(ctx, RollupQuery{
+		SinceNs: base.Add(-1 * time.Hour).UnixNano(),
+		UntilNs: base.Add(1 * time.Hour).UnixNano(),
+		Scope:   &SecurityContext{RedactPayloads: false},
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups plaintext: %v", err)
+	}
+	if len(rollPlain.TopErrors) != 2 {
+		t.Fatalf("expected 2 error groups, got %d (%+v)", len(rollPlain.TopErrors), rollPlain.TopErrors)
+	}
+	gotSamples := make(map[string]string, len(rollPlain.TopErrors))
+	for _, eg := range rollPlain.TopErrors {
+		gotSamples[eg.ErrorType] = eg.SampleMessage
+	}
+	if gotSamples["timeout"] != "upstream deadline exceeded" {
+		t.Fatalf("expected decrypted timeout SampleMessage, got %q", gotSamples["timeout"])
+	}
+	if gotSamples["rate_limit"] != "429 retry after 30s" {
+		t.Fatalf("expected decrypted rate_limit SampleMessage, got %q", gotSamples["rate_limit"])
+	}
+
+	// RedactPayloads=true: SampleMessage must be empty.
+	rollRedacted, err := ts.ComputeRollups(ctx, RollupQuery{
+		SinceNs: base.Add(-1 * time.Hour).UnixNano(),
+		UntilNs: base.Add(1 * time.Hour).UnixNano(),
+		Scope:   &SecurityContext{RedactPayloads: true},
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups redacted: %v", err)
+	}
+	if len(rollRedacted.TopErrors) != 2 {
+		t.Fatalf("expected 2 redacted error groups, got %d", len(rollRedacted.TopErrors))
+	}
+	for _, eg := range rollRedacted.TopErrors {
+		if eg.SampleMessage != "" {
+			t.Fatalf("expected empty SampleMessage when RedactPayloads=true for %q, got %q", eg.ErrorType, eg.SampleMessage)
+		}
+	}
 }
