@@ -633,6 +633,7 @@ func (s *Server) handleSMDeleteEntities(ctx context.Context, args jsoncodec.RawM
 		if rErr != nil {
 			return errToolResult("read relations: " + rErr.Error())
 		}
+		defer reader.Close()
 		var rawBuf []byte
 		for _, eid := range edgeIDs {
 			raw, nextBuf, found, gErr := reader.GetIntoJSON(eid, rawBuf)
@@ -991,6 +992,7 @@ func (s *Server) loadAllSMEntitiesLocked() ([]serverMemoryEntity, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer reader.Close()
 		var rawBuf []byte
 		for _, id := range ids {
 			raw, nextBuf, found, err := reader.GetIntoJSON(id, rawBuf)
@@ -1028,6 +1030,7 @@ func (s *Server) loadSMRelationsBetweenLocked(allowed map[string]struct{}) ([]se
 	if err != nil {
 		return nil, err
 	}
+	defer reader.Close()
 	var rawBuf []byte
 	seenEdges := make(map[string]struct{})
 	for srcKey := range srcKeys {
@@ -1101,6 +1104,7 @@ func (s *Server) loadAllSMRelationsLocked() ([]serverMemoryRelation, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer reader.Close()
 		var rawBuf []byte
 		for _, eid := range edgeIDs {
 			raw, nextBuf, found, err := reader.GetIntoJSON(eid, rawBuf)
