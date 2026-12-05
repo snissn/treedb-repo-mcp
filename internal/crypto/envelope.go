@@ -185,6 +185,9 @@ func (ks *KeyStore) activeKeyIDFast(ctx context.Context, tenantID string) (strin
 		}
 	}
 	tenantID = normalizeTenantID(tenantID)
+	if err := ks.refreshIfStale(); err != nil {
+		return "", false, err
+	}
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
 	keyID, ok := ks.activeByTenant[tenantID]
@@ -360,9 +363,11 @@ func buildGCMAAD(dst, header, callerAAD []byte) []byte {
 
 func (c *EnvelopeCipher) getOrUnwrapAEADBytes(ctx context.Context, keyIDBytes []byte) (cipher.AEAD, error) {
 	keyID := string(keyIDBytes)
-	if c.ks.IsKeyRevoked(keyID) {
-		c.EvictKey(keyID)
-		return nil, fmt.Errorf("%w: dek %q revoked", ErrKeyRevoked, keyID)
+	if err := c.ks.checkKeyNotRevoked(keyID); err != nil {
+		if errors.Is(err, ErrKeyRevoked) {
+			c.EvictKey(keyID)
+		}
+		return nil, err
 	}
 	now := c.opts.Now()
 	c.mu.Lock()
@@ -380,9 +385,11 @@ func (c *EnvelopeCipher) getOrUnwrapAEADBytes(ctx context.Context, keyIDBytes []
 }
 
 func (c *EnvelopeCipher) getOrUnwrapAEAD(ctx context.Context, keyID string) (cipher.AEAD, error) {
-	if c.ks.IsKeyRevoked(keyID) {
-		c.EvictKey(keyID)
-		return nil, fmt.Errorf("%w: dek %q revoked", ErrKeyRevoked, keyID)
+	if err := c.ks.checkKeyNotRevoked(keyID); err != nil {
+		if errors.Is(err, ErrKeyRevoked) {
+			c.EvictKey(keyID)
+		}
+		return nil, err
 	}
 	now := c.opts.Now()
 	c.mu.Lock()
