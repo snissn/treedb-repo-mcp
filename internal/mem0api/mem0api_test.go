@@ -555,6 +555,15 @@ func TestReviewRegressions(t *testing.T) {
 	if code != http.StatusOK || len(gAll["relations"].([]any)) != 2 {
 		t.Fatalf("partial-filter get_all got %v, want 2 relations", gAll)
 	}
+	// Entity-based graph search with partial filter must also include run_id=r1 relation.
+	code, gSearch := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/search", map[string]any{
+		"filters":  map[string]any{"user_id": "alice"},
+		"entities": []string{"Alice"},
+		"limit":    10,
+	})
+	if code != http.StatusOK || len(gSearch["relations"].([]any)) != 2 {
+		t.Fatalf("partial-filter entity search got %v, want 2 relations", gSearch)
+	}
 	code, gDel := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/delete_all", map[string]any{
 		"filters": map[string]any{"user_id": "alice"},
 	})
@@ -566,5 +575,33 @@ func TestReviewRegressions(t *testing.T) {
 	})
 	if code != http.StatusOK || len(gAll["relations"].([]any)) != 0 {
 		t.Fatalf("run_id=r1 relation survived partial delete_all: %v", gAll)
+	}
+
+	// 4. Delimiter-safe scope encoding: {"user_id":"alice|z=x"} vs {"user_id":"alice","z":"x"} must not collide.
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/add", map[string]any{
+		"filters":   map[string]any{"user_id": "alice|z=x"},
+		"relations": []map[string]any{{"source": "A", "relationship": "r", "destination": "B"}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("graph add delimiter scope 1 status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/add", map[string]any{
+		"filters":   map[string]any{"user_id": "alice", "z": "x"},
+		"relations": []map[string]any{{"source": "A", "relationship": "r", "destination": "B"}},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("graph add delimiter scope 2 status=%d", code)
+	}
+	code, gAll1 := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/get_all", map[string]any{
+		"filters": map[string]any{"user_id": "alice|z=x"},
+	})
+	if code != http.StatusOK || len(gAll1["relations"].([]any)) != 1 {
+		t.Fatalf("delimiter scope 1 lost its relation: %v", gAll1)
+	}
+	code, gAll2 := doJSON(t, srv, http.MethodPost, "/api/v1/mem0/graph/get_all", map[string]any{
+		"filters": map[string]any{"user_id": "alice", "z": "x"},
+	})
+	if code != http.StatusOK || len(gAll2["relations"].([]any)) != 1 {
+		t.Fatalf("delimiter scope 2 lost its relation: %v", gAll2)
 	}
 }

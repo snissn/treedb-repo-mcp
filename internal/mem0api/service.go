@@ -1496,9 +1496,10 @@ func normalizeGraphFilters(filters map[string]any) (scope string, flat map[strin
 	sort.Strings(keys)
 	parts := make([]string, len(keys))
 	for i, k := range keys {
-		parts[i] = k + "=" + flat[k]
+		v := flat[k]
+		parts[i] = fmt.Sprintf("%d:%s=%d:%s", len(k), k, len(v), v)
 	}
-	return strings.Join(parts, "|"), flat, flat["user_id"], flat["agent_id"], flat["run_id"]
+	return strings.Join(parts, ";"), flat, flat["user_id"], flat["agent_id"], flat["run_id"]
 }
 
 func graphEdgeID(scope, srcLower, relLower, dstLower string) string {
@@ -1731,22 +1732,28 @@ func (s *Service) GraphSearch(ctx context.Context, req GraphSearchRequest) ([]Gr
 	}
 
 	for _, ent := range lookupEntities {
-		if scope != "" {
-			if ids, err := s.graphCol.FindByIndexValue("scope_source", scope+"\x00"+ent); err == nil {
-				addIDs(ids)
-			}
-			if ids, err := s.graphCol.FindByIndexValue("scope_destination", scope+"\x00"+ent); err == nil {
-				addIDs(ids)
-			}
+		if ids, err := s.graphCol.FindByIndexValue("source", ent); err == nil {
+			addIDs(ids)
 		}
-		// If partial filters were used (or no scope), also check source/destination indexes.
-		if scope == "" || len(candIDs) == 0 {
-			if ids, err := s.graphCol.FindByIndexValue("source", ent); err == nil {
-				addIDs(ids)
+		if ids, err := s.graphCol.FindByIndexValue("destination", ent); err == nil {
+			addIDs(ids)
+		}
+	}
+	// When many entities match across tenants, intersect with a broad native scope index
+	// (user_id / agent_id / run_id) before fetching documents, while preserving partial-filter completeness.
+	if len(candIDs) > 128 && len(flat) > 0 {
+		if scopeIDs, ok, err := s.lookupEdgeIDsByFilters(scope, flat, userID, agentID, runID); err == nil && ok {
+			allowed := make(map[string]struct{}, len(scopeIDs))
+			for _, id := range scopeIDs {
+				allowed[string(id)] = struct{}{}
 			}
-			if ids, err := s.graphCol.FindByIndexValue("destination", ent); err == nil {
-				addIDs(ids)
+			filtered := candIDs[:0]
+			for _, id := range candIDs {
+				if _, keep := allowed[string(id)]; keep {
+					filtered = append(filtered, id)
+				}
 			}
+			candIDs = filtered
 		}
 	}
 
