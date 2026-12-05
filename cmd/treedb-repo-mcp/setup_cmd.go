@@ -369,7 +369,7 @@ func upsertCodexTOMLMCP(path, httpURL, cfgPath string, dryRun bool) error {
 			}
 		}
 		updated := strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
-		if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+		if err := writeFileAtomic(path, []byte(updated), 0o600); err != nil {
 			return err
 		}
 		fmt.Printf("  updated %s ([mcp_servers.treedb])\n", path)
@@ -380,7 +380,7 @@ func upsertCodexTOMLMCP(path, httpURL, cfgPath string, dryRun bool) error {
 		sep = "\n\n"
 	}
 	updated := strings.TrimRight(existing, "\n") + sep + block
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte(updated), 0o600); err != nil {
 		return err
 	}
 	fmt.Printf("  added [mcp_servers.treedb] to %s\n", path)
@@ -530,7 +530,16 @@ func resolveOTLPBaseURL(httpURL string) string {
 	return strings.TrimRight(u, "/")
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+func writeFileAtomic(path string, data []byte, defaultPerm os.FileMode) error {
+	perm := defaultPerm
+	if perm == 0 {
+		perm = 0o600
+	}
+	if fi, err := os.Stat(path); err == nil {
+		perm = fi.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -591,6 +600,7 @@ func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
 
 	if envMap["OTEL_EXPORTER_OTLP_ENDPOINT"] == otlpBase &&
 		envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] == "http/protobuf" &&
+		envMap["OTEL_LOGS_EXPORTER"] == "otlp" &&
 		envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1" {
 		if dryRun {
 			fmt.Printf("[dry-run] Claude OTLP env already up to date in %s\n", path)
@@ -604,6 +614,7 @@ func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
 
 	envMap["OTEL_EXPORTER_OTLP_ENDPOINT"] = otlpBase
 	envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
+	envMap["OTEL_LOGS_EXPORTER"] = "otlp"
 	envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] = "1"
 
 	out, err := jsoncodec.MarshalIndent(root, "", "  ")
@@ -611,7 +622,7 @@ func upsertClaudeOTLPSettings(path, otlpBase string, dryRun bool) error {
 		return err
 	}
 	out = append(out, '\n')
-	if err := writeFileAtomic(path, out, 0o644); err != nil {
+	if err := writeFileAtomic(path, out, 0o600); err != nil {
 		return err
 	}
 	fmt.Printf("  updated %s (Claude OTLP env -> %s)\n", path, otlpBase)
@@ -1065,7 +1076,7 @@ func upsertCodexTOMLOTLP(path, otlpBase string, dryRun bool) error {
 	if updated == existing {
 		return nil
 	}
-	if err := writeFileAtomic(path, []byte(updated), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte(updated), 0o600); err != nil {
 		return err
 	}
 	fmt.Printf("  updated %s ([otel] -> %s/v1/logs & %s/v1/traces)\n", path, otlpBase, otlpBase)

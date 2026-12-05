@@ -379,6 +379,9 @@ func TestSetupCmd_OTLPTemplatesIdempotentAndMalformedGuard(t *testing.T) {
 	if envMap["OTEL_EXPORTER_OTLP_PROTOCOL"] != "http/protobuf" {
 		t.Fatalf("OTEL_EXPORTER_OTLP_PROTOCOL = %v, want http/protobuf", envMap["OTEL_EXPORTER_OTLP_PROTOCOL"])
 	}
+	if envMap["OTEL_LOGS_EXPORTER"] != "otlp" {
+		t.Fatalf("OTEL_LOGS_EXPORTER = %v, want otlp", envMap["OTEL_LOGS_EXPORTER"])
+	}
 	if envMap["CLAUDE_CODE_ENABLE_TELEMETRY"] != "1" {
 		t.Fatalf("CLAUDE_CODE_ENABLE_TELEMETRY = %v, want 1", envMap["CLAUDE_CODE_ENABLE_TELEMETRY"])
 	}
@@ -686,6 +689,114 @@ func TestSetupCmd_CodexTOMLOtelMergeCommentsSubtablesAndMultilineStrings(t *test
 		conflictSubtable := "[otel]\n" + wantExporter + "\n\n[otel.exporter.otlp-http]\nendpoint = \"http://x\"\n"
 		if err := validateCodexTOML(conflictSubtable); err == nil {
 			t.Fatalf("expected validateCodexTOML to reject conflicting inline exporter + [otel.exporter.otlp-http]")
+		}
+	})
+}
+
+func TestSetupCmd_OTLPPreservesRestrictivePermissions(t *testing.T) {
+	const otlpURL = "http://192.168.0.185:7337/mcp"
+
+	t.Run("existing_0600_preserved_and_missing_logs_exporter_repaired", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		claudePath := filepath.Join(home, ".claude", "settings.json")
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(claudePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(codexPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed Claude with the other 3 OTLP vars already set (missing OTEL_LOGS_EXPORTER)
+		// and restrictive 0600 permissions to verify both idempotency check and perm preservation.
+		initClaude := "{\n  \"env\": {\n    \"OTEL_EXPORTER_OTLP_ENDPOINT\": \"http://192.168.0.185:7337\",\n    \"OTEL_EXPORTER_OTLP_PROTOCOL\": \"http/protobuf\",\n    \"CLAUDE_CODE_ENABLE_TELEMETRY\": \"1\"\n  }\n}\n"
+		if err := os.WriteFile(claudePath, []byte(initClaude), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(claudePath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		initCodex := "model = \"gpt-5-codex\"\n"
+		if err := os.WriteFile(codexPath, []byte(initCodex), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(codexPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := runSetup([]string{
+			"--client", "claude,codex",
+			"--url", otlpURL,
+			"--emit-otlp",
+			"--no-directive",
+			"--no-skills",
+		}); err != nil {
+			t.Fatalf("runSetup --emit-otlp: %v", err)
+		}
+
+		claudeFI, err := os.Stat(claudePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := claudeFI.Mode().Perm(); got != 0o600 {
+			t.Fatalf("Claude settings.json perm = %04o, want 0600", got)
+		}
+		rawClaude, err := os.ReadFile(claudePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var claudeObj map[string]any
+		if err := json.Unmarshal(rawClaude, &claudeObj); err != nil {
+			t.Fatal(err)
+		}
+		envMap, _ := claudeObj["env"].(map[string]any)
+		if envMap["OTEL_LOGS_EXPORTER"] != "otlp" {
+			t.Fatalf("expected OTEL_LOGS_EXPORTER=otlp to be added when missing, got %v", envMap["OTEL_LOGS_EXPORTER"])
+		}
+
+		codexFI, err := os.Stat(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := codexFI.Mode().Perm(); got != 0o600 {
+			t.Fatalf("Codex config.toml perm = %04o, want 0600", got)
+		}
+	})
+
+	t.Run("newly_created_configs_default_to_0600", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		claudePath := filepath.Join(home, ".claude", "settings.json")
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+
+		if err := runSetup([]string{
+			"--client", "claude,codex",
+			"--url", otlpURL,
+			"--emit-otlp",
+			"--no-directive",
+			"--no-skills",
+		}); err != nil {
+			t.Fatalf("runSetup --emit-otlp on fresh HOME: %v", err)
+		}
+
+		claudeFI, err := os.Stat(claudePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := claudeFI.Mode().Perm(); got != 0o600 {
+			t.Fatalf("new Claude settings.json perm = %04o, want 0600", got)
+		}
+
+		codexFI, err := os.Stat(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := codexFI.Mode().Perm(); got != 0o600 {
+			t.Fatalf("new Codex config.toml perm = %04o, want 0600", got)
 		}
 	})
 }
