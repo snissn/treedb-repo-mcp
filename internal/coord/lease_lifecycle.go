@@ -206,13 +206,12 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 			holderLow := strings.ToLower(strings.TrimSpace(rec.HolderAgentID))
 			holderSess := strings.ToLower(strings.TrimSpace(rec.HolderSessionID))
 			recentlyActive := false
-			if ts := activeHolders[holderLow]; ts > 0 && nowUnix-ts <= activeWindow {
-				recentlyActive = true
-			}
-			if !recentlyActive && holderSess != "" {
+			if isCanonicalSessionID(holderSess) {
 				if ts := activeSessions[holderSess]; ts > 0 && nowUnix-ts <= activeWindow {
 					recentlyActive = true
 				}
+			} else if ts := activeHolders[holderLow]; ts > 0 && nowUnix-ts <= activeWindow {
+				recentlyActive = true
 			}
 			if rem > 0 && recentlyActive {
 				rec.LastHeartbeatAt = nowUnix
@@ -319,32 +318,58 @@ func (s *Service) NotifyExpiringLeases(ctx context.Context, warnWindow time.Dura
 
 // CheckLeasePaths returns all active leases in repo (or across all repos when
 // repo is empty) whose owned_paths overlap with paths, excluding leases held by
-// excludeAgentID.
-func (s *Service) CheckLeasePaths(ctx context.Context, repo string, paths []string, excludeAgentID string) []LeaseRecord {
-	if s == nil || len(paths) == 0 {
+// excludeAgentID. Scans all leases in leaseCol directly so >500 leases never
+// miss a conflict.
+func (s *Service) CheckLeasePaths(_ context.Context, repo string, paths []string, excludeAgentID string) []LeaseRecord {
+	if s == nil || s.leaseCol == nil || len(paths) == 0 {
 		return nil
 	}
 	normPaths := normalizeOwnedPaths(paths)
 	if len(normPaths) == 0 {
 		return nil
 	}
-	active := s.ListLeases(ctx, LeaseFilter{
-		Repo:   repo,
-		Status: "active",
-		Limit:  500,
-	})
+	repoKeys := s.repoMatchKeys(repo)
 	exclLow := strings.ToLower(strings.TrimSpace(excludeAgentID))
+	now := s.now()
 	var conflicts []LeaseRecord
-	for _, rec := range active {
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.leaseCol == nil {
+		return nil
+	}
+	_ = doccodec.ForEachJSON(s.leaseCol, 0, func(_, raw []byte) error {
+		var rec LeaseRecord
+		if err := DecodeLeaseRecord(raw, &rec); err != nil {
+			return nil
+		}
+		rec = hydrateLease(rec, now)
+		if rec.State != "active" || rec.IsStale {
+			return nil
+		}
+		if len(repoKeys) > 0 {
+			rLow := strings.ToLower(strings.TrimSpace(rec.Repo))
+			matched := false
+			for _, rk := range repoKeys {
+				if rLow == rk {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
+			}
+		}
 		if exclLow != "" && strings.EqualFold(rec.HolderAgentID, exclLow) {
-			continue
+			return nil
 		}
 		if len(rec.OwnedPaths) == 0 {
-			continue
+			return nil
 		}
 		if pathSlicesOverlap(normPaths, rec.OwnedPaths) {
 			conflicts = append(conflicts, rec)
 		}
-	}
+		return nil
+	})
 	return conflicts
 }

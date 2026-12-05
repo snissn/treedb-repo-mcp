@@ -3403,7 +3403,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":       map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list"}},
+					"action":       map[string]any{"type": "string", "enum": []string{"acquire", "heartbeat", "release", "override", "inspect", "list", "check_paths"}},
 					"resource":     map[string]any{"type": "string", "description": "Canonical key e.g. \"snissn/gomap#PR-3848\" (optional for heartbeat/release/inspect with lease_id)."},
 					"repo":         map[string]any{"type": "string"},
 					"agent_id":     map[string]any{"type": "string"},

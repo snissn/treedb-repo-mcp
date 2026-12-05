@@ -44,6 +44,8 @@ type SendMessageInput struct {
 	ToAgentID     string `json:"to_agent_id"` // target agent ID, "*" or "all" for broadcast, or topic
 	Subject       string `json:"subject,omitempty"`
 	Body          string `json:"body"`
+	Truncated     bool   `json:"-"`
+	OriginalRunes int    `json:"-"`
 	Repo          string `json:"repo,omitempty"`
 	TaskRef       string `json:"task_ref,omitempty"`
 	ThreadID      string `json:"thread_id,omitempty"`
@@ -958,6 +960,8 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 			ToAgentID:     to,
 			Subject:       subject,
 			Body:          body,
+			Truncated:     bodyTruncated,
+			OriginalRunes: origBodyRunes,
 			Repo:          trimRunes(s.canonicalizeRepo(in.Repo), 160),
 			TaskRef:       trimRunes(in.TaskRef, 160),
 			ThreadID:      trimRunes(in.ThreadID, 120),
@@ -967,10 +971,6 @@ func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRe
 	}()
 	if err != nil {
 		return rec, err
-	}
-	if bodyTruncated {
-		rec.Truncated = true
-		rec.OriginalRunes = origBodyRunes
 	}
 	if err := s.flushUnlocked(); err != nil {
 		return rec, err
@@ -997,6 +997,8 @@ func (s *Service) sendMessageLocked(in SendMessageInput) (MessageRecord, error) 
 		Broadcast:     isBroadcastTarget(in.ToAgentID),
 		Subject:       in.Subject,
 		Body:          in.Body,
+		Truncated:     in.Truncated,
+		OriginalRunes: func() int { if in.Truncated { return in.OriginalRunes }; return 0 }(),
 		Repo:          canonRepo,
 		TaskRef:       in.TaskRef,
 		ThreadID:      in.ThreadID,
