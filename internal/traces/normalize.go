@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
+
+var logRecordSeq atomic.Uint64
 
 type otlpValKind uint8
 
@@ -296,9 +299,9 @@ func normalizeSpan(resMeta otlpResourceMeta, resAttrs []otlpAttr, sp otlpSpan) (
 
 func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLogRecord, idx int) (SpanRecord, bool) {
 	rec := SpanRecord{
-		TraceID: normalizeID(lr.TraceID),
-		SpanID:  normalizeID(lr.SpanID),
-		StartNs: lr.TimeNs,
+		TraceID:      normalizeID(lr.TraceID),
+		ParentSpanID: normalizeID(lr.SpanID),
+		StartNs:      lr.TimeNs,
 	}
 	if rec.StartNs <= 0 {
 		rec.StartNs = lr.ObservedTimeNs
@@ -344,21 +347,26 @@ func normalizeLogRecord(resMeta otlpResourceMeta, resAttrs []otlpAttr, lr otlpLo
 		// Reject log records that have neither trace_id nor session_id.
 		return SpanRecord{}, false
 	}
-	if rec.SpanID == "" {
-		// Deterministic 16-char hex span ID for log-originated spans.
-		h := xxh3.New()
-		_, _ = h.WriteString(rec.TraceID)
-		_, _ = h.WriteString("|")
-		_, _ = h.WriteString(lr.EventName)
-		_, _ = h.WriteString("|")
-		var numBuf [16]byte
-		binary.LittleEndian.PutUint64(numBuf[:8], uint64(rec.StartNs))
-		binary.LittleEndian.PutUint64(numBuf[8:], uint64(idx))
-		_, _ = h.Write(numBuf[:])
-		var sum [8]byte
-		binary.BigEndian.PutUint64(sum[:], h.Sum64())
-		rec.SpanID = hex.EncodeToString(sum[:])
-	}
+	// Always assign an independent record ID for log-originated spans so
+	// multiple logs correlated to the same active span never collide with each
+	// other (e.g. during batch dedupe) or with the parent span itself.
+	// The correlated active span ID, if any, is preserved in rec.ParentSpanID.
+	seq := logRecordSeq.Add(1)
+	h := xxh3.New()
+	_, _ = h.WriteString(rec.TraceID)
+	_, _ = h.WriteString("|")
+	_, _ = h.WriteString(rec.ParentSpanID)
+	_, _ = h.WriteString("|")
+	_, _ = h.WriteString(lr.EventName)
+	_, _ = h.WriteString("|")
+	var numBuf [24]byte
+	binary.LittleEndian.PutUint64(numBuf[:8], uint64(rec.StartNs))
+	binary.LittleEndian.PutUint64(numBuf[8:16], uint64(idx))
+	binary.LittleEndian.PutUint64(numBuf[16:24], seq)
+	_, _ = h.Write(numBuf[:])
+	var sum [8]byte
+	binary.BigEndian.PutUint64(sum[:], h.Sum64())
+	rec.SpanID = "log-" + hex.EncodeToString(sum[:])
 
 	if rec.OpName == "" {
 		evLower := strings.ToLower(lr.EventName)

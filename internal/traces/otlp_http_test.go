@@ -646,6 +646,168 @@ func TestOTLPHTTP_JSONProtoGzipAndErrors(t *testing.T) {
 	}
 }
 
+func buildCorrelatedLogsProto(t testing.TB, traceIDHex, spanIDHex string, bodies []string) []byte {
+	t.Helper()
+	tid, err := hex.DecodeString(traceIDHex)
+	if err != nil {
+		t.Fatalf("decode trace id: %v", err)
+	}
+	sid, err := hex.DecodeString(spanIDHex)
+	if err != nil {
+		t.Fatalf("decode span id: %v", err)
+	}
+
+	var res []byte
+	res = pbAppendBytes(res, 1, pbKVString("service.name", "codex-cli"))
+
+	var sl []byte
+	for _, msg := range bodies {
+		var body []byte
+		body = pbAppendString(body, 1, msg)
+
+		var lr []byte
+		lr = pbAppendFixed64(lr, 1, uint64(1700000020000000000))
+		lr = pbAppendVarint(lr, 2, 9) // INFO
+		lr = pbAppendString(lr, 3, "INFO")
+		lr = pbAppendBytes(lr, 5, body)
+		lr = pbAppendBytes(lr, 9, tid)
+		lr = pbAppendBytes(lr, 10, sid)
+		lr = pbAppendString(lr, 12, "codex.log")
+		sl = pbAppendBytes(sl, 2, lr)
+	}
+
+	var rl []byte
+	rl = pbAppendBytes(rl, 1, res)
+	rl = pbAppendBytes(rl, 2, sl)
+
+	var req []byte
+	req = pbAppendBytes(req, 1, rl)
+	return req
+}
+
+func TestOTLPHTTP_SpanCorrelatedLogsDoNotCollide(t *testing.T) {
+	const (
+		traceID = "0102030405060708090a0b0c0d0e0f10"
+		spanID  = "a1a2a3a4a5a6a7a8"
+	)
+	wantBodies := []string{"step-1-started", "step-2-progress", "step-3-finished"}
+
+	cases := []struct {
+		name        string
+		contentType string
+		traceBody   []byte
+		logsBody    []byte
+	}{
+		{
+			name:        "json",
+			contentType: "application/json",
+			traceBody: []byte(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"claude-code"}}]},"scopeSpans":[{"spans":[` +
+				`{"traceId":"` + traceID + `","spanId":"` + spanID + `","name":"chat","startTimeUnixNano":"1700000020000000000","endTimeUnixNano":"1700000020500000000","attributes":[{"key":"gen_ai.operation.name","value":{"stringValue":"chat"}},{"key":"gen_ai.request.model","value":{"stringValue":"claude-sonnet-4-6"}}]}` +
+				`]}]}]}`),
+			logsBody: []byte(`{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"codex-cli"}}]},"scopeLogs":[{"logRecords":[` +
+				`{"timeUnixNano":"1700000020000000000","severityNumber":9,"severityText":"INFO","traceId":"` + traceID + `","spanId":"` + spanID + `","eventName":"codex.log","body":{"stringValue":"step-1-started"}},` +
+				`{"timeUnixNano":"1700000020000000000","severityNumber":9,"severityText":"INFO","traceId":"` + traceID + `","spanId":"` + spanID + `","eventName":"codex.log","body":{"stringValue":"step-2-progress"}},` +
+				`{"timeUnixNano":"1700000020000000000","severityNumber":9,"severityText":"INFO","traceId":"` + traceID + `","spanId":"` + spanID + `","eventName":"codex.log","body":{"stringValue":"step-3-finished"}}` +
+				`]}]}]}`),
+		},
+		{
+			name:        "protobuf",
+			contentType: "application/x-protobuf",
+			traceBody:   buildSampleTraceProto(t, traceID, spanID),
+			logsBody:    buildCorrelatedLogsProto(t, traceID, spanID, wantBodies),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+			defer ts.Close()
+
+			// Large batch size & long flush interval so the trace span and all 3 logs
+			// share a single flush batch and exercise dedupeBatchInPlace together.
+			h := NewOTLPHandler(ts, OTLPOptions{
+				QueueSize:     128,
+				BatchSize:     64,
+				FlushInterval: 10 * time.Second,
+			})
+
+			recSpan := httptest.NewRecorder()
+			reqSpan := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(tc.traceBody))
+			reqSpan.Header.Set("Content-Type", tc.contentType)
+			h.ServeHTTP(recSpan, reqSpan)
+			if recSpan.Code != http.StatusOK {
+				t.Fatalf("POST /v1/traces status = %d, body=%q", recSpan.Code, recSpan.Body.String())
+			}
+
+			recLogs := httptest.NewRecorder()
+			reqLogs := httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(tc.logsBody))
+			reqLogs.Header.Set("Content-Type", tc.contentType)
+			h.ServeHTTP(recLogs, reqLogs)
+			if recLogs.Code != http.StatusOK {
+				t.Fatalf("POST /v1/logs status = %d, body=%q", recLogs.Code, recLogs.Body.String())
+			}
+
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := h.Shutdown(shutCtx); err != nil {
+				t.Fatalf("Shutdown: %v", err)
+			}
+
+			records, err := ts.ListByTraceID(context.Background(), traceID)
+			if err != nil {
+				t.Fatalf("ListByTraceID: %v", err)
+			}
+			if len(records) != 4 {
+				t.Fatalf("persisted records = %d, want 4 (1 span + 3 logs): %+v", len(records), records)
+			}
+
+			var gotSpan *SpanRecord
+			seenSpanIDs := make(map[string]bool, len(records))
+			seenBodies := make(map[string]bool, len(wantBodies))
+			logCount := 0
+			for i := range records {
+				r := records[i]
+				if seenSpanIDs[r.SpanID] {
+					t.Fatalf("duplicate SpanID %q persisted", r.SpanID)
+				}
+				seenSpanIDs[r.SpanID] = true
+
+				if r.SpanID == spanID {
+					cp := r
+					gotSpan = &cp
+					continue
+				}
+				logCount++
+				if r.ParentSpanID != spanID {
+					t.Fatalf("log record %q ParentSpanID = %q, want %q", r.SpanID, r.ParentSpanID, spanID)
+				}
+				if !strings.HasPrefix(r.SpanID, "log-") {
+					t.Fatalf("log record SpanID = %q, want log- prefix", r.SpanID)
+				}
+				seenBodies[r.OutputText] = true
+			}
+
+			if gotSpan == nil {
+				t.Fatalf("original trace span %q was overwritten or missing", spanID)
+			}
+			if gotSpan.OpName != "chat" || gotSpan.Model != "claude-sonnet-4-6" {
+				t.Fatalf("original trace span corrupted: op=%q model=%q", gotSpan.OpName, gotSpan.Model)
+			}
+			if logCount != 3 {
+				t.Fatalf("logCount = %d, want 3", logCount)
+			}
+			for _, b := range wantBodies {
+				if !seenBodies[b] {
+					t.Fatalf("missing log body %q in persisted records (got %v)", b, seenBodies)
+				}
+			}
+		})
+	}
+}
+
 func TestOTLPHTTP_QueueSaturation429AndDropOnFull(t *testing.T) {
 	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{})
 	if err != nil {
