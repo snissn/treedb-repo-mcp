@@ -415,6 +415,66 @@ func TestKeyStore_ReviewHardening(t *testing.T) {
 	if _, err := cipherCheck.Decrypt(ctx, aad, ct); !errors.Is(err, ErrKeyRevoked) {
 		t.Fatalf("expected tenant-x to remain revoked after stale handle persist, got: %v", err)
 	}
+
+	// 4. Two open handles preserve each other's live DEKs across restart AND
+	// propagate revocations immediately to other open handles with warm caches.
+	ksPath2 := filepath.Join(t.TempDir(), "keystore-multi-handle.json")
+	hA, err := OpenKeyStore(ksPath2, p1, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore hA: %v", err)
+	}
+	hB, err := OpenKeyStore(ksPath2, p1, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore hB: %v", err)
+	}
+	cA, err := NewEnvelopeCipher(hA, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher cA: %v", err)
+	}
+	cB, err := NewEnvelopeCipher(hB, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher cB: %v", err)
+	}
+	aadLiveA := []byte("tenant-live-a|tr|sp|input_text")
+	aadLiveB := []byte("tenant-live-b|tr|sp|input_text")
+	ctLiveA, err := cA.Encrypt(WithTenantID(ctx, "tenant-live-a"), aadLiveA, []byte("live-secret-a"))
+	if err != nil {
+		t.Fatalf("cA Encrypt: %v", err)
+	}
+	// Warm cA's in-memory cache for tenant-live-a.
+	if got, err := cA.Decrypt(ctx, aadLiveA, ctLiveA); err != nil || string(got) != "live-secret-a" {
+		t.Fatalf("cA warm Decrypt: got=%q err=%v", got, err)
+	}
+	// Handle B creates a different live DEK; must NOT clobber tenant-live-a on disk.
+	ctLiveB, err := cB.Encrypt(WithTenantID(ctx, "tenant-live-b"), aadLiveB, []byte("live-secret-b"))
+	if err != nil {
+		t.Fatalf("cB Encrypt: %v", err)
+	}
+	// Reopen from disk and verify BOTH live DEKs survived.
+	hReopen, err := OpenKeyStore(ksPath2, p1, "kek-1")
+	if err != nil {
+		t.Fatalf("OpenKeyStore reopen: %v", err)
+	}
+	cReopen, err := NewEnvelopeCipher(hReopen, EnvelopeCipherOptions{})
+	if err != nil {
+		t.Fatalf("NewEnvelopeCipher reopen: %v", err)
+	}
+	if got, err := cReopen.Decrypt(ctx, aadLiveA, ctLiveA); err != nil || string(got) != "live-secret-a" {
+		t.Fatalf("reopen Decrypt tenant-live-a: got=%q err=%v", got, err)
+	}
+	if got, err := cReopen.Decrypt(ctx, aadLiveB, ctLiveB); err != nil || string(got) != "live-secret-b" {
+		t.Fatalf("reopen Decrypt tenant-live-b: got=%q err=%v", got, err)
+	}
+	// Handle B revokes tenant-live-a -> Handle A (with warm cache) must immediately fail closed!
+	if _, err := hB.RevokeTenantDEK(ctx, "tenant-live-a"); err != nil {
+		t.Fatalf("hB RevokeTenantDEK: %v", err)
+	}
+	if _, err := cA.Decrypt(ctx, aadLiveA, ctLiveA); !errors.Is(err, ErrKeyRevoked) {
+		t.Fatalf("expected cA warm cache to fail with ErrKeyRevoked after hB revoked tenant-live-a, got: %v", err)
+	}
+	if _, err := cA.Encrypt(WithTenantID(ctx, "tenant-live-a"), aadLiveA, []byte("blocked")); !errors.Is(err, ErrKeyRevoked) {
+		t.Fatalf("expected cA Encrypt to fail with ErrKeyRevoked after hB revoked tenant-live-a, got: %v", err)
+	}
 }
 
 func TestFileKeyProvider_FailClosedPermissions(t *testing.T) {
