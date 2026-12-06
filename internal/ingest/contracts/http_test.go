@@ -2834,4 +2834,14 @@ srv.get('/ready', handleReady);
 	if len(fsGot) != 2 || fsGot[0].NoImplicitHead || fsGot[1].NoImplicitHead {
 		t.Fatalf("expected later spreads in Fastify HEAD options to leave NoImplicitHead=false, got %+v", fsGot)
 	}
+
+	// Known HTTP client instances (e.g. `const api = axios.create()`) must not be
+	// misclassified as Express route providers.
+	axiosClientInst := []byte(`
+const api = axios.create();
+api.get('/users', { timeout: 1000 });
+`)
+	if aciGot := ExtractHTTPFromSource("javascript", "axios_client.js", axiosClientInst); len(aciGot) != 0 {
+		t.Fatalf("expected axios.create() instance calls not to fabricate Express providers, got %+v", aciGot)
+	}
 }

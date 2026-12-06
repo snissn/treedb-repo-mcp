@@ -1336,12 +1336,16 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	}
 	var fastifyScopes []fastifyRegisterScope
 	var fastifyInstances map[string]bool
+	var jsClientInstances map[string]bool
 	if normLang == "typescript" || normLang == "javascript" {
 		if strings.Contains(text, ".register") {
 			fastifyScopes = findFastifyRegisterScopes(text, inLiteral)
 		}
 		if strings.Contains(text, "Fastify") || strings.Contains(text, "fastify") {
 			fastifyInstances = findFastifyInstanceNames(text, inLiteral)
+		}
+		if strings.Contains(text, "axios") || strings.Contains(text, "ky.") || strings.Contains(text, "got.") || strings.Contains(text, "ofetch") || strings.Contains(text, "superagent") {
+			jsClientInstances = findJSHTTPClientInstanceNames(text, inLiteral)
 		}
 	}
 	var goGroupBindings []goRouterGroupBinding
@@ -1502,6 +1506,9 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					framework = "fastify"
 					fastifyRootRecv = recv
 					goto afterExpressCheck
+				}
+				if jsClientInstances[recv] {
+					continue
 				}
 				info, knownRouter := expressRouterPrefixes[recv]
 				if pat.framework == "express" {
@@ -5503,6 +5510,24 @@ func inferPythonWebFramework(text string, inLiteral []bool, recv string) string 
 		return "fastapi"
 	}
 	return ""
+}
+
+// findJSHTTPClientInstanceNames collects variable names constructed via known
+// JS/TS HTTP client factories (e.g. `const api = axios.create(...)`, `ky.create(...)`,
+// `got.extend(...)`) so their `.get(...)` calls are not misclassified as Express providers.
+func findJSHTTPClientInstanceNames(text string, inLiteral []bool) map[string]bool {
+	re := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:axios\.create|ky\.(?:create|extend)|got\.extend|ofetch\.create|superagent\.agent)\s*\(`)
+	var out map[string]bool
+	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 || (m[0] < len(inLiteral) && inLiteral[m[0]]) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[text[m[2]:m[3]]] = true
+	}
+	return out
 }
 
 // findFastifyInstanceNames collects variable names constructed via
