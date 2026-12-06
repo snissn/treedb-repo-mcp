@@ -1979,4 +1979,29 @@ func call(ctx context.Context) {
 	if len(gchGot) != 1 || gchGot[0].Path != "/café" {
 		t.Fatalf("expected NewRequestWithContext \\xc3\\xa9 -> /café, got %+v", gchGot)
 	}
+
+	// Chi callback parameter with arbitrary name + TitleCase verb extracts prefixed route.
+	chiNamed := []byte(`
+package main
+
+func routes(r chi.Router) {
+	r.Route("/v1", func(users chi.Router) {
+		users.Get("/users", listUsers)
+	})
+}
+`)
+	cnGot := ExtractHTTPFromSource("go", "chi_named.go", chiNamed)
+	if len(cnGot) != 1 || cnGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected Chi callback users.Get -> /v1/users, got %+v", cnGot)
+	}
+
+	// Fastify prefix getter containing a ternary colon must still be treated as dynamic.
+	fastifyTernaryGetter := []byte(`
+fastify.register(async function (f) {
+  f.get('/users', listUsers);
+}, { get prefix() { return true ? '/v1' : '/v2'; } });
+`)
+	if ftgGot := ExtractHTTPFromSource("javascript", "fastify_getter.js", fastifyTernaryGetter); len(ftgGot) != 0 {
+		t.Fatalf("Fastify getter prefix with ternary colon must not emit unprefixed /users, got %+v", ftgGot)
+	}
 }

@@ -408,6 +408,9 @@ type httpPattern struct {
 	isNetHTTP bool
 	// isFetchCall flags JS/TS fetch(...) so balanced top-level options scanning extracts method.
 	isFetchCall bool
+	// requireTrackedGoReceiver restricts TitleCase Go verbs on arbitrary receiver
+	// names to receivers established by findGoRouterGroupBindings (e.g. Chi callbacks).
+	requireTrackedGoReceiver bool
 }
 
 var httpPatterns = []httpPattern{
@@ -457,6 +460,18 @@ var httpPatterns = []httpPattern{
 		framework:  "gin/echo/chi",
 		confidence: 0.88,
 		languages:  []string{"go"},
+	},
+	// Tracked Go router/group/Chi callback receiver TitleCase verb (e.g. users.Get("/...", h))
+	{
+		re:                       regexp.MustCompile(`\.(Get|Post|Put|Delete|Patch|Head|Options)\(\s*["` + "`" + `](/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		role:                     RoleProvider,
+		methodGrp:                1,
+		pathGrp:                  2,
+		handlerGrp:               3,
+		framework:                "gin/echo/chi",
+		confidence:               0.88,
+		languages:                []string{"go"},
+		requireTrackedGoReceiver: true,
 	},
 
 	// ---- Go consumers ----
@@ -804,6 +819,9 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if pat.framework == "gin/echo/chi" && normLang == "go" && pat.methodGrp > 0 && pat.methodGrp*2 < len(m) && m[pat.methodGrp*2] > 0 {
 				dotPos := m[pat.methodGrp*2] - 1
 				if dotPos >= 0 && dotPos < len(text) && text[dotPos] == '.' {
+					if pat.requireTrackedGoReceiver && !hasActiveGoGroupBinding(text, inLiteral, dotPos, goGroupBindings) {
+						continue
+					}
 					prefix, dynamic := resolveGoReceiverPrefix(text, inLiteral, dotPos, goGroupBindings, 0)
 					if dynamic {
 						continue
@@ -811,6 +829,8 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					if prefix != "" {
 						rawPath = joinRoutePrefix(prefix, rawPath)
 					}
+				} else if pat.requireTrackedGoReceiver {
+					continue
 				}
 			}
 
@@ -2192,9 +2212,15 @@ func extractNestControllerPrefix(args string) (string, bool) {
 				prefix = ""
 				continue
 			}
+			if isJSAccessorForKey(seg, "path") {
+				dynamic = true
+				hasPrefix = false
+				prefix = ""
+				continue
+			}
 			colon := strings.IndexByte(seg, ':')
 			if colon < 0 {
-				if seg == "path" || isJSAccessorForKey(seg, "path") {
+				if seg == "path" {
 					dynamic = true
 					hasPrefix = false
 					prefix = ""
@@ -2518,6 +2544,34 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 		}
 	}
 	return bindings
+}
+
+func hasActiveGoGroupBinding(text string, inLiteral []bool, dotPos int, bindings []goRouterGroupBinding) bool {
+	if len(bindings) == 0 || dotPos <= 0 {
+		return false
+	}
+	i := dotPos - 1
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+		i--
+	}
+	if i < 0 || !isGoIdentPart(text[i]) {
+		return false
+	}
+	end := i + 1
+	for i >= 0 && (isGoIdentPart(text[i]) || text[i] == '.') {
+		i--
+	}
+	recv := strings.TrimLeft(text[i+1:end], ".")
+	if recv == "" {
+		return false
+	}
+	for idx := len(bindings) - 1; idx >= 0; idx-- {
+		b := bindings[idx]
+		if b.name == recv && b.assignPos <= dotPos && dotPos <= b.scopeEnd {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveGoReceiverPrefix(text string, inLiteral []bool, dotPos int, bindings []goRouterGroupBinding, depth int) (string, bool) {
@@ -3433,9 +3487,15 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 			prefix = ""
 			continue
 		}
+		if isJSAccessorForKey(seg, "prefix") {
+			dynamic = true
+			hasPrefix = false
+			prefix = ""
+			continue
+		}
 		colon := strings.IndexByte(seg, ':')
 		if colon < 0 {
-			if seg == "prefix" || isJSAccessorForKey(seg, "prefix") {
+			if seg == "prefix" {
 				dynamic = true
 				hasPrefix = false
 				prefix = ""
