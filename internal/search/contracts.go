@@ -157,6 +157,8 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 
 	queryHasParam := strings.Contains(normPath, "{param}")
 	hasExactSubtreeProvider := false
+	hasImplicitHeadProvider := false
+	var deferredExactHeadConsumers []ContractEndpoint
 	paramCandidates := wholeSegmentParamCandidates(normPath)
 	subtreeCandidates := wholeSegmentSubtreeAncestorCandidates(normPath)
 
@@ -169,13 +171,19 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			return res, err
 		}
 		for _, r := range recs {
+			ep := ContractEndpoint{Repo: rs.Repo, HTTPContract: r}
 			if !methodMatchesQuery(r, normMethod) {
+				if normMethod == "GET" && r.Role == ingestcontracts.RoleConsumer && r.Method == "HEAD" {
+					deferredExactHeadConsumers = append(deferredExactHeadConsumers, ep)
+				}
 				continue
 			}
-			ep := ContractEndpoint{Repo: rs.Repo, HTTPContract: r}
 			if r.Role == ingestcontracts.RoleProvider {
 				if r.Subtree {
 					hasExactSubtreeProvider = true
+				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
 				}
 				addProvider(ep)
 			} else {
@@ -194,6 +202,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if !methodMatchesQuery(r, normMethod) {
 					continue
 				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 		}
@@ -209,6 +220,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if !r.Subtree || !methodMatchesQuery(r, normMethod) {
 					continue
 				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 		}
@@ -220,11 +234,20 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				return true, nil
 			}
 			if isParameterizedPathMatch(r.Path, normPath) || (r.Subtree && isSubtreeMatch(r.Path, normPath)) {
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 			return true, nil
 		}); scanErr != nil {
 			return res, scanErr
+		}
+	}
+
+	if hasImplicitHeadProvider {
+		for _, ep := range deferredExactHeadConsumers {
+			addConsumer(ep)
 		}
 	}
 
@@ -240,7 +263,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				continue
 			}
 			if scanErr := rs.Store.ScanContractsByPathPrefixFunc(scanPrefix, ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
-				if !methodMatchesQuery(r, normMethod) {
+				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
 					return true, nil
 				}
 				if (queryHasParam && isParameterizedPathMatch(normPath, r.Path)) ||

@@ -293,43 +293,49 @@ func stripBalancedBraceParamConstraints(p string) string {
 	if !strings.Contains(p, "{") {
 		return p
 	}
-	var b strings.Builder
-	b.Grow(len(p))
 	n := len(p)
+	// Match balanced brace pairs in a single O(N) pass so long runs of
+	// unmatched '{' cannot trigger quadratic rescanning.
+	stack := make([]int, 0, 8)
+	matchClose := make(map[int]int)
 	for i := 0; i < n; {
-		if p[i] != '{' {
-			b.WriteByte(p[i])
-			i++
+		if p[i] == '\\' && i+1 < n {
+			i += 2
 			continue
 		}
-		depth := 1
-		j := i + 1
-		for j < n && depth > 0 {
-			if p[j] == '\\' && j+1 < n {
-				j += 2
+		switch p[i] {
+		case '{':
+			stack = append(stack, i)
+		case '}':
+			if len(stack) > 0 {
+				openIdx := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				matchClose[openIdx] = i
+			}
+		}
+		i++
+	}
+	if len(matchClose) == 0 {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for i := 0; i < n; {
+		if p[i] == '{' {
+			if closeIdx, ok := matchClose[i]; ok {
+				inner := p[i+1 : closeIdx]
+				if colon := strings.IndexByte(inner, ':'); colon >= 0 {
+					inner = inner[:colon]
+				}
+				b.WriteByte('{')
+				b.WriteString(inner)
+				b.WriteByte('}')
+				i = closeIdx + 1
 				continue
 			}
-			switch p[j] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-			}
-			j++
 		}
-		if depth != 0 {
-			b.WriteByte(p[i])
-			i++
-			continue
-		}
-		inner := p[i+1 : j-1]
-		if colon := strings.IndexByte(inner, ':'); colon >= 0 {
-			inner = inner[:colon]
-		}
-		b.WriteByte('{')
-		b.WriteString(inner)
-		b.WriteByte('}')
-		i = j
+		b.WriteByte(p[i])
+		i++
 	}
 	return b.String()
 }
@@ -3977,7 +3983,7 @@ func extractPythonPrefixKeyword(args, kwName string) (prefix string, found bool,
 		}
 		val := strings.TrimSpace(seg[eq+1:])
 		if val == "None" {
-			return "", true, false
+			return "", false, false
 		}
 		if p, ok := parseStaticPythonStringLiteral(val); ok {
 			return p, true, false

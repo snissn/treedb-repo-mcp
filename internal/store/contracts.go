@@ -645,11 +645,11 @@ func (s *Store) readManifestBatch(prefix, afterID []byte, role ingestcontracts.R
 			lastID = append(lastID[:0], rec.ID...)
 			payload, uErr := contractUnwrapBSON(rec.Document)
 			if uErr != nil {
-				return true, nil
+				return false, fmt.Errorf("store: unwrap contract manifest %q: %w", string(rec.ID), uErr)
 			}
 			var manifest contractFileManifest
 			if jErr := decodeContractFileManifest(payload, &manifest); jErr != nil {
-				return true, nil
+				return false, fmt.Errorf("store: decode contract manifest %q: %w", string(rec.ID), jErr)
 			}
 			for _, c := range manifest.Contracts {
 				if role != "" && c.Role != role {
@@ -755,15 +755,18 @@ func IsResidualParamProvider(providerPath string) bool {
 }
 
 func contractResidualIndexKey(normPath, method, filePath string) []byte {
+	ep := contractEscapeToken(normPath)
+	em := contractEscapeToken(method)
+	ef := contractEscapeToken(filePath)
 	var b bytes.Buffer
-	b.Grow(len(normPath) + len(method) + len(filePath) + 8)
+	b.Grow(len(ep) + len(em) + len(ef) + 8)
 	b.WriteByte('r')
 	b.WriteByte(contractKeySep)
-	b.WriteString(normPath)
+	b.WriteString(ep)
 	b.WriteByte(contractKeySep)
-	b.WriteString(method)
+	b.WriteString(em)
 	b.WriteByte(contractKeySep)
-	b.WriteString(filePath)
+	b.WriteString(ef)
 	return b.Bytes()
 }
 
@@ -811,11 +814,11 @@ func (s *Store) scanAllContractsLocked(col *collections.Collection, role ingestc
 			}
 			payload, uErr := contractUnwrapBSON(rec.Document)
 			if uErr != nil {
-				return true, nil
+				return false, fmt.Errorf("store: unwrap contract manifest %q: %w", string(rec.ID), uErr)
 			}
 			var manifest contractFileManifest
 			if jErr := decodeContractFileManifest(payload, &manifest); jErr != nil {
-				return true, nil
+				return false, fmt.Errorf("store: decode contract manifest %q: %w", string(rec.ID), jErr)
 			}
 			for _, c := range manifest.Contracts {
 				if role != "" && c.Role != role {
@@ -1091,18 +1094,28 @@ func decodeHTTPContractSlice(data []byte, out *[]HTTPContract) error {
 }
 
 func decodeContractFileManifest(data []byte, out *contractFileManifest) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("store: invalid contract manifest: expected JSON object")
+	}
 	var scratch []byte
-	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+	return jsoncodec.DecodeObject(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
 		var err error
 		switch string(key) {
 		case "file_path":
 			out.FilePath, err = jsoncodec.String(val, dt, &scratch)
 		case "contracts":
-			if dt == jsonparser.Array {
+			switch dt {
+			case jsonparser.Array:
 				err = decodeHTTPContractSlice(val, &out.Contracts)
+			case jsonparser.Null:
+				out.Contracts = nil
+			default:
+				return fmt.Errorf("store: invalid contract manifest contracts field type %v", dt)
 			}
 		case "secondary_keys":
-			if dt == jsonparser.Array {
+			switch dt {
+			case jsonparser.Array:
 				var keys [][]byte
 				err = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
 					s, sErr := jsoncodec.String(elem, edt, &scratch)
@@ -1117,6 +1130,10 @@ func decodeContractFileManifest(data []byte, out *contractFileManifest) error {
 					return nil
 				})
 				out.SecondaryKeys = keys
+			case jsonparser.Null:
+				out.SecondaryKeys = nil
+			default:
+				return fmt.Errorf("store: invalid contract manifest secondary_keys field type %v", dt)
 			}
 		}
 		return err
