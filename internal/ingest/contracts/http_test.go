@@ -2916,4 +2916,10 @@ api.get('/orders', { timeout: 1 });
 	if len(jfbGot) != 2 || jfbGot[0].Path != "/api/users" || jfbGot[1].Path != "/items" {
 		t.Fatalf("expected Fetch backslashes -> /api/users and /items, got %+v", jfbGot)
 	}
+
+	// Unanchored document-relative Fetch URL (`fetch('api/users')`) depends on document base
+	// and must be omitted rather than rooted to `/api/users`.
+	if docRelGot := ExtractHTTPFromSource("javascript", "doc_rel.js", []byte(`fetch('api/users');`)); len(docRelGot) != 0 {
+		t.Fatalf("expected document-relative fetch('api/users') to be omitted, got %+v", docRelGot)
+	}
 }

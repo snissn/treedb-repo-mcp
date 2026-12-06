@@ -1995,7 +1995,15 @@ func isLikelyHTTPConsumerTarget(raw string) bool {
 			return false
 		}
 	}
-	return strings.Contains(s, "/")
+	if strings.HasPrefix(s, "/") {
+		return true
+	}
+	// Accept template base-URL prefixes (e.g. `${API_URL}/users`, `{base_url}/users`)
+	// while conservatively omitting unanchored document-relative paths (`api/users`).
+	if loc := tplBasePrefixRE.FindStringIndex(s); loc != nil && loc[1] < len(s) && s[loc[1]] == '/' {
+		return true
+	}
+	return false
 }
 
 func hasAnyMarker(src []byte, markers [][]byte) bool {

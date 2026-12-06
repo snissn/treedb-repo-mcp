@@ -846,4 +846,19 @@ fetch('/users');
 		t.Fatalf("expected LookupContract(GET /users/) to retrieve non-slash consumer fetch('/users') for Express, err=%v p=%+v c=%+v b=%+v",
 			err, slashToNoSlash.Providers, slashToNoSlash.Consumers, slashToNoSlash.Bridges)
 	}
+
+	// Fastify catch-all `fastify.get('/files/*', h)` enforces slash boundary:
+	// `fetch('/files')` must NOT bridge, while `fetch('/files/a')` DOES bridge.
+	fastifyCatchStore := openContractSearchStore(t)
+	if err := fastifyCatchStore.ReplaceFileContracts("srv.js", ingestcontracts.ExtractHTTPFromSource("javascript", "srv.js", []byte(`
+fastify.get('/files/*', handleFiles);
+fetch('/files');
+fetch('/files/a');
+`))); err != nil {
+		t.Fatalf("store fastify catch-all contracts: %v", err)
+	}
+	fcReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/fc", Store: fastifyCatchStore}}, search.CrossRepoMatchOptions{})
+	if err != nil || len(fcReport.Bridges) != 1 || fcReport.Bridges[0].Consumer.Path != "/files/a" {
+		t.Fatalf("expected only /files/a (not /files) to bridge to fastify.get('/files/*'), err=%v bridges=%+v", err, fcReport.Bridges)
+	}
 }

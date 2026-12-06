@@ -801,11 +801,12 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 // providerGetServesHead reports whether a GET provider implicitly serves HEAD
 // requests (Go net/http ServeMux, Python Flask, Express, and Fastify v4+ default
 // `exposeHeadRoutes: true` all do this automatically).
-// providerRequiresSlashBoundary reports whether a non-root Go net/http ServeMux
-// subtree/catch-all provider (`/files/` or `/files/{path...}`) requires a trailing
-// slash boundary and therefore does not directly serve unslashed `/files`.
+// providerRequiresSlashBoundary reports whether a non-root subtree/catch-all
+// provider (e.g. ServeMux `/files/` or `/files/{path...}`, Fastify/Express
+// `/files/*`, Gin `/files/*p`, FastAPI `/files/{rest:path}`, Flask `/files/<path:rest>`)
+// requires a trailing slash boundary and therefore does not directly serve unslashed `/files`.
 func providerRequiresSlashBoundary(p store.HTTPContract) bool {
-	return p.Role == ingestcontracts.RoleProvider && p.Subtree && p.Framework == "net/http" && p.Path != "/"
+	return p.Role == ingestcontracts.RoleProvider && p.Subtree && p.Path != "/"
 }
 
 // providerIgnoresTrailingSlash reports whether a non-subtree provider framework
