@@ -2144,4 +2144,26 @@ app.get("/it's-alive", handleAlive);
 			t.Fatalf("expected %s in %+v", want, iqGot)
 		}
 	}
+
+	// Distinct exact and subtree registrations on the same line must both be preserved.
+	sameLineMux := []byte(`package main
+import "net/http"
+func init() { http.HandleFunc("/files", exact); http.HandleFunc("/files/", descendants) }
+`)
+	slmGot := ExtractHTTPFromSource("go", "same_line.go", sameLineMux)
+	if len(slmGot) != 2 {
+		t.Fatalf("expected both exact and subtree registrations on same line, got %+v", slmGot)
+	}
+	sawExact, sawSubtree := false, false
+	for _, c := range slmGot {
+		if c.Path == "/files" && !c.Subtree {
+			sawExact = true
+		}
+		if c.Path == "/files" && c.Subtree {
+			sawSubtree = true
+		}
+	}
+	if !sawExact || !sawSubtree {
+		t.Fatalf("expected one exact and one subtree /files provider, got %+v", slmGot)
+	}
 }

@@ -823,6 +823,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		role       Role
 		contractID string
 		line       int
+		sitePos    int
 	}
 	bestByKey := make(map[dedupKey]HTTPContract)
 
@@ -1108,7 +1109,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					Confidence:  confidence,
 					Subtree:     subtree,
 				}
-				dk := dedupKey{role: c.Role, contractID: c.ContractID, line: c.Line}
+				sitePos := matchStart
+				if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] >= 0 {
+					sitePos = m[pat.pathGrp*2]
+				}
+				dk := dedupKey{role: c.Role, contractID: c.ContractID, line: c.Line, sitePos: sitePos}
 				if prev, exists := bestByKey[dk]; !exists || c.Confidence > prev.Confidence {
 					bestByKey[dk] = c
 				}
@@ -1164,7 +1169,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				SymbolName: enclosingSym,
 				Confidence: 0.90,
 			}
-			dk := dedupKey{role: c.Role, contractID: c.ContractID, line: c.Line}
+			dk := dedupKey{role: c.Role, contractID: c.ContractID, line: c.Line, sitePos: loc[0]}
 			if prev, exists := bestByKey[dk]; !exists || c.Confidence > prev.Confidence {
 				bestByKey[dk] = c
 			}

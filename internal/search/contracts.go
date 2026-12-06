@@ -309,20 +309,24 @@ func staticSegmentPrefixBeforeParam(normPath string) string {
 }
 
 type endpointIdentity struct {
-	repo       string
-	filePath   string
-	line       int
-	contractID string
-	framework  string
+	repo        string
+	filePath    string
+	line        int
+	contractID  string
+	framework   string
+	handlerName string
+	subtree     bool
 }
 
 func makeEndpointIdentity(ep ContractEndpoint) endpointIdentity {
 	return endpointIdentity{
-		repo:       ep.Repo,
-		filePath:   ep.FilePath,
-		line:       ep.Line,
-		contractID: ep.ContractID,
-		framework:  ep.Framework,
+		repo:        ep.Repo,
+		filePath:    ep.FilePath,
+		line:        ep.Line,
+		contractID:  ep.ContractID,
+		framework:   ep.Framework,
+		handlerName: ep.HandlerName,
+		subtree:     ep.Subtree,
 	}
 }
 
