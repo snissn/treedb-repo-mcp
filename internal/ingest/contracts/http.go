@@ -2038,7 +2038,9 @@ func extractQuotedVerbs(val string) []string {
 }
 
 func resolvePythonConstVerbs(text string, inLiteral []bool, ident string) []string {
-	assignRE := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n]+)$`)
+	// Only match module-level (unindented, column-0) assignments so function- or
+	// class-local variables with the same name never shadow imported constants.
+	assignRE := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n]+)$`)
 	locs := assignRE.FindAllStringSubmatchIndex(text, -1)
 	var rhs string
 	found := 0
@@ -2047,11 +2049,7 @@ func resolvePythonConstVerbs(text string, inLiteral []bool, ident string) []stri
 			continue
 		}
 		// Skip assignments inside string literals / docstrings.
-		identStart := m[0]
-		for identStart < m[1] && (text[identStart] == ' ' || text[identStart] == '\t') {
-			identStart++
-		}
-		if identStart < len(inLiteral) && inLiteral[identStart] {
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
 			continue
 		}
 		found++
@@ -2906,8 +2904,10 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 		}
 		first := strings.TrimSpace(segs[0])
 		if len(segs) == 1 {
-			if jsIdentRE.MatchString(first) && isRouterCandidate(first) {
-				mountsByTarget[first] = append(mountsByTarget[first], mountEdge{
+			var targets []string
+			collectExpressMountTargets(first, isRouterCandidate, &targets, 0)
+			for _, cand := range targets {
+				mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
 					parent: parentName,
 				})
 			}
@@ -2916,40 +2916,40 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 		mountPrefix, staticPrefix := parseStaticJSStringLiteral(first)
 		if staticPrefix {
 			for _, seg := range segs[1:] {
-				cand := strings.TrimSpace(seg)
-				if !jsIdentRE.MatchString(cand) || !isRouterCandidate(cand) {
-					continue
+				var targets []string
+				collectExpressMountTargets(seg, isRouterCandidate, &targets, 0)
+				for _, cand := range targets {
+					mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
+						parent:      parentName,
+						mountPrefix: mountPrefix,
+					})
 				}
-				mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
-					parent:      parentName,
-					mountPrefix: mountPrefix,
-				})
 			}
 			continue
 		}
 		if isLikelyExpressDynamicPathArg(first) {
 			for _, seg := range segs[1:] {
-				cand := strings.TrimSpace(seg)
-				if !jsIdentRE.MatchString(cand) || !isRouterCandidate(cand) {
-					continue
+				var targets []string
+				collectExpressMountTargets(seg, isRouterCandidate, &targets, 0)
+				for _, cand := range targets {
+					mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
+						parent:  parentName,
+						dynamic: true,
+					})
 				}
-				mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
-					parent:  parentName,
-					dynamic: true,
-				})
 			}
 			continue
 		}
 		// Pathless middleware + router mount (e.g. `app.use(auth, router)` or
-		// `app.use(cors(), routerA, routerB)`): mounts each router candidate at `/`.
+		// `app.use(cors(), [routerA, routerB])`): mounts each router candidate at `/`.
 		for _, seg := range segs {
-			cand := strings.TrimSpace(seg)
-			if !jsIdentRE.MatchString(cand) || !isRouterCandidate(cand) {
-				continue
+			var targets []string
+			collectExpressMountTargets(seg, isRouterCandidate, &targets, 0)
+			for _, cand := range targets {
+				mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
+					parent: parentName,
+				})
 			}
-			mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
-				parent: parentName,
-			})
 		}
 	}
 
@@ -3490,6 +3490,30 @@ func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int
 		}
 	}
 	return prefix, true, false
+}
+
+// collectExpressMountTargets recursively extracts router identifiers from an
+// Express `.use(...)` argument, including nested middleware arrays such as
+// `app.use('/v1', [auth, [router]])`.
+func collectExpressMountTargets(expr string, isRouter func(string) bool, out *[]string, depth int) {
+	if depth > 8 {
+		return
+	}
+	s := strings.TrimSpace(expr)
+	if s == "" {
+		return
+	}
+	if jsIdentRE.MatchString(s) {
+		if isRouter(s) {
+			*out = append(*out, s)
+		}
+		return
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		for _, elem := range splitTopLevelComma(s[1 : len(s)-1]) {
+			collectExpressMountTargets(elem, isRouter, out, depth+1)
+		}
+	}
 }
 
 // isLikelyExpressDynamicPathArg distinguishes a dynamic Express mount path

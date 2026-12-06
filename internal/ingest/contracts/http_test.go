@@ -1734,4 +1734,29 @@ def real_route():
 	if len(pyDocGot) != 1 || pyDocGot[0].ContractID != "http::POST::/real" {
 		t.Fatalf("docstring assignment must be ignored in resolvePythonConstVerbs, got %+v", pyDocGot)
 	}
+
+	pyLocalScope := []byte(`
+from config import METHODS
+
+def helper():
+    METHODS = ['GET']
+    return METHODS
+
+@app.route('/orders', methods=METHODS)
+def orders():
+    return {}
+`)
+	if pyLocalGot := ExtractHTTPFromSource("python", "scope.py", pyLocalScope); len(pyLocalGot) != 0 {
+		t.Fatalf("function-local METHODS must not resolve module-level imported METHODS: %+v", pyLocalGot)
+	}
+
+	expressArrMount := []byte(`
+const router = express.Router();
+router.get('/users', listUsers);
+app.use('/v1', [auth, [router]]);
+`)
+	eaGot := ExtractHTTPFromSource("javascript", "arr_mount.js", expressArrMount)
+	if len(eaGot) != 1 || eaGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("Express nested array mount must emit /v1/users, got %+v", eaGot)
+	}
 }
