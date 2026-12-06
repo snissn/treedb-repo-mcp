@@ -32,6 +32,8 @@ const (
 	maxListLimit       = 10000
 	defaultGraphLimit  = 100
 	maxGraphLimit      = 10000
+
+	maxCachedVectorSearchers = 16
 )
 
 var (
@@ -45,6 +47,7 @@ type cachedVectorSearcher struct {
 	mu       sync.Mutex
 	searcher *collections.VectorIndexSearcher
 	token    collections.CollectionStateToken
+	lastUsed uint64
 }
 
 // Service implements the mem0 unified vector + graph gateway backed 100% by
@@ -54,9 +57,10 @@ type Service struct {
 	mgr     *collections.CollectionManager
 	writeMu sync.Mutex
 
-	vecStateMu   sync.Mutex
-	vecDirty     map[string]bool
-	vecSearchers map[string]*cachedVectorSearcher
+	vecStateMu     sync.Mutex
+	vecDirty       map[string]bool
+	vecSearchers   map[string]*cachedVectorSearcher
+	vecSearcherSeq uint64
 
 	regCol   *collections.Collection
 	graphCol *collections.Collection
@@ -110,14 +114,65 @@ func (s *Service) Close() error {
 }
 
 func (s *Service) getVectorSearcherEntry(storageName string) *cachedVectorSearcher {
+	var evicted []*cachedVectorSearcher
 	s.vecStateMu.Lock()
+	s.vecSearcherSeq++
+	seq := s.vecSearcherSeq
 	e, ok := s.vecSearchers[storageName]
-	if !ok {
-		e = &cachedVectorSearcher{}
-		s.vecSearchers[storageName] = e
+	if ok {
+		e.lastUsed = seq
+		s.vecStateMu.Unlock()
+		return e
 	}
+	for len(s.vecSearchers) >= maxCachedVectorSearchers {
+		var victimKey string
+		var victim *cachedVectorSearcher
+		for k, cand := range s.vecSearchers {
+			if victim == nil || cand.lastUsed < victim.lastUsed {
+				victimKey = k
+				victim = cand
+			}
+		}
+		if victim == nil {
+			break
+		}
+		delete(s.vecSearchers, victimKey)
+		evicted = append(evicted, victim)
+	}
+	e = &cachedVectorSearcher{lastUsed: seq}
+	s.vecSearchers[storageName] = e
 	s.vecStateMu.Unlock()
+
+	for _, victim := range evicted {
+		victim.mu.Lock()
+		if victim.searcher != nil {
+			_ = victim.searcher.Close()
+			victim.searcher = nil
+			victim.token = collections.CollectionStateToken{}
+		}
+		victim.mu.Unlock()
+	}
 	return e
+}
+
+func (s *Service) removeVectorSearcher(storageName string) {
+	if storageName == "" {
+		return
+	}
+	s.vecStateMu.Lock()
+	e := s.vecSearchers[storageName]
+	delete(s.vecSearchers, storageName)
+	s.vecStateMu.Unlock()
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.searcher != nil {
+		_ = e.searcher.Close()
+		e.searcher = nil
+		e.token = collections.CollectionStateToken{}
+	}
+	e.mu.Unlock()
 }
 
 func (s *Service) invalidateVectorSearcher(storageName string) {
@@ -591,11 +646,13 @@ func (s *Service) DeleteCollection(ctx context.Context, name string) error {
 		return err
 	}
 	if col, openErr := s.mgr.OpenCollection(rec.StorageName); openErr == nil {
-		s.invalidateVectorSearcher(rec.StorageName)
+		s.removeVectorSearcher(rec.StorageName)
 		if _, err := clearCollectionDocs(col); err != nil {
 			return err
 		}
 		_ = col.CloseVectorIndexPreparedSearchCache()
+	} else {
+		s.removeVectorSearcher(rec.StorageName)
 	}
 	if _, err := s.regCol.DeleteDocument([]byte(name)); err != nil {
 		return err
@@ -1380,10 +1437,11 @@ func (s *Service) SearchPoints(ctx context.Context, colName string, req SearchPo
 		return nil, err
 	}
 
-	// If post-filtered HNSW candidates yielded fewer than limit hits, fall back to
-	// wider HNSW or exact scoring over the narrowed allow-set so selective filters
-	// always achieve high recall.
-	if hasFilters && !exactIndexedOnly && len(results) < limit {
+	// If post-filtered HNSW candidates yielded fewer than limit hits (including when
+	// materialization discarded an indexed candidate due to whitespace mismatch),
+	// fall back to wider HNSW or exact scoring over the narrowed allow-set so
+	// selective filters always achieve high recall.
+	if hasFilters && len(results) < limit && (!exactIndexedOnly || len(results) < len(hits)) {
 		if allowSet != nil && len(allowSet.IDs) <= 4096 {
 			return s.exactScoreIDs(ctx, col, rec.Metric, req.Vector, allowSet.IDs, req.Filters, limit)
 		}

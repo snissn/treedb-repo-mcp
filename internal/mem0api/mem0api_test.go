@@ -838,4 +838,36 @@ func TestLazyBuildBatchedUpsertAndQuantizedFilteredParity(t *testing.T) {
 	if code != http.StatusOK || len(sResp["results"].([]any)) != 0 {
 		t.Fatalf("empty-filter search status=%d body=%v", code, sResp)
 	}
+
+	// Whitespace-padded scope ID regression: nearer " alice " point must not
+	// suppress exact "alice" point when searching with limit=1.
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections", map[string]any{
+		"name":        "ws_filter_col",
+		"vector_size": 4,
+		"metric":      "cosine",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("create ws_filter_col status=%d", code)
+	}
+	code, _ = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/ws_filter_col/upsert", map[string]any{
+		"points": []map[string]any{
+			{"id": "ws_near", "vector": []float32{1, 0, 0, 0}, "payload": map[string]any{"user_id": " alice "}},
+			{"id": "exact_match", "vector": []float32{0.8, 0.6, 0, 0}, "payload": map[string]any{"user_id": "alice"}},
+		},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("upsert ws_filter_col status=%d", code)
+	}
+	code, sResp = doJSON(t, srv, http.MethodPost, "/api/v1/mem0/collections/ws_filter_col/search", map[string]any{
+		"vector":  []float32{1, 0, 0, 0},
+		"limit":   1,
+		"filters": map[string]any{"user_id": "alice"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("ws_filter_col search status=%d body=%v", code, sResp)
+	}
+	hits = sResp["results"].([]any)
+	if len(hits) != 1 || hits[0].(map[string]any)["id"] != "exact_match" {
+		t.Fatalf("ws_filter_col search got %v, want exact_match", hits)
+	}
 }
