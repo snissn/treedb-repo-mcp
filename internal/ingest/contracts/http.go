@@ -165,6 +165,13 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 	return normalizeHTTPPath(raw, true, paramModeAll, false)
 }
 
+// NormalizeHTTPLookupPath normalizes a relative route-pattern lookup query
+// (e.g. "/users/" or "/users/:id"), keeping route parameter normalization while
+// preserving non-root trailing slashes for slash-sensitive frameworks.
+func NormalizeHTTPLookupPath(raw string) (string, []string) {
+	return normalizeHTTPPath(raw, true, paramModeAll, true)
+}
+
 // NormalizeHTTPURL normalizes a concrete consumer URL (e.g.
 // "https://svc/urn:uuid" or "https://svc/files/{param}"), preserving literal
 // colons, angle brackets, braces (%7B/%7D), and non-root trailing slashes
@@ -182,13 +189,14 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		return "/", nil
 	}
 
+	jsExprSyntax := paramMode == paramModeJSTemplate
 	if stripQuery {
 		// Strip leading scheme + authority (http://host/path, https://host/path)
 		// or protocol-relative authority (//host/path). Query/fragment are stripped
 		// before searching for the path slash so a query parameter containing "://"
 		// or "/" is never mistaken for the path.
 		if _, rest, ok := extractLeadingScheme(p); ok {
-			if q := indexTopLevelQueryOrFragment(rest); q >= 0 {
+			if q := indexTopLevelQueryOrFragment(rest, jsExprSyntax); q >= 0 {
 				rest = rest[:q]
 			}
 			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
@@ -198,7 +206,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 			}
 		} else if strings.HasPrefix(p, "//") && len(p) > 2 && p[2] != '/' {
 			rest := p[2:]
-			if q := indexTopLevelQueryOrFragment(rest); q >= 0 {
+			if q := indexTopLevelQueryOrFragment(rest, jsExprSyntax); q >= 0 {
 				rest = rest[:q]
 			}
 			host := rest
@@ -226,7 +234,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		// interpolations like ?id=${id} do not become path parameters, while
 		// ignoring `?`/`#` inside balanced `{...}` parameter regex constraints
 		// such as `/users/{id:(?:[0-9]+)}`.
-		if idx := indexTopLevelQueryOrFragment(p); idx >= 0 {
+		if idx := indexTopLevelQueryOrFragment(p, jsExprSyntax); idx >= 0 {
 			p = p[:idx]
 		}
 	}
@@ -294,7 +302,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 				continue
 			}
 			if p[i] == '$' && i+1 < len(p) && p[i+1] == '{' {
-				if closeIdx := findMatchingExprBrace(p, i+1); closeIdx > i+1 {
+				if closeIdx := findMatchingExprBrace(p, i+1, true); closeIdx > i+1 {
 					flushLit(&b, p[litStart:i])
 					expr := strings.TrimSpace(p[i+2 : closeIdx])
 					name := cleanParamExpr(expr)
@@ -324,7 +332,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 					i += 2
 					continue
 				}
-				if closeIdx := findMatchingExprBrace(p, i); closeIdx > i {
+				if closeIdx := findMatchingExprBrace(p, i, false); closeIdx > i {
 					expr := strings.TrimSpace(p[i+1 : closeIdx])
 					if cut := strings.IndexAny(expr, "!:"); cut >= 0 {
 						expr = strings.TrimSpace(expr[:cut])
@@ -429,6 +437,48 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 	return p, paramNames
 }
 
+// resolveFetchDotSegments applies WHATWG URL dot-segment resolution (`.` / `..`
+// and percent-encoded `%2e` variants) to a normalized Fetch consumer path.
+func resolveFetchDotSegments(p string) string {
+	if !strings.Contains(p, ".") && !strings.Contains(p, "%2e") && !strings.Contains(p, "%2E") {
+		return p
+	}
+	hadTrailingSlash := len(p) > 1 && strings.HasSuffix(p, "/")
+	rawSegs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	stack := make([]string, 0, len(rawSegs))
+	endedWithDot := false
+	for idx, seg := range rawSegs {
+		if seg == "" {
+			continue
+		}
+		isLast := idx == len(rawSegs)-1 || (idx == len(rawSegs)-2 && rawSegs[len(rawSegs)-1] == "")
+		if strings.EqualFold(seg, ".") || strings.EqualFold(seg, "%2e") {
+			if isLast {
+				endedWithDot = true
+			}
+			continue
+		}
+		if strings.EqualFold(seg, "..") || strings.EqualFold(seg, ".%2e") || strings.EqualFold(seg, "%2e.") || strings.EqualFold(seg, "%2e%2e") {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			if isLast {
+				endedWithDot = true
+			}
+			continue
+		}
+		stack = append(stack, seg)
+	}
+	if len(stack) == 0 {
+		return "/"
+	}
+	out := "/" + strings.Join(stack, "/")
+	if hadTrailingSlash || endedWithDot {
+		out += "/"
+	}
+	return out
+}
+
 // canonicalizePercentEscapes decodes valid %XX URL percent-escapes in a path
 // while preserving encoded slash segment boundaries (%2F/%2f -> %2F) and
 // leaving malformed escapes untouched.
@@ -479,9 +529,11 @@ func canonicalizePercentEscapes(p string) string {
 }
 
 // findMatchingExprBrace locates the closing `}` matching the `{` at openBrace,
-// skipping quoted string literals ('...', "...", `...` with nested `${...}`)
-// and nested `{...}` blocks inside template/f-string expressions.
-func findMatchingExprBrace(s string, openBrace int) int {
+// skipping quoted string literals and nested `{...}` blocks. When jsSyntax is
+// true, it also skips JS nested template literals, comments (`//`, `/* */`),
+// and regex literals; when false (e.g. Python f-strings), `//` is treated as
+// floor division rather than a comment.
+func findMatchingExprBrace(s string, openBrace int, jsSyntax bool) int {
 	if openBrace < 0 || openBrace >= len(s) || s[openBrace] != '{' {
 		return -1
 	}
@@ -502,13 +554,16 @@ func findMatchingExprBrace(s string, openBrace int) int {
 				}
 			}
 		case '`':
+			if !jsSyntax {
+				continue
+			}
 			for i++; i < len(s); i++ {
 				if s[i] == '\\' {
 					i++
 					continue
 				}
 				if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
-					if closeIdx := findMatchingExprBrace(s, i+1); closeIdx > i+1 {
+					if closeIdx := findMatchingExprBrace(s, i+1, true); closeIdx > i+1 {
 						i = closeIdx
 						continue
 					}
@@ -518,6 +573,9 @@ func findMatchingExprBrace(s string, openBrace int) int {
 				}
 			}
 		case '/':
+			if !jsSyntax {
+				continue
+			}
 			// Skip line comments, block comments, and JS regex literals (with character classes).
 			if i+1 < len(s) && s[i+1] == '/' {
 				for i += 2; i < len(s) && s[i] != '\n'; i++ {
@@ -607,7 +665,7 @@ func canStartJSRegexLiteral(s string, exprStart, pos int) bool {
 	return false
 }
 
-func indexTopLevelQueryOrFragment(p string) int {
+func indexTopLevelQueryOrFragment(p string, jsSyntax bool) int {
 	braceDepth := 0
 	parenDepth := 0
 	for i := 0; i < len(p); i++ {
@@ -617,7 +675,7 @@ func indexTopLevelQueryOrFragment(p string) int {
 		}
 		switch p[i] {
 		case '{':
-			if closeIdx := findMatchingExprBrace(p, i); closeIdx > i {
+			if closeIdx := findMatchingExprBrace(p, i, jsSyntax); closeIdx > i {
 				i = closeIdx
 				continue
 			}
@@ -1381,7 +1439,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			// Express/Fastify provider routes with top-level optional-parameter
 			// modifiers (e.g. `/users/:id?/edit`) represent multiple distinct
 			// paths and must not be truncated at `?` as if it were a query string.
-			if pat.role == RoleProvider && (framework == "express" || framework == "fastify") && indexTopLevelQueryOrFragment(rawPath) >= 0 {
+			if pat.role == RoleProvider && (framework == "express" || framework == "fastify") && indexTopLevelQueryOrFragment(rawPath, false) >= 0 {
 				continue
 			}
 
@@ -1402,6 +1460,9 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify"))
 			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, pMode, preserveTrailing)
+			if pat.isFetchCall {
+				normPath = resolveFetchDotSegments(normPath)
+			}
 			subtree := false
 			if isServeMuxProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)

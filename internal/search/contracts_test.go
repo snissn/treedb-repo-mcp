@@ -773,4 +773,24 @@ fetch('/users/');
 		t.Fatalf("expected LookupContract(GET /users) to include Express trailing-slash consumer /users/, err=%v p=%+v c=%+v b=%+v",
 			err, expLookupNoSlash.Providers, expLookupNoSlash.Consumers, expLookupNoSlash.Bridges)
 	}
+
+	// Relative-path LookupContract("/users/") preserves trailing slash for slash-sensitive Flask routes.
+	flaskSlashStore := openContractSearchStore(t)
+	if err := flaskSlashStore.ReplaceFileContracts("app.py", ingestcontracts.ExtractHTTPFromSource("python", "app.py", []byte(`
+from flask import Flask
+app = Flask(__name__)
+
+@app.get('/users/')
+def list_users():
+    return []
+
+requests.get('https://svc/users/')
+`))); err != nil {
+		t.Fatalf("store flask slash contracts: %v", err)
+	}
+	flaskSlashLookup, err := search.LookupContract([]search.RepoContractStore{{Repo: "acme/flask", Store: flaskSlashStore}}, "GET", "/users/")
+	if err != nil || len(flaskSlashLookup.Providers) != 1 || len(flaskSlashLookup.Consumers) != 1 || len(flaskSlashLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /users/) to find Flask /users/ provider+consumer+bridge, err=%v p=%+v c=%+v b=%+v",
+			err, flaskSlashLookup.Providers, flaskSlashLookup.Consumers, flaskSlashLookup.Bridges)
+	}
 }

@@ -128,7 +128,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 		if strings.Contains(qPath, "://") || strings.HasPrefix(qPath, "//") {
 			normPath, _ = ingestcontracts.NormalizeHTTPURL(qPath)
 		} else {
-			normPath, _ = ingestcontracts.NormalizeHTTPPath(qPath)
+			normPath, _ = ingestcontracts.NormalizeHTTPLookupPath(qPath)
 		}
 	}
 	normMethod := ""

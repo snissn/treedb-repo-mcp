@@ -2666,4 +2666,18 @@ requests.get('https://svc/users/')
 	if len(jrtGot) != 2 || jrtGot[0].Path != "/{param}/orders" || jrtGot[1].Path != "/orders" {
 		t.Fatalf("expected /${tenant}/orders -> /{param}/orders and ${API_URL}/orders -> /orders, got %+v", jrtGot)
 	}
+
+	// Python f-string floor division `//` must not be treated as a JS line comment.
+	pyFloorDiv := []byte(`requests.get(f"https://svc/buckets/{item_id // 100}/items")`)
+	pfdGot := ExtractHTTPFromSource("python", "floor_div.py", pyFloorDiv)
+	if len(pfdGot) != 1 || pfdGot[0].Path != "/buckets/{param}/items" {
+		t.Fatalf("expected Python f-string floor division -> /buckets/{param}/items, got %+v", pfdGot)
+	}
+
+	// Fetch resolves dot segments (including percent-encoded %2e%2e) before sending.
+	jsDotFetch := []byte("fetch('https://svc/api/../health');\nfetch('https://svc/api/%2e%2e/ready');\n")
+	jdfGot := ExtractHTTPFromSource("javascript", "dot_fetch.js", jsDotFetch)
+	if len(jdfGot) != 2 || jdfGot[0].Path != "/health" || jdfGot[1].Path != "/ready" {
+		t.Fatalf("expected Fetch dot segments -> /health and /ready, got %+v", jdfGot)
+	}
 }
