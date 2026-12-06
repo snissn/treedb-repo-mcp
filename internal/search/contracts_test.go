@@ -1030,4 +1030,21 @@ fetch('/files/a');
 	if err != nil || len(eccsReport.Bridges) != 0 {
 		t.Fatalf("expected 0 bridges for caseSensitive Express catch-all /Files/* vs /files/a, err=%v bridges=%+v", err, eccsReport.Bridges)
 	}
+
+	// Parameterized subtree provider (`mux.HandleFunc("GET /files/{id}/", h)`) requires
+	// a slash boundary, so `LookupContract("GET", "https://svc/files/42")` must not return it.
+	muxParamSubtree := openContractSearchStore(t)
+	if err := muxParamSubtree.ReplaceFileContracts("srv.go", ingestcontracts.ExtractHTTPFromSource("go", "srv.go", []byte(`
+package main
+func register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /files/{id}/", serveFile)
+}
+`))); err != nil {
+		t.Fatalf("store mux param subtree contracts: %v", err)
+	}
+	mpsLookup, err := search.LookupContract([]search.RepoContractStore{{Repo: "acme/mps", Store: muxParamSubtree}}, "GET", "https://svc/files/42")
+	if err != nil || len(mpsLookup.Providers) != 0 {
+		t.Fatalf("expected LookupContract(GET https://svc/files/42) to exclude parameterized subtree provider /files/{id}/, err=%v p=%+v",
+			err, mpsLookup.Providers)
+	}
 }

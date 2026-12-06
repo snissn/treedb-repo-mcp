@@ -5712,6 +5712,12 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 			}
 			continue
 		}
+		if isJSAccessorForKey(prop, "baseURL") {
+			hasBase = true
+			dynamic = true
+			baseURL = ""
+			continue
+		}
 		colon := strings.IndexByte(prop, ':')
 		if colon < 0 {
 			if jsObjectKeyMatches(prop, "baseURL") {
@@ -6049,6 +6055,11 @@ func parseJSObjectBoolProp(optArg, targetKey string) (val bool, known bool) {
 			continue
 		}
 		if strings.HasPrefix(prop, "...") {
+			val = false
+			known = false
+			continue
+		}
+		if isJSAccessorForKey(prop, targetKey) {
 			val = false
 			known = false
 			continue

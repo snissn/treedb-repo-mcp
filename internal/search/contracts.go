@@ -270,7 +270,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				return res, pErr
 			}
 			for _, r := range paramRecs {
-				if !methodMatchesQuery(r, normMethod) {
+				if providerRequiresSlashBoundary(r) || !methodMatchesQuery(r, normMethod) {
 					continue
 				}
 				if providerGetServesHead(r) {

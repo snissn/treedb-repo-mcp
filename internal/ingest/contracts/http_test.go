@@ -3007,4 +3007,14 @@ strictR.get('/a//d/', h3);
 	if len(edsGot) != 3 || edsGot[0].Path != "/a//b" || edsGot[1].Path != "/a//c" || edsGot[2].Path != "/a//d/" {
 		t.Fatalf("expected Express internal duplicate slashes preserved (/a//b, /a//c, /a//d/), got %+v", edsGot)
 	}
+
+	// Axios baseURL getter/accessor (alone or overriding an earlier static baseURL)
+	// marks the effective base dynamic so the consumer is conservatively omitted.
+	axiosAccessor := []byte(`
+axios.get('/users', { get baseURL() { return 'https://svc/v1'; } });
+axios.get('/orders', { baseURL: 'https://svc/v1', get baseURL() { return 'https://svc/v2'; } });
+`)
+	if aaGot := ExtractHTTPFromSource("javascript", "axios_accessor.js", axiosAccessor); len(aaGot) != 0 {
+		t.Fatalf("expected Axios baseURL accessor configs to omit consumers, got %+v", aaGot)
+	}
 }
