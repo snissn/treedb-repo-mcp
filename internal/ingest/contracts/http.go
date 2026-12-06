@@ -423,10 +423,15 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	// Collapse duplicate slashes.
-	p = multiSlashRE.ReplaceAllString(p, "/")
+	// Collapse duplicate slashes only when trailing/duplicate slashes are not
+	// preserved (e.g. generic NormalizeHTTPPath, Express/Koa/NestJS, ServeMux).
+	// Consumer URLs and slash-sensitive providers (Fastify, Flask/FastAPI,
+	// Gin/Echo/Chi) preserve internal empty segments (`/a//b` != `/a/b`).
+	if !preserveTrailingSlash {
+		p = multiSlashRE.ReplaceAllString(p, "/")
+	}
 	// Strip trailing slash except root (and exact-end ServeMux `/a/{$}` or
-	// concrete consumer URLs where trailing slash is semantically distinct).
+	// concrete consumer URLs / slash-sensitive providers).
 	keepTrailingSlash := hasExactEnd || (preserveTrailingSlash && len(p) > 1 && strings.HasSuffix(p, "/"))
 	if len(p) > 1 && !keepTrailingSlash {
 		p = strings.TrimRight(p, "/")
@@ -444,14 +449,15 @@ func resolveFetchDotSegments(p string) string {
 		return p
 	}
 	hadTrailingSlash := len(p) > 1 && strings.HasSuffix(p, "/")
-	rawSegs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	body := strings.TrimPrefix(p, "/")
+	if hadTrailingSlash {
+		body = strings.TrimSuffix(body, "/")
+	}
+	rawSegs := strings.Split(body, "/")
 	stack := make([]string, 0, len(rawSegs))
 	endedWithDot := false
 	for idx, seg := range rawSegs {
-		if seg == "" {
-			continue
-		}
-		isLast := idx == len(rawSegs)-1 || (idx == len(rawSegs)-2 && rawSegs[len(rawSegs)-1] == "")
+		isLast := idx == len(rawSegs)-1
 		if strings.EqualFold(seg, ".") || strings.EqualFold(seg, "%2e") {
 			if isLast {
 				endedWithDot = true

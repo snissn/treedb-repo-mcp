@@ -2680,4 +2680,15 @@ requests.get('https://svc/users/')
 	if len(jdfGot) != 2 || jdfGot[0].Path != "/health" || jdfGot[1].Path != "/ready" {
 		t.Fatalf("expected Fetch dot segments -> /health and /ready, got %+v", jdfGot)
 	}
+
+	// Slash-sensitive providers (Fastify) and consumer URLs preserve internal duplicate slashes (`/a//b` != `/a/b`).
+	fastifyDupSlash := []byte(`
+fastify.get('/a//b', handleDup);
+fetch('https://svc/a/b');
+fetch('https://svc/a//b');
+`)
+	fdsGot := ExtractHTTPFromSource("javascript", "dup_slash.js", fastifyDupSlash)
+	if len(fdsGot) != 3 || fdsGot[0].Path != "/a//b" || fdsGot[1].Path != "/a/b" || fdsGot[2].Path != "/a//b" {
+		t.Fatalf("expected Fastify /a//b and fetch /a/b vs /a//b to preserve duplicate slashes, got %+v", fdsGot)
+	}
 }
