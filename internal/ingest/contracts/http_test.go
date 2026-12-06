@@ -1816,4 +1816,57 @@ fastify.register(async function (app) {
 	if c, ok := fwByPath["/v1/docs"]; !ok || !c.Subtree || c.Framework != "fastify" {
 		t.Fatalf("expected Fastify plugin /docs/* -> Subtree=true Path='/v1/docs', got %+v", fwGot)
 	}
+
+	// Go outer receiver reassignment inside unconditional vs conditional inner blocks.
+	goReassign := []byte(`
+package main
+
+func register(r *gin.Engine, cond bool) {
+	api := r.Group("/v1")
+	{
+		api = r.Group("/v2")
+	}
+	api.GET("/users", h)
+
+	shadow := r.Group("/s1")
+	{
+		shadow := r.Group("/s2")
+		shadow.GET("/inner", h)
+	}
+	shadow.GET("/outer", h)
+
+	maybe := r.Group("/m1")
+	if cond {
+		maybe = r.Group("/m2")
+	}
+	maybe.GET("/ambiguous", h)
+}
+`)
+	grGot := ExtractHTTPFromSource("go", "reassign.go", goReassign)
+	grByID := make(map[string]HTTPContract, len(grGot))
+	for _, c := range grGot {
+		grByID[c.ContractID] = c
+	}
+	for _, want := range []string{"http::GET::/v2/users", "http::GET::/s2/inner", "http::GET::/s1/outer"} {
+		if _, ok := grByID[want]; !ok {
+			t.Fatalf("expected %s in %+v", want, grGot)
+		}
+	}
+	for _, bad := range []string{"http::GET::/v1/users", "http::GET::/m1/ambiguous", "http::GET::/m2/ambiguous"} {
+		if _, ok := grByID[bad]; ok {
+			t.Fatalf("unexpected stale/ambiguous contract %s in %+v", bad, grGot)
+		}
+	}
+
+	// Express mutable mount prefix with subsequent write must be treated as unresolved.
+	mutableMount := []byte(`
+const router = express.Router();
+router.get('/users', h);
+let p = '/v1';
+p = '/v2';
+app.use(p, router);
+`)
+	if mmGot := ExtractHTTPFromSource("javascript", "mutable_mount.js", mutableMount); len(mmGot) != 0 {
+		t.Fatalf("mutable Express mount prefix must not emit stale /v1/users, got %+v", mmGot)
+	}
 }

@@ -2301,11 +2301,12 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 	}
 
 	type groupEvent struct {
-		pos        int
-		isReset    bool
-		resetName  string
-		resetStart int
-		match      []int
+		pos         int
+		isReset     bool
+		resetName   string
+		resetStart  int
+		resetIsDecl bool
+		match       []int
 	}
 	groupAssignStarts := make(map[int]bool)
 	trackedNames := make(map[string]bool)
@@ -2328,7 +2329,7 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 				continue
 			}
 			chainStart := findGoReceiverStart(text, inLiteral, dotPos)
-			if lhs, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart); ok {
+			if lhs, _, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart); ok {
 				trackedNames[lhs] = true
 				// Record the assignment operator area so we don't emit a reset
 				// for this same `.Group(...)` assignment.
@@ -2362,10 +2363,11 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 				continue
 			}
 			events = append(events, groupEvent{
-				pos:        opStart,
-				isReset:    true,
-				resetName:  name,
-				resetStart: nameStart,
+				pos:         opStart,
+				isReset:     true,
+				resetName:   name,
+				resetStart:  nameStart,
+				resetIsDecl: text[opStart:opEnd] == ":=" || isGoVarDeclBefore(text, nameStart),
 			})
 		}
 	}
@@ -2377,12 +2379,13 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 	var bindings []goRouterGroupBinding
 	for _, ev := range events {
 		if ev.isReset {
-			scopeEnd := findEnclosingGoBlockEnd(text, inLiteral, ev.resetStart)
-			bindings = append(bindings, goRouterGroupBinding{
+			localScopeEnd := findEnclosingGoBlockEnd(text, inLiteral, ev.resetStart)
+			b := goRouterGroupBinding{
 				name:      ev.resetName,
 				assignPos: ev.pos,
-				scopeEnd:  scopeEnd,
-			})
+				scopeEnd:  localScopeEnd,
+			}
+			appendGoRouterGroupBinding(text, inLiteral, &bindings, b, ev.resetStart, ev.resetIsDecl)
 			continue
 		}
 		m := ev.match
@@ -2399,22 +2402,22 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 
 		if methodName == "Group" {
 			chainStart := findGoReceiverStart(text, inLiteral, dotPos)
-			lhs, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart)
+			lhs, isDecl, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart)
 			if !ok {
 				continue
 			}
-			scopeEnd := findEnclosingGoBlockEnd(text, inLiteral, chainStart)
+			localScopeEnd := findEnclosingGoBlockEnd(text, inLiteral, chainStart)
 			b := goRouterGroupBinding{
 				name:      lhs,
 				assignPos: closeParen + 1,
-				scopeEnd:  scopeEnd,
+				scopeEnd:  localScopeEnd,
 			}
 			if parentDyn || !argStatic {
 				b.dynamic = true
 			} else {
 				b.prefix = joinRoutePrefix(parentPrefix, argPrefix)
 			}
-			bindings = append(bindings, b)
+			appendGoRouterGroupBinding(text, inLiteral, &bindings, b, chainStart, isDecl)
 			continue
 		}
 
@@ -2587,20 +2590,22 @@ func findGoReceiverStart(text string, inLiteral []bool, dotPos int) int {
 	return pos
 }
 
-func parseGoGroupAssignLHS(text string, inLiteral []bool, chainStart int) (string, bool) {
+func parseGoGroupAssignLHS(text string, inLiteral []bool, chainStart int) (string, bool, bool) {
 	i := chainStart - 1
 	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
 		i--
 	}
 	if i < 0 || text[i] != '=' {
-		return "", false
+		return "", false, false
 	}
+	isDecl := false
 	if i > 0 {
 		prev := text[i-1]
 		if prev == '=' || prev == '!' || prev == '<' || prev == '>' {
-			return "", false
+			return "", false, false
 		}
 		if prev == ':' {
+			isDecl = true
 			i--
 		}
 	}
@@ -2609,20 +2614,86 @@ func parseGoGroupAssignLHS(text string, inLiteral []bool, chainStart int) (strin
 		i--
 	}
 	if i < 0 || !isGoIdentPart(text[i]) {
-		return "", false
+		return "", false, false
 	}
 	end := i + 1
 	for i >= 0 && (isGoIdentPart(text[i]) || text[i] == '.') {
 		i--
 	}
-	lhs := strings.TrimLeft(text[i+1:end], ".")
+	lhsStart := i + 1
+	lhs := strings.TrimLeft(text[lhsStart:end], ".")
 	if lhs == "" || !isGoIdentStart(lhs[0]) {
-		return "", false
+		return "", false, false
 	}
-	if i+1 < len(inLiteral) && inLiteral[i+1] {
-		return "", false
+	if lhsStart < len(inLiteral) && inLiteral[lhsStart] {
+		return "", false, false
 	}
-	return lhs, true
+	if !isDecl && isGoVarDeclBefore(text, lhsStart) {
+		isDecl = true
+	}
+	return lhs, isDecl, true
+}
+
+func isGoVarDeclBefore(text string, identStart int) bool {
+	i := identStart - 1
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t') {
+		i--
+	}
+	if i < 2 || text[i-2:i+1] != "var" {
+		return false
+	}
+	if i >= 3 && isGoIdentPart(text[i-3]) {
+		return false
+	}
+	return true
+}
+
+func appendGoRouterGroupBinding(text string, inLiteral []bool, bindings *[]goRouterGroupBinding, b goRouterGroupBinding, stmtPos int, isDecl bool) {
+	if !isDecl {
+		outerScopeEnd := -1
+		for i := len(*bindings) - 1; i >= 0; i-- {
+			prev := (*bindings)[i]
+			if prev.name == b.name && prev.assignPos <= b.assignPos && b.assignPos <= prev.scopeEnd {
+				outerScopeEnd = prev.scopeEnd
+				break
+			}
+		}
+		if outerScopeEnd > b.scopeEnd {
+			if isUnconditionalGoReassignment(text, inLiteral, stmtPos, outerScopeEnd) {
+				b.scopeEnd = outerScopeEnd
+			} else {
+				localEnd := b.scopeEnd
+				*bindings = append(*bindings, b)
+				*bindings = append(*bindings, goRouterGroupBinding{
+					name:      b.name,
+					assignPos: localEnd,
+					scopeEnd:  outerScopeEnd,
+					dynamic:   true,
+				})
+				return
+			}
+		}
+	}
+	*bindings = append(*bindings, b)
+}
+
+func isUnconditionalGoReassignment(text string, inLiteral []bool, pos, outerScopeEnd int) bool {
+	cur := pos
+	for cur > 0 {
+		openBrace, closeBrace := findEnclosingGoBlockBounds(text, inLiteral, cur)
+		if openBrace < 0 || closeBrace >= outerScopeEnd {
+			return true
+		}
+		i := openBrace - 1
+		for i >= 0 && (text[i] == ' ' || text[i] == '\t') {
+			i--
+		}
+		if i >= 0 && text[i] != '\n' && text[i] != '\r' && text[i] != '{' && text[i] != '}' && text[i] != ';' {
+			return false
+		}
+		cur = openBrace
+	}
+	return true
 }
 
 func parseChiRouteCallback(text string, inLiteral []bool, openParen, closeParen int) (paramName string, bodyStart, bodyEnd int, ok bool) {
@@ -2759,7 +2830,7 @@ func findMatchingCloseBrace(text string, inLiteral []bool, openBrace int) int {
 	return -1
 }
 
-func findEnclosingGoBlockEnd(text string, inLiteral []bool, pos int) int {
+func findEnclosingGoBlockBounds(text string, inLiteral []bool, pos int) (int, int) {
 	depth := 0
 	for i := pos - 1; i >= 0; i-- {
 		if i < len(inLiteral) && inLiteral[i] {
@@ -2770,14 +2841,19 @@ func findEnclosingGoBlockEnd(text string, inLiteral []bool, pos int) int {
 		} else if text[i] == '{' {
 			if depth == 0 {
 				if end := findMatchingCloseBrace(text, inLiteral, i); end >= 0 {
-					return end
+					return i, end
 				}
-				return len(text)
+				return i, len(text)
 			}
 			depth--
 		}
 	}
-	return len(text)
+	return -1, len(text)
+}
+
+func findEnclosingGoBlockEnd(text string, inLiteral []bool, pos int) int {
+	_, end := findEnclosingGoBlockBounds(text, inLiteral, pos)
+	return end
 }
 
 func findMatchingCloseBracket(text string, inLiteral []bool, openBracket int) int {
@@ -3512,16 +3588,20 @@ func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int
 
 // resolveExpressFirstArgBinding resolves a same-file `const/let/var <ident> = <rhs>`
 // binding for the first argument of `app.use(ident, router)`. A unique static
-// string literal resolves as a static mount prefix; a function/arrow/middleware
-// binding resolves as pathless middleware; any other non-middleware expression
-// is treated as a dynamic mount path.
+// string literal without subsequent writes resolves as a static mount prefix;
+// a function/arrow/middleware binding without writes resolves as pathless
+// middleware; any mutable/reassigned or non-middleware expression is treated
+// as a dynamic mount path.
 func resolveExpressFirstArgBinding(text string, inLiteral []bool, ident string) (prefix string, isStaticPrefix bool, isDynamicPath bool) {
-	re := regexp.MustCompile(`(?m)\b(?:const|let|var)\s+` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n;]+)`)
-	locs := re.FindAllStringSubmatchIndex(text, -1)
+	quotedIdent := regexp.QuoteMeta(ident)
+	declRE := regexp.MustCompile(`(?m)\b(?:const|let|var)\s+(` + quotedIdent + `)\b(?:\s*=\s*([^\n;]+))?`)
+	locs := declRE.FindAllStringSubmatchIndex(text, -1)
 	var rhs string
+	declIdentPos := -1
 	found := 0
+	hasInit := false
 	for _, m := range locs {
-		if len(m) < 4 {
+		if len(m) < 6 {
 			continue
 		}
 		if m[0] < len(inLiteral) && inLiteral[m[0]] {
@@ -3531,10 +3611,34 @@ func resolveExpressFirstArgBinding(text string, inLiteral []bool, ident string) 
 		if found > 1 {
 			return "", false, true
 		}
-		rhs = strings.TrimSpace(text[m[2]:m[3]])
+		declIdentPos = m[2]
+		if m[4] >= 0 && m[5] >= 0 {
+			hasInit = true
+			rhs = strings.TrimSpace(text[m[4]:m[5]])
+		}
+	}
+	// Check for any subsequent assignment/reassignment to `ident` (e.g. `p = '/v2'`,
+	// `p += '/v2'`, `p ??= '/v2'`), excluding property assignments like `obj.p = ...`
+	// and comparisons (`==`, `===`, `=>`).
+	writeRE := regexp.MustCompile(`(?m)(?:^|[^.\w$])(` + quotedIdent + `)\s*(?:[+\-*/%&|^]?=|&&=|\|\|=|\?\?=)(?:[^=>]|$)`)
+	for _, wm := range writeRE.FindAllStringSubmatchIndex(text, -1) {
+		if len(wm) < 4 {
+			continue
+		}
+		identPos := wm[2]
+		if identPos < len(inLiteral) && inLiteral[identPos] {
+			continue
+		}
+		if identPos == declIdentPos {
+			continue
+		}
+		return "", false, true
 	}
 	if found != 1 {
 		return "", false, false
+	}
+	if !hasInit {
+		return "", false, true
 	}
 	if val, ok := parseStaticJSStringLiteral(rhs); ok {
 		return val, true, false
