@@ -2795,4 +2795,43 @@ def search_rest(rest: str):
 	if len(jntGot) != 1 || jntGot[0].Path != "/users/{param}/details" {
 		t.Fatalf("expected nested template literal consumer -> /users/{param}/details, got %+v", jntGot)
 	}
+
+	// Python catch-all recognition is restricted to the resolved framework:
+	// Flask does not treat `{rest:path}` as a catch-all, and FastAPI does not treat `<path:rest>` as a catch-all.
+	flaskBraceCatch := []byte(`
+from flask import Flask
+app = Flask(__name__)
+
+@app.get('/files/{rest:path}')
+def get_literal():
+    return {}
+`)
+	fbcGot := ExtractHTTPFromSource("python", "flask_brace_catch.py", flaskBraceCatch)
+	if len(fbcGot) != 1 || fbcGot[0].Subtree || fbcGot[0].Path != "/files/%7Brest:path%7D" {
+		t.Fatalf("expected Flask /files/{rest:path} to stay literal non-subtree, got %+v", fbcGot)
+	}
+	fastapiAngleCatch := []byte(`
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get('/files/<path:rest>')
+def get_angle():
+    return {}
+`)
+	facGot := ExtractHTTPFromSource("python", "fastapi_angle_catch.py", fastapiAngleCatch)
+	if len(facGot) != 1 || facGot[0].Subtree || facGot[0].Path != "/files/<path:rest>" {
+		t.Fatalf("expected FastAPI /files/<path:rest> to stay literal non-subtree, got %+v", facGot)
+	}
+
+	// Fastify HEAD option scanning uses last-write-wins and treats later spreads as overriding.
+	fastifySpread := []byte(`
+const opts = { exposeHeadRoute: true };
+fastify.get('/health', { exposeHeadRoute: false, ...opts }, handleHealth);
+const srv = Fastify({ exposeHeadRoutes: false, ...serverOpts });
+srv.get('/ready', handleReady);
+`)
+	fsGot := ExtractHTTPFromSource("javascript", "fastify_spread.js", fastifySpread)
+	if len(fsGot) != 2 || fsGot[0].NoImplicitHead || fsGot[1].NoImplicitHead {
+		t.Fatalf("expected later spreads in Fastify HEAD options to leave NoImplicitHead=false, got %+v", fsGot)
+	}
 }

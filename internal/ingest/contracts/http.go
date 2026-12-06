@@ -1650,10 +1650,19 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			} else if normLang == "python" && pat.role == RoleProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
-				if cm := pyPathCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 4 {
+				var cm []string
+				switch framework {
+				case "fastapi":
+					cm = pyBraceCatchAllRE.FindStringSubmatch(trimmedRaw)
+				case "flask", "django":
+					cm = pyAngleCatchAllRE.FindStringSubmatch(trimmedRaw)
+				default:
+					cm = pyPathCatchAllRE.FindStringSubmatch(trimmedRaw)
+				}
+				if len(cm) >= 3 {
 					prefixRaw := cm[1]
 					catchAllName := cm[2]
-					if catchAllName == "" {
+					if catchAllName == "" && len(cm) >= 4 {
 						catchAllName = cm[3]
 					}
 					if prefixRaw == "" {
@@ -4250,6 +4259,8 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 var (
 	ginCatchAllRE     = regexp.MustCompile(`^(.*)/\*([A-Za-z_][A-Za-z0-9_]*)?$`)
 	pyPathCatchAllRE  = regexp.MustCompile(`^(.*)/(?:<path:([A-Za-z_][A-Za-z0-9_]*)>|\{([A-Za-z_][A-Za-z0-9_]*):path\})$`)
+	pyAngleCatchAllRE = regexp.MustCompile(`^(.*)/<path:([A-Za-z_][A-Za-z0-9_]*)>$`)
+	pyBraceCatchAllRE = regexp.MustCompile(`^(.*)/\{([A-Za-z_][A-Za-z0-9_]*):path\}$`)
 	fastifyRegisterRE = regexp.MustCompile(`\.register\s*\(`)
 	goNewReqWithCtxRE = regexp.MustCompile(`\bhttp\.NewRequestWithContext\s*\(`)
 )
@@ -5511,6 +5522,51 @@ func findFastifyInstanceNames(text string, inLiteral []bool) map[string]bool {
 	return out
 }
 
+// parseJSObjectBoolProp scans a top-level JS object literal with last-write-wins
+// semantics for boolean property `targetKey`. Any later spread (`...opts`) or
+// dynamic assignment resets the property to unknown.
+func parseJSObjectBoolProp(optArg, targetKey string) (val bool, known bool) {
+	if !isSingleBalancedJSObjectLiteral(optArg) {
+		return false, false
+	}
+	inner := strings.TrimSpace(optArg[1 : len(optArg)-1])
+	for _, prop := range splitTopLevelComma(inner) {
+		prop = strings.TrimSpace(prop)
+		if prop == "" {
+			continue
+		}
+		if strings.HasPrefix(prop, "...") {
+			val = false
+			known = false
+			continue
+		}
+		colon := strings.IndexByte(prop, ':')
+		if colon < 0 {
+			if jsObjectKeyMatches(prop, targetKey) {
+				val = false
+				known = false
+			}
+			continue
+		}
+		key := strings.TrimSpace(prop[:colon])
+		if jsObjectKeyMatches(key, targetKey) {
+			rawVal := strings.TrimSpace(prop[colon+1:])
+			switch rawVal {
+			case "false":
+				val = false
+				known = true
+			case "true":
+				val = true
+				known = true
+			default:
+				val = false
+				known = false
+			}
+		}
+	}
+	return val, known
+}
+
 // fastifyRouteDisablesHead reports whether a Fastify route registration opts
 // out of automatic sibling HEAD route generation via `{ exposeHeadRoute: false }`
 // or an instance-scoped `const <recv> = Fastify({ exposeHeadRoutes: false })`.
@@ -5518,26 +5574,8 @@ func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, 
 	if args, ok := scanBalancedCallArgs(text, afterQuotePos); ok {
 		segs := splitTopLevelComma(args)
 		if len(segs) >= 2 {
-			optArg := strings.TrimSpace(segs[1])
-			if isSingleBalancedJSObjectLiteral(optArg) {
-				inner := strings.TrimSpace(optArg[1 : len(optArg)-1])
-				for _, prop := range splitTopLevelComma(inner) {
-					prop = strings.TrimSpace(prop)
-					colon := strings.IndexByte(prop, ':')
-					if colon < 0 {
-						continue
-					}
-					key := strings.TrimSpace(prop[:colon])
-					if jsObjectKeyMatches(key, "exposeHeadRoute") {
-						val := strings.TrimSpace(prop[colon+1:])
-						if val == "false" {
-							return true
-						}
-						if val == "true" {
-							return false
-						}
-					}
-				}
+			if val, known := parseJSObjectBoolProp(strings.TrimSpace(segs[1]), "exposeHeadRoute"); known {
+				return !val
 			}
 		}
 	}
@@ -5551,26 +5589,8 @@ func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, 
 			if ctorArgs, ok := scanBalancedCallArgs(text, loc[1]); ok {
 				segs := splitTopLevelComma(ctorArgs)
 				if len(segs) >= 1 {
-					optArg := strings.TrimSpace(segs[0])
-					if isSingleBalancedJSObjectLiteral(optArg) {
-						inner := strings.TrimSpace(optArg[1 : len(optArg)-1])
-						for _, prop := range splitTopLevelComma(inner) {
-							prop = strings.TrimSpace(prop)
-							colon := strings.IndexByte(prop, ':')
-							if colon < 0 {
-								continue
-							}
-							key := strings.TrimSpace(prop[:colon])
-							if jsObjectKeyMatches(key, "exposeHeadRoutes") {
-								val := strings.TrimSpace(prop[colon+1:])
-								if val == "false" {
-									return true
-								}
-								if val == "true" {
-									return false
-								}
-							}
-						}
+					if val, known := parseJSObjectBoolProp(strings.TrimSpace(segs[0]), "exposeHeadRoutes"); known {
+						return !val
 					}
 				}
 			}
