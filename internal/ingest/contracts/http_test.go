@@ -626,7 +626,7 @@ async function clients(id: string, cfg: any) {
   await fetch('/items/'.concat(id));
 
   await axios.get('/users');
-  await axios.get('/orgs', cfg);
+  await axios.get('/orgs', { headers: {} });
   await fetch(` + "`/users/${id}`" + `);
   await fetch('/sessions', { method: 'POST' });
 }
@@ -2971,5 +2971,27 @@ axios.get('/orders', { ...dynamicCfg });
 	asbGot := ExtractHTTPFromSource("javascript", "axios_spread_base.js", axiosSpreadBase)
 	if len(asbGot) != 1 || asbGot[0].Path != "/api/users" {
 		t.Fatalf("expected inline spread baseURL -> /api/users and unresolved spread omitted, got %+v", asbGot)
+	}
+
+	// Unresolved Axios config identifier (`axios.get('/users', opts)`) is conservatively omitted.
+	axiosIdentCfg := []byte(`
+const opts = { baseURL: 'https://svc/api' };
+axios.get('/users', opts);
+`)
+	if aicGot := ExtractHTTPFromSource("javascript", "axios_ident_cfg.js", axiosIdentCfg); len(aicGot) != 0 {
+		t.Fatalf("expected unresolved Axios config identifier to omit consumer, got %+v", aicGot)
+	}
+
+	// Express routing flags are scoped lexically so an unrelated nested router's options do not leak.
+	scopedExpFlags := []byte(`
+const router = express.Router();
+router.get('/Users', listUsers);
+function other() {
+	const router = express.Router({ caseSensitive: true, strict: true });
+}
+`)
+	sefGot := ExtractHTTPFromSource("javascript", "scoped_exp_flags.js", scopedExpFlags)
+	if len(sefGot) != 1 || sefGot[0].CaseSensitive || sefGot[0].StrictTrailingSlash {
+		t.Fatalf("expected outer Express router to keep default CaseSensitive=false, StrictTrailingSlash=false, got %+v", sefGot)
 	}
 }

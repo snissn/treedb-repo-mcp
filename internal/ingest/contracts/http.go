@@ -1705,7 +1705,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			strictTrailingSlash := false
 			if framework == "express" && pat.role == RoleProvider {
 				recv := extractSubmatch(text, m, pat.receiverGrp)
-				caseSensitive, strictTrailingSlash = expressReceiverRoutingFlags(text, inLiteral, recv)
+				caseSensitive, strictTrailingSlash = expressReceiverRoutingFlags(text, inLiteral, recv, matchStart)
 			}
 			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify" || strictTrailingSlash))
 			normInput := rawPath
@@ -5666,6 +5666,12 @@ func resolveAxiosRequestBaseURL(text string, afterQuotePos int, verb string) (ba
 		return "", false, false
 	}
 	cfgArg := strings.TrimSpace(segs[cfgIdx])
+	if cfgArg == "" || cfgArg == "undefined" || cfgArg == "null" {
+		return "", false, false
+	}
+	if !isSingleBalancedJSObjectLiteral(cfgArg) {
+		return "", true, true
+	}
 	return resolveAxiosBaseURLFromObject(cfgArg, 0)
 }
 
@@ -5916,8 +5922,9 @@ func isActiveJSHTTPClientBinding(bindings []jsClientBinding, name string, siteOf
 
 // expressReceiverRoutingFlags inspects same-file Express router/app options
 // (`Router({ caseSensitive: true, strict: true })`, `app.enable('case sensitive routing')`,
-// `app.set('case sensitive routing', true)`, and `strict routing`) for receiver `recv`.
-func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string) (caseSensitive bool, strictSlash bool) {
+// `app.set('case sensitive routing', true)`, and `strict routing`) for receiver `recv`
+// within the lexical scope enclosing `siteOffset`.
+func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string, siteOffset int) (caseSensitive bool, strictSlash bool) {
 	if recv == "" {
 		return false, false
 	}
@@ -5925,21 +5932,52 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string) (ca
 		!strings.Contains(text, "strict") {
 		return false, false
 	}
+	scopeBoundsFor := func(pos int) (int, int) {
+		depth := 0
+		for i := pos - 1; i >= 0; i-- {
+			if i < len(inLiteral) && inLiteral[i] {
+				continue
+			}
+			if text[i] == '}' {
+				depth++
+			} else if text[i] == '{' {
+				if depth == 0 {
+					if closeB := findMatchingCloseBrace(text, inLiteral, i); closeB >= 0 {
+						return i, closeB
+					}
+					return i, len(text)
+				}
+				depth--
+			}
+		}
+		return 0, len(text)
+	}
 	quoted := regexp.QuoteMeta(recv)
 	ctorRE := regexp.MustCompile(`\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:[A-Za-z_$][\w$]*\.)?Router\s*\(`)
+	bestDeclPos := -1
+	bestScopeStart := 0
+	bestScopeEnd := len(text)
 	for _, loc := range ctorRE.FindAllStringIndex(text, -1) {
 		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
 			continue
 		}
-		if args, ok := scanBalancedCallArgs(text, loc[1]); ok {
-			segs := splitTopLevelComma(args)
-			if len(segs) >= 1 {
-				optArg := strings.TrimSpace(segs[0])
-				if val, known := parseJSObjectBoolProp(optArg, "caseSensitive"); known {
-					caseSensitive = val
-				}
-				if val, known := parseJSObjectBoolProp(optArg, "strict"); known {
-					strictSlash = val
+		sStart, sEnd := scopeBoundsFor(loc[0])
+		if loc[0] < siteOffset && siteOffset <= sEnd && loc[0] > bestDeclPos {
+			bestDeclPos = loc[0]
+			bestScopeStart = sStart
+			bestScopeEnd = sEnd
+			caseSensitive = false
+			strictSlash = false
+			if args, ok := scanBalancedCallArgs(text, loc[1]); ok {
+				segs := splitTopLevelComma(args)
+				if len(segs) >= 1 {
+					optArg := strings.TrimSpace(segs[0])
+					if val, known := parseJSObjectBoolProp(optArg, "caseSensitive"); known {
+						caseSensitive = val
+					}
+					if val, known := parseJSObjectBoolProp(optArg, "strict"); known {
+						strictSlash = val
+					}
 				}
 			}
 		}
@@ -5950,7 +5988,12 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string) (ca
 			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
 				continue
 			}
-			caseSensitive = true
+			if loc[0] >= bestScopeStart && loc[0] <= bestScopeEnd {
+				_, callScopeEnd := scopeBoundsFor(loc[0])
+				if siteOffset <= callScopeEnd {
+					caseSensitive = true
+				}
+			}
 		}
 	}
 	if strings.Contains(text, "strict routing") {
@@ -5959,7 +6002,12 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string) (ca
 			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
 				continue
 			}
-			strictSlash = true
+			if loc[0] >= bestScopeStart && loc[0] <= bestScopeEnd {
+				_, callScopeEnd := scopeBoundsFor(loc[0])
+				if siteOffset <= callScopeEnd {
+					strictSlash = true
+				}
+			}
 		}
 	}
 	return caseSensitive, strictSlash
