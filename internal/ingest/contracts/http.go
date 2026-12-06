@@ -162,17 +162,18 @@ const (
 )
 
 func NormalizeHTTPPath(raw string) (string, []string) {
-	return normalizeHTTPPath(raw, true, paramModeAll)
+	return normalizeHTTPPath(raw, true, paramModeAll, false)
 }
 
 // NormalizeHTTPURL normalizes a concrete consumer URL (e.g.
-// "https://svc/urn:uuid"), preserving literal colons and angle brackets while
-// still stripping scheme/authority/query and normalizing brace interpolations.
+// "https://svc/urn:uuid" or "https://svc/files/{param}"), preserving literal
+// colons, angle brackets, braces (%7B/%7D), and non-root trailing slashes
+// while stripping scheme/authority/query.
 func NormalizeHTTPURL(raw string) (string, []string) {
-	return normalizeHTTPPath(raw, true, paramModeBraceOnly)
+	return normalizeHTTPPath(raw, true, paramModeLiteral, true)
 }
 
-func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (string, []string) {
+func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool) (string, []string) {
 	p := strings.TrimSpace(raw)
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
 		p = strings.TrimSpace(p[1 : len(p)-1])
@@ -226,8 +227,11 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 		}
 	}
 
-	// Strip Go 1.22+ ServeMux exact-end anchor /{$} before param normalization.
+	// Strip Go 1.22+ ServeMux exact-end anchor /{$} before param normalization,
+	// preserving the trailing slash for non-root exact-end paths (e.g. `/a/{$}` -> `/a/`).
+	hasExactEnd := false
 	if (paramMode == paramModeAll || paramMode == paramModeBraceOnly) && netHTTPExactEndRE.MatchString(p) {
+		hasExactEnd = true
 		p = netHTTPExactEndRE.ReplaceAllString(p, "/")
 	}
 
@@ -407,8 +411,10 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 	}
 	// Collapse duplicate slashes.
 	p = multiSlashRE.ReplaceAllString(p, "/")
-	// Strip trailing slash except root.
-	if len(p) > 1 {
+	// Strip trailing slash except root (and exact-end ServeMux `/a/{$}` or
+	// concrete consumer URLs where trailing slash is semantically distinct).
+	keepTrailingSlash := hasExactEnd || (preserveTrailingSlash && len(p) > 1 && strings.HasSuffix(p, "/"))
+	if len(p) > 1 && !keepTrailingSlash {
 		p = strings.TrimRight(p, "/")
 		if p == "" {
 			p = "/"
@@ -1388,7 +1394,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					}
 				}
 			}
-			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, pMode)
+			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, pMode, pat.role == RoleConsumer)
 			subtree := false
 			if isServeMuxProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
@@ -1397,7 +1403,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					if prefixRaw == "" {
 						normPath = "/"
 					} else {
-						normPath, _ = normalizeHTTPPath(prefixRaw, false, paramModeBraceOnly)
+						normPath, _ = normalizeHTTPPath(prefixRaw, false, paramModeBraceOnly, false)
 					}
 					subtree = true
 				} else if strings.HasSuffix(trimmedRaw, "/") {
@@ -1531,7 +1537,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if !ok || !isLikelyHTTPConsumerTarget(rawURL) {
 				continue
 			}
-			normPath, paramNames := normalizeHTTPPath(rawURL, true, paramModeLiteral)
+			normPath, paramNames := normalizeHTTPPath(rawURL, true, paramModeLiteral, true)
 			normMethod := NormalizeHTTPMethod(verb)
 			if normMethod == "" {
 				continue
@@ -5317,8 +5323,29 @@ func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, 
 				continue
 			}
 			if ctorArgs, ok := scanBalancedCallArgs(text, loc[1]); ok {
-				if strings.Contains(ctorArgs, "exposeHeadRoutes") && regexp.MustCompile(`\bexposeHeadRoutes\s*:\s*false\b`).MatchString(ctorArgs) {
-					return true
+				segs := splitTopLevelComma(ctorArgs)
+				if len(segs) >= 1 {
+					optArg := strings.TrimSpace(segs[0])
+					if isSingleBalancedJSObjectLiteral(optArg) {
+						inner := strings.TrimSpace(optArg[1 : len(optArg)-1])
+						for _, prop := range splitTopLevelComma(inner) {
+							prop = strings.TrimSpace(prop)
+							colon := strings.IndexByte(prop, ':')
+							if colon < 0 {
+								continue
+							}
+							key := strings.TrimSpace(prop[:colon])
+							if jsObjectKeyMatches(key, "exposeHeadRoutes") {
+								val := strings.TrimSpace(prop[colon+1:])
+								if val == "false" {
+									return true
+								}
+								if val == "true" {
+									return false
+								}
+							}
+						}
+					}
 				}
 			}
 		}

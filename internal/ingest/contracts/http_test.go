@@ -2597,4 +2597,39 @@ fetch('https://svc/items', { method: 'post' });
 	if len(jfpGot) != 2 || jfpGot[0].ContractID != "http::PATCH::/orders-ok" || jfpGot[1].ContractID != "http::POST::/items" {
 		t.Fatalf("expected fetch lowercase 'patch' to be rejected while 'PATCH' and 'post' succeed, got %+v", jfpGot)
 	}
+
+	// Quoted Fastify server-wide option key `'exposeHeadRoutes': false` must suppress implicit HEAD.
+	fastifyQuotedOpt := []byte(`
+const fastify = Fastify({ 'exposeHeadRoutes': false });
+fastify.get('/health', handleHealth);
+`)
+	fqoGot := ExtractHTTPFromSource("javascript", "fastify_quoted_opt.js", fastifyQuotedOpt)
+	if len(fqoGot) != 1 || !fqoGot[0].NoImplicitHead {
+		t.Fatalf("expected quoted 'exposeHeadRoutes': false to set NoImplicitHead=true, got %+v", fqoGot)
+	}
+
+	// Exact-end ServeMux `/a/{$}` preserves trailing slash `/a/` distinct from POST `/a`.
+	goExactSlash := []byte(`package main
+import "net/http"
+func init() {
+	http.HandleFunc("POST /a/{$}", handleExactA)
+	http.Post("https://svc/a", "text/plain", nil)
+	http.Post("https://svc/a/", "text/plain", nil)
+}
+`)
+	gesGot := ExtractHTTPFromSource("go", "exact_slash.go", goExactSlash)
+	if len(gesGot) != 3 {
+		t.Fatalf("expected 3 contracts for exact-end /a/{$} test, got %+v", gesGot)
+	}
+	if gesGot[0].Path != "/a/" || gesGot[1].Path != "/a" || gesGot[2].Path != "/a/" {
+		t.Fatalf("expected provider=/a/, consumer1=/a, consumer2=/a/, got %+v", gesGot)
+	}
+
+	// NormalizeHTTPURL preserves literal braces as %7B/%7D and non-root trailing slashes.
+	if got, _ := NormalizeHTTPURL("https://svc/files/{param}"); got != "/files/%7Bparam%7D" {
+		t.Fatalf("NormalizeHTTPURL(https://svc/files/{param}) = %q, want /files/%%7Bparam%%7D", got)
+	}
+	if got, _ := NormalizeHTTPURL("https://svc/a/"); got != "/a/" {
+		t.Fatalf("NormalizeHTTPURL(https://svc/a/) = %q, want /a/", got)
+	}
 }
