@@ -1579,4 +1579,14 @@ def static_const():
 			t.Fatalf("unpacked kwargs or conditional const must not fabricate %s: %+v", bad, pyUnpackGot)
 		}
 	}
+
+	fastifyAppSrc := []byte(`
+fastify.register(async function (app) {
+	app.get('/users', listUsers);
+}, { prefix: '/v1' });
+`)
+	fastifyAppGot := ExtractHTTPFromSource("javascript", "plugin.js", fastifyAppSrc)
+	if len(fastifyAppGot) != 1 || fastifyAppGot[0].Path != "/v1/users" || fastifyAppGot[0].Framework != "fastify" {
+		t.Fatalf("expected Fastify plugin callback receiver 'app' to emit fastify /v1/users, got %+v", fastifyAppGot)
+	}
 }

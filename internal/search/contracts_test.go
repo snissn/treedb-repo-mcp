@@ -437,4 +437,42 @@ fetch('/files/report.json');
 	if len(embLookup.Providers) != 1 || embLookup.Providers[0].HandlerName != "serveJSON" || len(embLookup.Bridges) != 1 {
 		t.Fatalf("expected serveJSON provider and bridge in LookupContract, got providers=%+v bridges=%+v", embLookup.Providers, embLookup.Bridges)
 	}
+
+	// Deep (>6-segment) consumer `/v1/orgs/acme/repos/repo/items/42` must still
+	// match 3-parameter provider `/v1/orgs/:org/repos/:repo/items/:id`.
+	deepBackend := openContractSearchStore(t)
+	deepFrontend := openContractSearchStore(t)
+	if err := deepBackend.ReplaceFileContracts("deep.go", ingestcontracts.ExtractHTTPFromSource("go", "deep.go", []byte(`package api
+import "github.com/gin-gonic/gin"
+func mount(r *gin.Engine) {
+	r.GET("/v1/orgs/:org/repos/:repo/items/:id", getDeepItem)
+}
+`))); err != nil {
+		t.Fatalf("store deep backend: %v", err)
+	}
+	if err := deepFrontend.ReplaceFileContracts("deep.ts", ingestcontracts.ExtractHTTPFromSource("typescript", "deep.ts", []byte(`
+export async function load() {
+	await fetch('/v1/orgs/acme/repos/repo/items/42');
+}
+`))); err != nil {
+		t.Fatalf("store deep frontend: %v", err)
+	}
+	deepStores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: deepBackend},
+		{Repo: "acme/frontend", Store: deepFrontend},
+	}
+	deepReport, err := search.CrossRepoContractBridges(deepStores, search.CrossRepoMatchOptions{})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges deep: %v", err)
+	}
+	if len(deepReport.Bridges) != 1 || deepReport.Bridges[0].Provider.HandlerName != "getDeepItem" {
+		t.Fatalf("expected 1 deep multi-param bridge, got %+v", deepReport.Bridges)
+	}
+	deepLookup, err := search.LookupContract(deepStores, "GET", "/v1/orgs/acme/repos/repo/items/42")
+	if err != nil {
+		t.Fatalf("LookupContract deep: %v", err)
+	}
+	if len(deepLookup.Providers) != 1 || deepLookup.Providers[0].HandlerName != "getDeepItem" || len(deepLookup.Bridges) != 1 {
+		t.Fatalf("expected getDeepItem in LookupContract deep, got providers=%+v bridges=%+v", deepLookup.Providers, deepLookup.Bridges)
+	}
 }

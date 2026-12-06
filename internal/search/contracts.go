@@ -146,7 +146,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 		providers = append(providers, ep)
 	}
 
-	paramCandidates := parameterizedPathCandidates(normPath)
+	paramCandidates, paramComplete := parameterizedPathCandidatesWithCompleteness(normPath)
 
 	for _, rs := range stores {
 		if rs.Store == nil {
@@ -180,6 +180,19 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					continue
 				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+		}
+		if !paramComplete {
+			if scanErr := rs.Store.ScanContractsFunc(ingestcontracts.RoleProvider, func(r store.HTTPContract) (bool, error) {
+				if !methodMatchesQuery(r, normMethod) {
+					return true, nil
+				}
+				if isParameterizedPathMatch(r.Path, normPath) {
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+				return true, nil
+			}); scanErr != nil {
+				return res, scanErr
 			}
 		}
 
@@ -299,7 +312,9 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 
 			// 1a-param. Parameterized provider lookup via native path index
 			// (e.g. concrete consumer "/users/42" matching provider "/users/{param}").
-			for _, cand := range parameterizedPathCandidates(c.Path) {
+			paramCands, paramComplete := parameterizedPathCandidatesWithCompleteness(c.Path)
+			seenParamProvs := make(map[endpointIdentity]struct{})
+			for _, cand := range paramCands {
 				if normPrefix != "" && !pathMatchesPrefix(cand, normPrefix) {
 					continue
 				}
@@ -320,11 +335,48 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							continue
 						}
 						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenParamProvs[id]; dup {
+							continue
+						}
+						seenParamProvs[id] = struct{}{}
 						if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
 							report.Bridges = append(report.Bridges, bridge)
-							matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+							matchedProvKeys[id] = struct{}{}
 							consumerMatched = true
 						}
+					}
+				}
+			}
+			// Preserve matching completeness for deep (>6-segment) or cap-exceeding
+			// paths by scanning providers when the point-probe candidate set is not exhaustive.
+			if !paramComplete {
+				for _, prs := range stores {
+					if prs.Store == nil {
+						continue
+					}
+					if sErr := streamRole(prs.Store, ingestcontracts.RoleProvider, func(p store.HTTPContract) (bool, error) {
+						if !methodMatchesQuery(p, filterMethod) || !isParameterizedPathMatch(p.Path, c.Path) {
+							return true, nil
+						}
+						_, factor, ok := exactMethodMatch(p, c)
+						if !ok {
+							return true, nil
+						}
+						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenParamProvs[id]; dup {
+							return true, nil
+						}
+						seenParamProvs[id] = struct{}{}
+						if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+							report.Bridges = append(report.Bridges, bridge)
+							matchedProvKeys[id] = struct{}{}
+							consumerMatched = true
+						}
+						return true, nil
+					}); sErr != nil {
+						return false, sErr
 					}
 				}
 			}
@@ -624,12 +676,17 @@ func segmentParamVariants(seg string) []string {
 	return variants
 }
 
-// parameterizedPathCandidates returns bounded `{param}`-substituted provider path
-// candidates for a normalized concrete path so lookups stay on TreeDB's native
-// path secondary index without scanning all providers.
 func parameterizedPathCandidates(normPath string) []string {
+	cands, _ := parameterizedPathCandidatesWithCompleteness(normPath)
+	return cands
+}
+
+// parameterizedPathCandidatesWithCompleteness returns bounded `{param}`-substituted
+// provider path candidates for a normalized concrete path and reports whether
+// the returned set is exhaustive for whole-segment/embedded substitutions.
+func parameterizedPathCandidatesWithCompleteness(normPath string) ([]string, bool) {
 	if normPath == "" || normPath == "/" {
-		return nil
+		return nil, true
 	}
 	segs := strings.Split(strings.TrimPrefix(normPath, "/"), "/")
 	var concreteIdxs []int
@@ -640,12 +697,13 @@ func parameterizedPathCandidates(normPath string) []string {
 	}
 	k := len(concreteIdxs)
 	if k == 0 {
-		return nil
+		return nil, true
 	}
 	const maxCandidates = 128
 	buf := make([]string, len(segs))
 	seen := make(map[string]struct{}, 32)
 	var out []string
+	truncated := false
 	emit := func(path string) bool {
 		if path == normPath {
 			return true
@@ -653,9 +711,13 @@ func parameterizedPathCandidates(normPath string) []string {
 		if _, dup := seen[path]; dup {
 			return true
 		}
+		if len(out) >= maxCandidates {
+			truncated = true
+			return false
+		}
 		seen[path] = struct{}{}
 		out = append(out, path)
-		return len(out) < maxCandidates
+		return true
 	}
 
 	for _, idx := range concreteIdxs {
@@ -663,7 +725,7 @@ func parameterizedPathCandidates(normPath string) []string {
 		for _, v := range segmentParamVariants(segs[idx]) {
 			buf[idx] = v
 			if !emit("/" + strings.Join(buf, "/")) {
-				return out
+				return out, false
 			}
 		}
 	}
@@ -681,7 +743,7 @@ func parameterizedPathCandidates(normPath string) []string {
 				}
 			}
 			if !emit("/" + strings.Join(buf, "/")) {
-				return out
+				return out, false
 			}
 		}
 		for _, idx := range concreteIdxs {
@@ -698,25 +760,34 @@ func parameterizedPathCandidates(normPath string) []string {
 				for _, v := range variants[1:] {
 					buf[idx] = v
 					if !emit("/" + strings.Join(buf, "/")) {
-						return out
+						return out, false
 					}
 				}
 			}
 		}
-		return out
+		return out, !truncated
 	}
+	// For >6 concrete segments, emit 2- and 3-segment substitutions up to the cap
+	// and mark complete=false so callers fall back to a provider scan for >3 params.
 	for i := 0; i < k; i++ {
 		copy(buf, segs)
 		buf[concreteIdxs[i]] = "{param}"
 		for j := i + 1; j < k; j++ {
 			buf[concreteIdxs[j]] = "{param}"
 			if !emit("/" + strings.Join(buf, "/")) {
-				return out
+				return out, false
+			}
+			for l := j + 1; l < k; l++ {
+				buf[concreteIdxs[l]] = "{param}"
+				if !emit("/" + strings.Join(buf, "/")) {
+					return out, false
+				}
+				buf[concreteIdxs[l]] = segs[concreteIdxs[l]]
 			}
 			buf[concreteIdxs[j]] = segs[concreteIdxs[j]]
 		}
 	}
-	return out
+	return out, false
 }
 
 func buildContractBridge(p, c ContractEndpoint, matchKind string, factor float64, opts CrossRepoMatchOptions) (ContractBridge, bool) {

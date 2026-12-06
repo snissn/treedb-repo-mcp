@@ -775,8 +775,24 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 
+			framework := pat.framework
 			if pat.framework == "express" || pat.framework == "koa" {
 				recv := extractSubmatch(text, m, pat.receiverGrp)
+				// Check whether this receiver is the parameter of an enclosing
+				// Fastify `.register(async (app) => { app.get(...) }, { prefix })`
+				// plugin callback before applying Express receiver filtering.
+				if pat.framework == "express" && len(fastifyScopes) > 0 {
+					if prefix, matched, dynamic := enclosingFastifyPrefixForReceiver(fastifyScopes, m[0], recv); matched {
+						if dynamic {
+							continue
+						}
+						framework = "fastify"
+						if prefix != "" {
+							rawPath = joinRoutePrefix(prefix, rawPath)
+						}
+						goto afterExpressCheck
+					}
+				}
 				info, knownRouter := expressRouterPrefixes[recv]
 				if pat.framework == "express" {
 					if !knownRouter && !isDefaultExpressReceiver(recv) {
@@ -794,6 +810,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					}
 				}
 			}
+		afterExpressCheck:
 
 			if pat.framework == "nestjs" && len(nestScopes) > 0 {
 				if sc, ok := enclosingNestPrefix(nestScopes, m[0]); ok {
@@ -898,7 +915,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					RawPath:     rawPath,
 					ParamNames:  paramNames,
 					Role:        pat.role,
-					Framework:   pat.framework,
+					Framework:   framework,
 					Lang:        normLang,
 					FilePath:    filePath,
 					Line:        lineNum,
@@ -2968,10 +2985,11 @@ func parseStaticGoStringLiteral(expr string) (string, bool) {
 }
 
 type fastifyRegisterScope struct {
-	start   int
-	end     int
-	prefix  string
-	dynamic bool
+	start     int
+	end       int
+	paramName string
+	prefix    string
+	dynamic   bool
 }
 
 // findFastifyRegisterScopes locates inline `fastify.register(async (f) => { ... }, { prefix: '/v1' })`
@@ -3041,14 +3059,42 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 		if bodyEnd < 0 || bodyEnd > arg0End {
 			continue
 		}
+		paramName := extractFirstCallbackParam(text[arg0Start:bodyStart])
 		scopes = append(scopes, fastifyRegisterScope{
-			start:   bodyStart,
-			end:     bodyEnd,
-			prefix:  prefix,
-			dynamic: dynamic,
+			start:     bodyStart,
+			end:       bodyEnd,
+			paramName: paramName,
+			prefix:    prefix,
+			dynamic:   dynamic,
 		})
 	}
 	return scopes
+}
+
+func extractFirstCallbackParam(header string) string {
+	s := strings.TrimSpace(header)
+	if idx := strings.IndexByte(s, '('); idx >= 0 {
+		rest := strings.TrimSpace(s[idx+1:])
+		end := 0
+		for end < len(rest) && isIdentPart(rest[end]) {
+			end++
+		}
+		if end > 0 && isIdentStart(rest[0]) {
+			return rest[:end]
+		}
+		return ""
+	}
+	// Single unparenthesized arrow parameter: `async app =>` or `app =>`.
+	s = strings.TrimPrefix(s, "async")
+	s = strings.TrimSpace(s)
+	end := 0
+	for end < len(s) && isIdentPart(s[end]) {
+		end++
+	}
+	if end > 0 && isIdentStart(s[0]) {
+		return s[:end]
+	}
+	return ""
 }
 
 func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
@@ -3145,6 +3191,24 @@ func enclosingFastifyPrefix(scopes []fastifyRegisterScope, offset int) (string, 
 		}
 	}
 	return prefix, false
+}
+
+func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int, recv string) (prefix string, matched bool, dynamic bool) {
+	if recv == "" {
+		return "", false, false
+	}
+	for _, sc := range scopes {
+		if offset >= sc.start && offset <= sc.end {
+			if sc.paramName == recv {
+				matched = true
+			}
+		}
+	}
+	if !matched {
+		return "", false, false
+	}
+	p, dyn := enclosingFastifyPrefix(scopes, offset)
+	return p, true, dyn
 }
 
 // isLikelyExpressDynamicPathArg distinguishes a dynamic Express mount path
