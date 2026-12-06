@@ -1277,3 +1277,46 @@ class StaticController {
 		}
 	}
 }
+
+func TestExtractHTTP_PythonKeywordRouterAndBlueprintMounts(t *testing.T) {
+	pySrc := []byte(`
+from fastapi import FastAPI, APIRouter
+from flask import Flask, Blueprint
+
+app = FastAPI()
+router = APIRouter(prefix='/users')
+
+@router.get('/list')
+def list_users():
+    return []
+
+app.include_router(router=router, prefix='/v1')
+
+flask_app = Flask(__name__)
+bp = Blueprint('orders', __name__, url_prefix='/orders')
+
+@bp.route('/recent')
+def recent_orders():
+    return []
+
+flask_app.register_blueprint(blueprint=bp, url_prefix='/api')
+`)
+	got := ExtractHTTPFromSource("python", "app.py", pySrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[c.ContractID] = c
+	}
+	for _, want := range []string{
+		"http::GET::/v1/users/list",
+		"http::GET::/api/recent",
+	} {
+		if _, ok := byID[want]; !ok {
+			t.Fatalf("expected keyword-mounted Python route %s in %+v", want, got)
+		}
+	}
+	for _, bad := range []string{"http::GET::/users/list", "http::GET::/orders/recent", "http::GET::/recent"} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("keyword-mounted Python route must not remain unprefixed %s: %+v", bad, got)
+		}
+	}
+}

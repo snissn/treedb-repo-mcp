@@ -487,15 +487,54 @@ func isSubtreeMatch(providerPath, consumerPath string) bool {
 		return false
 	}
 	for i := range pSegs {
-		if pSegs[i] == cSegs[i] {
-			continue
+		if !segmentMatchesParam(pSegs[i], cSegs[i]) {
+			return false
 		}
-		if pSegs[i] == "{param}" && cSegs[i] != "" {
-			continue
-		}
-		return false
 	}
 	return true
+}
+
+// segmentMatchesParam reports whether a provider segment matches a concrete
+// consumer segment, supporting both whole-segment `{param}` and embedded
+// placeholders with literal prefixes/suffixes (e.g. `{param}.json`, `v{param}.json`).
+func segmentMatchesParam(provSeg, consSeg string) bool {
+	if provSeg == consSeg {
+		return true
+	}
+	if consSeg == "" {
+		return false
+	}
+	if provSeg == "{param}" {
+		return true
+	}
+	if !strings.Contains(provSeg, "{param}") {
+		return false
+	}
+	parts := strings.Split(provSeg, "{param}")
+	if !strings.HasPrefix(consSeg, parts[0]) {
+		return false
+	}
+	rem := consSeg[len(parts[0]):]
+	last := parts[len(parts)-1]
+	if !strings.HasSuffix(rem, last) {
+		return false
+	}
+	rem = rem[:len(rem)-len(last)]
+	if len(parts) == 2 {
+		return len(rem) > 0
+	}
+	pos := 0
+	for _, mid := range parts[1 : len(parts)-1] {
+		if pos >= len(rem) {
+			return false
+		}
+		idx := strings.Index(rem[pos+1:], mid)
+		if idx < 0 {
+			return false
+		}
+		pos = pos + 1 + idx + len(mid)
+	}
+	return pos < len(rem)
 }
 
 // subtreeAncestorCandidates returns literal parent prefixes of normPath plus
@@ -540,13 +579,49 @@ func isParameterizedPathMatch(providerPath, consumerPath string) bool {
 		if pSegs[i] == cSegs[i] {
 			continue
 		}
-		if pSegs[i] == "{param}" && cSegs[i] != "" {
+		if segmentMatchesParam(pSegs[i], cSegs[i]) {
 			matchedParam = true
 			continue
 		}
 		return false
 	}
 	return matchedParam
+}
+
+// segmentParamVariants returns bounded `{param}`-substituted variants of a
+// single concrete path segment (whole-segment `{param}` plus common embedded
+// suffix/prefix variants such as `{param}.json` or `prefix-{param}`).
+func segmentParamVariants(seg string) []string {
+	if seg == "" || seg == "{param}" {
+		return nil
+	}
+	variants := []string{"{param}"}
+	seen := map[string]struct{}{"{param}": {}}
+	add := func(v string) {
+		if v == "" || v == seg {
+			return
+		}
+		if _, dup := seen[v]; dup {
+			return
+		}
+		seen[v] = struct{}{}
+		variants = append(variants, v)
+	}
+	if lastDot := strings.LastIndexByte(seg, '.'); lastDot > 0 && lastDot < len(seg)-1 {
+		add("{param}" + seg[lastDot:])
+	}
+	if firstDot := strings.IndexByte(seg, '.'); firstDot > 0 && firstDot < len(seg)-1 {
+		add("{param}" + seg[firstDot:])
+	}
+	for _, sep := range []byte{'-', '_'} {
+		if idx := strings.IndexByte(seg, sep); idx > 0 && idx < len(seg)-1 {
+			add(seg[:idx+1] + "{param}")
+		}
+		if idx := strings.LastIndexByte(seg, sep); idx > 0 && idx < len(seg)-1 {
+			add("{param}" + seg[idx:])
+		}
+	}
+	return variants
 }
 
 // parameterizedPathCandidates returns bounded `{param}`-substituted provider path
@@ -567,31 +642,77 @@ func parameterizedPathCandidates(normPath string) []string {
 	if k == 0 {
 		return nil
 	}
+	const maxCandidates = 128
 	buf := make([]string, len(segs))
+	seen := make(map[string]struct{}, 32)
 	var out []string
+	emit := func(path string) bool {
+		if path == normPath {
+			return true
+		}
+		if _, dup := seen[path]; dup {
+			return true
+		}
+		seen[path] = struct{}{}
+		out = append(out, path)
+		return len(out) < maxCandidates
+	}
+
+	for _, idx := range concreteIdxs {
+		copy(buf, segs)
+		for _, v := range segmentParamVariants(segs[idx]) {
+			buf[idx] = v
+			if !emit("/" + strings.Join(buf, "/")) {
+				return out
+			}
+		}
+	}
+
 	if k <= 6 {
 		limit := 1 << k
-		out = make([]string, 0, limit-1)
 		for mask := 1; mask < limit; mask++ {
+			if mask&(mask-1) == 0 {
+				continue
+			}
 			copy(buf, segs)
 			for bit := 0; bit < k; bit++ {
 				if mask&(1<<bit) != 0 {
 					buf[concreteIdxs[bit]] = "{param}"
 				}
 			}
-			out = append(out, "/"+strings.Join(buf, "/"))
+			if !emit("/" + strings.Join(buf, "/")) {
+				return out
+			}
+		}
+		for _, idx := range concreteIdxs {
+			variants := segmentParamVariants(segs[idx])
+			if len(variants) <= 1 {
+				continue
+			}
+			for _, other := range concreteIdxs {
+				if other == idx {
+					continue
+				}
+				copy(buf, segs)
+				buf[other] = "{param}"
+				for _, v := range variants[1:] {
+					buf[idx] = v
+					if !emit("/" + strings.Join(buf, "/")) {
+						return out
+					}
+				}
+			}
 		}
 		return out
 	}
-	// For very deep paths (>6 concrete segments), bound to 1- and 2-segment
-	// parameter substitutions to keep index probe counts O(k^2).
 	for i := 0; i < k; i++ {
 		copy(buf, segs)
 		buf[concreteIdxs[i]] = "{param}"
-		out = append(out, "/"+strings.Join(buf, "/"))
 		for j := i + 1; j < k; j++ {
 			buf[concreteIdxs[j]] = "{param}"
-			out = append(out, "/"+strings.Join(buf, "/"))
+			if !emit("/" + strings.Join(buf, "/")) {
+				return out
+			}
 			buf[concreteIdxs[j]] = segs[concreteIdxs[j]]
 		}
 	}

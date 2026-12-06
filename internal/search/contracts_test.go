@@ -403,4 +403,38 @@ export async function download() {
 	if len(subLookup.Providers) != 1 || subLookup.Providers[0].HandlerName != "serveUserFiles" || len(subLookup.Bridges) != 1 {
 		t.Fatalf("expected serveUserFiles provider and bridge in LookupContract, got providers=%+v bridges=%+v", subLookup.Providers, subLookup.Bridges)
 	}
+
+	// Embedded segment placeholder `app.get('/files/:name.json', serveJSON)` must
+	// match concrete consumer `/files/report.json` in both CrossRepoContractBridges
+	// and LookupContract.
+	embBackend := openContractSearchStore(t)
+	embFrontend := openContractSearchStore(t)
+	if err := embBackend.ReplaceFileContracts("files.js", ingestcontracts.ExtractHTTPFromSource("javascript", "files.js", []byte(`
+app.get('/files/:name.json', serveJSON);
+`))); err != nil {
+		t.Fatalf("store embedded backend: %v", err)
+	}
+	if err := embFrontend.ReplaceFileContracts("client.js", ingestcontracts.ExtractHTTPFromSource("javascript", "client.js", []byte(`
+fetch('/files/report.json');
+`))); err != nil {
+		t.Fatalf("store embedded frontend: %v", err)
+	}
+	embStores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: embBackend},
+		{Repo: "acme/frontend", Store: embFrontend},
+	}
+	embReport, err := search.CrossRepoContractBridges(embStores, search.CrossRepoMatchOptions{})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges embedded: %v", err)
+	}
+	if len(embReport.Bridges) != 1 || embReport.Bridges[0].Provider.HandlerName != "serveJSON" || embReport.Bridges[0].MatchKind != "param" {
+		t.Fatalf("expected 1 embedded-param bridge for /files/report.json, got %+v", embReport.Bridges)
+	}
+	embLookup, err := search.LookupContract(embStores, "GET", "/files/report.json")
+	if err != nil {
+		t.Fatalf("LookupContract(GET /files/report.json): %v", err)
+	}
+	if len(embLookup.Providers) != 1 || embLookup.Providers[0].HandlerName != "serveJSON" || len(embLookup.Bridges) != 1 {
+		t.Fatalf("expected serveJSON provider and bridge in LookupContract, got providers=%+v bridges=%+v", embLookup.Providers, embLookup.Bridges)
+	}
 }

@@ -2702,18 +2702,33 @@ func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRo
 		if len(segs) == 0 {
 			continue
 		}
-		target := strings.TrimSpace(segs[0])
+		targetKw := "router"
+		kwName := "prefix"
+		if mountMethod == "register_blueprint" {
+			targetKw = "blueprint"
+			kwName = "url_prefix"
+		}
+		target := ""
+		var restSegs []string
+		for idx, seg := range segs {
+			s := strings.TrimSpace(seg)
+			if s == "" {
+				continue
+			}
+			if idx == 0 && !strings.Contains(s, "=") {
+				target = s
+				continue
+			}
+			if eq := strings.IndexByte(s, '='); eq > 0 && strings.TrimSpace(s[:eq]) == targetKw {
+				target = strings.TrimSpace(s[eq+1:])
+				continue
+			}
+			restSegs = append(restSegs, seg)
+		}
 		if !pyIdentRE.MatchString(target) {
 			continue
 		}
-		kwName := "prefix"
-		if mountMethod == "register_blueprint" {
-			kwName = "url_prefix"
-		}
-		rest := ""
-		if len(segs) > 1 {
-			rest = strings.Join(segs[1:], ",")
-		}
+		rest := strings.Join(restSegs, ",")
 		mountPrefix, hasKw, kwDyn := extractPythonPrefixKeyword(rest, kwName)
 		mountsByTarget[target] = append(mountsByTarget[target], mountEdge{
 			parent:      parentName,
