@@ -305,9 +305,9 @@ func makeEndpointIdentity(ep ContractEndpoint) endpointIdentity {
 
 // CrossRepoContractBridges streams consumers in bounded batches across the
 // supplied stores and seeks provider candidates directly through TreeDB's
-// native path secondary index (including ANY wildcards, net/http GET->HEAD,
-// and net/http subtree/root prefix matching) without building a Go-heap sidecar
-// index over the provider corpus.
+// native path secondary index (including ANY wildcards, net/http and Flask
+// GET->HEAD, and subtree/root prefix matching) without building a Go-heap
+// sidecar index over the provider corpus.
 func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOptions) (ContractMatchReport, error) {
 	var report ContractMatchReport
 
@@ -588,11 +588,17 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 	return report
 }
 
+// providerGetServesHead reports whether a GET provider implicitly serves HEAD
+// requests (Go net/http ServeMux and Python Flask both do this automatically).
+func providerGetServesHead(p store.HTTPContract) bool {
+	return p.Method == "GET" && (p.Framework == "net/http" || p.Framework == "flask")
+}
+
 func exactMethodMatch(p, c store.HTTPContract) (matchKind string, factor float64, ok bool) {
 	switch {
 	case p.Method == c.Method:
 		return "exact", 1.0, true
-	case p.Framework == "net/http" && p.Method == "GET" && c.Method == "HEAD":
+	case providerGetServesHead(p) && c.Method == "HEAD":
 		return "exact", 1.0, true
 	case p.Method == "ANY" || c.Method == "ANY":
 		return "any_method", 0.95, true
@@ -605,7 +611,7 @@ func subtreeMethodMatch(p, c store.HTTPContract) bool {
 	if p.Method == c.Method || p.Method == "ANY" || c.Method == "ANY" {
 		return true
 	}
-	return p.Framework == "net/http" && p.Method == "GET" && c.Method == "HEAD"
+	return providerGetServesHead(p) && c.Method == "HEAD"
 }
 
 func isSubtreeMatch(providerPath, consumerPath string) bool {
@@ -770,7 +776,7 @@ func buildContractBridge(p, c ContractEndpoint, matchKind string, factor float64
 		return ContractBridge{}, false
 	}
 	bridgeMethod := p.Method
-	if (bridgeMethod == "ANY" || (p.Framework == "net/http" && p.Method == "GET" && c.Method == "HEAD")) && c.Method != "" {
+	if (bridgeMethod == "ANY" || (providerGetServesHead(p.HTTPContract) && c.Method == "HEAD")) && c.Method != "" {
 		bridgeMethod = c.Method
 	}
 	bridgePath := c.Path
@@ -821,8 +827,8 @@ func methodMatchesQuery(contract store.HTTPContract, queryMethod string) bool {
 	if contract.Method == queryMethod || contract.Method == "ANY" {
 		return true
 	}
-	// Go net/http ServeMux GET routes also serve HEAD requests.
-	if queryMethod == "HEAD" && contract.Role == ingestcontracts.RoleProvider && contract.Framework == "net/http" && contract.Method == "GET" {
+	// Go net/http ServeMux and Python Flask GET routes also serve HEAD requests.
+	if queryMethod == "HEAD" && contract.Role == ingestcontracts.RoleProvider && providerGetServesHead(contract) {
 		return true
 	}
 	return false

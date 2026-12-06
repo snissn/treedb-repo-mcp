@@ -606,4 +606,46 @@ fetch('/users/42/posts');
 	if uLookup.Consumers[0].Path != "/users/42" {
 		t.Fatalf("expected consumer /users/42, got %+v", uLookup.Consumers)
 	}
+
+	// Flask GET routes implicitly serve HEAD requests in both CrossRepoContractBridges
+	// and LookupContract.
+	flaskBackend := openContractSearchStore(t)
+	flaskClient := openContractSearchStore(t)
+	if err := flaskBackend.ReplaceFileContracts("app.py", ingestcontracts.ExtractHTTPFromSource("python", "app.py", []byte(`
+from flask import Flask
+app = Flask(__name__)
+
+@app.route('/health')
+def health():
+    return 'ok'
+
+@app.route('/ready', methods=['GET'])
+def ready():
+    return 'ok'
+`))); err != nil {
+		t.Fatalf("store flask backend: %v", err)
+	}
+	if err := flaskClient.ReplaceFileContracts("probe.py", ingestcontracts.ExtractHTTPFromSource("python", "probe.py", []byte(`
+import requests
+requests.head('/health')
+requests.head('/ready')
+`))); err != nil {
+		t.Fatalf("store flask client: %v", err)
+	}
+	flaskStores := []search.RepoContractStore{
+		{Repo: "acme/flask-api", Store: flaskBackend},
+		{Repo: "acme/probe", Store: flaskClient},
+	}
+	flaskReport, err := search.CrossRepoContractBridges(flaskStores, search.CrossRepoMatchOptions{Method: "HEAD"})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges(Flask HEAD): %v", err)
+	}
+	if len(flaskReport.Bridges) != 2 {
+		t.Fatalf("expected 2 Flask GET->HEAD bridges, got %+v", flaskReport.Bridges)
+	}
+	flaskLookup, err := search.LookupContract(flaskStores, "HEAD", "/health")
+	if err != nil || len(flaskLookup.Providers) != 1 || len(flaskLookup.Consumers) != 1 || len(flaskLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(HEAD /health) Flask bridge, err=%v providers=%+v consumers=%+v bridges=%+v",
+			err, flaskLookup.Providers, flaskLookup.Consumers, flaskLookup.Bridges)
+	}
 }
