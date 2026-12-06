@@ -2048,4 +2048,19 @@ func register(r *gin.Engine) {
 	if len(ewGot) != 1 || ewGot[0].Path != "/files" || !ewGot[0].Subtree {
 		t.Fatalf("expected Express /files/*filepath -> Path='/files' Subtree=true, got %+v", ewGot)
 	}
+
+	// Go group relative route `api.GET("users", h)` joins with group prefix `/v1`.
+	goRelRoute := []byte(`
+package main
+
+func register(r *gin.Engine) {
+	api := r.Group("/v1")
+	api.GET("users", listUsers)
+	r.Get("not_a_route_key")
+}
+`)
+	grrGot := ExtractHTTPFromSource("go", "rel_route.go", goRelRoute)
+	if len(grrGot) != 1 || grrGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected api.GET(\"users\", listUsers) on /v1 group -> /v1/users only, got %+v", grrGot)
+	}
 }
