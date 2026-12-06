@@ -844,10 +844,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 			if pat.framework == "fastify" && len(fastifyScopes) > 0 {
-				if prefix, dynamic := enclosingFastifyPrefix(fastifyScopes, m[0]); dynamic {
-					continue
-				} else if prefix != "" {
-					rawPath = joinRoutePrefix(prefix, rawPath)
+				if prefix, matched, dynamic := enclosingFastifyPrefixForReceiver(fastifyScopes, m[0], "fastify"); matched {
+					if dynamic {
+						continue
+					}
+					if prefix != "" {
+						rawPath = joinRoutePrefix(prefix, rawPath)
+					}
 				}
 			}
 			if normLang == "python" && pat.role == RoleProvider && len(pyRouterPrefixes) > 0 {
@@ -3026,11 +3029,12 @@ func parseStaticGoStringLiteral(expr string) (string, bool) {
 }
 
 type fastifyRegisterScope struct {
-	start     int
-	end       int
-	paramName string
-	prefix    string
-	dynamic   bool
+	start      int
+	end        int
+	parentRecv string
+	paramName  string
+	prefix     string
+	dynamic    bool
 }
 
 // findFastifyRegisterScopes locates inline `fastify.register(async (f) => { ... }, { prefix: '/v1' })`
@@ -3100,16 +3104,34 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 		if bodyEnd < 0 || bodyEnd > arg0End {
 			continue
 		}
+		parentRecv := extractIdentBeforeDot(text, loc[0])
 		paramName := extractFirstCallbackParam(text[arg0Start:bodyStart])
 		scopes = append(scopes, fastifyRegisterScope{
-			start:     bodyStart,
-			end:       bodyEnd,
-			paramName: paramName,
-			prefix:    prefix,
-			dynamic:   dynamic,
+			start:      bodyStart,
+			end:        bodyEnd,
+			parentRecv: parentRecv,
+			paramName:  paramName,
+			prefix:     prefix,
+			dynamic:    dynamic,
 		})
 	}
 	return scopes
+}
+
+func extractIdentBeforeDot(text string, dotPos int) string {
+	i := dotPos - 1
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+		i--
+	}
+	end := i + 1
+	for i >= 0 && isIdentPart(text[i]) {
+		i--
+	}
+	start := i + 1
+	if start >= end || !isIdentStart(text[start]) {
+		return ""
+	}
+	return text[start:end]
 }
 
 func extractFirstCallbackParam(header string) string {
@@ -3219,37 +3241,59 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 	return "", false
 }
 
-func enclosingFastifyPrefix(scopes []fastifyRegisterScope, offset int) (string, bool) {
-	prefix := ""
-	for _, sc := range scopes {
-		if offset >= sc.start && offset <= sc.end {
-			if sc.dynamic {
-				return "", true
-			}
-			if sc.prefix != "" {
-				prefix = joinRoutePrefix(prefix, sc.prefix)
-			}
-		}
-	}
-	return prefix, false
-}
-
+// enclosingFastifyPrefixForReceiver resolves the Fastify plugin prefix chain
+// bound to route receiver `recv` at `offset`. It starts at the innermost
+// enclosing `.register(...)` scope whose callback parameter is `recv` and walks
+// outward along each scope's `parentRecv` binding, so a route registered on a
+// captured parent instance (e.g. `fastify.register(async child => { fastify.get('/root', h) }, { prefix: '/v1' })`)
+// does not erroneously inherit the child plugin's prefix.
 func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int, recv string) (prefix string, matched bool, dynamic bool) {
 	if recv == "" {
 		return "", false, false
 	}
+	// Collect enclosing scopes in outer-to-inner order (by start offset, tie-break wider end first).
+	var enclosing []fastifyRegisterScope
 	for _, sc := range scopes {
 		if offset >= sc.start && offset <= sc.end {
-			if sc.paramName == recv {
-				matched = true
-			}
+			enclosing = append(enclosing, sc)
 		}
 	}
-	if !matched {
+	if len(enclosing) == 0 {
 		return "", false, false
 	}
-	p, dyn := enclosingFastifyPrefix(scopes, offset)
-	return p, true, dyn
+	sort.Slice(enclosing, func(i, j int) bool {
+		if enclosing[i].start != enclosing[j].start {
+			return enclosing[i].start < enclosing[j].start
+		}
+		return enclosing[i].end > enclosing[j].end
+	})
+
+	// Walk inward-to-outward following the receiver's binding chain.
+	curRecv := recv
+	var chain []fastifyRegisterScope
+	for i := len(enclosing) - 1; i >= 0; i-- {
+		sc := enclosing[i]
+		if sc.paramName == curRecv {
+			chain = append(chain, sc)
+			if sc.parentRecv == "" {
+				break
+			}
+			curRecv = sc.parentRecv
+		}
+	}
+	if len(chain) == 0 {
+		return "", false, false
+	}
+	// Compose prefixes outer-to-inner.
+	for i := len(chain) - 1; i >= 0; i-- {
+		if chain[i].dynamic {
+			return "", true, true
+		}
+		if chain[i].prefix != "" {
+			prefix = joinRoutePrefix(prefix, chain[i].prefix)
+		}
+	}
+	return prefix, true, false
 }
 
 // isLikelyExpressDynamicPathArg distinguishes a dynamic Express mount path

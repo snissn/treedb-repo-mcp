@@ -1627,4 +1627,25 @@ def serve_fastapi(doc_path: str):
 	if c, ok := bySym["/docs"]; !ok || !c.Subtree || !reflect.DeepEqual(c.ParamNames, []string{"doc_path"}) {
 		t.Fatalf("expected FastAPI {doc_path:path} to normalize to Subtree=true Path='/docs' [doc_path], got %+v", pyGot)
 	}
+
+	fastifyParentCapture := []byte(`
+fastify.register(async child => {
+	fastify.get('/root', rootHandler);
+	child.get('/scoped', scopedHandler);
+}, { prefix: '/v1' });
+`)
+	fcGot := ExtractHTTPFromSource("javascript", "fastify_capture.js", fastifyParentCapture)
+	fcByID := make(map[string]HTTPContract, len(fcGot))
+	for _, c := range fcGot {
+		fcByID[c.ContractID] = c
+	}
+	if _, ok := fcByID["http::GET::/root"]; !ok {
+		t.Fatalf("captured parent fastify.get('/root') must remain /root, got %+v", fcGot)
+	}
+	if _, bad := fcByID["http::GET::/v1/root"]; bad {
+		t.Fatalf("captured parent fastify.get('/root') must not inherit /v1: %+v", fcGot)
+	}
+	if _, ok := fcByID["http::GET::/v1/scoped"]; !ok {
+		t.Fatalf("child.get('/scoped') must inherit /v1, got %+v", fcGot)
+	}
 }
