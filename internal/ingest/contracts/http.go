@@ -2819,7 +2819,7 @@ func parseStaticJSStringLiteral(s string) (string, bool) {
 	if q == '`' && strings.Contains(val, "${") {
 		return "", false
 	}
-	return val, true
+	return decodeRouteLiteralEscapes(val), true
 }
 
 type expressRouterPrefix struct {
@@ -2914,6 +2914,24 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 			continue
 		}
 		mountPrefix, staticPrefix := parseStaticJSStringLiteral(first)
+		if !staticPrefix && jsIdentRE.MatchString(first) && !isRouterCandidate(first) {
+			if resolvedPrefix, okStatic, okDyn := resolveExpressFirstArgBinding(text, inLiteral, first); okStatic {
+				mountPrefix = resolvedPrefix
+				staticPrefix = true
+			} else if okDyn {
+				for _, seg := range segs[1:] {
+					var targets []string
+					collectExpressMountTargets(seg, isRouterCandidate, &targets, 0)
+					for _, cand := range targets {
+						mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
+							parent:  parentName,
+							dynamic: true,
+						})
+					}
+				}
+				continue
+			}
+		}
 		if staticPrefix {
 			for _, seg := range segs[1:] {
 				var targets []string
@@ -3490,6 +3508,42 @@ func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int
 		}
 	}
 	return prefix, true, false
+}
+
+// resolveExpressFirstArgBinding resolves a same-file `const/let/var <ident> = <rhs>`
+// binding for the first argument of `app.use(ident, router)`. A unique static
+// string literal resolves as a static mount prefix; a function/arrow/middleware
+// binding resolves as pathless middleware; any other non-middleware expression
+// is treated as a dynamic mount path.
+func resolveExpressFirstArgBinding(text string, inLiteral []bool, ident string) (prefix string, isStaticPrefix bool, isDynamicPath bool) {
+	re := regexp.MustCompile(`(?m)\b(?:const|let|var)\s+` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n;]+)`)
+	locs := re.FindAllStringSubmatchIndex(text, -1)
+	var rhs string
+	found := 0
+	for _, m := range locs {
+		if len(m) < 4 {
+			continue
+		}
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
+			continue
+		}
+		found++
+		if found > 1 {
+			return "", false, true
+		}
+		rhs = strings.TrimSpace(text[m[2]:m[3]])
+	}
+	if found != 1 {
+		return "", false, false
+	}
+	if val, ok := parseStaticJSStringLiteral(rhs); ok {
+		return val, true, false
+	}
+	// Function / arrow / middleware factory bindings are pathless middleware.
+	if strings.HasPrefix(rhs, "function") || strings.Contains(rhs, "=>") || strings.HasPrefix(rhs, "async ") {
+		return "", false, false
+	}
+	return "", false, true
 }
 
 // collectExpressMountTargets recursively extracts router identifiers from an

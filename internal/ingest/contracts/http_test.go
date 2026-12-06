@@ -1759,4 +1759,33 @@ app.use('/v1', [auth, [router]]);
 	if len(eaGot) != 1 || eaGot[0].ContractID != "http::GET::/v1/users" {
 		t.Fatalf("Express nested array mount must emit /v1/users, got %+v", eaGot)
 	}
+
+	escPrefixAndConstMount := []byte(`
+const router1 = express.Router();
+router1.get('/users', listUsers);
+app.use('/\u00761', router1);
+
+const router2 = express.Router();
+router2.get('/items', listItems);
+const p = '/v2';
+app.use(p, router2);
+
+const router3 = express.Router();
+router3.get('/hidden', hiddenHandler);
+const d = computeMount();
+app.use(d, router3);
+`)
+	epcGot := ExtractHTTPFromSource("javascript", "epc.js", escPrefixAndConstMount)
+	epcByID := make(map[string]HTTPContract, len(epcGot))
+	for _, c := range epcGot {
+		epcByID[c.ContractID] = c
+	}
+	for _, want := range []string{"http::GET::/v1/users", "http::GET::/v2/items"} {
+		if _, ok := epcByID[want]; !ok {
+			t.Fatalf("expected %s in %+v", want, epcGot)
+		}
+	}
+	if _, bad := epcByID["http::GET::/hidden"]; bad {
+		t.Fatalf("dynamic const d = computeMount() must not emit unprefixed /hidden: %+v", epcGot)
+	}
 }
