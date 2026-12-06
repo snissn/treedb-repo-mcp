@@ -857,12 +857,16 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 			ActiveLeases: activeByHost[h.HostID],
 			StaleLeases:  staleByHost[h.HostID],
 		}
+		var pendingAckMemGB float64
 		for _, l := range st.ActiveLeases {
 			if l.Exclusive {
 				st.ExclusiveHeld = true
 				st.UsedSlots = h.MaxSlots
 			} else {
 				st.UsedSlots += max(1, l.Slots)
+			}
+			if l.State == "pending_ack" && l.EstMemGB > 0 {
+				pendingAckMemGB += l.EstMemGB
 			}
 		}
 		if st.UsedSlots > h.MaxSlots {
@@ -877,7 +881,7 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 			freshPressure = &cp
 			st.Pressure = freshPressure
 		}
-		shadow := s.shadowMemGBLocked(h.HostID, nowUnix)
+		shadow := math.Round((s.shadowMemGBLocked(h.HostID, nowUnix)+pendingAckMemGB)*100) / 100
 		st.ShadowMemGB = shadow
 		if freshPressure != nil && freshPressure.HasMemAvail {
 			eff := math.Max(0, freshPressure.MemAvailGB-shadow)
@@ -1193,6 +1197,16 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 			}
 		}
 		if in.WaitIfBusy {
+			if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, now); existingOffer != nil {
+				s.mu.Unlock()
+				return ComputeLeaseResult{
+					Acquired: false,
+					Lease:    existingOffer,
+					Reason: fmt.Sprintf("pending_ack compute lease offer %s on %s is already awaiting your accept (deadline %s); call compute_lease(action=\"accept\", lease_id=%q, agent_id=%q)",
+						existingOffer.LeaseID, existingOffer.HostID, existingOffer.AckDeadlineISO, existingOffer.LeaseID, agentID),
+					Candidates: candidates,
+				}, nil
+			}
 			waiter, pos, wErr := s.enqueueComputeWaiterLocked(in, wd, reqSlots, reqExclusive, reqEstMem, ttl, now)
 			s.mu.Unlock()
 			if wErr != nil {

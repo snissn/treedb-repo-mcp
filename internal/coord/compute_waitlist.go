@@ -221,6 +221,39 @@ func (s *Service) isAgentActiveOnlineLocked(agentID string, nowUnix int64) bool 
 	return false
 }
 
+// findMatchingPendingOfferLocked returns an existing live pending_ack offer
+// matching (agent_id, workload, host_id) so wait_if_busy retries do not create
+// duplicate waitlist entries after an offer has already been issued.
+// Caller must hold s.mu.Lock() or s.mu.RLock().
+func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, now time.Time) *ComputeLeaseRecord {
+	nowUnix := now.Unix()
+	leases := s.loadComputeLeasesLocked(now)
+	for i := range leases {
+		l := leases[i]
+		if l.State != "pending_ack" {
+			continue
+		}
+		if l.AckDeadline > 0 && nowUnix > l.AckDeadline {
+			continue
+		}
+		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+			continue
+		}
+		if explicitHost != "" {
+			waiterHost := ""
+			if l.WaiterMeta != nil {
+				waiterHost = normalizeHostID(l.WaiterMeta.HostID)
+			}
+			if l.HostID != explicitHost && waiterHost != explicitHost {
+				continue
+			}
+		}
+		cp := l
+		return &cp
+	}
+	return nil
+}
+
 // enqueueComputeWaiterLocked deduplicates or inserts a FIFO waiter record.
 // Caller must hold s.mu.Lock().
 func (s *Service) enqueueComputeWaiterLocked(in ComputeAcquireInput, wd workloadDefaults, reqSlots int, reqExclusive bool, reqEstMem float64, leaseTTL int64, now time.Time) (ComputeWaiterRecord, int, error) {
