@@ -1,0 +1,937 @@
+package search
+
+import (
+	"math"
+	"sort"
+	"strings"
+
+	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
+	"github.com/snissn/treedb-repo-mcp/internal/store"
+)
+
+// RepoContractStore pairs a logical repository name with its opened TreeDB store
+// for multi-repo HTTP contract lookup and bridge matching.
+type RepoContractStore struct {
+	Repo  string
+	Store *store.Store
+}
+
+// ContractEndpoint tags an extracted HTTPContract with the repository it came from.
+type ContractEndpoint struct {
+	Repo string `json:"repo,omitempty"`
+	ingestcontracts.HTTPContract
+}
+
+// ContractBridge represents a matched HTTP provider <-> consumer link, either
+// within a single repository or across two repositories.
+type ContractBridge struct {
+	ContractID string           `json:"contract_id"`
+	Method     string           `json:"method"`
+	Path       string           `json:"path"`
+	MatchKind  string           `json:"match_kind"` // "exact", "any_method", "subtree"
+	Confidence float64          `json:"confidence"`
+	CrossRepo  bool             `json:"cross_repo"`
+	Provider   ContractEndpoint `json:"provider"`
+	Consumer   ContractEndpoint `json:"consumer"`
+}
+
+// ContractMatchReport summarizes matched provider <-> consumer bridges along
+// with any unmatched providers and consumers.
+type ContractMatchReport struct {
+	Bridges            []ContractBridge   `json:"bridges"`
+	UnmatchedProviders []ContractEndpoint `json:"unmatched_providers,omitempty"`
+	UnmatchedConsumers []ContractEndpoint `json:"unmatched_consumers,omitempty"`
+	TotalProviders     int                `json:"total_providers"`
+	TotalConsumers     int                `json:"total_consumers"`
+}
+
+// ContractLookupResult is returned by LookupContract for a specific HTTP
+// endpoint or canonical ContractID.
+type ContractLookupResult struct {
+	Query      string             `json:"query"`
+	ContractID string             `json:"contract_id,omitempty"`
+	Method     string             `json:"method,omitempty"`
+	Path       string             `json:"path,omitempty"`
+	Providers  []ContractEndpoint `json:"providers,omitempty"`
+	Consumers  []ContractEndpoint `json:"consumers,omitempty"`
+	Bridges    []ContractBridge   `json:"bridges,omitempty"`
+}
+
+// CrossRepoMatchOptions filters CrossRepoContractBridges results.
+type CrossRepoMatchOptions struct {
+	// CrossRepoOnly restricts emitted bridges to pairs where Provider.Repo != Consumer.Repo.
+	CrossRepoOnly bool
+	// PathPrefix restricts matching to contracts whose normalized path equals
+	// PathPrefix or sits beneath PathPrefix/.
+	PathPrefix string
+	// Method optionally filters contracts to a specific HTTP verb (or ANY wildcards).
+	Method string
+	// MinConfidence drops bridges with combined confidence below this threshold.
+	MinConfidence float64
+}
+
+// MatchContracts matches HTTP providers and consumers stored in a single
+// repository's TreeDB store.
+func (e *Engine) MatchContracts(repo string) (ContractMatchReport, error) {
+	if e == nil || e.store == nil {
+		return ContractMatchReport{}, nil
+	}
+	return MatchContracts(e.store, repo)
+}
+
+// MatchContracts matches HTTP providers and consumers within a single store.
+func MatchContracts(st *store.Store, repo string) (ContractMatchReport, error) {
+	if st == nil {
+		return ContractMatchReport{}, nil
+	}
+	return CrossRepoContractBridges([]RepoContractStore{{Repo: repo, Store: st}}, CrossRepoMatchOptions{})
+}
+
+// LookupContract resolves providers, consumers, and bridges for a single
+// canonical ContractID (e.g. "http::GET::/users/{param}") or (method, path)
+// pair in this Engine's store.
+func (e *Engine) LookupContract(repo, method, rawPath string) (ContractLookupResult, error) {
+	if e == nil || e.store == nil {
+		return ContractLookupResult{}, nil
+	}
+	return LookupContract([]RepoContractStore{{Repo: repo, Store: e.store}}, method, rawPath)
+}
+
+// LookupContract resolves providers, consumers, and bridges for a canonical
+// ContractID ("http::METHOD::/path") or (method, rawPath) across one or more
+// TreeDB stores using O(1) secondary-index lookups.
+func LookupContract(stores []RepoContractStore, method, rawPath string) (ContractLookupResult, error) {
+	qMethod := strings.TrimSpace(method)
+	qPath := rawPath
+	if !strings.HasPrefix(qPath, "http::") {
+		qPath = strings.TrimSpace(qPath)
+	}
+	rawQuery := strings.TrimSpace(qMethod + " " + qPath)
+
+	// Allow callers to pass a canonical "http::METHOD::/path" in rawPath.
+	// Canonical IDs already contain a normalized path and must not be
+	// normalized a second time (which would double-decode literal `%20`, etc.).
+	isCanonicalID := false
+	if strings.HasPrefix(qPath, "http::") {
+		parts := strings.SplitN(qPath, "::", 3)
+		if len(parts) == 3 {
+			if qMethod == "" {
+				qMethod = parts[1]
+			}
+			qPath = parts[2]
+			isCanonicalID = true
+		}
+	}
+
+	normPath := qPath
+	if !isCanonicalID {
+		if strings.Contains(qPath, "://") || strings.HasPrefix(qPath, "//") {
+			normPath, _ = ingestcontracts.NormalizeHTTPURL(qPath)
+		} else {
+			normPath, _ = ingestcontracts.NormalizeHTTPPath(qPath)
+		}
+	}
+	normMethod := ""
+	if qMethod != "" {
+		normMethod = ingestcontracts.NormalizeHTTPMethod(qMethod)
+	}
+
+	cid := ""
+	if normMethod != "" {
+		cid = ingestcontracts.CanonicalContractID(normMethod, normPath)
+	}
+
+	res := ContractLookupResult{
+		Query:      rawQuery,
+		ContractID: cid,
+		Method:     normMethod,
+		Path:       normPath,
+	}
+
+	var providers []ContractEndpoint
+	var consumers []ContractEndpoint
+	seenProviders := make(map[endpointIdentity]struct{})
+	seenConsumers := make(map[endpointIdentity]struct{})
+	addProvider := func(ep ContractEndpoint) {
+		id := makeEndpointIdentity(ep)
+		if _, dup := seenProviders[id]; dup {
+			return
+		}
+		seenProviders[id] = struct{}{}
+		providers = append(providers, ep)
+	}
+	addConsumer := func(ep ContractEndpoint) {
+		id := makeEndpointIdentity(ep)
+		if _, dup := seenConsumers[id]; dup {
+			return
+		}
+		seenConsumers[id] = struct{}{}
+		consumers = append(consumers, ep)
+	}
+
+	queryHasParam := strings.Contains(normPath, "{param}")
+	hasExactSubtreeProvider := false
+	hasImplicitHeadProvider := false
+	var deferredExactHeadConsumers []ContractEndpoint
+	paramCandidates := wholeSegmentParamCandidates(normPath)
+	subtreeCandidates := wholeSegmentSubtreeAncestorCandidates(normPath)
+
+	for _, rs := range stores {
+		if rs.Store == nil {
+			continue
+		}
+		recs, err := rs.Store.LookupContractsByPath(normPath, "")
+		if err != nil {
+			return res, err
+		}
+		for _, r := range recs {
+			ep := ContractEndpoint{Repo: rs.Repo, HTTPContract: r}
+			if !methodMatchesQuery(r, normMethod) {
+				if normMethod == "GET" && r.Role == ingestcontracts.RoleConsumer && r.Method == "HEAD" {
+					deferredExactHeadConsumers = append(deferredExactHeadConsumers, ep)
+				}
+				continue
+			}
+			if r.Role == ingestcontracts.RoleProvider {
+				if r.Subtree {
+					hasExactSubtreeProvider = true
+				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
+				addProvider(ep)
+			} else {
+				addConsumer(ep)
+			}
+		}
+
+		// Check whole-segment parameterized provider paths (<=6 segments, exhaustive)
+		// through the native TreeDB path index.
+		for _, cand := range paramCandidates {
+			paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+			if pErr != nil {
+				return res, pErr
+			}
+			for _, r := range paramRecs {
+				if !methodMatchesQuery(r, normMethod) {
+					continue
+				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+		}
+
+		// Check parent prefixes (including root "/" and <=6-segment whole-segment
+		// parameterized ancestors) for Subtree providers via native path index.
+		for _, parent := range subtreeCandidates {
+			parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+			if pErr != nil {
+				return res, pErr
+			}
+			for _, r := range parentRecs {
+				if !r.Subtree || !methodMatchesQuery(r, normMethod) {
+					continue
+				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+		}
+
+		// Residual completeness pass: stream directly from TreeDB's native
+		// residual-provider secondary index (`r\x1f`) in bounded batches.
+		if scanErr := rs.Store.ScanResidualProvidersFunc(func(r store.HTTPContract) (bool, error) {
+			if !methodMatchesQuery(r, normMethod) {
+				return true, nil
+			}
+			if isParameterizedPathMatch(r.Path, normPath) || (r.Subtree && isSubtreeMatch(r.Path, normPath)) {
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+			return true, nil
+		}); scanErr != nil {
+			return res, scanErr
+		}
+	}
+
+	if hasImplicitHeadProvider {
+		for _, ep := range deferredExactHeadConsumers {
+			addConsumer(ep)
+		}
+	}
+
+	// Reverse consumer lookup: when querying a parameterized route (e.g.
+	// `http::GET::/users/{param}`) or a path with a Subtree provider (e.g.
+	// `http::GET::/api`), retrieve matching concrete consumers via bounded
+	// native TreeDB path-prefix streaming so LookupContract returns the same
+	// bridges as CrossRepoContractBridges.
+	if queryHasParam || hasExactSubtreeProvider {
+		scanPrefix := staticSegmentPrefixBeforeParam(normPath)
+		for _, rs := range stores {
+			if rs.Store == nil {
+				continue
+			}
+			if scanErr := rs.Store.ScanContractsByNormalizedPathPrefixFunc(scanPrefix, ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
+				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
+					return true, nil
+				}
+				if (queryHasParam && isParameterizedPathMatch(normPath, r.Path)) ||
+					(hasExactSubtreeProvider && isSubtreeMatch(normPath, r.Path)) {
+					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+				return true, nil
+			}); scanErr != nil {
+				return res, scanErr
+			}
+		}
+	}
+
+	sortEndpoints(providers)
+	sortEndpoints(consumers)
+	report := matchEndpoints(providers, consumers, CrossRepoMatchOptions{})
+
+	res.Providers = providers
+	res.Consumers = consumers
+	res.Bridges = report.Bridges
+	return res, nil
+}
+
+// staticSegmentPrefixBeforeParam returns the longest leading static segment
+// prefix of normPath before the first segment containing "{param}".
+func staticSegmentPrefixBeforeParam(normPath string) string {
+	trimmed := strings.TrimPrefix(normPath, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	parts := strings.Split(trimmed, "/")
+	var staticParts []string
+	for _, seg := range parts {
+		if strings.Contains(seg, "{param}") {
+			break
+		}
+		staticParts = append(staticParts, seg)
+	}
+	if len(staticParts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(staticParts, "/")
+}
+
+type endpointIdentity struct {
+	repo        string
+	filePath    string
+	line        int
+	contractID  string
+	framework   string
+	handlerName string
+	subtree     bool
+}
+
+func makeEndpointIdentity(ep ContractEndpoint) endpointIdentity {
+	return endpointIdentity{
+		repo:        ep.Repo,
+		filePath:    ep.FilePath,
+		line:        ep.Line,
+		contractID:  ep.ContractID,
+		framework:   ep.Framework,
+		handlerName: ep.HandlerName,
+		subtree:     ep.Subtree,
+	}
+}
+
+// CrossRepoContractBridges streams consumers in bounded batches across the
+// supplied stores and seeks provider candidates directly through TreeDB's
+// native path secondary index (including ANY wildcards, net/http, Flask,
+// Express, and Fastify GET->HEAD, and subtree/root prefix matching) without
+// building a Go-heap sidecar index over the provider corpus.
+func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOptions) (ContractMatchReport, error) {
+	var report ContractMatchReport
+
+	filterMethod := ""
+	if strings.TrimSpace(opts.Method) != "" {
+		filterMethod = ingestcontracts.NormalizeHTTPMethod(opts.Method)
+	}
+	pathPrefix := strings.TrimSpace(opts.PathPrefix)
+	normPrefix := ""
+	if pathPrefix != "" {
+		normPrefix, _ = ingestcontracts.NormalizeHTTPPath(pathPrefix)
+	}
+
+	matchedProvKeys := make(map[endpointIdentity]struct{})
+
+	streamRole := func(st *store.Store, role ingestcontracts.Role, fn func(store.HTTPContract) (bool, error)) error {
+		if pathPrefix != "" {
+			return st.ScanContractsByPathPrefixFunc(pathPrefix, role, fn)
+		}
+		return st.ScanContractsFunc(role, fn)
+	}
+
+	// Pass 1: Stream consumers in bounded batches and seek matching providers
+	// via TreeDB's native path secondary index (exact path + <=6-segment
+	// whole-segment parameterized paths + parent subtree paths), plus TreeDB's
+	// native residual-provider secondary index (`r\x1f`) streamed in bounded batches.
+	for _, crs := range stores {
+		if crs.Store == nil {
+			continue
+		}
+		err := streamRole(crs.Store, ingestcontracts.RoleConsumer, func(c store.HTTPContract) (bool, error) {
+			if !methodMatchesQuery(c, filterMethod) {
+				return true, nil
+			}
+			report.TotalConsumers++
+			epC := ContractEndpoint{Repo: crs.Repo, HTTPContract: c}
+			consumerMatched := false
+
+			// 1a. Exact normalized path provider lookup via native path index.
+			for _, prs := range stores {
+				if prs.Store == nil {
+					continue
+				}
+				provs, lErr := prs.Store.LookupContractsByPath(c.Path, ingestcontracts.RoleProvider)
+				if lErr != nil {
+					return false, lErr
+				}
+				for _, p := range provs {
+					if !methodMatchesQuery(p, filterMethod) {
+						continue
+					}
+					if normPrefix != "" && !pathMatchesPrefix(p.Path, normPrefix) {
+						continue
+					}
+					matchKind, factor, ok := exactMethodMatch(p, c)
+					if !ok {
+						continue
+					}
+					epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+					if bridge, linked := buildContractBridge(epP, epC, matchKind, factor, opts); linked {
+						report.Bridges = append(report.Bridges, bridge)
+						matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+						consumerMatched = true
+					}
+				}
+			}
+
+			// 1a-param. Whole-segment parameterized provider lookup via native path index
+			// (exhaustive for all <=6-segment whole-segment parameterized providers).
+			seenParamProvs := make(map[endpointIdentity]struct{})
+			for _, cand := range wholeSegmentParamCandidates(c.Path) {
+				if normPrefix != "" && !pathMatchesPrefix(cand, normPrefix) {
+					continue
+				}
+				for _, prs := range stores {
+					if prs.Store == nil {
+						continue
+					}
+					provs, lErr := prs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					if lErr != nil {
+						return false, lErr
+					}
+					for _, p := range provs {
+						if !methodMatchesQuery(p, filterMethod) {
+							continue
+						}
+						_, factor, ok := exactMethodMatch(p, c)
+						if !ok {
+							continue
+						}
+						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenParamProvs[id]; dup {
+							continue
+						}
+						seenParamProvs[id] = struct{}{}
+						if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+							report.Bridges = append(report.Bridges, bridge)
+							matchedProvKeys[id] = struct{}{}
+							consumerMatched = true
+						}
+					}
+				}
+			}
+
+			// 1b. Parent subtree provider lookup via native path index (including
+			// root "/" and <=6-segment whole-segment parameterized ancestors).
+			seenSubtreeProvs := make(map[endpointIdentity]struct{})
+			for _, parent := range wholeSegmentSubtreeAncestorCandidates(c.Path) {
+				if normPrefix != "" && !pathMatchesPrefix(parent, normPrefix) {
+					continue
+				}
+				for _, prs := range stores {
+					if prs.Store == nil {
+						continue
+					}
+					provs, lErr := prs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+					if lErr != nil {
+						return false, lErr
+					}
+					for _, p := range provs {
+						if !p.Subtree || !methodMatchesQuery(p, filterMethod) {
+							continue
+						}
+						if !subtreeMethodMatch(p, c) {
+							continue
+						}
+						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenSubtreeProvs[id]; dup {
+							continue
+						}
+						seenSubtreeProvs[id] = struct{}{}
+						if bridge, linked := buildContractBridge(epP, epC, "subtree", 0.85, opts); linked {
+							report.Bridges = append(report.Bridges, bridge)
+							matchedProvKeys[id] = struct{}{}
+							consumerMatched = true
+						}
+					}
+				}
+			}
+
+			// 1c. Residual completeness pass: stream embedded-param and >6-segment
+			// parameterized/subtree providers directly from TreeDB's native `r\x1f`
+			// secondary index in bounded batches (zero Go-heap sidecar index).
+			for _, prs := range stores {
+				if prs.Store == nil {
+					continue
+				}
+				if rErr := prs.Store.ScanResidualProvidersFunc(func(p store.HTTPContract) (bool, error) {
+					if !methodMatchesQuery(p, filterMethod) {
+						return true, nil
+					}
+					if normPrefix != "" && !pathMatchesPrefix(p.Path, normPrefix) {
+						return true, nil
+					}
+					epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+					if isParameterizedPathMatch(p.Path, c.Path) {
+						if _, factor, ok := exactMethodMatch(p, c); ok {
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenParamProvs[id]; !dup {
+								seenParamProvs[id] = struct{}{}
+								if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+									report.Bridges = append(report.Bridges, bridge)
+									matchedProvKeys[id] = struct{}{}
+									consumerMatched = true
+								}
+							}
+						}
+					} else if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p, c) {
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenSubtreeProvs[id]; !dup {
+							seenSubtreeProvs[id] = struct{}{}
+							if bridge, linked := buildContractBridge(epP, epC, "subtree", 0.85, opts); linked {
+								report.Bridges = append(report.Bridges, bridge)
+								matchedProvKeys[id] = struct{}{}
+								consumerMatched = true
+							}
+						}
+					}
+					return true, nil
+				}); rErr != nil {
+					return false, rErr
+				}
+			}
+
+			if !consumerMatched {
+				report.UnmatchedConsumers = append(report.UnmatchedConsumers, epC)
+			}
+			return true, nil
+		})
+		if err != nil {
+			return ContractMatchReport{}, err
+		}
+	}
+
+	// Pass 2: Stream providers in bounded batches to tally TotalProviders and
+	// collect UnmatchedProviders without retaining a full provider index in RAM.
+	for _, prs := range stores {
+		if prs.Store == nil {
+			continue
+		}
+		err := streamRole(prs.Store, ingestcontracts.RoleProvider, func(p store.HTTPContract) (bool, error) {
+			if !methodMatchesQuery(p, filterMethod) {
+				return true, nil
+			}
+			report.TotalProviders++
+			epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+			if _, matched := matchedProvKeys[makeEndpointIdentity(epP)]; !matched {
+				report.UnmatchedProviders = append(report.UnmatchedProviders, epP)
+			}
+			return true, nil
+		})
+		if err != nil {
+			return ContractMatchReport{}, err
+		}
+	}
+
+	sortEndpoints(report.UnmatchedProviders)
+	sortEndpoints(report.UnmatchedConsumers)
+	sortBridges(report.Bridges)
+	return report, nil
+}
+
+func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatchOptions) ContractMatchReport {
+	report := ContractMatchReport{
+		TotalProviders: len(providers),
+		TotalConsumers: len(consumers),
+	}
+
+	matchedProv := make([]bool, len(providers))
+	matchedCons := make([]bool, len(consumers))
+
+	for ci, c := range consumers {
+		for pi, p := range providers {
+			if p.Path == c.Path {
+				if matchKind, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
+					if bridge, linked := buildContractBridge(p, c, matchKind, factor, opts); linked {
+						report.Bridges = append(report.Bridges, bridge)
+						matchedProv[pi] = true
+						matchedCons[ci] = true
+					}
+				}
+				continue
+			}
+			if isParameterizedPathMatch(p.Path, c.Path) {
+				if _, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
+					if bridge, linked := buildContractBridge(p, c, "param", factor*0.95, opts); linked {
+						report.Bridges = append(report.Bridges, bridge)
+						matchedProv[pi] = true
+						matchedCons[ci] = true
+					}
+				}
+				continue
+			}
+			if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p.HTTPContract, c.HTTPContract) {
+				if bridge, linked := buildContractBridge(p, c, "subtree", 0.85, opts); linked {
+					report.Bridges = append(report.Bridges, bridge)
+					matchedProv[pi] = true
+					matchedCons[ci] = true
+				}
+			}
+		}
+	}
+
+	for i, p := range providers {
+		if !matchedProv[i] {
+			report.UnmatchedProviders = append(report.UnmatchedProviders, p)
+		}
+	}
+	for i, c := range consumers {
+		if !matchedCons[i] {
+			report.UnmatchedConsumers = append(report.UnmatchedConsumers, c)
+		}
+	}
+
+	sortBridges(report.Bridges)
+	return report
+}
+
+// providerGetServesHead reports whether a GET provider implicitly serves HEAD
+// requests (Go net/http ServeMux, Python Flask, Express, and Fastify v4+ default
+// `exposeHeadRoutes: true` all do this automatically).
+func providerGetServesHead(p store.HTTPContract) bool {
+	if p.NoImplicitHead || p.Method != "GET" {
+		return false
+	}
+	return p.Framework == "net/http" || p.Framework == "flask" || p.Framework == "express" || p.Framework == "fastify"
+}
+
+func exactMethodMatch(p, c store.HTTPContract) (matchKind string, factor float64, ok bool) {
+	switch {
+	case p.Method == c.Method:
+		return "exact", 1.0, true
+	case providerGetServesHead(p) && c.Method == "HEAD":
+		return "exact", 1.0, true
+	case p.Method == "ANY" || c.Method == "ANY":
+		return "any_method", 0.95, true
+	default:
+		return "", 0, false
+	}
+}
+
+func subtreeMethodMatch(p, c store.HTTPContract) bool {
+	if p.Method == c.Method || p.Method == "ANY" || c.Method == "ANY" {
+		return true
+	}
+	return providerGetServesHead(p) && c.Method == "HEAD"
+}
+
+func isSubtreeMatch(providerPath, consumerPath string) bool {
+	if providerPath == "/" {
+		return consumerPath != "/" && strings.HasPrefix(consumerPath, "/")
+	}
+	if consumerPath == "/" || providerPath == "" || consumerPath == "" {
+		return false
+	}
+	pSegs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
+	cSegs := strings.Split(strings.TrimPrefix(consumerPath, "/"), "/")
+	if len(pSegs) >= len(cSegs) {
+		return false
+	}
+	for i := range pSegs {
+		if !segmentMatchesParam(pSegs[i], cSegs[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// segmentMatchesParam reports whether a provider segment matches a concrete
+// consumer segment, supporting both whole-segment `{param}` and embedded
+// placeholders with literal prefixes/suffixes (e.g. `{param}.json`, `v{param}.json`).
+func segmentMatchesParam(provSeg, consSeg string) bool {
+	if provSeg == consSeg {
+		return true
+	}
+	if consSeg == "" {
+		return false
+	}
+	if provSeg == "{param}" {
+		return true
+	}
+	if !strings.Contains(provSeg, "{param}") {
+		return false
+	}
+	parts := strings.Split(provSeg, "{param}")
+	if !strings.HasPrefix(consSeg, parts[0]) {
+		return false
+	}
+	rem := consSeg[len(parts[0]):]
+	last := parts[len(parts)-1]
+	if !strings.HasSuffix(rem, last) {
+		return false
+	}
+	rem = rem[:len(rem)-len(last)]
+	if len(parts) == 2 {
+		return len(rem) > 0
+	}
+	pos := 0
+	for _, mid := range parts[1 : len(parts)-1] {
+		if pos >= len(rem) {
+			return false
+		}
+		idx := strings.Index(rem[pos+1:], mid)
+		if idx < 0 {
+			return false
+		}
+		pos = pos + 1 + idx + len(mid)
+	}
+	return pos < len(rem)
+}
+
+// wholeSegmentParamCandidates returns the complete set of whole-segment
+// `{param}` substitutions for paths with <=6 concrete segments (at most 63
+// point probes against TreeDB's native path secondary index). Paths with >6
+// segments are covered completely by TreeDB's native residual-provider index.
+func wholeSegmentParamCandidates(normPath string) []string {
+	if normPath == "" || normPath == "/" {
+		return nil
+	}
+	segs := strings.Split(strings.TrimPrefix(normPath, "/"), "/")
+	if len(segs) > store.MaxExactWholeParamSegments {
+		return nil
+	}
+	var concreteIdxs []int
+	for i, s := range segs {
+		if s != "" && s != "{param}" {
+			concreteIdxs = append(concreteIdxs, i)
+		}
+	}
+	k := len(concreteIdxs)
+	if k == 0 {
+		return nil
+	}
+	limit := 1 << k
+	buf := make([]string, len(segs))
+	out := make([]string, 0, limit-1)
+	for mask := 1; mask < limit; mask++ {
+		copy(buf, segs)
+		for bit := 0; bit < k; bit++ {
+			if mask&(1<<bit) != 0 {
+				buf[concreteIdxs[bit]] = "{param}"
+			}
+		}
+		out = append(out, "/"+strings.Join(buf, "/"))
+	}
+	return out
+}
+
+// wholeSegmentSubtreeAncestorCandidates returns literal parent prefixes of
+// normPath plus complete whole-segment `{param}` variants for each parent with
+// <=6 segments. Deeper or embedded-parameter subtree providers are covered by
+// the residual provider pass.
+func wholeSegmentSubtreeAncestorCandidates(normPath string) []string {
+	parents := parentPaths(normPath)
+	if len(parents) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(parents)*2)
+	out := make([]string, 0, len(parents)*2)
+	for _, parent := range parents {
+		if _, dup := seen[parent]; !dup {
+			seen[parent] = struct{}{}
+			out = append(out, parent)
+		}
+		for _, cand := range wholeSegmentParamCandidates(parent) {
+			if _, dup := seen[cand]; !dup {
+				seen[cand] = struct{}{}
+				out = append(out, cand)
+			}
+		}
+	}
+	return out
+}
+
+// isParameterizedPathMatch reports whether providerPath matches consumerPath by
+// substituting one or more concrete consumer segments with `{param}` placeholders
+// in providerPath (same segment count, strictly different paths).
+func isParameterizedPathMatch(providerPath, consumerPath string) bool {
+	if providerPath == consumerPath || providerPath == "/" || consumerPath == "/" {
+		return false
+	}
+	pSegs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
+	cSegs := strings.Split(strings.TrimPrefix(consumerPath, "/"), "/")
+	if len(pSegs) != len(cSegs) {
+		return false
+	}
+	matchedParam := false
+	for i := range pSegs {
+		if pSegs[i] == cSegs[i] {
+			continue
+		}
+		if segmentMatchesParam(pSegs[i], cSegs[i]) {
+			matchedParam = true
+			continue
+		}
+		return false
+	}
+	return matchedParam
+}
+
+func buildContractBridge(p, c ContractEndpoint, matchKind string, factor float64, opts CrossRepoMatchOptions) (ContractBridge, bool) {
+	crossRepo := p.Repo != c.Repo
+	if opts.CrossRepoOnly && !crossRepo {
+		return ContractBridge{}, false
+	}
+	conf := roundConfidence(minFloat(p.Confidence, c.Confidence) * factor)
+	if opts.MinConfidence > 0 && conf < opts.MinConfidence {
+		return ContractBridge{}, false
+	}
+	bridgeMethod := p.Method
+	if (bridgeMethod == "ANY" || (providerGetServesHead(p.HTTPContract) && c.Method == "HEAD")) && c.Method != "" {
+		bridgeMethod = c.Method
+	}
+	bridgePath := c.Path
+	if matchKind != "subtree" {
+		bridgePath = p.Path
+	}
+	return ContractBridge{
+		ContractID: ingestcontracts.CanonicalContractID(bridgeMethod, bridgePath),
+		Method:     bridgeMethod,
+		Path:       bridgePath,
+		MatchKind:  matchKind,
+		Confidence: conf,
+		CrossRepo:  crossRepo,
+		Provider:   p,
+		Consumer:   c,
+	}, true
+}
+
+func sortBridges(bridges []ContractBridge) {
+	sort.Slice(bridges, func(i, j int) bool {
+		a, b := bridges[i], bridges[j]
+		if a.ContractID != b.ContractID {
+			return a.ContractID < b.ContractID
+		}
+		if a.Provider.Repo != b.Provider.Repo {
+			return a.Provider.Repo < b.Provider.Repo
+		}
+		if a.Provider.FilePath != b.Provider.FilePath {
+			return a.Provider.FilePath < b.Provider.FilePath
+		}
+		if a.Provider.Line != b.Provider.Line {
+			return a.Provider.Line < b.Provider.Line
+		}
+		if a.Consumer.Repo != b.Consumer.Repo {
+			return a.Consumer.Repo < b.Consumer.Repo
+		}
+		if a.Consumer.FilePath != b.Consumer.FilePath {
+			return a.Consumer.FilePath < b.Consumer.FilePath
+		}
+		return a.Consumer.Line < b.Consumer.Line
+	})
+}
+
+func methodMatchesQuery(contract store.HTTPContract, queryMethod string) bool {
+	if queryMethod == "" || queryMethod == "ANY" {
+		return true
+	}
+	if contract.Method == queryMethod || contract.Method == "ANY" {
+		return true
+	}
+	// Go net/http ServeMux, Python Flask, Express, and Fastify GET routes also serve HEAD requests.
+	if queryMethod == "HEAD" && contract.Role == ingestcontracts.RoleProvider && providerGetServesHead(contract) {
+		return true
+	}
+	return false
+}
+
+func pathMatchesPrefix(path, normPrefix string) bool {
+	if normPrefix == "" || normPrefix == "/" {
+		return true
+	}
+	return path == normPrefix || strings.HasPrefix(path, normPrefix+"/")
+}
+
+func parentPaths(normPath string) []string {
+	if normPath == "" || normPath == "/" {
+		return nil
+	}
+	var out []string
+	cur := normPath
+	for {
+		idx := strings.LastIndexByte(cur, '/')
+		if idx < 0 {
+			break
+		}
+		if idx == 0 {
+			out = append(out, "/")
+			break
+		}
+		cur = cur[:idx]
+		out = append(out, cur)
+	}
+	return out
+}
+
+func sortEndpoints(eps []ContractEndpoint) {
+	sort.Slice(eps, func(i, j int) bool {
+		if eps[i].ContractID != eps[j].ContractID {
+			return eps[i].ContractID < eps[j].ContractID
+		}
+		if eps[i].Repo != eps[j].Repo {
+			return eps[i].Repo < eps[j].Repo
+		}
+		if eps[i].FilePath != eps[j].FilePath {
+			return eps[i].FilePath < eps[j].FilePath
+		}
+		if eps[i].Line != eps[j].Line {
+			return eps[i].Line < eps[j].Line
+		}
+		return eps[i].Role < eps[j].Role
+	})
+}
+
+func minFloat(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func roundConfidence(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}
