@@ -2465,4 +2465,37 @@ fastify.get('/health', handleHealth);
 	if len(fmiGot) != 1 || fmiGot[0].NoImplicitHead {
 		t.Fatalf("unrelated admin exposeHeadRoutes: false must not set NoImplicitHead on fastify.get('/health'), got %+v", fmiGot)
 	}
+
+	// Go http.NewRequest / NewRequestWithContext preserve case-sensitive method literals;
+	// lowercase "get" must not be uppercased to GET.
+	goCaseMethod := []byte(`package main
+import (
+	"context"
+	"net/http"
+)
+func call(ctx context.Context) {
+	http.NewRequest("get", "https://svc/orders", nil)
+	http.NewRequestWithContext(ctx, "post", "https://svc/orders", nil)
+	http.NewRequest("GET", "https://svc/ok", nil)
+	http.NewRequestWithContext(ctx, http.MethodPost, "https://svc/ok-ctx", nil)
+}
+`)
+	gcmGot := ExtractHTTPFromSource("go", "case_method.go", goCaseMethod)
+	if len(gcmGot) != 2 || gcmGot[0].ContractID != "http::GET::/ok" || gcmGot[1].ContractID != "http::POST::/ok-ctx" {
+		t.Fatalf("expected only uppercase/http.Method* Go requests, got %+v", gcmGot)
+	}
+
+	// JS template literal consumer URLs preserve literal braces as %7B/%7D while
+	// normalizing actual ${...} substitutions to {param}.
+	jsTplBraces := []byte("fetch(`/files/{param}`);\nfetch(`/users/${userId}/files/{literal}`);\n")
+	jtbGot := ExtractHTTPFromSource("javascript", "tpl_braces.js", jsTplBraces)
+	if len(jtbGot) != 2 {
+		t.Fatalf("expected 2 JS template literal consumers, got %+v", jtbGot)
+	}
+	if jtbGot[0].Path != "/files/%7Bparam%7D" {
+		t.Fatalf("expected /files/%%7Bparam%%7D for literal braces in template URL, got %+v", jtbGot[0])
+	}
+	if jtbGot[1].Path != "/users/{param}/files/%7Bliteral%7D" || len(jtbGot[1].ParamNames) != 1 || jtbGot[1].ParamNames[0] != "userId" {
+		t.Fatalf("expected /users/{param}/files/%%7Bliteral%%7D with ParamNames=[userId], got %+v", jtbGot[1])
+	}
 }

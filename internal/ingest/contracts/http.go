@@ -90,7 +90,8 @@ func NormalizeHTTPMethod(raw string) string {
 var (
 	// Leading template-literal base URL prefix: ${API_URL}/v1/users, /${BASE_URL}/v1/users,
 	// or Python f-string {base_url}/v1/users (boundary checked in Go).
-	tplBasePrefixRE = regexp.MustCompile(`^/?(?:\$\{[^}]+\}|\{[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\})`)
+	tplBasePrefixRE   = regexp.MustCompile(`^/?(?:\$\{[^}]+\}|\{[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\})`)
+	jsTplBasePrefixRE = regexp.MustCompile(`^/?\$\{[^}]+\}`)
 
 	// Inline JS/TS template expression ${expr} (may contain member access or calls).
 	tplExprRE = regexp.MustCompile(`\$\{([^}]+)\}`)
@@ -154,6 +155,7 @@ type pathParamMode int
 const (
 	paramModeAll pathParamMode = iota
 	paramModeBraceOnly
+	paramModeJSTemplate
 	paramModeLiteral
 )
 
@@ -223,28 +225,65 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 	}
 
 	// Strip Go 1.22+ ServeMux exact-end anchor /{$} before param normalization.
-	if paramMode != paramModeLiteral && netHTTPExactEndRE.MatchString(p) {
+	if (paramMode == paramModeAll || paramMode == paramModeBraceOnly) && netHTTPExactEndRE.MatchString(p) {
 		p = netHTTPExactEndRE.ReplaceAllString(p, "/")
 	}
 
 	// Strip leading base-URL template placeholder (e.g. ${API_URL}/users or {base_url}/users).
 	// Only strip when it is followed by '/' or end-of-string, and never strip a
 	// rooted provider route like "/{id}".
-	if paramMode != paramModeLiteral {
+	switch paramMode {
+	case paramModeAll, paramModeBraceOnly:
 		if loc := tplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
 			if !strings.HasPrefix(p, "/{") {
 				p = p[loc[1]:]
 			}
 		}
+	case paramModeJSTemplate:
+		if loc := jsTplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
+			p = p[loc[1]:]
+		}
 	}
 
 	var paramNames []string
-	if paramMode == paramModeLiteral {
+	switch paramMode {
+	case paramModeLiteral:
 		// Non-interpolated consumer URL: literal `{` and `}` are path characters
 		// (encoded as %7B / %7D on the wire), not parameter placeholders.
 		p = strings.ReplaceAll(p, "{", "%7B")
 		p = strings.ReplaceAll(p, "}", "%7D")
-	} else {
+	case paramModeJSTemplate:
+		// JS/TS template literal consumer URL: only `${...}` substitutions are
+		// dynamic parameters; ordinary `{` and `}` are literal path characters
+		// encoded as %7B / %7D on the wire.
+		matches := tplExprRE.FindAllStringSubmatchIndex(p, -1)
+		if len(matches) == 0 {
+			p = strings.ReplaceAll(p, "{", "%7B")
+			p = strings.ReplaceAll(p, "}", "%7D")
+		} else {
+			var b strings.Builder
+			b.Grow(len(p))
+			last := 0
+			for _, m := range matches {
+				lit := p[last:m[0]]
+				lit = strings.ReplaceAll(lit, "{", "%7B")
+				lit = strings.ReplaceAll(lit, "}", "%7D")
+				b.WriteString(lit)
+				expr := strings.TrimSpace(p[m[2]:m[3]])
+				name := cleanParamExpr(expr)
+				if name != "" {
+					paramNames = append(paramNames, name)
+				}
+				b.WriteString("{param}")
+				last = m[1]
+			}
+			tail := p[last:]
+			tail = strings.ReplaceAll(tail, "{", "%7B")
+			tail = strings.ReplaceAll(tail, "}", "%7D")
+			b.WriteString(tail)
+			p = b.String()
+		}
+	default:
 		// Convert inline JS/TS template expressions ${expr} -> {expr} so the unified
 		// pathParamRE pass below normalizes them to {param} while preserving param names.
 		p = tplExprRE.ReplaceAllStringFunc(p, func(m string) string {
@@ -652,7 +691,7 @@ var httpPatterns = []httpPattern{
 		languages:  []string{"go"},
 	},
 	{
-		re:         regexp.MustCompile(`\bhttp\.NewRequest\(\s*(?:["` + "`" + `](\w+)["` + "`" + `]|(http\.Method(?:Get|Post|Put|Delete|Patch|Head|Options)))\s*,\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
+		re:         regexp.MustCompile(`\bhttp\.NewRequest\(\s*(?:["` + "`" + `](GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)["` + "`" + `]|(http\.Method(?:Get|Post|Put|Delete|Patch|Head|Options)))\s*,\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
 		role:       RoleConsumer,
 		methodGrp:  1, // falls back to group 2 in extractor
 		pathGrp:    3,
@@ -1131,7 +1170,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] > 0 {
 					openPos := m[pat.pathGrp*2] - 1
 					if (normLang == "javascript" || normLang == "typescript") && text[openPos] == '`' {
-						pMode = paramModeBraceOnly
+						pMode = paramModeJSTemplate
 					} else if normLang == "python" && openPos > 0 && (text[openPos-1] == 'f' || text[openPos-1] == 'F') {
 						pMode = paramModeBraceOnly
 					}
@@ -3717,7 +3756,8 @@ func parseGoHTTPMethodArg(arg string) string {
 		return ""
 	}
 	if val, ok := parseStaticGoStringLiteral(s); ok {
-		if pyIdentRE.MatchString(val) {
+		switch val {
+		case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS":
 			return val
 		}
 		return ""
