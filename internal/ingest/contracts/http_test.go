@@ -3055,4 +3055,10 @@ api.get('/users', listUsers);
 	if nrrGot := ExtractHTTPFromSource("javascript", "nested_router_reassign.js", nestedRouterReassign); len(nrrGot) != 1 || nrrGot[0].Role != RoleProvider || nrrGot[0].Path != "/users" {
 		t.Fatalf("expected outer api reassigned express.Router() inside block to emit Express /users provider, got %+v", nrrGot)
 	}
+
+	// JS template literal unicode-escaped percent (`\u0025`) derives WirePath after template decoding.
+	tplEscPct := []byte("fetch(`/a\\u002562`);\n")
+	if tepGot := ExtractHTTPFromSource("javascript", "tpl_esc_pct.js", tplEscPct); len(tepGot) != 1 || tepGot[0].Path != "/ab" || tepGot[0].WirePath != "/a%62" {
+		t.Fatalf("expected fetch(`/a\\u002562`) to emit Path=/ab, WirePath=/a%%62, got %+v", tepGot)
+	}
 }

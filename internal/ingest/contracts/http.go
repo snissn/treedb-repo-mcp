@@ -1796,7 +1796,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			wirePath := ""
 			if pat.role == RoleConsumer {
 				wp := normPath
-				if strings.ContainsRune(normInput, '%') {
+				if strings.ContainsAny(normInput, "%\\") || pMode == paramModeJSTemplate || pMode == paramModePythonFString {
 					wp, _ = normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall)
 					if pat.isFetchCall {
 						wp = resolveFetchDotSegments(wp)
