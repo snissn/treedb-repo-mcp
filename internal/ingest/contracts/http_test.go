@@ -2342,4 +2342,29 @@ func init() {
 	if _, ok := gtqByPath[`/say"hi`]; !ok {
 		t.Fatalf("expected method-prefixed ServeMux escaped quote /say\"hi extracted, got %+v", gtqGot)
 	}
+
+	// Go ServeMux provider preserves literal `?` matching consumer `%3F`.
+	goLiteralQ := []byte(`package main
+import "net/http"
+func init() {
+	http.HandleFunc("GET /search?literal", handleLit)
+	http.Get("https://svc/search%3Fliteral")
+}
+`)
+	glqGot := ExtractHTTPFromSource("go", "lit_q.go", goLiteralQ)
+	if len(glqGot) != 2 || glqGot[0].Path != "/search?literal" || glqGot[1].Path != "/search?literal" {
+		t.Fatalf("expected ServeMux /search?literal and consumer /search%%3Fliteral to both normalize to /search?literal, got %+v", glqGot)
+	}
+
+	// Python function parameter shadowing module-level METHODS constant must stay unresolved.
+	pyMethodParamShadow := []byte(`
+METHODS = ['GET']
+def install(METHODS):
+    @app.route('/orders', methods=METHODS)
+    def create_order():
+        return {}
+`)
+	if pmpsGot := ExtractHTTPFromSource("python", "method_param_shadow.py", pyMethodParamShadow); len(pmpsGot) != 0 {
+		t.Fatalf("Python parameter shadowing METHODS constant must not fabricate GET, got %+v", pmpsGot)
+	}
 }

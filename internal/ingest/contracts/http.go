@@ -145,6 +145,10 @@ func extractLeadingScheme(s string) (scheme, rest string, ok bool) {
 //   - Normalizes :param, {param}, <type:param>, <param>, and ${expr} segments to {param}.
 //   - Collapses duplicate slashes, ensures a leading '/', and trims trailing '/' (except root).
 func NormalizeHTTPPath(raw string) (string, []string) {
+	return normalizeHTTPPath(raw, true)
+}
+
+func normalizeHTTPPath(raw string, stripQuery bool) (string, []string) {
 	p := strings.TrimSpace(raw)
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
 		p = strings.TrimSpace(p[1 : len(p)-1])
@@ -153,47 +157,49 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		return "/", nil
 	}
 
-	// Strip leading scheme + authority (http://host/path, https://host/path)
-	// or protocol-relative authority (//host/path). Query/fragment are stripped
-	// before searching for the path slash so a query parameter containing "://"
-	// or "/" is never mistaken for the path.
-	if _, rest, ok := extractLeadingScheme(p); ok {
-		if q := strings.IndexAny(rest, "?#"); q >= 0 {
-			rest = rest[:q]
-		}
-		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
-			p = rest[slash:]
-		} else {
-			p = "/"
-		}
-	} else if strings.HasPrefix(p, "//") && len(p) > 2 && p[2] != '/' {
-		rest := p[2:]
-		if q := strings.IndexAny(rest, "?#"); q >= 0 {
-			rest = rest[:q]
-		}
-		host := rest
-		slash := strings.IndexByte(rest, '/')
-		if slash >= 0 {
-			host = rest[:slash]
-		}
-		// Only treat `//host/path` as a protocol-relative authority when host
-		// looks like a domain/host:port/localhost (not duplicate leading slashes
-		// like `//v1///health///`).
-		if strings.ContainsAny(host, ".:") || strings.EqualFold(host, "localhost") {
-			if slash >= 0 {
+	if stripQuery {
+		// Strip leading scheme + authority (http://host/path, https://host/path)
+		// or protocol-relative authority (//host/path). Query/fragment are stripped
+		// before searching for the path slash so a query parameter containing "://"
+		// or "/" is never mistaken for the path.
+		if _, rest, ok := extractLeadingScheme(p); ok {
+			if q := strings.IndexAny(rest, "?#"); q >= 0 {
+				rest = rest[:q]
+			}
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 				p = rest[slash:]
 			} else {
 				p = "/"
 			}
+		} else if strings.HasPrefix(p, "//") && len(p) > 2 && p[2] != '/' {
+			rest := p[2:]
+			if q := strings.IndexAny(rest, "?#"); q >= 0 {
+				rest = rest[:q]
+			}
+			host := rest
+			slash := strings.IndexByte(rest, '/')
+			if slash >= 0 {
+				host = rest[:slash]
+			}
+			// Only treat `//host/path` as a protocol-relative authority when host
+			// looks like a domain/host:port/localhost (not duplicate leading slashes
+			// like `//v1///health///`).
+			if strings.ContainsAny(host, ".:") || strings.EqualFold(host, "localhost") {
+				if slash >= 0 {
+					p = rest[slash:]
+				} else {
+					p = "/"
+				}
+			}
 		}
-	}
 
-	// Strip query string and fragment before param normalization so query
-	// interpolations like ?id=${id} do not become path parameters, while
-	// ignoring `?`/`#` inside balanced `{...}` parameter regex constraints
-	// such as `/users/{id:(?:[0-9]+)}`.
-	if idx := indexTopLevelQueryOrFragment(p); idx >= 0 {
-		p = p[:idx]
+		// Strip query string and fragment before param normalization so query
+		// interpolations like ?id=${id} do not become path parameters, while
+		// ignoring `?`/`#` inside balanced `{...}` parameter regex constraints
+		// such as `/users/{id:(?:[0-9]+)}`.
+		if idx := indexTopLevelQueryOrFragment(p); idx >= 0 {
+			p = p[:idx]
+		}
 	}
 
 	// Strip Go 1.22+ ServeMux exact-end anchor /{$} before param normalization.
@@ -1081,7 +1087,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				continue
 			}
 
-			normPath, paramNames := NormalizeHTTPPath(rawPath)
+			normPath, paramNames := normalizeHTTPPath(rawPath, !(pat.isNetHTTP && pat.role == RoleProvider))
 			subtree := false
 			if pat.isNetHTTP && pat.role == RoleProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
@@ -1090,7 +1096,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					if prefixRaw == "" {
 						normPath = "/"
 					} else {
-						normPath, _ = NormalizeHTTPPath(prefixRaw)
+						normPath, _ = normalizeHTTPPath(prefixRaw, false)
 					}
 					subtree = true
 				} else if strings.HasSuffix(trimmedRaw, "/") {
@@ -2275,6 +2281,26 @@ func resolvePythonConstVerbs(text string, inLiteral []bool, ident string) []stri
 	}
 	if found != 1 {
 		return nil
+	}
+	// Reject if any Python function parameter shadows `ident` (e.g. `def install(METHODS):`).
+	pyDefParamRE := regexp.MustCompile(`(?m)^[ \t]*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)`)
+	for _, dm := range pyDefParamRE.FindAllStringSubmatchIndex(text, -1) {
+		if len(dm) < 4 || (dm[0] < len(inLiteral) && inLiteral[dm[0]]) {
+			continue
+		}
+		for _, seg := range splitTopLevelComma(text[dm[2]:dm[3]]) {
+			p := strings.TrimSpace(seg)
+			if eq := strings.IndexByte(p, '='); eq >= 0 {
+				p = strings.TrimSpace(p[:eq])
+			}
+			if colon := strings.IndexByte(p, ':'); colon >= 0 {
+				p = strings.TrimSpace(p[:colon])
+			}
+			p = strings.TrimSpace(strings.TrimLeft(p, "*"))
+			if p == ident {
+				return nil
+			}
+		}
 	}
 	rhs = strings.TrimRight(rhs, "; \t\r")
 	return extractQuotedVerbs(rhs)
