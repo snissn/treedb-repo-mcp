@@ -428,25 +428,29 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 		}
 	}
-	if hasTrailingSlashInsensitiveProvider && normPath != strings.ToLower(normPath) {
-		for _, altPath := range []string{strings.ToLower(normPath), strings.ToLower(normPath) + "/"} {
-			if altPath == normPath || altPath == "//" {
+	if hasTrailingSlashInsensitiveProvider || hasTrimmedSlashInsensitiveProvider {
+		target := normPath
+		if trimmedNormPath != "" {
+			target = trimmedNormPath
+		}
+		for _, rs := range stores {
+			if rs.Store == nil {
 				continue
 			}
-			for _, rs := range stores {
-				if rs.Store == nil {
-					continue
+			if scanErr := rs.Store.ScanContractsByNormalizedPathPrefixFunc("/", ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
+				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
+					return true, nil
 				}
-				cRecs, cErr := rs.Store.LookupContractsByPath(altPath, ingestcontracts.RoleConsumer)
-				if cErr != nil {
-					return res, cErr
+				consPath := r.Path
+				if len(consPath) > 1 && strings.HasSuffix(consPath, "/") {
+					consPath = strings.TrimSuffix(consPath, "/")
 				}
-				for _, r := range cRecs {
-					if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
-						continue
-					}
+				if strings.EqualFold(consPath, target) || (queryHasParam && isParameterizedPathMatchFold(target, consPath, true)) {
 					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
+				return true, nil
+			}); scanErr != nil {
+				return res, scanErr
 			}
 		}
 	}

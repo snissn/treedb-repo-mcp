@@ -895,4 +895,19 @@ fetch('/Users/42');
 	if err != nil || len(epcReport.Bridges) != 1 {
 		t.Fatalf("expected 1 case-insensitive Express param bridge (/users/:id <-> /Users/42), err=%v bridges=%+v", err, epcReport.Bridges)
 	}
+
+	// Reverse LookupContract(GET /users) retrieves mixed-case consumers (`fetch('/USERS')`)
+	// when a case-insensitive Express provider serves `/users`.
+	expRevCaseStore := openContractSearchStore(t)
+	if err := expRevCaseStore.ReplaceFileContracts("revcase.js", ingestcontracts.ExtractHTTPFromSource("javascript", "revcase.js", []byte(`
+app.get('/users', listUsers);
+fetch('/USERS');
+`))); err != nil {
+		t.Fatalf("store express revcase contracts: %v", err)
+	}
+	ercLookup, err := search.LookupContract([]search.RepoContractStore{{Repo: "acme/erc", Store: expRevCaseStore}}, "GET", "/users")
+	if err != nil || len(ercLookup.Providers) != 1 || len(ercLookup.Consumers) != 1 || len(ercLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /users) to find mixed-case consumer /USERS + bridge, err=%v p=%+v c=%+v b=%+v",
+			err, ercLookup.Providers, ercLookup.Consumers, ercLookup.Bridges)
+	}
 }
