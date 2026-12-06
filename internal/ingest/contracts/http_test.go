@@ -2994,4 +2994,17 @@ function other() {
 	if len(sefGot) != 1 || sefGot[0].CaseSensitive || sefGot[0].StrictTrailingSlash {
 		t.Fatalf("expected outer Express router to keep default CaseSensitive=false, StrictTrailingSlash=false, got %+v", sefGot)
 	}
+
+	// Express providers preserve internal duplicate slashes (`/a//b` != `/a/b`)
+	// while still trimming an optional trailing slash when `strict: false`.
+	expDupSlash := []byte(`
+app.get('/a//b', h1);
+app.get('/a//c/', h2);
+const strictR = express.Router({ strict: true });
+strictR.get('/a//d/', h3);
+`)
+	edsGot := ExtractHTTPFromSource("javascript", "exp_dup_slash.js", expDupSlash)
+	if len(edsGot) != 3 || edsGot[0].Path != "/a//b" || edsGot[1].Path != "/a//c" || edsGot[2].Path != "/a//d/" {
+		t.Fatalf("expected Express internal duplicate slashes preserved (/a//b, /a//c, /a//d/), got %+v", edsGot)
+	}
 }

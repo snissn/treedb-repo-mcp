@@ -198,10 +198,10 @@ func NormalizeHTTPURL(raw string) (string, []string) {
 }
 
 func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool) (string, []string) {
-	return normalizeHTTPPathWithOpts(raw, stripQuery, paramMode, preserveTrailingSlash, false)
+	return normalizeHTTPPathWithOpts(raw, stripQuery, paramMode, preserveTrailingSlash, preserveTrailingSlash, false)
 }
 
-func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool, isFetch bool) (string, []string) {
+func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool, preserveInternalSlashes bool, isFetch bool) (string, []string) {
 	p := strings.TrimSpace(raw)
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
 		p = strings.TrimSpace(p[1 : len(p)-1])
@@ -398,18 +398,22 @@ func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamM
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	// Collapse duplicate slashes only when trailing/duplicate slashes are not
-	// preserved (e.g. generic NormalizeHTTPPath, Express/Koa/NestJS, ServeMux).
-	// Consumer URLs and slash-sensitive providers (Fastify, Flask/FastAPI,
-	// Gin/Echo/Chi) preserve internal empty segments (`/a//b` != `/a/b`).
-	if !preserveTrailingSlash {
+	// Collapse duplicate slashes only when internal empty segments are not
+	// preserved (e.g. generic NormalizeHTTPPath, net/http ServeMux).
+	// Consumer URLs and non-ServeMux providers (Express/Koa/NestJS, Fastify,
+	// Flask/FastAPI, Gin/Echo/Chi) preserve internal empty segments (`/a//b` != `/a/b`).
+	if !preserveInternalSlashes {
 		p = multiSlashRE.ReplaceAllString(p, "/")
 	}
 	// Strip trailing slash except root (and exact-end ServeMux `/a/{$}` or
 	// concrete consumer URLs / slash-sensitive providers).
 	keepTrailingSlash := hasExactEnd || (preserveTrailingSlash && len(p) > 1 && strings.HasSuffix(p, "/"))
 	if len(p) > 1 && !keepTrailingSlash {
-		p = strings.TrimRight(p, "/")
+		if preserveInternalSlashes {
+			p = strings.TrimSuffix(p, "/")
+		} else {
+			p = strings.TrimRight(p, "/")
+		}
 		if p == "" {
 			p = "/"
 		}
@@ -1708,11 +1712,12 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				caseSensitive, strictTrailingSlash = expressReceiverRoutingFlags(text, inLiteral, recv, matchStart)
 			}
 			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify" || strictTrailingSlash))
+			preserveInternalSlashes := preserveTrailing || (pat.role == RoleProvider && !isServeMuxProvider)
 			normInput := rawPath
 			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
 				normInput = normalizeFetchURLBackslashes(normInput)
 			}
-			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, pat.isFetchCall)
+			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, pat.isFetchCall)
 			if pat.isFetchCall {
 				normPath = resolveFetchDotSegments(normPath)
 			}
@@ -1739,7 +1744,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = normalizeHTTPPath(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing)
+						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, false)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)
@@ -1767,7 +1772,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = normalizeHTTPPath(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing)
+						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, false)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)

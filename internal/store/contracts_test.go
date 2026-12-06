@@ -356,3 +356,35 @@ func TestHTTPContractsStore_StreamingScanAllowsNestedLookup(t *testing.T) {
 		t.Fatalf("expected 1 streamed consumer, got %d", seen)
 	}
 }
+
+func TestHTTPContractsStore_RoundTripsRoutingFlags(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	st := openTestContractsStore(t, dataDir, false)
+	defer st.Close()
+
+	if err := st.ReplaceFileContracts("api/express.js", []HTTPContract{
+		{
+			Method:              "GET",
+			Path:                "/users",
+			Role:                ingestcontracts.RoleProvider,
+			Framework:           "express",
+			Lang:                "javascript",
+			FilePath:            "api/express.js",
+			Line:                2,
+			Confidence:          0.95,
+			NoImplicitHead:      true,
+			CaseSensitive:       true,
+			StrictTrailingSlash: true,
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceFileContracts: %v", err)
+	}
+
+	got, err := st.LookupContractsByPath("/users", ingestcontracts.RoleProvider)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("LookupContractsByPath(/users) = (%+v, %v)", got, err)
+	}
+	if !got[0].NoImplicitHead || !got[0].CaseSensitive || !got[0].StrictTrailingSlash {
+		t.Fatalf("expected routing flags to round-trip as true, got %+v", got[0])
+	}
+}

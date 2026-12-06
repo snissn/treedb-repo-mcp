@@ -941,4 +941,27 @@ fetch('/health', { method: 'HEAD' });
 	if err != nil || len(nhReport.Bridges) != 1 {
 		t.Fatalf("expected 1 NestJS GET->HEAD bridge, err=%v bridges=%+v", err, nhReport.Bridges)
 	}
+
+	// Stored Express `{ caseSensitive: true, strict: true }` retains both flags after
+	// storage round-trip, rejecting `/USERS` and `/users/` while matching `/users`.
+	expStrictStored := openContractSearchStore(t)
+	if err := expStrictStored.ReplaceFileContracts("strict_stored.js", ingestcontracts.ExtractHTTPFromSource("javascript", "strict_stored.js", []byte(`
+const router = express.Router({ caseSensitive: true, strict: true });
+router.get('/users', listUsers);
+fetch('/USERS');
+fetch('/users/');
+fetch('/users');
+`))); err != nil {
+		t.Fatalf("store express strict_stored contracts: %v", err)
+	}
+	essStores := []search.RepoContractStore{{Repo: "acme/ess", Store: expStrictStored}}
+	essReport, err := search.CrossRepoContractBridges(essStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(essReport.Bridges) != 1 || essReport.Bridges[0].Consumer.Path != "/users" {
+		t.Fatalf("expected only exact /users bridge for caseSensitive+strict Express router, err=%v bridges=%+v", err, essReport.Bridges)
+	}
+	essSlashLookup, err := search.LookupContract(essStores, "GET", "/users/")
+	if err != nil || len(essSlashLookup.Providers) != 0 || len(essSlashLookup.Bridges) != 0 {
+		t.Fatalf("expected LookupContract(GET /users/) to find 0 providers/bridges for strict Express router, err=%v p=%+v b=%+v",
+			err, essSlashLookup.Providers, essSlashLookup.Bridges)
+	}
 }

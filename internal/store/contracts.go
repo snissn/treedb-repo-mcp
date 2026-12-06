@@ -1081,6 +1081,10 @@ func decodeHTTPContract(data []byte, out *HTTPContract) error {
 			out.Subtree, err = jsoncodec.Bool(val, dt)
 		case "no_implicit_head":
 			out.NoImplicitHead, err = jsoncodec.Bool(val, dt)
+		case "case_sensitive":
+			out.CaseSensitive, err = jsoncodec.Bool(val, dt)
+		case "strict_trailing_slash":
+			out.StrictTrailingSlash, err = jsoncodec.Bool(val, dt)
 		}
 		return err
 	})
