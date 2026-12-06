@@ -145,7 +145,10 @@ func extractLeadingScheme(s string) (scheme, rest string, ok bool) {
 //   - Normalizes :param, {param}, <type:param>, <param>, and ${expr} segments to {param}.
 //   - Collapses duplicate slashes, ensures a leading '/', and trims trailing '/' (except root).
 func NormalizeHTTPPath(raw string) (string, []string) {
-	p := strings.Trim(raw, " \t\r\n\"'`")
+	p := strings.TrimSpace(raw)
+	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
+		p = strings.TrimSpace(p[1 : len(p)-1])
+	}
 	if p == "" {
 		return "/", nil
 	}
@@ -905,15 +908,21 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				// or `app.get("/it's-alive", h)`) or an escaped quote. Re-scan to the
 				// matching closing delimiter when the opening delimiter is a quote.
 				if pathStart > 0 && pathEnd < len(text) {
-					openQ := text[pathStart-1]
-					if openQ == '"' || openQ == '\'' || openQ == '`' {
-						realEnd := scanQuotedLiteralEnd(text, pathStart-1, normLang)
-						if realEnd > pathStart && realEnd-1 != pathEnd {
-							rawPath = text[pathStart : realEnd-1]
-							pathEnd = realEnd - 1
-							afterQuotePos = realEnd
-							if realEnd > m[1] {
-								m[1] = realEnd
+					openQuotePos := pathStart - 1
+					if pat.isNetHTTP && pat.methodGrp > 0 && pat.methodGrp*2 < len(m) && m[pat.methodGrp*2] > 0 {
+						openQuotePos = m[pat.methodGrp*2] - 1
+					}
+					if openQuotePos >= 0 && openQuotePos < len(text) {
+						openQ := text[openQuotePos]
+						if openQ == '"' || openQ == '\'' || openQ == '`' {
+							realEnd := scanQuotedLiteralEnd(text, openQuotePos, normLang)
+							if realEnd > pathStart && realEnd-1 != pathEnd {
+								rawPath = text[pathStart : realEnd-1]
+								pathEnd = realEnd - 1
+								afterQuotePos = realEnd
+								if realEnd > m[1] {
+									m[1] = realEnd
+								}
 							}
 						}
 					}

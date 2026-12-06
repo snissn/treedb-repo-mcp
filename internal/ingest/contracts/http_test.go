@@ -2322,4 +2322,24 @@ function install(router) {
 	if fpGot := ExtractHTTPFromSource("javascript", "fetch_proto.js", fetchProto); len(fpGot) != 0 {
 		t.Fatalf("fetch options with __proto__ must not fabricate GET, got %+v", fpGot)
 	}
+
+	// Literal trailing quote in path must be preserved (not stripped by Trim).
+	goTrailQuote := []byte(`package main
+import "net/http"
+func init() {
+	http.HandleFunc("GET /users/quote'", h1)
+	http.HandleFunc("GET /say\"hi", h2)
+}
+`)
+	gtqGot := ExtractHTTPFromSource("go", "trail_quote.go", goTrailQuote)
+	gtqByPath := make(map[string]HTTPContract, len(gtqGot))
+	for _, c := range gtqGot {
+		gtqByPath[c.Path] = c
+	}
+	if _, ok := gtqByPath["/users/quote'"]; !ok {
+		t.Fatalf("expected literal trailing apostrophe preserved as /users/quote', got %+v", gtqGot)
+	}
+	if _, ok := gtqByPath[`/say"hi`]; !ok {
+		t.Fatalf("expected method-prefixed ServeMux escaped quote /say\"hi extracted, got %+v", gtqGot)
+	}
 }
