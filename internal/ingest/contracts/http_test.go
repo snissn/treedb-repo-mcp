@@ -3025,4 +3025,11 @@ axios.get('/orders', { baseURL: 'https://svc/v1', get baseURL() { return 'https:
 	if len(feGot) != 2 || feGot[0].Path != "/api/users" || feGot[1].Path != "/api/orders" {
 		t.Fatalf("expected JS escape/line-continuation Fetch URLs to normalize to /api/users and /api/orders, got %+v", feGot)
 	}
+
+	// Express matches routes against raw percent-encoded pathnames before decoding,
+	// so `app.get('/a%62', h)` preserves `/a%62` rather than decoding to `/ab`.
+	expPct := []byte("app.get('/a%62', h);\n")
+	if epGot := ExtractHTTPFromSource("javascript", "exp_pct.js", expPct); len(epGot) != 1 || epGot[0].Path != "/a%62" {
+		t.Fatalf("expected Express /a%%62 preserved as /a%%62, got %+v", epGot)
+	}
 }

@@ -198,10 +198,10 @@ func NormalizeHTTPURL(raw string) (string, []string) {
 }
 
 func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool) (string, []string) {
-	return normalizeHTTPPathWithOpts(raw, stripQuery, paramMode, preserveTrailingSlash, preserveTrailingSlash, false)
+	return normalizeHTTPPathWithOpts(raw, stripQuery, paramMode, preserveTrailingSlash, preserveTrailingSlash, true, false)
 }
 
-func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool, preserveInternalSlashes bool, isFetch bool) (string, []string) {
+func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool, preserveInternalSlashes bool, decodePercentEscapes bool, isFetch bool) (string, []string) {
 	p := strings.TrimSpace(raw)
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
 		p = strings.TrimSpace(p[1 : len(p)-1])
@@ -395,9 +395,11 @@ func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamM
 		})
 	}
 
-	// Canonicalize URL percent-escapes (e.g. `/caf%C3%A9` -> `/café`) while
-	// preserving encoded slash segment boundaries (`%2F`).
-	p = canonicalizePercentEscapes(p)
+	if decodePercentEscapes {
+		// Canonicalize URL percent-escapes (e.g. `/caf%C3%A9` -> `/café`) while
+		// preserving encoded slash segment boundaries (`%2F`).
+		p = canonicalizePercentEscapes(p)
+	}
 
 	// Ensure leading slash.
 	if !strings.HasPrefix(p, "/") {
@@ -1718,11 +1720,12 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify" || strictTrailingSlash))
 			preserveInternalSlashes := preserveTrailing || (pat.role == RoleProvider && !isServeMuxProvider)
+			decodePercent := !(pat.role == RoleProvider && (framework == "express" || framework == "nestjs"))
 			normInput := rawPath
 			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
 				normInput = normalizeFetchURLBackslashes(normInput)
 			}
-			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, pat.isFetchCall)
+			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, pat.isFetchCall)
 			if pat.isFetchCall {
 				normPath = resolveFetchDotSegments(normPath)
 			}
@@ -1749,7 +1752,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, false)
+						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, false)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)
@@ -1777,7 +1780,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, false)
+						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, false)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)

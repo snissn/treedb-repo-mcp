@@ -1063,4 +1063,24 @@ fetch('/USERS/42');
 		t.Fatalf("expected LookupContract(GET /users/42) to find /users/:id provider + /USERS/42 consumer + bridge, err=%v p=%+v c=%+v b=%+v",
 			err, eprLookup.Providers, eprLookup.Consumers, eprLookup.Bridges)
 	}
+
+	// Express matches routes against raw percent-encoded pathnames:
+	// `app.get('/a%62', h)` must NOT bridge to `fetch('/ab')`, and literal
+	// Unicode/space routes (`app.get('/café', h)`, `app.get('/a b', h)`) must NOT
+	// bridge to percent-encoded wire consumers (`fetch('/caf%C3%A9')`, `fetch('/a%20b')`).
+	expEncStore := openContractSearchStore(t)
+	if err := expEncStore.ReplaceFileContracts("exp_enc.js", ingestcontracts.ExtractHTTPFromSource("javascript", "exp_enc.js", []byte(`
+app.get('/a%62', h1);
+app.get('/café', h2);
+app.get('/a b', h3);
+fetch('/ab');
+fetch('/caf%C3%A9');
+fetch('/a%20b');
+`))); err != nil {
+		t.Fatalf("store express encoded contracts: %v", err)
+	}
+	eeReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/ee", Store: expEncStore}}, search.CrossRepoMatchOptions{})
+	if err != nil || len(eeReport.Bridges) != 0 {
+		t.Fatalf("expected 0 bridges for Express raw-encoded path mismatches, err=%v bridges=%+v", err, eeReport.Bridges)
+	}
 }

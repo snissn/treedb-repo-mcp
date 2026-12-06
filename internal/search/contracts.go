@@ -1316,7 +1316,23 @@ func isParameterizedPathMatchFold(providerPath, consumerPath string, fold bool) 
 	return matchedParam
 }
 
+func providerMatchesRawEncodedPath(p store.HTTPContract) bool {
+	return p.Role == ingestcontracts.RoleProvider && (p.Framework == "express" || p.Framework == "nestjs")
+}
+
+func pathHasUnencodedNonWireChars(path string) bool {
+	for i := 0; i < len(path); i++ {
+		if path[i] <= 0x20 || path[i] >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func buildContractBridge(p, c ContractEndpoint, matchKind string, factor float64, opts CrossRepoMatchOptions) (ContractBridge, bool) {
+	if providerMatchesRawEncodedPath(p.HTTPContract) && pathHasUnencodedNonWireChars(p.Path) {
+		return ContractBridge{}, false
+	}
 	crossRepo := p.Repo != c.Repo
 	if opts.CrossRepoOnly && !crossRepo {
 		return ContractBridge{}, false
