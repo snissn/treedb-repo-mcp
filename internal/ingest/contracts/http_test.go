@@ -2736,4 +2736,12 @@ def get_lit():
 	if len(fblGot) != 1 || fblGot[0].Path != "/files/%7Blit%7D" {
 		t.Fatalf("expected Flask /files/{lit} to preserve literal braces as %%7Blit%%7D, got %+v", fblGot)
 	}
+
+	// Escaped URL delimiters (\u003f = '?', \u0023 = '#') in JS template literal chunks
+	// must be stripped after decoding literal escapes (including any trailing ${expr}).
+	jsEscDelim := []byte("fetch(`https://svc/files/\\u003fid`);\nfetch(`https://svc/files/\\u0023top`);\nfetch(`https://svc/files/\\u003fid=${userId}`);\n")
+	jedGot := ExtractHTTPFromSource("javascript", "tpl_esc_delim.js", jsEscDelim)
+	if len(jedGot) != 3 || jedGot[0].Path != "/files/" || jedGot[1].Path != "/files/" || jedGot[2].Path != "/files/" || len(jedGot[2].ParamNames) != 0 {
+		t.Fatalf("expected escaped query/fragment delimiters in template URLs to truncate at /files/, got %+v", jedGot)
+	}
 }

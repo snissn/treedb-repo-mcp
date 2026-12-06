@@ -288,21 +288,32 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 	case paramModeJSTemplate:
 		// JS/TS template literal consumer URL: identify real unescaped `${...}`
 		// substitutions BEFORE decoding backslash escapes (so `\u0024{id}` and
-		// `\${id}` decode to literal `$%7Bid%7D` instead of becoming `{param}`).
-		flushLit := func(b *strings.Builder, seg string) {
+		// `\${id}` decode to literal `$%7Bid%7D` instead of becoming `{param}`),
+		// and stop at decoded `?`/`#` delimiters (e.g. `\u003f`, `\u0023`) when
+		// stripQuery is enabled so escaped query/fragment sections are stripped.
+		flushLit := func(b *strings.Builder, seg string) bool {
 			if seg == "" {
-				return
+				return false
 			}
 			if strings.ContainsRune(seg, '\\') {
 				seg = decodeRouteLiteralEscapes(seg)
 			}
+			stopped := false
+			if stripQuery {
+				if q := strings.IndexAny(seg, "?#"); q >= 0 {
+					seg = seg[:q]
+					stopped = true
+				}
+			}
 			seg = strings.ReplaceAll(seg, "{", "%7B")
 			seg = strings.ReplaceAll(seg, "}", "%7D")
 			b.WriteString(seg)
+			return stopped
 		}
 		var b strings.Builder
 		b.Grow(len(p))
 		litStart := 0
+		stopped := false
 		for i := 0; i < len(p); {
 			if p[i] == '\\' && i+1 < len(p) {
 				i += 2
@@ -310,7 +321,10 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 			}
 			if p[i] == '$' && i+1 < len(p) && p[i+1] == '{' {
 				if closeIdx := findMatchingExprBrace(p, i+1, true); closeIdx > i+1 {
-					flushLit(&b, p[litStart:i])
+					if flushLit(&b, p[litStart:i]) {
+						stopped = true
+						break
+					}
 					expr := strings.TrimSpace(p[i+2 : closeIdx])
 					name := cleanParamExpr(expr)
 					if name != "" {
@@ -324,7 +338,9 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 			}
 			i++
 		}
-		flushLit(&b, p[litStart:])
+		if !stopped {
+			flushLit(&b, p[litStart:])
+		}
 		p = b.String()
 	case paramModePythonFString:
 		// Python f-string consumer URL: doubled `{{` / `}}` evaluate to literal
