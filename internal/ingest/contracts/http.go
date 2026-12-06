@@ -758,6 +758,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			lineNum := lineAtOffset(lineOffsets, matchStart)
 			rawPath := extractSubmatch(text, m, pat.pathGrp)
+			if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] > 0 && strings.ContainsRune(rawPath, '\\') {
+				q := text[m[pat.pathGrp*2]-1]
+				// Go raw string literals (`...`) do not process backslash escapes.
+				if !(normLang == "go" && q == '`') {
+					rawPath = decodeRouteLiteralEscapes(rawPath)
+				}
+			}
 
 			// Require that the captured quoted URL/path literal comprises the
 			// complete call argument (followed by ',' or ')'), so partial
@@ -2131,7 +2138,7 @@ func extractNestControllerPrefix(args string) (string, bool) {
 	// Object options form: `@Controller({ path: 'users', ... })` — scan all
 	// top-level properties with last-write-wins so a later spread (`...opts`)
 	// or computed key (`[k]: ...`) overrides an earlier static `path`.
-	if strings.HasPrefix(args, "{") && strings.HasSuffix(args, "}") {
+	if isSingleBalancedJSObjectLiteral(args) {
 		inner := strings.TrimSpace(args[1 : len(args)-1])
 		if inner == "" {
 			return "", false
@@ -3177,8 +3184,8 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 	if optsExpr == "" {
 		return "", false
 	}
-	if !strings.HasPrefix(optsExpr, "{") || !strings.HasSuffix(optsExpr, "}") {
-		// Dynamic options variable (e.g. `fastify.register(plugin, opts)`).
+	if !isSingleBalancedJSObjectLiteral(optsExpr) {
+		// Dynamic or compound options expression (e.g. `opts`, `{} && { prefix: '/v1' }`).
 		return "", true
 	}
 	inner := strings.TrimSpace(optsExpr[1 : len(optsExpr)-1])
@@ -3251,6 +3258,127 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 		return prefix, false
 	}
 	return "", false
+}
+
+func isSingleBalancedJSObjectLiteral(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' || c == '"' || c == '`' {
+			end := skipJSString(s, i)
+			if end <= i {
+				return false
+			}
+			i = end - 1
+			continue
+		}
+		switch c {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 && i != len(s)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+// decodeRouteLiteralEscapes decodes common language string-literal escape
+// sequences (\/, \\, \', \", \xHH, \uHHHH, \u{H...}, \UHHHHHHHH) so escaped
+// route spellings such as `/api/\u0075sers` match runtime `/api/users`.
+func decodeRouteLiteralEscapes(raw string) string {
+	if !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	n := len(raw)
+	parseHex := func(s string) (rune, bool) {
+		if len(s) == 0 {
+			return 0, false
+		}
+		var v rune
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			var d rune
+			switch {
+			case c >= '0' && c <= '9':
+				d = rune(c - '0')
+			case c >= 'a' && c <= 'f':
+				d = rune(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				d = rune(c-'A') + 10
+			default:
+				return 0, false
+			}
+			v = v*16 + d
+		}
+		if v > 0x10FFFF {
+			return 0, false
+		}
+		return v, true
+	}
+	for i := 0; i < n; {
+		if raw[i] != '\\' || i+1 >= n {
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		next := raw[i+1]
+		switch next {
+		case '/', '\\', '\'', '"', '`':
+			b.WriteByte(next)
+			i += 2
+		case 'x':
+			if i+4 <= n {
+				if r, ok := parseHex(raw[i+2 : i+4]); ok {
+					b.WriteRune(r)
+					i += 4
+					continue
+				}
+			}
+			b.WriteByte(raw[i])
+			i++
+		case 'u':
+			if i+3 < n && raw[i+2] == '{' {
+				if end := strings.IndexByte(raw[i+3:], '}'); end > 0 && end <= 8 {
+					if r, ok := parseHex(raw[i+3 : i+3+end]); ok {
+						b.WriteRune(r)
+						i += 4 + end
+						continue
+					}
+				}
+			} else if i+6 <= n {
+				if r, ok := parseHex(raw[i+2 : i+6]); ok {
+					b.WriteRune(r)
+					i += 6
+					continue
+				}
+			}
+			b.WriteByte(raw[i])
+			i++
+		case 'U':
+			if i+10 <= n {
+				if r, ok := parseHex(raw[i+2 : i+10]); ok {
+					b.WriteRune(r)
+					i += 10
+					continue
+				}
+			}
+			b.WriteByte(raw[i])
+			i++
+		default:
+			b.WriteByte(raw[i])
+			i++
+		}
+	}
+	return b.String()
 }
 
 func isJSAccessorForKey(seg, targetKey string) bool {

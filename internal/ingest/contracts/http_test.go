@@ -1682,4 +1682,36 @@ fastify.register(async function (fastify) {
 	if len(fgGot) != 0 {
 		t.Fatalf("Fastify getter prefix accessor must leave prefix unresolved and omit routes, got %+v", fgGot)
 	}
+
+	escAndCompound := []byte(`
+app.get('/api/\u0075sers', listUsers);
+app.get('/api\/items', listItems);
+fastify.register(async function (fastify) {
+	fastify.get('/compound-fastify', h1);
+}, {} && { prefix: '/v1' });
+`)
+	ecGot := ExtractHTTPFromSource("javascript", "esc.js", escAndCompound)
+	ecByID := make(map[string]HTTPContract, len(ecGot))
+	for _, c := range ecGot {
+		ecByID[c.ContractID] = c
+	}
+	for _, want := range []string{"http::GET::/api/users", "http::GET::/api/items"} {
+		if _, ok := ecByID[want]; !ok {
+			t.Fatalf("expected decoded route %s in %+v", want, ecGot)
+		}
+	}
+	if _, bad := ecByID["http::GET::/compound-fastify"]; bad {
+		t.Fatalf("compound Fastify options {} && { prefix: '/v1' } must not emit unprefixed route: %+v", ecGot)
+	}
+
+	nestCompound := []byte(`
+@Controller({} && { path: 'v1' })
+class CompoundCtrl {
+	@Get('orders')
+	list() {}
+}
+`)
+	if ncGot := ExtractHTTPFromSource("typescript", "nc.ts", nestCompound); len(ncGot) != 0 {
+		t.Fatalf("compound NestJS @Controller({} && { path: 'v1' }) must not emit unprefixed route: %+v", ncGot)
+	}
 }
