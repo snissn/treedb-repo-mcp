@@ -1949,4 +1949,34 @@ def health():
 	if len(fvGot) != 1 || fvGot[0].Framework != "flask" {
 		t.Fatalf("expected Flask @app.get framework='flask', got %+v", fvGot)
 	}
+
+	// Go callback parameter shadowing outer router binding must not inherit outer prefix.
+	goCbShadow := []byte(`
+package main
+
+func register(r, other *gin.Engine) {
+	api := r.Group("/v1")
+	func(api *gin.Engine) {
+		api.GET("/health", h)
+	}(other)
+	api.GET("/users", h)
+}
+`)
+	gcsGot := ExtractHTTPFromSource("go", "cb_shadow.go", goCbShadow)
+	if len(gcsGot) != 1 || gcsGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected only /v1/users (shadowed callback param must not emit /v1/health), got %+v", gcsGot)
+	}
+
+	// Go http.NewRequestWithContext must decode \xHH escapes as raw UTF-8 bytes.
+	goCtxHex := []byte(`
+package main
+import "net/http"
+func call(ctx context.Context) {
+	http.NewRequestWithContext(ctx, "GET", "https://svc/caf\xc3\xa9", nil)
+}
+`)
+	gchGot := ExtractHTTPFromSource("go", "ctx_hex.go", goCtxHex)
+	if len(gchGot) != 1 || gchGot[0].Path != "/café" {
+		t.Fatalf("expected NewRequestWithContext \\xc3\\xa9 -> /café, got %+v", gchGot)
+	}
 }

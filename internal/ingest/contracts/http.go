@@ -2319,14 +2319,17 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 	}
 
 	type groupEvent struct {
-		pos         int
-		isReset     bool
-		resetName   string
-		resetStart  int
-		resetIsDecl bool
-		match       []int
+		pos           int
+		isReset       bool
+		isFuncParam   bool
+		resetName     string
+		resetStart    int
+		resetIsDecl   bool
+		resetScopeEnd int
+		match         []int
 	}
 	groupAssignStarts := make(map[int]bool)
+	routeBodyStarts := make(map[int]bool)
 	trackedNames := make(map[string]bool)
 	events := make([]groupEvent, 0, len(matches))
 
@@ -2354,8 +2357,9 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 				groupAssignStarts[chainStart] = true
 			}
 		} else if methodName == "Route" {
-			if paramName, _, _, ok := parseChiRouteCallback(text, inLiteral, openParen, closeParen); ok {
+			if paramName, bodyStart, _, ok := parseChiRouteCallback(text, inLiteral, openParen, closeParen); ok {
 				trackedNames[paramName] = true
+				routeBodyStarts[bodyStart] = true
 			}
 		}
 		events = append(events, groupEvent{pos: dotPos, match: m})
@@ -2388,6 +2392,43 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 				resetIsDecl: text[opStart:opEnd] == ":=" || isGoVarDeclBefore(text, nameStart),
 			})
 		}
+
+		// Track Go function/callback parameters that shadow a tracked router
+		// variable name (e.g. `func(api *gin.Engine) { api.GET("/health", h) }`),
+		// excluding `.Route(...)` callbacks whose parameter binding is handled above.
+		goFuncParamRE := regexp.MustCompile(`\bfunc\s*(?:\([^)]*\)\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*)?\(([^)]*)\)[^{;\n]*\{`)
+		for _, fm := range goFuncParamRE.FindAllStringSubmatchIndex(text, -1) {
+			if len(fm) < 4 || (fm[0] < len(inLiteral) && inLiteral[fm[0]]) {
+				continue
+			}
+			bodyStart := fm[1] - 1
+			if routeBodyStarts[bodyStart] {
+				continue
+			}
+			bodyEnd := findMatchingCloseBrace(text, inLiteral, bodyStart)
+			if bodyEnd < 0 {
+				continue
+			}
+			params := text[fm[2]:fm[3]]
+			for _, seg := range splitTopLevelComma(params) {
+				fields := strings.Fields(strings.TrimSpace(seg))
+				if len(fields) == 0 {
+					continue
+				}
+				pname := fields[0]
+				if trackedNames[pname] {
+					events = append(events, groupEvent{
+						pos:           bodyStart,
+						isReset:       true,
+						isFuncParam:   true,
+						resetName:     pname,
+						resetStart:    bodyStart + 1,
+						resetIsDecl:   true,
+						resetScopeEnd: bodyEnd,
+					})
+				}
+			}
+		}
 	}
 
 	sort.SliceStable(events, func(i, j int) bool {
@@ -2397,11 +2438,30 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 	var bindings []goRouterGroupBinding
 	for _, ev := range events {
 		if ev.isReset {
-			localScopeEnd := findEnclosingGoBlockEnd(text, inLiteral, ev.resetStart)
+			localScopeEnd := ev.resetScopeEnd
+			if localScopeEnd <= 0 {
+				localScopeEnd = findEnclosingGoBlockEnd(text, inLiteral, ev.resetStart)
+			}
+			isDyn := false
+			if ev.isFuncParam {
+				hasActiveOuter := false
+				for i := len(bindings) - 1; i >= 0; i-- {
+					prev := bindings[i]
+					if prev.name == ev.resetName && prev.assignPos <= ev.pos && ev.pos <= prev.scopeEnd {
+						hasActiveOuter = true
+						break
+					}
+				}
+				if !hasActiveOuter {
+					continue
+				}
+				isDyn = true
+			}
 			b := goRouterGroupBinding{
 				name:      ev.resetName,
 				assignPos: ev.pos,
 				scopeEnd:  localScopeEnd,
+				dynamic:   isDyn,
 			}
 			appendGoRouterGroupBinding(text, inLiteral, &bindings, b, ev.resetStart, ev.resetIsDecl)
 			continue
@@ -3201,7 +3261,7 @@ func parseStaticGoStringLiteral(expr string) (string, bool) {
 				if i != len(s)-1 {
 					return "", false
 				}
-				return decodeRouteLiteralEscapes(s[1:i]), true
+				return decodeGoRouteLiteralEscapes(s[1:i]), true
 			}
 			i++
 		}
