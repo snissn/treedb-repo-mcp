@@ -199,11 +199,10 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 		}
 
-		// Residual completeness pass: match any provider whose path cannot be
-		// enumerated by <=6-segment whole-segment native probes (embedded `{param}`
-		// such as `/api/v{param}/users` or >6-segment parameterized/subtree routes).
-		if scanErr := rs.Store.ScanContractsFunc(ingestcontracts.RoleProvider, func(r store.HTTPContract) (bool, error) {
-			if !methodMatchesQuery(r, normMethod) || !isResidualParamProvider(r.Path) {
+		// Residual completeness pass: stream directly from TreeDB's native
+		// residual-provider secondary index (`r\x1f`) in bounded batches.
+		if scanErr := rs.Store.ScanResidualProvidersFunc(func(r store.HTTPContract) (bool, error) {
+			if !methodMatchesQuery(r, normMethod) {
 				return true, nil
 			}
 			if isParameterizedPathMatch(r.Path, normPath) || (r.Subtree && isSubtreeMatch(r.Path, normPath)) {
@@ -270,30 +269,10 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 		return st.ScanContractsFunc(role, fn)
 	}
 
-	// Pre-scan ONLY residual providers whose path cannot be enumerated by <=6-segment
-	// whole-segment native path-index point probes (providers containing embedded
-	// `{param}` segments like `/api/v{param}/users`, or >6-segment parameterized
-	// routes). On typical repos this slice is empty (zero Go-heap provider index).
-	var residualProviders []ContractEndpoint
-	for _, prs := range stores {
-		if prs.Store == nil {
-			continue
-		}
-		if err := streamRole(prs.Store, ingestcontracts.RoleProvider, func(p store.HTTPContract) (bool, error) {
-			if !methodMatchesQuery(p, filterMethod) || !isResidualParamProvider(p.Path) {
-				return true, nil
-			}
-			residualProviders = append(residualProviders, ContractEndpoint{Repo: prs.Repo, HTTPContract: p})
-			return true, nil
-		}); err != nil {
-			return ContractMatchReport{}, err
-		}
-	}
-
 	// Pass 1: Stream consumers in bounded batches and seek matching providers
 	// via TreeDB's native path secondary index (exact path + <=6-segment
-	// whole-segment parameterized paths + parent subtree paths), plus the
-	// tiny residual slice for embedded/deep parameterized providers.
+	// whole-segment parameterized paths + parent subtree paths), plus TreeDB's
+	// native residual-provider secondary index (`r\x1f`) streamed in bounded batches.
 	for _, crs := range stores {
 		if crs.Store == nil {
 			continue
@@ -410,32 +389,47 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 				}
 			}
 
-			// 1c. Residual completeness check against embedded-param and >6-segment
-			// parameterized/subtree providers collected in the pre-scan.
-			for _, epP := range residualProviders {
-				p := epP.HTTPContract
-				if isParameterizedPathMatch(p.Path, c.Path) {
-					if _, factor, ok := exactMethodMatch(p, c); ok {
+			// 1c. Residual completeness pass: stream embedded-param and >6-segment
+			// parameterized/subtree providers directly from TreeDB's native `r\x1f`
+			// secondary index in bounded batches (zero Go-heap sidecar index).
+			for _, prs := range stores {
+				if prs.Store == nil {
+					continue
+				}
+				if rErr := prs.Store.ScanResidualProvidersFunc(func(p store.HTTPContract) (bool, error) {
+					if !methodMatchesQuery(p, filterMethod) {
+						return true, nil
+					}
+					if normPrefix != "" && !pathMatchesPrefix(p.Path, normPrefix) {
+						return true, nil
+					}
+					epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+					if isParameterizedPathMatch(p.Path, c.Path) {
+						if _, factor, ok := exactMethodMatch(p, c); ok {
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenParamProvs[id]; !dup {
+								seenParamProvs[id] = struct{}{}
+								if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+									report.Bridges = append(report.Bridges, bridge)
+									matchedProvKeys[id] = struct{}{}
+									consumerMatched = true
+								}
+							}
+						}
+					} else if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p, c) {
 						id := makeEndpointIdentity(epP)
-						if _, dup := seenParamProvs[id]; !dup {
-							seenParamProvs[id] = struct{}{}
-							if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+						if _, dup := seenSubtreeProvs[id]; !dup {
+							seenSubtreeProvs[id] = struct{}{}
+							if bridge, linked := buildContractBridge(epP, epC, "subtree", 0.85, opts); linked {
 								report.Bridges = append(report.Bridges, bridge)
 								matchedProvKeys[id] = struct{}{}
 								consumerMatched = true
 							}
 						}
 					}
-				} else if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p, c) {
-					id := makeEndpointIdentity(epP)
-					if _, dup := seenSubtreeProvs[id]; !dup {
-						seenSubtreeProvs[id] = struct{}{}
-						if bridge, linked := buildContractBridge(epP, epC, "subtree", 0.85, opts); linked {
-							report.Bridges = append(report.Bridges, bridge)
-							matchedProvKeys[id] = struct{}{}
-							consumerMatched = true
-						}
-					}
+					return true, nil
+				}); rErr != nil {
+					return false, rErr
 				}
 			}
 
@@ -616,38 +610,16 @@ func segmentMatchesParam(provSeg, consSeg string) bool {
 	return pos < len(rem)
 }
 
-const maxExactWholeParamSegments = 6
-
-// isResidualParamProvider reports whether a provider path cannot be guaranteed
-// to be found by <=6-segment whole-segment native path-index point probes alone:
-// either it has an embedded `{param}` inside a segment (e.g. `/api/v{param}/users`,
-// `/files/{param}.json`) or it has >6 segments with at least one `{param}`.
-func isResidualParamProvider(providerPath string) bool {
-	if !strings.Contains(providerPath, "{param}") {
-		return false
-	}
-	segs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
-	if len(segs) > maxExactWholeParamSegments {
-		return true
-	}
-	for _, s := range segs {
-		if s != "{param}" && strings.Contains(s, "{param}") {
-			return true
-		}
-	}
-	return false
-}
-
 // wholeSegmentParamCandidates returns the complete set of whole-segment
 // `{param}` substitutions for paths with <=6 concrete segments (at most 63
 // point probes against TreeDB's native path secondary index). Paths with >6
-// segments are covered completely by the residual provider pass.
+// segments are covered completely by TreeDB's native residual-provider index.
 func wholeSegmentParamCandidates(normPath string) []string {
 	if normPath == "" || normPath == "/" {
 		return nil
 	}
 	segs := strings.Split(strings.TrimPrefix(normPath, "/"), "/")
-	if len(segs) > maxExactWholeParamSegments {
+	if len(segs) > store.MaxExactWholeParamSegments {
 		return nil
 	}
 	var concreteIdxs []int

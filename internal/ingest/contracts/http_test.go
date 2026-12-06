@@ -1657,4 +1657,16 @@ fetch('/valid-opts', { method: 'PUT' });
 	if len(cfGot) != 1 || cfGot[0].ContractID != "http::PUT::/valid-opts" {
 		t.Fatalf("compound fetch options must remain unresolved, got %+v", cfGot)
 	}
+
+	nestedOptionlessFastify := []byte(`
+fastify.register(async function (fastify) {
+	fastify.register(async function (app) {
+		app.get('/users', listUsers);
+	});
+}, { prefix: '/v1' });
+`)
+	nofGot := ExtractHTTPFromSource("javascript", "nested_fastify.js", nestedOptionlessFastify)
+	if len(nofGot) != 1 || nofGot[0].Path != "/v1/users" || nofGot[0].Framework != "fastify" {
+		t.Fatalf("nested optionless Fastify plugin must inherit outer /v1 prefix, got %+v", nofGot)
+	}
 }

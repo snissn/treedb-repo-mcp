@@ -3068,13 +3068,14 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 		}
 		args := text[openParen+1 : closeParen]
 		segs := splitTopLevelComma(args)
-		if len(segs) < 2 {
+		if len(segs) < 1 {
 			continue
 		}
-		optsExpr := strings.TrimSpace(segs[1])
-		prefix, dynamic := extractFastifyRegisterPrefix(optsExpr)
-		if prefix == "" && !dynamic {
-			continue
+		prefix := ""
+		dynamic := false
+		if len(segs) >= 2 {
+			optsExpr := strings.TrimSpace(segs[1])
+			prefix, dynamic = extractFastifyRegisterPrefix(optsExpr)
 		}
 		// Locate the first top-level `{` of the inline plugin callback body inside segs[0].
 		arg0Start := openParen + 1

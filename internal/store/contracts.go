@@ -224,6 +224,7 @@ func (s *Store) replaceFileContractsBatchWithOps(updates map[string][]HTTPContra
 		normRecs := make([]HTTPContract, len(recs))
 		byIDRole := make(map[string][]HTTPContract)
 		byPathMethodRole := make(map[string][]HTTPContract)
+		byResidual := make(map[string][]HTTPContract)
 
 		for i, r := range recs {
 			if r.FilePath == "" {
@@ -244,9 +245,14 @@ func (s *Store) replaceFileContractsBatchWithOps(updates map[string][]HTTPContra
 
 			pKey := string(contractPathIndexKey(r.Path, r.Method, rb, fp))
 			byPathMethodRole[pKey] = append(byPathMethodRole[pKey], r)
+
+			if r.Role == ingestcontracts.RoleProvider && IsResidualParamProvider(r.Path) {
+				rKey := string(contractResidualIndexKey(r.Path, r.Method, fp))
+				byResidual[rKey] = append(byResidual[rKey], r)
+			}
 		}
 
-		secondaryKeys := make([][]byte, 0, len(byIDRole)+len(byPathMethodRole))
+		secondaryKeys := make([][]byte, 0, len(byIDRole)+len(byPathMethodRole)+len(byResidual))
 
 		for kStr, group := range byIDRole {
 			kBytes := []byte(kStr)
@@ -266,6 +272,16 @@ func (s *Store) replaceFileContractsBatchWithOps(updates map[string][]HTTPContra
 			rawJSON, mErr := jsoncodec.Marshal(group)
 			if mErr != nil {
 				return fmt.Errorf("store: marshal contract path index: %w", mErr)
+			}
+			upserts = append(upserts, kvItem{id: kBytes, doc: contractWrapBSON(rawJSON)})
+		}
+		for kStr, group := range byResidual {
+			kBytes := []byte(kStr)
+			secondaryKeys = append(secondaryKeys, kBytes)
+			newKeySet[kStr] = struct{}{}
+			rawJSON, mErr := jsoncodec.Marshal(group)
+			if mErr != nil {
+				return fmt.Errorf("store: marshal contract residual index: %w", mErr)
 			}
 			upserts = append(upserts, kvItem{id: kBytes, doc: contractWrapBSON(rawJSON)})
 		}
@@ -711,6 +727,76 @@ func (s *Store) readGroupBatch(
 		return out, lastID, done, nil
 	}
 	return nil, nil, true, nil
+}
+
+// MaxExactWholeParamSegments is the segment ceiling for exhaustive whole-segment
+// `{param}` native path-index point probes. Providers with >6 parameterized
+// segments or embedded `{param}` tokens (e.g. `/api/v{param}/users`) are indexed
+// under the dedicated native TreeDB residual prefix `r\x1f`.
+const MaxExactWholeParamSegments = 6
+
+// IsResidualParamProvider reports whether a provider path requires the native
+// residual-provider secondary index (embedded `{param}` inside a segment or
+// >6 segments containing `{param}`).
+func IsResidualParamProvider(providerPath string) bool {
+	if !strings.Contains(providerPath, "{param}") {
+		return false
+	}
+	segs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
+	if len(segs) > MaxExactWholeParamSegments {
+		return true
+	}
+	for _, s := range segs {
+		if s != "{param}" && strings.Contains(s, "{param}") {
+			return true
+		}
+	}
+	return false
+}
+
+func contractResidualIndexKey(normPath, method, filePath string) []byte {
+	var b bytes.Buffer
+	b.Grow(len(normPath) + len(method) + len(filePath) + 8)
+	b.WriteByte('r')
+	b.WriteByte(contractKeySep)
+	b.WriteString(normPath)
+	b.WriteByte(contractKeySep)
+	b.WriteString(method)
+	b.WriteByte(contractKeySep)
+	b.WriteString(filePath)
+	return b.Bytes()
+}
+
+// ScanResidualProvidersFunc streams residual parameterized providers directly
+// from TreeDB's native `r\x1f` secondary index in bounded batches (no Go-heap
+// sidecar index). On repositories without embedded-parameter or >6-segment
+// parameterized providers, this performs a single seek and visits 0 records.
+func (s *Store) ScanResidualProvidersFunc(fn func(HTTPContract) (bool, error)) error {
+	if s == nil || fn == nil {
+		return nil
+	}
+	prefix := []byte{'r', contractKeySep}
+	afterID := []byte{'r', contractKeySepPrev}
+	const batchDocs = 256
+	for {
+		batch, lastID, done, err := s.readGroupBatch(prefix, afterID, batchDocs, nil)
+		if err != nil {
+			return err
+		}
+		for _, c := range batch {
+			cont, cbErr := fn(c)
+			if cbErr != nil {
+				return cbErr
+			}
+			if !cont {
+				return nil
+			}
+		}
+		if done || len(lastID) == 0 {
+			return nil
+		}
+		afterID = lastID
+	}
 }
 
 func (s *Store) scanAllContractsLocked(col *collections.Collection, role ingestcontracts.Role, limit int) ([]HTTPContract, error) {
