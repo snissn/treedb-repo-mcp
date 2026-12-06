@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 
@@ -195,6 +196,10 @@ func NormalizeHTTPURL(raw string) (string, []string) {
 }
 
 func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool) (string, []string) {
+	return normalizeHTTPPathWithOpts(raw, stripQuery, paramMode, preserveTrailingSlash, false)
+}
+
+func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool, isFetch bool) (string, []string) {
 	p := strings.TrimSpace(raw)
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
 		p = strings.TrimSpace(p[1 : len(p)-1])
@@ -203,9 +208,27 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		return "/", nil
 	}
 
-	jsExprSyntax := paramMode == paramModeJSTemplate
+	// For JS/TS template literals and Python f-strings, identify source-level
+	// substitution boundaries and decode literal chunks BEFORE scheme, authority,
+	// query, and fragment parsing. Replacing real substitutions with NUL-delimited
+	// tokens (`\x01<idx>\x01`) ensures that:
+	//  - escaped URL delimiters (`\u002f`, `\u003f`, `\u0023`, `\\`) affect
+	//    scheme/authority/query boundaries identically to runtime evaluation;
+	//  - characters inside expressions (`?`, `/`, `"}"`, `/}/`, `//`) never
+	//    confuse URL boundary scanning;
+	//  - literal `{` / `}` in decoded chunks become `%7B` / `%7D` without
+	//    colliding with real `{param}` placeholders.
+	var exprNames []string
+	if paramMode == paramModeJSTemplate || paramMode == paramModePythonFString {
+		p, exprNames = decodeTemplateToTokens(p, paramMode == paramModeJSTemplate)
+		if isFetch && strings.ContainsRune(p, '\\') {
+			p = normalizeFetchURLBackslashes(p)
+		}
+	}
+
+	jsExprSyntax := false
 	findQueryOrFrag := func(s string) int {
-		if paramMode == paramModeLiteral {
+		if paramMode == paramModeLiteral || paramMode == paramModeJSTemplate || paramMode == paramModePythonFString {
 			return strings.IndexAny(s, "?#")
 		}
 		return indexTopLevelQueryOrFragment(s, jsExprSyntax)
@@ -219,7 +242,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 			if q := findQueryOrFrag(rest); q >= 0 {
 				rest = rest[:q]
 			}
-			if slash := indexTopLevelSlash(rest, paramMode); slash >= 0 {
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 				p = rest[slash:]
 			} else {
 				p = "/"
@@ -230,7 +253,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 				rest = rest[:q]
 			}
 			host := rest
-			slash := indexTopLevelSlash(rest, paramMode)
+			slash := strings.IndexByte(rest, '/')
 			if slash >= 0 {
 				host = rest[:slash]
 			}
@@ -269,7 +292,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 
 	// Strip leading base-URL template placeholder (e.g. ${API_URL}/users or {base_url}/users).
 	// Only strip when it is followed by '/' or end-of-string, and never strip a
-	// rooted provider route like "/{id}".
+	// rooted path like "/${tenant}/orders" or "/{id}".
 	switch paramMode {
 	case paramModeAll, paramModeBraceOnly:
 		if !strings.HasPrefix(p, "/") {
@@ -277,16 +300,13 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 				p = p[loc[1]:]
 			}
 		}
-	case paramModeJSTemplate:
-		if !strings.HasPrefix(p, "/") {
-			if loc := jsTplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
-				p = p[loc[1]:]
-			}
-		}
-	case paramModePythonFString:
-		if !strings.HasPrefix(p, "{{") && !strings.HasPrefix(p, "/") {
-			if loc := pyFStringBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
-				p = p[loc[1]:]
+	case paramModeJSTemplate, paramModePythonFString:
+		if strings.HasPrefix(p, "\x01") {
+			if endTok := strings.IndexByte(p[1:], '\x01'); endTok >= 0 {
+				after := endTok + 2
+				if after == len(p) || p[after] == '/' {
+					p = p[after:]
+				}
 			}
 		}
 	}
@@ -298,148 +318,8 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		// (encoded as %7B / %7D on the wire), not parameter placeholders.
 		p = strings.ReplaceAll(p, "{", "%7B")
 		p = strings.ReplaceAll(p, "}", "%7D")
-	case paramModeJSTemplate:
-		// JS/TS template literal consumer URL: identify real unescaped `${...}`
-		// substitutions BEFORE decoding backslash escapes (so `\u0024{id}` and
-		// `\${id}` decode to literal `$%7Bid%7D` instead of becoming `{param}`),
-		// and stop at decoded `?`/`#` delimiters (e.g. `\u003f`, `\u0023`) when
-		// stripQuery is enabled so escaped query/fragment sections are stripped.
-		flushLit := func(b *strings.Builder, seg string) bool {
-			if seg == "" {
-				return false
-			}
-			if strings.ContainsRune(seg, '\\') {
-				seg = decodeRouteLiteralEscapes(seg)
-			}
-			stopped := false
-			if stripQuery {
-				if q := strings.IndexAny(seg, "?#"); q >= 0 {
-					seg = seg[:q]
-					stopped = true
-				}
-			}
-			seg = strings.ReplaceAll(seg, "{", "%7B")
-			seg = strings.ReplaceAll(seg, "}", "%7D")
-			b.WriteString(seg)
-			return stopped
-		}
-		var b strings.Builder
-		b.Grow(len(p))
-		litStart := 0
-		stopped := false
-		for i := 0; i < len(p); {
-			if p[i] == '\\' && i+1 < len(p) {
-				i += 2
-				continue
-			}
-			if p[i] == '$' && i+1 < len(p) && p[i+1] == '{' {
-				if closeIdx := findMatchingExprBrace(p, i+1, true); closeIdx > i+1 {
-					if flushLit(&b, p[litStart:i]) {
-						stopped = true
-						break
-					}
-					expr := strings.TrimSpace(p[i+2 : closeIdx])
-					name := cleanParamExpr(expr)
-					if name != "" {
-						paramNames = append(paramNames, name)
-					}
-					b.WriteString("{param}")
-					i = closeIdx + 1
-					litStart = i
-					continue
-				}
-			}
-			i++
-		}
-		if !stopped {
-			flushLit(&b, p[litStart:])
-		}
-		p = b.String()
-	case paramModePythonFString:
-		// Python f-string consumer URL: identify replacement fields `{expr}` and
-		// doubled literal braces `{{` / `}}` BEFORE decoding backslash escapes
-		// (so `\u007bid\u007d` decodes to literal `%7Bid%7D` instead of `{param}`),
-		// and stop at decoded `?`/`#` delimiters when stripQuery is enabled.
-		flushLit := func(b *strings.Builder, seg string) bool {
-			if seg == "" {
-				return false
-			}
-			if strings.ContainsRune(seg, '\\') {
-				seg = decodeRouteLiteralEscapes(seg)
-			}
-			stopped := false
-			if stripQuery {
-				if q := strings.IndexAny(seg, "?#"); q >= 0 {
-					seg = seg[:q]
-					stopped = true
-				}
-			}
-			seg = strings.ReplaceAll(seg, "{", "%7B")
-			seg = strings.ReplaceAll(seg, "}", "%7D")
-			b.WriteString(seg)
-			return stopped
-		}
-		var b strings.Builder
-		b.Grow(len(p))
-		litStart := 0
-		stopped := false
-		for i := 0; i < len(p); {
-			if p[i] == '\\' && i+1 < len(p) {
-				i += 2
-				continue
-			}
-			if p[i] == '{' {
-				if flushLit(&b, p[litStart:i]) {
-					stopped = true
-					break
-				}
-				if i+1 < len(p) && p[i+1] == '{' {
-					b.WriteString("%7B")
-					i += 2
-					litStart = i
-					continue
-				}
-				if closeIdx := findMatchingExprBrace(p, i, false); closeIdx > i {
-					expr := strings.TrimSpace(p[i+1 : closeIdx])
-					if cut := strings.IndexAny(expr, "!:"); cut >= 0 {
-						expr = strings.TrimSpace(expr[:cut])
-					}
-					name := cleanParamExpr(expr)
-					if name != "" {
-						paramNames = append(paramNames, name)
-					}
-					b.WriteString("{param}")
-					i = closeIdx + 1
-					litStart = i
-					continue
-				}
-				b.WriteString("%7B")
-				i++
-				litStart = i
-				continue
-			}
-			if p[i] == '}' {
-				if flushLit(&b, p[litStart:i]) {
-					stopped = true
-					break
-				}
-				if i+1 < len(p) && p[i+1] == '}' {
-					b.WriteString("%7D")
-					i += 2
-					litStart = i
-					continue
-				}
-				b.WriteString("%7D")
-				i++
-				litStart = i
-				continue
-			}
-			i++
-		}
-		if !stopped {
-			flushLit(&b, p[litStart:])
-		}
-		p = b.String()
+	case paramModeJSTemplate, paramModePythonFString:
+		p, paramNames = restoreTemplateTokens(p, exprNames)
 	default:
 		// Convert inline JS/TS template expressions ${expr} -> {expr} so the unified
 		// pathParamRE pass below normalizes them to {param} while preserving param names.
@@ -533,6 +413,125 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		}
 	}
 	return p, paramNames
+}
+
+// decodeTemplateToTokens decodes backslash escapes in the literal chunks of a
+// raw JS/TS template literal (jsTemplate=true) or Python f-string (jsTemplate=false),
+// escapes literal `{`/`}` to `%7B`/`%7D`, and replaces real substitution expressions
+// with `\x01<idx>\x01` tokens while recording their cleaned parameter names.
+func decodeTemplateToTokens(raw string, jsTemplate bool) (string, []string) {
+	flushLit := func(b *strings.Builder, seg string) {
+		if seg == "" {
+			return
+		}
+		if strings.ContainsRune(seg, '\\') {
+			seg = decodeRouteLiteralEscapes(seg)
+		}
+		seg = strings.ReplaceAll(seg, "{", "%7B")
+		seg = strings.ReplaceAll(seg, "}", "%7D")
+		b.WriteString(seg)
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	var names []string
+	litStart := 0
+	for i := 0; i < len(raw); {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			i += 2
+			continue
+		}
+		if jsTemplate {
+			if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
+				if closeIdx := findMatchingExprBrace(raw, i+1, true); closeIdx > i+1 {
+					flushLit(&b, raw[litStart:i])
+					expr := strings.TrimSpace(raw[i+2 : closeIdx])
+					idx := len(names)
+					names = append(names, cleanParamExpr(expr))
+					b.WriteByte('\x01')
+					b.WriteString(strconv.Itoa(idx))
+					b.WriteByte('\x01')
+					i = closeIdx + 1
+					litStart = i
+					continue
+				}
+			}
+			i++
+			continue
+		}
+		// Python f-string
+		if raw[i] == '{' {
+			flushLit(&b, raw[litStart:i])
+			if i+1 < len(raw) && raw[i+1] == '{' {
+				b.WriteString("%7B")
+				i += 2
+				litStart = i
+				continue
+			}
+			if closeIdx := findMatchingExprBrace(raw, i, false); closeIdx > i {
+				expr := strings.TrimSpace(raw[i+1 : closeIdx])
+				if cut := strings.IndexAny(expr, "!:"); cut >= 0 {
+					expr = strings.TrimSpace(expr[:cut])
+				}
+				idx := len(names)
+				names = append(names, cleanParamExpr(expr))
+				b.WriteByte('\x01')
+				b.WriteString(strconv.Itoa(idx))
+				b.WriteByte('\x01')
+				i = closeIdx + 1
+				litStart = i
+				continue
+			}
+			b.WriteString("%7B")
+			i++
+			litStart = i
+			continue
+		}
+		if raw[i] == '}' {
+			flushLit(&b, raw[litStart:i])
+			if i+1 < len(raw) && raw[i+1] == '}' {
+				b.WriteString("%7D")
+				i += 2
+				litStart = i
+				continue
+			}
+			b.WriteString("%7D")
+			i++
+			litStart = i
+			continue
+		}
+		i++
+	}
+	flushLit(&b, raw[litStart:])
+	return b.String(), names
+}
+
+// restoreTemplateTokens replaces surviving `\x01<idx>\x01` tokens in p with
+// `{param}` and collects their corresponding parameter names.
+func restoreTemplateTokens(p string, exprNames []string) (string, []string) {
+	if !strings.ContainsRune(p, '\x01') {
+		return p, nil
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	var paramNames []string
+	for i := 0; i < len(p); {
+		if p[i] == '\x01' {
+			if end := strings.IndexByte(p[i+1:], '\x01'); end >= 0 {
+				idxStr := p[i+1 : i+1+end]
+				if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 && idx < len(exprNames) {
+					if exprNames[idx] != "" {
+						paramNames = append(paramNames, exprNames[idx])
+					}
+					b.WriteString("{param}")
+					i = i + 1 + end + 1
+					continue
+				}
+			}
+		}
+		b.WriteByte(p[i])
+		i++
+	}
+	return b.String(), paramNames
 }
 
 // normalizeFetchURLBackslashes converts literal `\` to `/` before any `?` or `#`
@@ -1693,18 +1692,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify"))
 			normInput := rawPath
-			if pat.isFetchCall && strings.ContainsRune(normInput, '\\') {
-				if pMode == paramModeLiteral {
-					normInput = normalizeFetchURLBackslashes(normInput)
-				} else if pMode == paramModeJSTemplate {
-					normInput = normalizeFetchJSTemplateBackslashes(normInput)
-				}
+			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
+				normInput = normalizeFetchURLBackslashes(normInput)
 			}
-			normPath, paramNames := normalizeHTTPPath(normInput, !isServeMuxProvider, pMode, preserveTrailing)
+			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, pat.isFetchCall)
 			if pat.isFetchCall {
-				if pMode == paramModeJSTemplate && strings.ContainsRune(normPath, '\\') {
-					normPath = strings.ReplaceAll(normPath, "\\", "/")
-				}
 				normPath = resolveFetchDotSegments(normPath)
 			}
 			subtree := false

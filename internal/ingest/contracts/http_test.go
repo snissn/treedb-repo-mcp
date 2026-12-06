@@ -2942,4 +2942,12 @@ api.get('/local', listLocal);
 	if len(jrcGot) != 1 || jrcGot[0].ContractID != "http::GET::/local" {
 		t.Fatalf("expected reassigned api to exclude axios /remote and emit router /local, got %+v", jrcGot)
 	}
+
+	// Escaped authority delimiters (\u002f, \u003f) in JS template URLs must be decoded
+	// before scheme/authority/path extraction.
+	jsTplAuthDelim := []byte("fetch(`https://svc\\u002fapi/users`);\nfetch(`https://svc\\u003fnext=/users`);\n")
+	jtadGot := ExtractHTTPFromSource("javascript", "tpl_auth_delim.js", jsTplAuthDelim)
+	if len(jtadGot) != 2 || jtadGot[0].Path != "/api/users" || jtadGot[1].Path != "/" {
+		t.Fatalf("expected escaped authority delimiters -> /api/users and /, got %+v", jtadGot)
+	}
 }
