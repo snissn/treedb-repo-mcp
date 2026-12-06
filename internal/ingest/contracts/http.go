@@ -1802,8 +1802,9 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
 				normInput = normalizeFetchURLBackslashes(normInput)
 			}
+			resolveDotSegs := pat.isFetchCall || (pat.framework == "axios" && pat.role == RoleConsumer)
 			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, pat.isFetchCall, pat.role == RoleProvider)
-			if pat.isFetchCall {
+			if resolveDotSegs {
 				normPath = resolveFetchDotSegments(normPath)
 			}
 			wirePath := ""
@@ -1811,7 +1812,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				wp := normPath
 				if strings.ContainsAny(normInput, "%\\") || pMode == paramModeJSTemplate || pMode == paramModePythonFString {
 					wp, _ = normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall, false)
-					if pat.isFetchCall {
+					if resolveDotSegs {
 						wp = resolveFetchDotSegments(wp)
 					}
 				}
@@ -6414,34 +6415,36 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string, sit
 			}
 		}
 	}
-	if strings.Contains(text, "case sensitive routing") {
-		enableCSRE := regexp.MustCompile(`\b` + quoted + `\.(?:enable\(\s*['"]case sensitive routing['"]\s*\)|set\(\s*['"]case sensitive routing['"]\s*,\s*true\s*\))`)
-		for _, loc := range enableCSRE.FindAllStringIndex(text, -1) {
-			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+	applySetting := func(settingName string, cur bool) bool {
+		if !strings.Contains(text, settingName) {
+			return cur
+		}
+		settingRE := regexp.MustCompile(`\b` + quoted + `\.(enable|disable|set)\(\s*['"]` + regexp.QuoteMeta(settingName) + `['"]\s*(?:,\s*(true|false)\s*)?\)`)
+		for _, m := range settingRE.FindAllStringSubmatchIndex(text, -1) {
+			if m[0] < len(inLiteral) && inLiteral[m[0]] {
 				continue
 			}
-			if loc[0] >= bestScopeStart && loc[0] <= bestScopeEnd {
-				_, callScopeEnd := scopeBoundsFor(loc[0])
+			if m[0] >= bestScopeStart && m[0] <= bestScopeEnd {
+				_, callScopeEnd := scopeBoundsFor(m[0])
 				if siteOffset <= callScopeEnd {
-					caseSensitive = true
+					verb := text[m[2]:m[3]]
+					switch verb {
+					case "enable":
+						cur = true
+					case "disable":
+						cur = false
+					case "set":
+						if len(m) >= 6 && m[4] >= 0 {
+							cur = text[m[4]:m[5]] == "true"
+						}
+					}
 				}
 			}
 		}
+		return cur
 	}
-	if strings.Contains(text, "strict routing") {
-		enableSRRE := regexp.MustCompile(`\b` + quoted + `\.(?:enable\(\s*['"]strict routing['"]\s*\)|set\(\s*['"]strict routing['"]\s*,\s*true\s*\))`)
-		for _, loc := range enableSRRE.FindAllStringIndex(text, -1) {
-			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
-				continue
-			}
-			if loc[0] >= bestScopeStart && loc[0] <= bestScopeEnd {
-				_, callScopeEnd := scopeBoundsFor(loc[0])
-				if siteOffset <= callScopeEnd {
-					strictSlash = true
-				}
-			}
-		}
-	}
+	caseSensitive = applySetting("case sensitive routing", caseSensitive)
+	strictSlash = applySetting("strict routing", strictSlash)
 	return caseSensitive, strictSlash
 }
 

@@ -3161,4 +3161,22 @@ func routes(r chi.Router) {
 	if atpGot := ExtractHTTPFromSource("javascript", "axios_tpl_paren.js", axiosTplParen); len(atpGot) != 1 || atpGot[0].Path != "/api/users" {
 		t.Fatalf("expected Axios config with template ')' to resolve /api/users, got %+v", atpGot)
 	}
+
+	// Axios consumer URLs resolve dot segments (both direct URLs and combined baseURL).
+	axiosDotSegs := []byte("axios.get('https://svc/api/../users');\naxios.get('../orders', { baseURL: 'https://svc/v1/admin' });\n")
+	if adsGot := ExtractHTTPFromSource("javascript", "axios_dot_segs.js", axiosDotSegs); len(adsGot) != 2 || adsGot[0].Path != "/users" || adsGot[1].Path != "/v1/orders" {
+		t.Fatalf("expected Axios dot segments resolved to /users and /v1/orders, got %+v", adsGot)
+	}
+
+	// Express disable() and set(..., false) override earlier enable() calls in order.
+	expDisableSetting := []byte(`
+app.enable('case sensitive routing');
+app.disable('case sensitive routing');
+app.set('strict routing', true);
+app.set('strict routing', false);
+app.get('/Users', listUsers);
+`)
+	if eds2Got := ExtractHTTPFromSource("javascript", "exp_disable_setting.js", expDisableSetting); len(eds2Got) != 1 || eds2Got[0].CaseSensitive || eds2Got[0].StrictTrailingSlash {
+		t.Fatalf("expected disable/set(false) to reset CaseSensitive and StrictTrailingSlash to false, got %+v", eds2Got)
+	}
 }
