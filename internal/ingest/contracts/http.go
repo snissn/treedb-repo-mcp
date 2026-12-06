@@ -300,6 +300,8 @@ func canonicalizePercentEscapes(p string) string {
 			if ok1 && ok2 {
 				val := (hi << 4) | lo
 				switch val {
+				case '%':
+					b.WriteString("%25")
 				case '/':
 					b.WriteString("%2F")
 				case '{':

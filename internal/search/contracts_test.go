@@ -662,21 +662,21 @@ requests.head('/ready')
 			err, flaskLookup.Providers, flaskLookup.Consumers, flaskLookup.Bridges)
 	}
 
-	// LookupContract by canonical ContractID must not double-decode literal %20 paths.
+	// LookupContract by canonical ContractID must preserve escaped percent sequences cleanly.
 	pctStore := openContractSearchStore(t)
 	pctContracts := ingestcontracts.ExtractHTTPFromSource("go", "pct.go", []byte(`package api
 import "net/http"
 func init() { http.HandleFunc("GET /files/%2520", servePct) }
 `))
-	if len(pctContracts) != 1 || pctContracts[0].ContractID != "http::GET::/files/%20" {
-		t.Fatalf("expected canonical ID http::GET::/files/%%20, got %+v", pctContracts)
+	if len(pctContracts) != 1 || pctContracts[0].ContractID != "http::GET::/files/%2520" {
+		t.Fatalf("expected canonical ID http::GET::/files/%%2520, got %+v", pctContracts)
 	}
 	if err := pctStore.ReplaceFileContracts("pct.go", pctContracts); err != nil {
 		t.Fatalf("store pct contracts: %v", err)
 	}
 	pctLookup, err := search.LookupContract([]search.RepoContractStore{{Repo: "acme/pct", Store: pctStore}}, "", pctContracts[0].ContractID)
-	if err != nil || len(pctLookup.Providers) != 1 || pctLookup.Providers[0].Path != "/files/%20" {
-		t.Fatalf("expected LookupContract(%q) to find /files/%%20 without double-decoding, err=%v providers=%+v",
+	if err != nil || len(pctLookup.Providers) != 1 || pctLookup.Providers[0].Path != "/files/%2520" {
+		t.Fatalf("expected LookupContract(%q) to find /files/%%2520, err=%v providers=%+v",
 			pctContracts[0].ContractID, err, pctLookup.Providers)
 	}
 }

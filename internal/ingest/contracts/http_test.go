@@ -2200,6 +2200,9 @@ fastify.register(async function (parent) {
 	if got, _ := NormalizeHTTPPath("/files/a%2fb"); got != "/files/a%2Fb" {
 		t.Fatalf("expected encoded slash %%2f preserved as %%2F, got %q", got)
 	}
+	if got, _ := NormalizeHTTPPath("/files/%252F"); got != "/files/%252F" {
+		t.Fatalf("expected escaped percent %%252F preserved without colliding with %%2F, got %q", got)
+	}
 
 	// Named Fastify plugin registering another named Fastify plugin resolves deterministically.
 	fastifyNamedChain := []byte(`
