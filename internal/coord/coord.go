@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	randv2 "math/rand/v2"
 	"sort"
 	"strings"
 	"sync"
@@ -339,14 +340,17 @@ type Service struct {
 	broker   *pushBroker
 	presence *presenceState
 
-	closeMu             sync.RWMutex  // RLock for flushes; Lock ONLY for Close()
-	flushMu             sync.Mutex    // serializes flushFn() / manager.FlushAll() outside s.mu
-	mu                  sync.RWMutex  // guards in-memory state & atomic RMW mutations; NEVER held across disk flush
-	writeFence          *sync.RWMutex // optional external writer-only fence (RLock around collection mutations / manager-only flush)
-	closed              bool          // mutated only under closeMu.Lock() + mu.Lock()
+	closeMu              sync.RWMutex  // RLock for flushes; Lock ONLY for Close()
+	flushMu              sync.Mutex    // serializes flushFn() / manager.FlushAll() outside s.mu
+	presenceWriteMu      sync.Mutex    // serializes agent_presence mutations across upsertPresence / PruneStalePresence
+	mu                   sync.RWMutex  // guards in-memory state & atomic RMW mutations; NEVER held across disk flush
+	writeFence           *sync.RWMutex // optional external writer-only fence (RLock around collection mutations / manager-only flush)
+	exclusiveWriteLocker func() func() // optional exclusive external write locker (e.g., ControlStore.writeMu.Lock/Unlock)
+	closed               bool          // mutated only under closeMu.Lock() + mu.Lock()
 	nowFn               func() time.Time
 	stats               indexStatsTracker
 	msgCount            atomic.Int64
+	mutationTracker     atomic.Pointer[func() func()]
 	leaseCount          atomic.Int64
 	turnCount           atomic.Int64
 	presenceCount       atomic.Int64
@@ -388,6 +392,17 @@ func (s *Service) SetWriteFence(mu *sync.RWMutex) {
 	s.writeFence = mu
 }
 
+// SetExclusiveWriteLocker registers an optional exclusive external write locker
+// (such as ControlStore.writeMu.Lock/Unlock) used when escalating retriable
+// buffered-root conflicts without blocking dashboard readers. Must be called
+// during setup before concurrent operations start.
+func (s *Service) SetExclusiveWriteLocker(fn func() func()) {
+	if s == nil {
+		return
+	}
+	s.exclusiveWriteLocker = fn
+}
+
 func (s *Service) lockWrite() func() {
 	if s == nil {
 		return func() {}
@@ -404,6 +419,31 @@ func (s *Service) lockWrite() func() {
 		s.mu.Unlock()
 		if s.writeFence != nil {
 			s.writeFence.RUnlock()
+		}
+		s.closeMu.RUnlock()
+	}
+}
+
+func (s *Service) lockWriteExclusive() func() {
+	if s == nil {
+		return func() {}
+	}
+	// Acquire closeMu.RLock -> exclusiveWriteLocker (or writeFence.Lock) -> mu.Lock
+	// in strict lock order so escalated retries never deadlock against Close() or
+	// CompactIfNeeded() and never block dashboard readers.
+	s.closeMu.RLock()
+	var unlockExt func()
+	if s.exclusiveWriteLocker != nil {
+		unlockExt = s.exclusiveWriteLocker()
+	} else if s.writeFence != nil {
+		s.writeFence.Lock()
+		unlockExt = s.writeFence.Unlock
+	}
+	s.mu.Lock()
+	return func() {
+		s.mu.Unlock()
+		if unlockExt != nil {
+			unlockExt()
 		}
 		s.closeMu.RUnlock()
 	}
@@ -696,10 +736,14 @@ func isRetriableRootPublishErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, collections.ErrConcurrentMutation) {
+		return true
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
 		strings.Contains(msg, "concurrent modification detected during ordered root group publish") ||
-		strings.Contains(msg, "durable-root candidate base changed:")
+		strings.Contains(msg, "durable-root candidate base changed:") ||
+		strings.Contains(msg, "buffered root base mismatch")
 }
 
 func (s *Service) flushManagerAllWithRetry() error {
@@ -919,21 +963,103 @@ func forEachDoc(col *collections.Collection, fn func(id, doc []byte) error) erro
 	return err
 }
 
+func retryBackoff(attempt int) time.Duration {
+	base := time.Duration(1<<min(attempt, 6)) * 100 * time.Microsecond
+	jitter := time.Duration(randv2.Int64N(int64(base/2) + int64(50*time.Microsecond)))
+	return base + jitter
+}
+
+func (s *Service) reopenCollectionLocked(col *collections.Collection) *collections.Collection {
+	if s == nil || s.manager == nil || col == nil {
+		return col
+	}
+	var name string
+	switch col {
+	case s.msgCol:
+		name = ColAgentMessages
+	case s.leaseCol:
+		name = ColAgentLeases
+	case s.turnCol:
+		name = ColCoordTurns
+	case s.presenceCol:
+		name = ColAgentPresence
+	case s.computeHostCol:
+		name = ColComputeHosts
+	case s.computeLeaseCol:
+		name = ColComputeLeases
+	default:
+		return col
+	}
+	reopened, err := s.manager.OpenCollection(name)
+	if err != nil || reopened == nil {
+		return col
+	}
+	switch name {
+	case ColAgentMessages:
+		s.msgCol = reopened
+	case ColAgentLeases:
+		s.leaseCol = reopened
+	case ColCoordTurns:
+		s.turnCol = reopened
+	case ColAgentPresence:
+		s.presenceCol = reopened
+	case ColComputeHosts:
+		s.computeHostCol = reopened
+	case ColComputeLeases:
+		s.computeLeaseCol = reopened
+	}
+	return reopened
+}
+
 func (s *Service) putDoc(col *collections.Collection, key []byte, raw []byte) error {
 	_, err := s.putDocTrack(col, key, raw)
 	return err
 }
 
 func (s *Service) putDocTrack(col *collections.Collection, key []byte, raw []byte) (inserted bool, err error) {
-	return doccodec.UpsertJSON(col, key, raw)
+	for attempt := 0; attempt < 16; attempt++ {
+		if attempt > 0 {
+			col = s.reopenCollectionLocked(col)
+		}
+		inserted, err = doccodec.UpsertJSON(col, key, raw)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return inserted, err
+		}
+		time.Sleep(retryBackoff(attempt))
+	}
+	return inserted, err
 }
 
 func (s *Service) insertDoc(col *collections.Collection, key []byte, raw []byte) ([]byte, error) {
-	return doccodec.InsertJSON(col, key, raw)
+	var id []byte
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		if attempt > 0 {
+			col = s.reopenCollectionLocked(col)
+		}
+		id, err = doccodec.InsertJSON(col, key, raw)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return id, err
+		}
+		time.Sleep(retryBackoff(attempt))
+	}
+	return id, err
 }
 
 func (s *Service) deleteDoc(col *collections.Collection, key []byte) (bool, error) {
-	return col.DeleteDocument(key)
+	var deleted bool
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		if attempt > 0 {
+			col = s.reopenCollectionLocked(col)
+		}
+		deleted, err = col.DeleteDocument(key)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return deleted, err
+		}
+		time.Sleep(retryBackoff(attempt))
+	}
+	return deleted, err
 }
 
 func hydrateLease(rec LeaseRecord, now time.Time) LeaseRecord {
@@ -957,7 +1083,34 @@ func hydrateLease(rec LeaseRecord, now time.Time) LeaseRecord {
 }
 
 // SendMessage persists a secret-scanned agent-to-agent message.
+// SetMutationTracker registers an optional begin/end tracker invoked around
+// mutating coordination operations so background maintenance can observe
+// in-flight writes and post-write quiet windows from any caller.
+func (s *Service) SetMutationTracker(begin func() func()) {
+	if s == nil {
+		return
+	}
+	if begin == nil {
+		s.mutationTracker.Store(nil)
+		return
+	}
+	s.mutationTracker.Store(&begin)
+}
+
+func (s *Service) beginMutation() func() {
+	if s == nil {
+		return func() {}
+	}
+	if tracker := s.mutationTracker.Load(); tracker != nil && *tracker != nil {
+		if done := (*tracker)(); done != nil {
+			return done
+		}
+	}
+	return func() {}
+}
+
 func (s *Service) SendMessage(_ context.Context, in SendMessageInput) (MessageRecord, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return MessageRecord{}, errors.New("coord: service not initialized")
 	}
@@ -1353,7 +1506,7 @@ func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix
 
 // ListMessages returns recent messages across all agents for dashboard / owner inspection.
 func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []MessageRecord {
-	if s == nil || s.msgCol == nil {
+	if s == nil {
 		return nil
 	}
 	limit := opts.Limit
@@ -1371,7 +1524,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
 
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.msgCol == nil {
 		s.mu.RUnlock()
 		return nil
 	}
@@ -1493,6 +1646,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 
 // AckMessages marks messages as acknowledged/read by in.AgentID (and its canonical session if bound).
 func (s *Service) AckMessages(_ context.Context, in AckInput) (AckResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return AckResult{}, errors.New("coord: service not initialized")
 	}
@@ -1682,6 +1836,7 @@ func (s *Service) findPathConflictsLocked(excludeKey, repo, agentID, sessionID s
 
 // AcquireLease atomically acquires (or renews for the same holder, or takes over a stale) lease.
 func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -1943,6 +2098,7 @@ func (s *Service) AcquireLease(_ context.Context, in AcquireLeaseInput) (LeaseRe
 // HeartbeatLease extends an active lease and verifies the caller still owns it.
 // Accepts resource or lease_id (or both).
 func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -2149,6 +2305,7 @@ func (s *Service) HeartbeatLease(_ context.Context, in HeartbeatLeaseInput) (Lea
 // ReleaseLease cleanly releases a lease held by in.AgentID (or its canonical session).
 // Accepts resource or lease_id (or both).
 func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -2277,6 +2434,7 @@ func (s *Service) ReleaseLease(_ context.Context, in ReleaseLeaseInput) (LeaseRe
 // OverrideLease explicitly takes over or retires an existing lease with an audited reason
 // and automatically notifies the displaced holder via agent_messages.
 func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (LeaseResult, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return LeaseResult{}, errors.New("coord: service not initialized")
 	}
@@ -2485,7 +2643,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 
 // InspectLease returns the current hydrated lease record for resource, or nil if none.
 func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord, error) {
-	if s == nil || s.leaseCol == nil {
+	if s == nil {
 		return nil, nil
 	}
 	key := normalizeResourceKey(resource)
@@ -2493,7 +2651,7 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 		return nil, errors.New("resource is required")
 	}
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.leaseCol == nil {
 		s.mu.RUnlock()
 		return nil, nil
 	}
@@ -2517,7 +2675,7 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 // InspectLeaseByID returns the current hydrated lease record matching leaseID
 // via TreeDB's agent_leases.lease_id secondary index, or nil if none.
 func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRecord, error) {
-	if s == nil || s.leaseCol == nil {
+	if s == nil {
 		return nil, nil
 	}
 	lid := strings.TrimSpace(leaseID)
@@ -2525,7 +2683,7 @@ func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRec
 		return nil, errors.New("lease_id is required")
 	}
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.leaseCol == nil {
 		s.mu.RUnlock()
 		return nil, nil
 	}
@@ -2544,7 +2702,7 @@ func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRec
 
 // ListLeases returns leases matching f, with live active/stale state hydrated against now.
 func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
-	if s == nil || s.leaseCol == nil {
+	if s == nil {
 		return nil
 	}
 	limit := f.Limit
@@ -2563,7 +2721,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	}
 
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.leaseCol == nil {
 		s.mu.RUnlock()
 		return nil
 	}
@@ -2678,6 +2836,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 
 // RecordTurn persists a standalone activity turn (used when ControlStore is not present).
 func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error) {
+	defer s.beginMutation()()
 	if s == nil {
 		return TurnRecord{}, errors.New("coord: service not initialized")
 	}
@@ -2772,7 +2931,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 
 // ListTurnsAndSessions returns recent turns and per-session summaries from coord_turns.
 func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinutes, limit int) ([]SessionSummary, []TurnRecord) {
-	if s == nil || s.turnCol == nil {
+	if s == nil {
 		return nil, nil
 	}
 	if limit <= 0 {
@@ -2786,7 +2945,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 	statusLower := strings.ToLower(strings.TrimSpace(status))
 
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.turnCol == nil {
 		s.mu.RUnlock()
 		return nil, nil
 	}

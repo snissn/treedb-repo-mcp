@@ -1288,3 +1288,199 @@ func TestDashboardTraceExplorerAndAgentsNoInlineOnclickXSS(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardEmbeddingTelemetryAndActivityLog(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repoA")
+	_ = os.MkdirAll(repoDir, 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644)
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "org/alpha",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/alpha",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "alpha-db"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer md.Close()
+
+	h := New(md)
+
+	// 1. Idle state: /api/dashboard returns empty non-nil embedding_telemetry arrays.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard (idle) code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var dashResp struct {
+		EmbeddingTelemetry daemon.EmbedTelemetrySnapshot `json:"embedding_telemetry"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dashResp); err != nil {
+		t.Fatalf("unmarshal idle dashboard: %v", err)
+	}
+	if len(dashResp.EmbeddingTelemetry.Active) != 0 || len(dashResp.EmbeddingTelemetry.Samples) != 0 || len(dashResp.EmbeddingTelemetry.Recent) != 0 {
+		t.Fatalf("expected empty idle embedding_telemetry, got %+v", dashResp.EmbeddingTelemetry)
+	}
+
+	// 2. Active state: start + progress reflected on /api/dashboard.
+	md.RecordEmbedBackfillStart("org/alpha", "code")
+	md.RecordEmbedBackfillProgressWithVRAM("org/alpha", "code", 64, 128, 1150, 24576)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard (active) code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dashResp); err != nil {
+		t.Fatalf("unmarshal active dashboard: %v", err)
+	}
+	if len(dashResp.EmbeddingTelemetry.Active) != 1 || dashResp.EmbeddingTelemetry.Active[0].Repo != "org/alpha" || dashResp.EmbeddingTelemetry.Active[0].ChunksDone != 64 {
+		t.Fatalf("expected active backfill on /api/dashboard, got %+v", dashResp.EmbeddingTelemetry.Active)
+	}
+	if len(dashResp.EmbeddingTelemetry.Samples) != 1 || dashResp.EmbeddingTelemetry.Samples[0].VRAMUsedMB != 1150 {
+		t.Fatalf("expected throughput sample on /api/dashboard, got %+v", dashResp.EmbeddingTelemetry.Samples)
+	}
+
+	// 3. Complete state: moves to recent runs + emits Activity Log embed milestones.
+	md.RecordEmbedBackfillComplete("org/alpha", "code", 128, nil)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard (complete) code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dashResp); err != nil {
+		t.Fatalf("unmarshal complete dashboard: %v", err)
+	}
+	if len(dashResp.EmbeddingTelemetry.Active) != 0 || len(dashResp.EmbeddingTelemetry.Recent) != 1 || dashResp.EmbeddingTelemetry.Recent[0].Chunks != 128 {
+		t.Fatalf("expected completed run in recent, got %+v", dashResp.EmbeddingTelemetry)
+	}
+
+	// 4. Activity Log includes embed_backfill_start + embed_backfill_complete under type=embed.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/activity-log?repo=org/alpha&type=embed", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/activity-log?type=embed code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var actResp struct {
+		Entries []ActivityLogEntry `json:"entries"`
+		Counts  map[string]int     `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actResp); err != nil {
+		t.Fatalf("unmarshal activity-log: %v", err)
+	}
+	if actResp.Counts["embed"] != 2 || len(actResp.Entries) != 2 {
+		t.Fatalf("expected 2 embed activity log entries, got counts=%+v entries=%+v", actResp.Counts, actResp.Entries)
+	}
+
+	// 5. HTML markers & zero CSS motion & zero inline onclick in embed renderer.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	html := rec.Body.String()
+	for _, marker := range []string{"embedTelemetrySection", "renderEmbeddingTelemetry", "buildEmbedThroughputSVG", `value="embed"`} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") {
+		t.Fatalf("expected zero CSS motion in /dashboard HTML")
+	}
+}
+
+func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
+	h := NewStandalone(nil, nil)
+
+	svgRoutes := []string{
+		"/favicon.svg",
+		"/dashboard/logo-light.svg",
+		"/dashboard/logo-dark.svg",
+	}
+	for _, route := range svgRoutes {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d, want 200", route, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+			t.Fatalf("GET %s: Content-Type=%q, want image/svg+xml", route, ct)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "max-age=3600") {
+			t.Fatalf("GET %s: Cache-Control=%q, want public, max-age=3600", route, cc)
+		}
+		if !strings.Contains(rec.Body.String(), "<svg") {
+			t.Fatalf("GET %s: expected SVG body", route)
+		}
+	}
+
+	fontRoutes := []string{
+		"/dashboard/fonts/SourceSansPro-Regular.otf",
+		"/dashboard/fonts/SourceSansPro-Semibold.otf",
+		"/dashboard/fonts/SourceSansPro-Bold.otf",
+	}
+	for _, route := range fontRoutes {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d, want 200", route, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "font/otf") {
+			t.Fatalf("GET %s: Content-Type=%q, want font/otf", route, ct)
+		}
+		if rec.Body.Len() < 1024 {
+			t.Fatalf("GET %s: unexpectedly small font payload (%d bytes)", route, rec.Body.Len())
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dashboard", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /dashboard: status=%d, want 200", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, marker := range []string{
+		`<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`,
+		`/dashboard/logo-light.svg`,
+		`/dashboard/logo-dark.svg`,
+		`/dashboard/fonts/SourceSansPro-Regular.otf`,
+		`/dashboard/fonts/SourceSansPro-Semibold.otf`,
+		`/dashboard/fonts/SourceSansPro-Bold.otf`,
+		`--sans: "Source Sans Pro"`,
+		`:root[data-theme="dark"]`,
+		`treedb-theme`,
+		`id="themeToggle"`,
+		`onclick="toggleTheme()"`,
+		`Switch to dark mode`,
+		`Switch to light mode`,
+		`Tree<span class="brand-db">DB</span>`,
+		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Multi-Repo MCP — Owner Dashboard'`,
+		`ptFull.innerHTML = 'Tree<span class="brand-db">DB</span> Memory &amp; Coordination — Owner Dashboard'`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in /dashboard HTML", marker)
+		}
+	}
+	if strings.Contains(html, "ptFull.textContent") {
+		t.Fatalf("expected render() to preserve <span class=\"brand-db\">DB</span> instead of overwriting ptFull.textContent")
+	}
+	if strings.Contains(html, "@keyframes") || strings.Contains(html, "transition:") || strings.Contains(html, "-webkit-line-clamp") {
+		t.Fatalf("expected zero CSS motion and no -webkit-line-clamp in /dashboard HTML")
+	}
+}

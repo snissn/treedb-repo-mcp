@@ -68,7 +68,7 @@ func NormalizeProfile(raw string) (string, error) {
 // ServerVersion is overridden at release build time via:
 //
 //	-ldflags "-X github.com/snissn/treedb-repo-mcp/internal/mcpserver.ServerVersion=<tag>"
-var ServerVersion = "0.14.0"
+var ServerVersion = "0.16.0"
 
 // SyncController is implemented by *daemon.Daemon to expose live sync and status to MCP.
 type SyncController interface {
@@ -105,6 +105,59 @@ type Server struct {
 	ghRefreshMu       sync.Mutex
 	ghRefreshInflight map[string]*ghRefreshCall
 	ghRefreshLastOK   map[string]time.Time
+	onMutation        atomic.Pointer[func()]
+	mutationTracker   atomic.Pointer[func() func()]
+}
+
+// SetOnMutation registers an optional callback invoked when a mutating MCP
+// tool modifies the underlying store (e.g. memory_retain, memory_link,
+// memory_invalidate, memory_consolidate, or server-memory compat writes).
+func (s *Server) SetOnMutation(fn func()) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.onMutation.Store(nil)
+		return
+	}
+	s.onMutation.Store(&fn)
+}
+
+// SetMutationTracker registers an optional begin/end tracker invoked around
+// mutating MCP tool operations so background maintenance can observe both
+// in-flight writes and post-write quiet windows.
+func (s *Server) SetMutationTracker(begin func() func()) {
+	if s == nil {
+		return
+	}
+	if begin == nil {
+		s.mutationTracker.Store(nil)
+		return
+	}
+	s.mutationTracker.Store(&begin)
+}
+
+func (s *Server) notifyMutation() {
+	if s == nil {
+		return
+	}
+	if fn := s.onMutation.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
+
+func (s *Server) beginMutation() func() {
+	if s == nil {
+		return func() {}
+	}
+	if tracker := s.mutationTracker.Load(); tracker != nil && *tracker != nil {
+		if done := (*tracker)(); done != nil {
+			return done
+		}
+		return func() {}
+	}
+	s.notifyMutation()
+	return s.notifyMutation
 }
 
 // SetCodeOnly toggles compact code-only tool exposure (6 core code tools in single-repo mode).
@@ -582,7 +635,7 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 			"Call memory_retain (with linked_paths, linked_symbols, entities, and relations) ONLY for evergreen Knowledge Base entries (architecture, invariants, design decisions, gotchas, runbooks, preferences) — NEVER store chronological sprint/PR completion reports or Handoff notes via memory_retain (use register_turn for Activity Log milestones and memory_handoff for transient branch state). " +
 			"Scope active bug/incident working handoffs (memory_handoff -> memory_pack) to the current branch or namespace=\"incident:<id>\" when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents). " +
 			"Use memory_link and memory_graph for entity relationships, memory_consolidate for duplicate cleanup, and memory_invalidate to retire outdated facts. " +
-			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), and optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides)."
+			"Coordinate across parallel agents with agent_activity, register_turn (call ONCE at task/run start with status=\"working\", optionally at major milestones, and ONCE when the autonomous run finishes or hands back to the user with status=\"done\"|\"idle\"|\"blocked\"|\"failed\" — do NOT call on every micro-step or CI/timer poll; stay working while waiting on CI/builds/subagents), agent_message (send/inbox/ack/wait direct or broadcast '*'), optional cooperative heartbeat leases via agent_lease (acquire/heartbeat/release/override with monotonic fence_token and audited overrides), and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\") before heavy builds, -race tests, or benchmarks so load spreads across host185/host111/host171/laptop."
 	}
 	if s.activeProfile(ctx) == ProfileCode {
 		return "TreeDB code-only MCP. Execute in <=3 parallel MCP waves (issue multiple batched MCP calls per turn; avoid shell grep/find/cat): " +
@@ -603,7 +656,7 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 		"(3 — Verify & Stop) conclude as soon as target files/symbols/chains are verified. Use search_github(exclude_bots=true) + get_github_thread for issues/PRs. Pass ref=\"HEAD\" (or a commit SHA) for commit-exact verification. " +
 		"When NOT to use a remote MCP server: for uncommitted local working-tree edits, untracked files, or exact lines of a single local file you already have open for editing, read the local file directly (remote mirrors only index pushed git commits; a local stdio daemon with fsnotify tracks live dirty-tree edits). " +
 		"For Agentic Knowledge Base vs. Activity Log: call memory_pack at task start, use memory_retain ONLY for evergreen Knowledge Base facts (architecture, invariants, decisions, gotchas, runbooks, preferences with linked_paths/linked_symbols — NEVER chronological PR/sprint completion logs or Handoff notes), use memory_handoff for transient branch/incident continuation state, and use register_turn for Activity Log task checkpoints and milestones. " +
-		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, and optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides."
+		"For Multi-Agent Coordination & Presence: call register_turn(status=\"working\", ...) ONCE when starting an autonomous task/run (and optionally at major milestones) so /dashboard shows you as Active Now, and call register_turn(status=\"done\"|\"idle\"|\"blocked\"|\"failed\", ...) ONCE when the autonomous run finishes or hands control back to the user. Do NOT call register_turn on every model wakeup, micro-step, or CI/timer poll (stay working while waiting on CI/builds/tests/subagents; harness hooks and normal MCP tool calls keep presence warm at zero extra tokens). Use agent_activity to inspect active/inactive peers, leases, and inbox, agent_message (send/inbox/ack/wait) for direct or '*' broadcast push messages, optional agent_lease (acquire/heartbeat/release/override) to claim PRs/issues/paths with TTL heartbeats, path-overlap checks, monotonic fence_token, and audited overrides, and compute_lease(action=\"acquire\", auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\") before heavy Go builds, -race tests, or benchmarks (releasing on completion) so work balances across host185/host111/host171/laptop without swapping."
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args jsoncodec.RawMessage) toolCallResult {
@@ -884,6 +937,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if err := telemetry.DecodeTurnInput(args, &input); err != nil {
 			return errToolResult("invalid arguments for register_turn: " + err.Error())
 		}
+		defer s.beginMutation()()
 		meta := agentMetaFromContext(ctx)
 		if input.AgentID == "" {
 			input.AgentID = meta.AgentID
@@ -1160,6 +1214,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		switch action {
 		case "send":
+			defer s.beginMutation()()
 			from := strings.TrimSpace(params.FromAgentID)
 			if from == "" {
 				from = strings.TrimSpace(params.AgentID)
@@ -1207,6 +1262,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "ack":
+			defer s.beginMutation()()
 			aid := strings.TrimSpace(params.AgentID)
 			if aid == "" {
 				aid = meta.AgentID
@@ -1283,6 +1339,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		}
 		switch action {
 		case "acquire":
+			defer s.beginMutation()()
 			res, err := coordSvc.AcquireLease(ctx, coord.AcquireLeaseInput{
 				Resource:   params.Resource,
 				Repo:       params.Repo,
@@ -1329,6 +1386,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "heartbeat", "renew":
+			defer s.beginMutation()()
 			if aid == "" && strings.TrimSpace(params.LeaseID) != "" {
 				if rec, iErr := coordSvc.InspectLeaseByID(ctx, params.LeaseID); iErr == nil && rec != nil {
 					aid = rec.HolderAgentID
@@ -1350,6 +1408,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "release":
+			defer s.beginMutation()()
 			if aid == "" && strings.TrimSpace(params.LeaseID) != "" {
 				if rec, iErr := coordSvc.InspectLeaseByID(ctx, params.LeaseID); iErr == nil && rec != nil {
 					aid = rec.HolderAgentID
@@ -1368,6 +1427,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			return jsonToolResult(res)
 		case "override":
+			defer s.beginMutation()()
 			res, err := coordSvc.OverrideLease(ctx, coord.OverrideLeaseInput{
 				Resource:    params.Resource,
 				Repo:        params.Repo,
@@ -1950,6 +2010,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
 		}
+		defer s.beginMutation()()
 		mv, err := target.Memory.Retain(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -1994,6 +2055,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Memory == nil {
 			return errToolResult("repository memory service is temporarily unavailable (reopen pending)")
 		}
+		defer s.beginMutation()()
 		mv, err := target.Memory.Invalidate(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -2022,6 +2084,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
 		}
+		defer s.beginMutation()()
 		ev, err := target.Memory.Link(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -2069,6 +2132,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if target.Name == "global" && strings.TrimSpace(input.Namespace) == "" {
 			input.Namespace = "global"
 		}
+		defer s.beginMutation()()
 		mv, err := target.Memory.Handoff(ctx, input)
 		if err != nil {
 			return errToolResult(err.Error())
@@ -2140,6 +2204,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 					})
 				}
 			}
+		}
+		if !opts.DryRun {
+			defer s.beginMutation()()
 		}
 		res, err := target.Memory.Consolidate(ctx, opts)
 		if err != nil {
@@ -2242,6 +2309,29 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				"trace_id": traceID,
 				"message":  "trace store is disabled or unavailable",
 			})
+		}
+		opFilter := strings.TrimSpace(params.OpName)
+		qFilter := strings.TrimSpace(params.Q)
+		if opFilter != "" || qFilter != "" || params.Tail > 0 {
+			spans, err := ts.ListByTraceID(ctx, traceID)
+			if err != nil {
+				return errToolResult("get_trace failed: " + err.Error())
+			}
+			if len(spans) == 0 {
+				return jsonToolResult(map[string]any{
+					"found":    false,
+					"trace_id": traceID,
+				})
+			}
+			maxRunes := params.MaxPayloadRunes
+			if maxRunes <= 0 {
+				maxRunes = 2000
+			}
+			if maxRunes > 32000 {
+				maxRunes = 32000
+			}
+			includePayloads := params.IncludePayloads || qFilter != ""
+			return jsonToolResult(buildCompactFilteredTraceResponse(traceID, spans, opFilter, qFilter, params.Tail, includePayloads, maxRunes))
 		}
 		var scope *traces.SecurityContext
 		if !params.IncludePayloads {
@@ -2915,8 +3005,9 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"index_rich_docs":    map[string]any{"type": "boolean"},
 					"max_doc_bytes":      map[string]any{"type": "integer"},
 					"pdf_ocr":            map[string]any{"type": "string", "enum": []string{"auto", "all", "off"}},
-					"pinned":             map[string]any{"type": "boolean"},
-					"disable_github":     map[string]any{"type": "boolean"},
+					"pinned":             map[string]any{"type": "boolean", "description": "Pin repo against idle eviction (default: false)."},
+					"sync_github":        map[string]any{"type": "boolean", "description": "Index and poll GitHub issues/PRs/comments (default: true when pinned=true, false when pinned=false so unpinned dynamic repos stay code+symbol+embeddings only without saturating CPU/RAM/GitHub API quota)."},
+					"disable_github":     map[string]any{"type": "boolean", "description": "Legacy inverse of sync_github; explicitly disables/enables GitHub issue/PR indexing."},
 					"added_by":           map[string]any{"type": "string"},
 					"wait_lexical_sec":   map[string]any{"type": "integer"},
 				},
@@ -3624,7 +3715,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "get_trace",
-			Description: "Fetch nested span tree for a trace_id; payloads omitted by default to protect context budget.",
+			Description: "Fetch span tree (or compact filtered spans via op_name/q/tail) for trace_id; payloads omitted by default.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3632,6 +3723,9 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"trace_id":          map[string]any{"type": "string"},
 					"include_payloads":  map[string]any{"type": "boolean"},
 					"max_payload_runes": map[string]any{"type": "integer"},
+					"op_name":           map[string]any{"type": "string"},
+					"q":                 map[string]any{"type": "string"},
+					"tail":              map[string]any{"type": "integer"},
 				},
 				"required": []string{"trace_id"},
 			},
@@ -3753,6 +3847,136 @@ func capTraceTreePayloads(tree *traces.TraceTree, maxRunes int) {
 		}
 	}
 	walk(tree.Roots)
+}
+
+type compactTraceSpan struct {
+	SpanID         string `json:"span_id"`
+	ParentSpanID   string `json:"parent_span_id,omitempty"`
+	OpName         string `json:"op_name,omitempty"`
+	Model          string `json:"model,omitempty"`
+	ToolName       string `json:"tool_name,omitempty"`
+	Status         string `json:"status,omitempty"`
+	ErrorType      string `json:"error_type,omitempty"`
+	StartNs        int64  `json:"start_ns"`
+	DurationMs     int64  `json:"duration_ms,omitempty"`
+	InputTokens    int64  `json:"input_tokens,omitempty"`
+	OutputTokens   int64  `json:"output_tokens,omitempty"`
+	Preview        string `json:"preview,omitempty"`
+	InputText      string `json:"input_text,omitempty"`
+	OutputText     string `json:"output_text,omitempty"`
+	ToolArgsJSON   string `json:"tool_args_json,omitempty"`
+	ToolResultText string `json:"tool_result_text,omitempty"`
+	ErrorMessage   string `json:"error_message,omitempty"`
+}
+
+func compactSpanPreview(sp traces.SpanRecord) string {
+	for _, candidate := range []string{sp.OutputText, sp.ErrorMessage, sp.InputText, sp.ToolResultText, sp.ToolArgsJSON} {
+		s := strings.Join(strings.Fields(strings.TrimSpace(candidate)), " ")
+		if s != "" {
+			return clipRunes(s, 180)
+		}
+	}
+	return ""
+}
+
+func spanMatchesCompactFilter(sp traces.SpanRecord, qLow string) bool {
+	if qLow == "" {
+		return true
+	}
+	for _, field := range []string{
+		sp.SpanID, sp.OpName, sp.Model, sp.ToolName, sp.ErrorType, sp.ErrorMessage,
+		sp.InputText, sp.OutputText, sp.ToolArgsJSON, sp.ToolResultText, sp.AttributesJSON,
+	} {
+		if field != "" && strings.Contains(strings.ToLower(field), qLow) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCompactFilteredTraceResponse(traceID string, spans []traces.SpanRecord, opFilter, qFilter string, tail int, includePayloads bool, maxRunes int) map[string]any {
+	qLow := strings.ToLower(qFilter)
+	var sessionID, agentID, client, host, repo string
+	for _, sp := range spans {
+		if sessionID == "" {
+			sessionID = sp.SessionID
+		}
+		if agentID == "" {
+			agentID = sp.AgentID
+		}
+		if client == "" {
+			client = sp.Client
+		}
+		if host == "" {
+			host = sp.Host
+		}
+		if repo == "" {
+			repo = sp.Repo
+		}
+	}
+	matched := make([]traces.SpanRecord, 0, len(spans))
+	for _, sp := range spans {
+		if opFilter != "" && !strings.EqualFold(sp.OpName, opFilter) {
+			continue
+		}
+		if !spanMatchesCompactFilter(sp, qLow) {
+			continue
+		}
+		matched = append(matched, sp)
+	}
+	selected := matched
+	if tail > 0 && len(selected) > tail {
+		selected = selected[len(selected)-tail:]
+	}
+	outSpans := make([]compactTraceSpan, 0, len(selected))
+	for _, sp := range selected {
+		cs := compactTraceSpan{
+			SpanID:       sp.SpanID,
+			ParentSpanID: sp.ParentSpanID,
+			OpName:       sp.OpName,
+			Model:        sp.Model,
+			ToolName:     sp.ToolName,
+			Status:       sp.Status,
+			ErrorType:    sp.ErrorType,
+			StartNs:      sp.StartNs,
+			DurationMs:   sp.DurationMs,
+			InputTokens:  sp.InputTokens,
+			OutputTokens: sp.OutputTokens,
+		}
+		if includePayloads {
+			cs.InputText = clipRunes(sp.InputText, maxRunes)
+			cs.OutputText = clipRunes(sp.OutputText, maxRunes)
+			cs.ToolArgsJSON = clipRunes(sp.ToolArgsJSON, maxRunes)
+			cs.ToolResultText = clipRunes(sp.ToolResultText, maxRunes)
+			cs.ErrorMessage = clipRunes(sp.ErrorMessage, maxRunes)
+		} else {
+			cs.Preview = compactSpanPreview(sp)
+		}
+		outSpans = append(outSpans, cs)
+	}
+	resp := map[string]any{
+		"trace_id":       traceID,
+		"total_spans":    len(spans),
+		"matched_spans":  len(matched),
+		"returned_spans": len(outSpans),
+		"spans":          outSpans,
+	}
+	if sessionID != "" {
+		resp["session_id"] = sessionID
+	}
+	if agentID != "" {
+		resp["agent_id"] = agentID
+	}
+	if client != "" {
+		resp["client"] = client
+	}
+	if host != "" {
+		resp["host"] = host
+	}
+	if repo != "" {
+		resp["repo"] = repo
+	}
+	return resp
 }
 
 func clipRunes(s string, maxRunes int) string {

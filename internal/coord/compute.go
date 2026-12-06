@@ -21,6 +21,8 @@ const (
 	MaxComputePressureTTLSec     = 600  // 10 minutes
 	computeShadowDecaySec        = 20.0 // anti-thundering-herd shadow decay
 	defaultCloudBias             = 0.35 // prefer free LAN/local unless cloud requested
+	defaultCPUOverloadRatio      = 1.25 // load1/cores threshold marking host overloaded
+	defaultUnleasedLoadWarnRatio = 0.75 // load1/cores threshold warning on 0-lease CPU load
 )
 
 // ComputeHostRecord is a durable compute host entry stored in TreeDB (compute_hosts).
@@ -199,6 +201,7 @@ type ComputeHostStatus struct {
 	RecommendedGoP      int                      `json:"recommended_go_p"`
 	Eligible            bool                     `json:"eligible"`
 	SkipReason          string                   `json:"skip_reason,omitempty"`
+	UnleasedLoadWarning string                   `json:"unleased_load_warning,omitempty"`
 }
 
 // ComputeRecommendation is returned by RecommendComputeHost.
@@ -289,7 +292,7 @@ func normalizeSwapPressure(raw string) string {
 		return "critical"
 	case "warn", "warning", "medium":
 		return "warn"
-	case "normal", "ok", "low":
+	case "normal", "ok", "low", "none":
 		return "normal"
 	default:
 		return ""
@@ -386,7 +389,7 @@ func (s *Service) isHostExpired(h ComputeHostRecord, nowUnix int64) bool {
 
 // RegisterComputeHost creates or updates a compute host in TreeDB (compute_hosts).
 func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostInput) (ComputeHostRecord, error) {
-	if s == nil || s.computeHostCol == nil {
+	if s == nil {
 		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
 	}
 	if s.readOnly {
@@ -402,6 +405,10 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 	nowISO := now.Format(time.RFC3339)
 
 	s.mu.Lock()
+	if s.computeHostCol == nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
+	}
 	var rec ComputeHostRecord
 	existed := false
 	if raw, err := doccodec.GetJSON(s.computeHostCol, []byte(hostID)); err == nil && len(raw) > 0 {
@@ -525,7 +532,7 @@ func (s *Service) RegisterComputeHost(_ context.Context, in RegisterComputeHostI
 
 // SetComputeHostStatus transitions a host between active, draining, and offline.
 func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string) (ComputeHostRecord, error) {
-	if s == nil || s.computeHostCol == nil {
+	if s == nil {
 		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
 	}
 	if s.readOnly {
@@ -539,6 +546,10 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 	now := s.nowFn()
 
 	s.mu.Lock()
+	if s.computeHostCol == nil {
+		s.mu.Unlock()
+		return ComputeHostRecord{}, errors.New("coord: compute host collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeHostCol, []byte(hid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()
@@ -568,7 +579,7 @@ func (s *Service) SetComputeHostStatus(_ context.Context, hostID, status string)
 
 // RemoveComputeHost removes a compute host from TreeDB and clears its in-memory pressure hint.
 func (s *Service) RemoveComputeHost(_ context.Context, hostID string) error {
-	if s == nil || s.computeHostCol == nil {
+	if s == nil {
 		return errors.New("coord: compute host collection not initialized")
 	}
 	if s.readOnly {
@@ -579,6 +590,10 @@ func (s *Service) RemoveComputeHost(_ context.Context, hostID string) error {
 		return errors.New("host_id is required")
 	}
 	s.mu.Lock()
+	if s.computeHostCol == nil {
+		s.mu.Unlock()
+		return errors.New("coord: compute host collection not initialized")
+	}
 	deleted, err := s.deleteDoc(s.computeHostCol, []byte(hid))
 	delete(s.computePressure, hid)
 	delete(s.computeShadows, hid)
@@ -829,13 +844,28 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 		expired := s.isHostExpired(h, nowUnix)
 		overloaded := false
 		overloadReason := ""
+		var loadRatio float64
 		if freshPressure != nil {
+			if h.Cores > 0 && freshPressure.Load1 > 0 {
+				loadRatio = freshPressure.Load1 / float64(h.Cores)
+			}
 			if freshPressure.SwapPressure == "critical" {
 				overloaded = true
 				overloadReason = "swap_pressure=critical"
 			} else if st.EffectiveMemAvailGB != nil && *st.EffectiveMemAvailGB < h.MemReserveGB+reqEstMem {
 				overloaded = true
 				overloadReason = fmt.Sprintf("mem_avail=%.1fGB < reserve+need=%.1fGB", *st.EffectiveMemAvailGB, h.MemReserveGB+reqEstMem)
+			}
+			if !overloaded && loadRatio >= defaultCPUOverloadRatio {
+				overloaded = true
+				overloadReason = fmt.Sprintf("cpu_load=%.2f/%d (%.2fx)", freshPressure.Load1, h.Cores, loadRatio)
+			}
+			if h.Cores > 0 {
+				if loadRatio >= defaultUnleasedLoadWarnRatio && st.UsedSlots == 0 {
+					st.UnleasedLoadWarning = fmt.Sprintf("high CPU load (%.2f/%d = %.2fx) with 0 active leases (%d stale)", freshPressure.Load1, h.Cores, loadRatio, len(st.StaleLeases))
+				} else if loadRatio >= defaultCPUOverloadRatio && len(st.StaleLeases) > 0 {
+					st.UnleasedLoadWarning = fmt.Sprintf("CPU overloaded (%.2f/%d = %.2fx) with %d stale lease(s) — possible orphaned process", freshPressure.Load1, h.Cores, loadRatio, len(st.StaleLeases))
+				}
 			}
 		}
 
@@ -896,11 +926,8 @@ func (s *Service) evaluateHostsLocked(req ComputeAcquireInput, now time.Time) []
 		if reqExclusive {
 			postSlots = float64(st.UsedSlots) / float64(max(1, h.MaxSlots))
 		}
-		var loadRatio, swapPenalty float64
+		var swapPenalty float64
 		if freshPressure != nil {
-			if h.Cores > 0 && freshPressure.Load1 > 0 {
-				loadRatio = math.Min(1.5, freshPressure.Load1/float64(h.Cores))
-			}
 			switch freshPressure.SwapPressure {
 			case "warn":
 				swapPenalty = 0.65
@@ -1036,6 +1063,9 @@ func formatSelectionReason(chosen ComputeHostStatus, all []ComputeHostStatus) st
 	if chosen.EffectiveMemAvailGB != nil {
 		parts = append(parts, fmt.Sprintf("mem_avail=%.1fGB", *chosen.EffectiveMemAvailGB))
 	}
+	if chosen.UnleasedLoadWarning != "" {
+		parts = append(parts, "warning: "+chosen.UnleasedLoadWarning)
+	}
 	var skipped []string
 	for _, c := range all {
 		if c.Host.HostID == chosen.Host.HostID || c.Eligible || c.SkipReason == "" {
@@ -1051,7 +1081,7 @@ func formatSelectionReason(chosen ComputeHostStatus, all []ComputeHostStatus) st
 
 // AcquireComputeLease atomically selects (when auto_pick=true) and acquires a compute lease.
 func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil || s.computeHostCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute collections not initialized")
 	}
 	if s.readOnly {
@@ -1095,6 +1125,10 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	nowISO := now.Format(time.RFC3339)
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil || s.computeHostCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute collections not initialized")
+	}
 	if in.HostPressure != nil {
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
@@ -1175,7 +1209,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 
 // HeartbeatComputeLease extends an active compute lease.
 func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
 	if s.readOnly {
@@ -1189,6 +1223,10 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 	nowUnix := now.Unix()
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()
@@ -1250,7 +1288,7 @@ func (s *Service) HeartbeatComputeLease(_ context.Context, in ComputeHeartbeatIn
 
 // ReleaseComputeLease releases a compute lease.
 func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
 	if s.readOnly {
@@ -1263,6 +1301,10 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 	now := s.nowFn()
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()
@@ -1299,7 +1341,7 @@ func (s *Service) ReleaseComputeLease(_ context.Context, in ComputeReleaseInput)
 
 // OverrideComputeLease forcefully releases a compute lease with an audited override reason.
 func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInput) (ComputeLeaseResult, error) {
-	if s == nil || s.computeLeaseCol == nil {
+	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
 	}
 	if s.readOnly {
@@ -1317,6 +1359,10 @@ func (s *Service) OverrideComputeLease(_ context.Context, in ComputeOverrideInpu
 	nowISO := now.Format(time.RFC3339)
 
 	s.mu.Lock()
+	if s.computeLeaseCol == nil {
+		s.mu.Unlock()
+		return ComputeLeaseResult{}, errors.New("coord: compute lease collection not initialized")
+	}
 	raw, err := doccodec.GetJSON(s.computeLeaseCol, []byte(lid))
 	if err != nil || len(raw) == 0 {
 		s.mu.Unlock()
