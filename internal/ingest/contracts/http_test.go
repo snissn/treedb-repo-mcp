@@ -2192,4 +2192,12 @@ fastify.register(async function (parent) {
 	if len(fnnGot) != 1 || fnnGot[0].ContractID != "http::GET::/outer/inner/users" {
 		t.Fatalf("expected nested named Fastify plugin -> /outer/inner/users, got %+v", fnnGot)
 	}
+
+	// Percent-encoded UTF-8 paths canonicalize to match unescaped UTF-8 providers while preserving %2F boundaries.
+	if got, _ := NormalizeHTTPPath("https://svc/caf%C3%A9"); got != "/café" {
+		t.Fatalf("expected /caf%%C3%%A9 -> /café, got %q", got)
+	}
+	if got, _ := NormalizeHTTPPath("/files/a%2fb"); got != "/files/a%2Fb" {
+		t.Fatalf("expected encoded slash %%2f preserved as %%2F, got %q", got)
+	}
 }

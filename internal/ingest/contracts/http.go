@@ -252,6 +252,10 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		return "{param}"
 	})
 
+	// Canonicalize URL percent-escapes (e.g. `/caf%C3%A9` -> `/café`) while
+	// preserving encoded slash segment boundaries (`%2F`).
+	p = canonicalizePercentEscapes(p)
+
 	// Ensure leading slash.
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
@@ -266,6 +270,48 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		}
 	}
 	return p, paramNames
+}
+
+// canonicalizePercentEscapes decodes valid %XX URL percent-escapes in a path
+// while preserving encoded slash segment boundaries (%2F/%2f -> %2F) and
+// leaving malformed escapes untouched.
+func canonicalizePercentEscapes(p string) string {
+	if !strings.ContainsRune(p, '%') {
+		return p
+	}
+	hexVal := func(c byte) (byte, bool) {
+		switch {
+		case c >= '0' && c <= '9':
+			return c - '0', true
+		case c >= 'a' && c <= 'f':
+			return c - 'a' + 10, true
+		case c >= 'A' && c <= 'F':
+			return c - 'A' + 10, true
+		default:
+			return 0, false
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); {
+		if p[i] == '%' && i+2 < len(p) {
+			hi, ok1 := hexVal(p[i+1])
+			lo, ok2 := hexVal(p[i+2])
+			if ok1 && ok2 {
+				val := (hi << 4) | lo
+				if val == '/' {
+					b.WriteString("%2F")
+				} else {
+					b.WriteByte(val)
+				}
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(p[i])
+		i++
+	}
+	return b.String()
 }
 
 func indexTopLevelQueryOrFragment(p string) int {
