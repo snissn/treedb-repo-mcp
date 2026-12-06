@@ -2950,4 +2950,16 @@ api.get('/local', listLocal);
 	if len(jtadGot) != 2 || jtadGot[0].Path != "/api/users" || jtadGot[1].Path != "/" {
 		t.Fatalf("expected escaped authority delimiters -> /api/users and /, got %+v", jtadGot)
 	}
+
+	// Axios request-level `baseURL` prepends its path to non-absolute URLs and omits dynamic bases.
+	axiosBaseURL := []byte(`
+axios.get('/users', { baseURL: 'https://svc/api' });
+axios.post('/orders', payload, { baseURL: 'https://svc/v2/' });
+axios.get('https://other/health', { baseURL: 'https://svc/api' });
+axios.get('/dyn', { baseURL: getBase() });
+`)
+	abuGot := ExtractHTTPFromSource("javascript", "axios_baseurl.js", axiosBaseURL)
+	if len(abuGot) != 3 || abuGot[0].Path != "/api/users" || abuGot[1].Path != "/v2/orders" || abuGot[2].Path != "/health" {
+		t.Fatalf("expected Axios baseURL -> /api/users, /v2/orders, /health (and omit dynamic), got %+v", abuGot)
+	}
 }

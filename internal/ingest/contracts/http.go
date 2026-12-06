@@ -1640,6 +1640,15 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 
+			if pat.framework == "axios" && pat.role == RoleConsumer && afterQuotePos >= 0 && !HasLeadingHTTPURLScheme(rawPath) && !strings.HasPrefix(strings.TrimSpace(rawPath), "//") {
+				verb := strings.ToLower(strings.TrimSpace(extractSubmatch(text, m, pat.methodGrp)))
+				if baseURL, hasBase, dynBase := resolveAxiosRequestBaseURL(text, afterQuotePos, verb); dynBase {
+					continue
+				} else if hasBase && baseURL != "" {
+					rawPath = strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(strings.TrimSpace(rawPath), "/")
+				}
+			}
+
 			if pat.role == RoleConsumer && !isLikelyHTTPConsumerTarget(rawPath) {
 				continue
 			}
@@ -5627,6 +5636,65 @@ type jsClientBinding struct {
 	assignPos int
 	scopeEnd  int
 	isClient  bool
+}
+
+// resolveAxiosRequestBaseURL inspects the optional config object argument of an
+// `axios.<verb>(url, [data,] config)` call for a `baseURL` property (last-write-wins).
+// For get/delete/head/options, config is arg 1; for post/put/patch, config is arg 2.
+func resolveAxiosRequestBaseURL(text string, afterQuotePos int, verb string) (baseURL string, hasBase bool, dynamic bool) {
+	args, ok := scanBalancedCallArgs(text, afterQuotePos)
+	if !ok {
+		return "", false, false
+	}
+	segs := splitTopLevelComma(args)
+	cfgIdx := 1
+	switch verb {
+	case "post", "put", "patch":
+		cfgIdx = 2
+	}
+	if len(segs) <= cfgIdx {
+		return "", false, false
+	}
+	cfgArg := strings.TrimSpace(segs[cfgIdx])
+	if !isSingleBalancedJSObjectLiteral(cfgArg) {
+		return "", false, false
+	}
+	inner := strings.TrimSpace(cfgArg[1 : len(cfgArg)-1])
+	for _, prop := range splitTopLevelComma(inner) {
+		prop = strings.TrimSpace(prop)
+		if prop == "" {
+			continue
+		}
+		if strings.HasPrefix(prop, "...") {
+			if hasBase {
+				dynamic = true
+				baseURL = ""
+			}
+			continue
+		}
+		colon := strings.IndexByte(prop, ':')
+		if colon < 0 {
+			if jsObjectKeyMatches(prop, "baseURL") {
+				hasBase = true
+				dynamic = true
+				baseURL = ""
+			}
+			continue
+		}
+		key := strings.TrimSpace(prop[:colon])
+		if jsObjectKeyMatches(key, "baseURL") {
+			rawVal := strings.TrimSpace(prop[colon+1:])
+			hasBase = true
+			if lit, ok := parseStaticJSStringLiteral(rawVal); ok {
+				baseURL = lit
+				dynamic = false
+			} else {
+				baseURL = ""
+				dynamic = true
+			}
+		}
+	}
+	return baseURL, hasBase, dynamic
 }
 
 // findJSHTTPClientBindings collects lexically-scoped variable declarations for
