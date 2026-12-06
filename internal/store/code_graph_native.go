@@ -1372,10 +1372,14 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int) ([]strin
 // Caller must hold s.codeGraphMu (RLock or Lock).
 func (s *Store) scanSortedCallersLocked(
 	calleeLower string,
+	targetSym string,
 	seedLower string,
 	seenCaller map[string]struct{},
 	remainingCap int,
 ) ([]NativeCodeGraphEdge, error) {
+	if targetSym == "" {
+		targetSym = calleeLower
+	}
 	if calleeLower == "" {
 		return nil, nil
 	}
@@ -1427,8 +1431,8 @@ func (s *Store) scanSortedCallersLocked(
 		if dedup[i].IsTest != dedup[j].IsTest {
 			return !dedup[i].IsTest
 		}
-		iExact := strings.EqualFold(dedup[i].CalleeQualifiedName, calleeLower)
-		jExact := strings.EqualFold(dedup[j].CalleeQualifiedName, calleeLower)
+		iExact := strings.EqualFold(dedup[i].CalleeQualifiedName, targetSym)
+		jExact := strings.EqualFold(dedup[j].CalleeQualifiedName, targetSym)
 		if iExact != jExact {
 			return iExact
 		}
@@ -1455,7 +1459,7 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 		var nextFrontier []string
 		for _, cur := range frontier {
 			curBareLower := strings.ToLower(nativeBareSymbolName(cur))
-			edges, err := s.scanSortedCallersLocked(curBareLower, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries)
+			edges, err := s.scanSortedCallersLocked(curBareLower, cur, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries)
 			if err != nil {
 				return rec, err
 			}
