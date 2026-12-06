@@ -18,6 +18,21 @@ Head-to-head indexing, incremental refresh, and storage benchmark comparing **`t
 | **Binary Portability** | `CGO_ENABLED=0` static binary | `CGO_ENABLED=0` static binary | Zero C toolchain / `libstdc++` / `glibc` coupling |
 | **Commit-Pinned Queries** | Fail-closed `ref` overlays | Fail-closed `ref` overlays | Query any historical git commit SHA without checkout |
 
+## TreeDB Inside Gortex: Pre- vs Post-Compacted Storage (`store_treedb` vs `store_sqlite`)
+
+Separately from standalone `treedb-repo-mcp`, embedding TreeDB directly behind Gortex's `store.Store` interface (`store_treedb` vs. `modernc.org/sqlite` in `snissn/gortex@4246d34b8`, Phase 2B pushdowns `5059b5ca6`, `host185` exclusive bare-metal lease, `bench/perf`) compares **pre-compacted** vs. **post-compacted** DB size (`SQLite VACUUM + WAL truncate` vs. `TreeDB CompactStorage`):
+
+| Corpus (Files · Nodes / Edges) | `store_sqlite` Pre → Post (`VACUUM` + WAL truncate) | `store_treedb` Pre → Post (`CompactStorage`) | Post-Compacted Storage Delta | End-to-End `bench/perf` Notes |
+| --- | ---: | ---: | :---: | --- |
+| **`di/nestjs`** (`32f`, `251n / 587e`) | `3.12 MB → 1.70 MB` (`83 ms`) | `8.99 MB → 4.66 MB` (`608 ms`) | `4.00 MB` initial `index.db` chunk floor (`gomap#6368`; `< 0.7 MB` live data) | **TreeDB sweeps every latency metric:** `335 ms` vs `472 ms` cold-index, `3.8 ms` vs `7.6 ms` search p95, `0.53 ms` vs `5.6 ms` impact p95, `235 ms` vs `348 ms` incremental |
+| **`gin`** (`124f`, `9,313n / 55,840e`) | `237.79 MB → 51.57 MB` (`0.88 s`) | `126.35 MB → 23.61 MB` (`13.71 s`) | **2.18× smaller (`-54.2%`)** | Phase 2B cold-index **`8.49 s`** vs `7.86 s` SQLite (`3.05×` faster than Phase 2A) |
+| **`nestjs`** (`2,803f`, `44,147n / 211,494e`) | `468.15 MB → 311.41 MB` (`4.34 s`) | `547.35 MB → 124.28 MB` (`55.65 s`) | **2.51× smaller (`-60.1%`)** | Compacted TreeDB saves **`187.13 MB`** over post-`VACUUM` SQLite |
+
+> **Honest Caveats:**
+> - `CompactStorage` currently takes `13.71 s` (`gin`) / `55.65 s` (`nestjs`) versus SQLite `VACUUM` (`0.88 s` / `4.34 s`), tracked as a `snissn/gomap` compaction-speed optimization issue.
+> - `store_treedb` still stores JSON payloads with duplicated secondary index values, leaving further room to shrink both uncompacted and compacted footprints.
+> - On tiny repos (`di/nestjs`), TreeDB's `4.00 MB` initial `index.db` chunk floor (`snissn/gomap#6368`) dominates total file size despite `< 0.7 MB` of live data.
+
 ## Architecture & Feature Comparison (Honest Trade-Offs)
 
 ### Where `treedb-repo-mcp` Leads
