@@ -309,10 +309,6 @@ func (s *TraceStore) CompactColumnParts(ctx context.Context) (collections.Column
 	if err != nil {
 		return stats, fmt.Errorf("traces: compact column parts: %w", err)
 	}
-	if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
-		s.applyEngineRLSPolicy(reopened)
-		s.spansCol = reopened
-	}
 	return stats, nil
 }
 
