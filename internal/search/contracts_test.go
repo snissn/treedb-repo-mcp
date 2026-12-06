@@ -1129,4 +1129,10 @@ fetch('/a b');
 		t.Fatalf("expected LookupContract(GET https://svc/a%%62/42) to return only serveEncodedParam (/a%%62/:id), err=%v p=%+v",
 			err, eweParamLookup.Providers)
 	}
+	// Canonical contract ID lookup `http::GET::/a%62` finds WirePath consumer `fetch('/a%62')` + bridge.
+	ewCanonLookup, err := search.LookupContract(ewStores, "GET", "http::GET::/a%62")
+	if err != nil || len(ewCanonLookup.Providers) != 1 || len(ewCanonLookup.Consumers) != 1 || len(ewCanonLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(http::GET::/a%%62) to find provider + WirePath consumer + bridge, err=%v p=%+v c=%+v b=%+v",
+			err, ewCanonLookup.Providers, ewCanonLookup.Consumers, ewCanonLookup.Bridges)
+	}
 }

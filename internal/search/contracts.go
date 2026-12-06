@@ -158,12 +158,16 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	var consumers []ContractEndpoint
 	seenProviders := make(map[endpointIdentity]struct{})
 	seenConsumers := make(map[endpointIdentity]struct{})
+	hasRawEncodedProvider := false
 	addProvider := func(ep ContractEndpoint) {
 		id := makeEndpointIdentity(ep)
 		if _, dup := seenProviders[id]; dup {
 			return
 		}
 		seenProviders[id] = struct{}{}
+		if providerMatchesRawEncodedPath(ep.HTTPContract) {
+			hasRawEncodedProvider = true
+		}
 		providers = append(providers, ep)
 	}
 	addConsumer := func(ep ContractEndpoint) {
@@ -535,7 +539,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 		}
 	}
-	if hasCaseInsensitiveProvider {
+	if hasCaseInsensitiveProvider || (hasRawEncodedProvider && strings.ContainsRune(normPath, '%')) {
 		target := normPath
 		if hasTrimmedSlashInsensitiveProvider && trimmedNormPath != "" {
 			target = trimmedNormPath
@@ -549,12 +553,24 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
 					return true, nil
 				}
-				consPath := r.Path
-				if allowTrim && len(consPath) > 1 && strings.HasSuffix(consPath, "/") {
-					consPath = strings.TrimSuffix(consPath, "/")
+				candPaths := []string{r.Path}
+				if hasRawEncodedProvider && r.WirePath != "" && r.WirePath != r.Path {
+					candPaths = append(candPaths, r.WirePath)
 				}
-				if strings.EqualFold(consPath, target) || (queryHasParam && isParameterizedPathMatchFold(target, consPath, true)) {
-					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				for _, consPath := range candPaths {
+					if allowTrim && len(consPath) > 1 && strings.HasSuffix(consPath, "/") {
+						consPath = strings.TrimSuffix(consPath, "/")
+					}
+					matched := false
+					if hasCaseInsensitiveProvider {
+						matched = strings.EqualFold(consPath, target) || (queryHasParam && isParameterizedPathMatchFold(target, consPath, true))
+					} else {
+						matched = consPath == target || (queryHasParam && isParameterizedPathMatch(target, consPath))
+					}
+					if matched {
+						addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+						break
+					}
 				}
 				return true, nil
 			}); scanErr != nil {
@@ -570,7 +586,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	// bridges as CrossRepoContractBridges.
 	if queryHasParam || hasExactSubtreeProvider {
 		scanPrefix := staticSegmentPrefixBeforeParam(normPath)
-		if hasCaseInsensitiveSubtreeProvider {
+		if hasCaseInsensitiveSubtreeProvider || (hasRawEncodedProvider && strings.ContainsRune(scanPrefix, '%')) {
 			scanPrefix = "/"
 		}
 		for _, rs := range stores {
@@ -581,11 +597,18 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
 					return true, nil
 				}
-				paramMatch := queryHasParam && (isParameterizedPathMatch(normPath, r.Path) ||
-					(hasTrailingSlashInsensitiveProvider && len(r.Path) > 1 && strings.HasSuffix(r.Path, "/") && isParameterizedPathMatch(normPath, strings.TrimSuffix(r.Path, "/"))))
-				if paramMatch ||
-					(hasExactSubtreeProvider && isSubtreeMatchFold(normPath, r.Path, hasCaseInsensitiveSubtreeProvider)) {
-					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				candPaths := []string{r.Path}
+				if hasRawEncodedProvider && r.WirePath != "" && r.WirePath != r.Path {
+					candPaths = append(candPaths, r.WirePath)
+				}
+				for _, cp := range candPaths {
+					paramMatch := queryHasParam && (isParameterizedPathMatch(normPath, cp) ||
+						(hasTrailingSlashInsensitiveProvider && len(cp) > 1 && strings.HasSuffix(cp, "/") && isParameterizedPathMatch(normPath, strings.TrimSuffix(cp, "/"))))
+					if paramMatch ||
+						(hasExactSubtreeProvider && isSubtreeMatchFold(normPath, cp, hasCaseInsensitiveSubtreeProvider)) {
+						addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+						break
+					}
 				}
 				return true, nil
 			}); scanErr != nil {
