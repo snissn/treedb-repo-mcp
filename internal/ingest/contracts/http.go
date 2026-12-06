@@ -90,8 +90,9 @@ func NormalizeHTTPMethod(raw string) string {
 var (
 	// Leading template-literal base URL prefix: ${API_URL}/v1/users, /${BASE_URL}/v1/users,
 	// or Python f-string {base_url}/v1/users (boundary checked in Go).
-	tplBasePrefixRE   = regexp.MustCompile(`^/?(?:\$\{[^}]+\}|\{[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\})`)
-	jsTplBasePrefixRE = regexp.MustCompile(`^/?\$\{[^}]+\}`)
+	tplBasePrefixRE       = regexp.MustCompile(`^/?(?:\$\{[^}]+\}|\{[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\})`)
+	jsTplBasePrefixRE     = regexp.MustCompile(`^/?\$\{[^}]+\}`)
+	pyFStringBasePrefixRE = regexp.MustCompile(`^/?\{[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\}`)
 
 	// Inline JS/TS template expression ${expr} (may contain member access or calls).
 	tplExprRE = regexp.MustCompile(`\$\{([^}]+)\}`)
@@ -156,6 +157,7 @@ const (
 	paramModeAll pathParamMode = iota
 	paramModeBraceOnly
 	paramModeJSTemplate
+	paramModePythonFString
 	paramModeLiteral
 )
 
@@ -243,6 +245,12 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 		if loc := jsTplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
 			p = p[loc[1]:]
 		}
+	case paramModePythonFString:
+		if !strings.HasPrefix(p, "{{") && !strings.HasPrefix(p, "/{") {
+			if loc := pyFStringBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
+				p = p[loc[1]:]
+			}
+		}
 	}
 
 	var paramNames []string
@@ -283,6 +291,62 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 			b.WriteString(tail)
 			p = b.String()
 		}
+	case paramModePythonFString:
+		// Python f-string consumer URL: doubled `{{` / `}}` evaluate to literal
+		// `{` / `}` (encoded as %7B / %7D on the wire), while single `{expr}`
+		// replacement fields normalize to {param}.
+		var b strings.Builder
+		b.Grow(len(p))
+		for i := 0; i < len(p); {
+			if p[i] == '{' {
+				if i+1 < len(p) && p[i+1] == '{' {
+					b.WriteString("%7B")
+					i += 2
+					continue
+				}
+				depth := 1
+				j := i + 1
+				for j < len(p) && depth > 0 {
+					if p[j] == '{' {
+						depth++
+					} else if p[j] == '}' {
+						depth--
+					}
+					if depth > 0 {
+						j++
+					}
+				}
+				if depth == 0 {
+					expr := strings.TrimSpace(p[i+1 : j])
+					if cut := strings.IndexAny(expr, "!:"); cut >= 0 {
+						expr = strings.TrimSpace(expr[:cut])
+					}
+					name := cleanParamExpr(expr)
+					if name != "" {
+						paramNames = append(paramNames, name)
+					}
+					b.WriteString("{param}")
+					i = j + 1
+					continue
+				}
+				b.WriteString("%7B")
+				i++
+				continue
+			}
+			if p[i] == '}' {
+				if i+1 < len(p) && p[i+1] == '}' {
+					b.WriteString("%7D")
+					i += 2
+					continue
+				}
+				b.WriteString("%7D")
+				i++
+				continue
+			}
+			b.WriteByte(p[i])
+			i++
+		}
+		p = b.String()
 	default:
 		// Convert inline JS/TS template expressions ${expr} -> {expr} so the unified
 		// pathParamRE pass below normalizes them to {param} while preserving param names.
@@ -1068,17 +1132,19 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 
 			framework := pat.framework
+			fastifyRootRecv := ""
 			if pat.framework == "express" || pat.framework == "koa" {
 				recv := extractSubmatch(text, m, pat.receiverGrp)
 				// Check whether this receiver is the parameter of an enclosing
 				// Fastify `.register(async (app) => { app.get(...) }, { prefix })`
 				// plugin callback before applying Express receiver filtering.
 				if pat.framework == "express" && len(fastifyScopes) > 0 {
-					if prefix, matched, dynamic := enclosingFastifyPrefixForReceiver(fastifyScopes, m[0], recv); matched {
+					if prefix, rootRecv, matched, dynamic := enclosingFastifyPrefixForReceiver(fastifyScopes, m[0], recv); matched {
 						if dynamic {
 							continue
 						}
 						framework = "fastify"
+						fastifyRootRecv = rootRecv
 						if prefix != "" {
 							rawPath = joinRoutePrefix(prefix, rawPath)
 						}
@@ -1115,10 +1181,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 			if pat.framework == "fastify" && len(fastifyScopes) > 0 {
-				if prefix, matched, dynamic := enclosingFastifyPrefixForReceiver(fastifyScopes, m[0], "fastify"); matched {
+				if prefix, rootRecv, matched, dynamic := enclosingFastifyPrefixForReceiver(fastifyScopes, m[0], "fastify"); matched {
 					if dynamic {
 						continue
 					}
+					fastifyRootRecv = rootRecv
 					if prefix != "" {
 						rawPath = joinRoutePrefix(prefix, rawPath)
 					}
@@ -1171,8 +1238,8 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					openPos := m[pat.pathGrp*2] - 1
 					if (normLang == "javascript" || normLang == "typescript") && text[openPos] == '`' {
 						pMode = paramModeJSTemplate
-					} else if normLang == "python" && openPos > 0 && (text[openPos-1] == 'f' || text[openPos-1] == 'F') {
-						pMode = paramModeBraceOnly
+					} else if normLang == "python" && isPythonFStringPrefix(text, openPos) {
+						pMode = paramModePythonFString
 					}
 				}
 			}
@@ -1249,11 +1316,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 
 			noImplicitHead := false
 			if framework == "fastify" && pat.role == RoleProvider && afterQuotePos >= 0 {
-				routeRecv := ""
-				if pat.receiverGrp > 0 {
-					routeRecv = extractSubmatch(text, m, pat.receiverGrp)
-				} else {
-					routeRecv = "fastify"
+				routeRecv := fastifyRootRecv
+				if routeRecv == "" {
+					if pat.receiverGrp > 0 {
+						routeRecv = extractSubmatch(text, m, pat.receiverGrp)
+					} else {
+						routeRecv = "fastify"
+					}
 				}
 				noImplicitHead = fastifyRouteDisablesHead(text, inLiteral, afterQuotePos, routeRecv)
 			}
@@ -4409,9 +4478,9 @@ func isJSAccessorForKey(seg, targetKey string) bool {
 // outward along each scope's `parentRecv` binding, so a route registered on a
 // captured parent instance (e.g. `fastify.register(async child => { fastify.get('/root', h) }, { prefix: '/v1' })`)
 // does not erroneously inherit the child plugin's prefix.
-func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int, recv string) (prefix string, matched bool, dynamic bool) {
+func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int, recv string) (prefix string, rootRecv string, matched bool, dynamic bool) {
 	if recv == "" {
-		return "", false, false
+		return "", "", false, false
 	}
 	// Collect enclosing scopes in outer-to-inner order (by start offset, tie-break wider end first).
 	var enclosing []fastifyRegisterScope
@@ -4421,7 +4490,7 @@ func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int
 		}
 	}
 	if len(enclosing) == 0 {
-		return "", false, false
+		return "", "", false, false
 	}
 	sort.Slice(enclosing, func(i, j int) bool {
 		if enclosing[i].start != enclosing[j].start {
@@ -4444,18 +4513,45 @@ func enclosingFastifyPrefixForReceiver(scopes []fastifyRegisterScope, offset int
 		}
 	}
 	if len(chain) == 0 {
-		return "", false, false
+		return "", "", false, false
 	}
 	// Compose prefixes outer-to-inner.
 	for i := len(chain) - 1; i >= 0; i-- {
 		if chain[i].dynamic {
-			return "", true, true
+			return "", curRecv, true, true
 		}
 		if chain[i].prefix != "" {
 			prefix = joinRoutePrefix(prefix, chain[i].prefix)
 		}
 	}
-	return prefix, true, false
+	return prefix, curRecv, true, false
+}
+
+func isPythonFStringPrefix(text string, openQuotePos int) bool {
+	if openQuotePos <= 0 {
+		return false
+	}
+	isWord := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+	}
+	c1 := text[openQuotePos-1]
+	if c1 == 'f' || c1 == 'F' {
+		if openQuotePos == 1 {
+			return true
+		}
+		c2 := text[openQuotePos-2]
+		if c2 == 'r' || c2 == 'R' {
+			return openQuotePos == 2 || !isWord(text[openQuotePos-3])
+		}
+		return !isWord(c2)
+	}
+	if (c1 == 'r' || c1 == 'R') && openQuotePos >= 2 {
+		c2 := text[openQuotePos-2]
+		if c2 == 'f' || c2 == 'F' {
+			return openQuotePos == 2 || !isWord(text[openQuotePos-3])
+		}
+	}
+	return false
 }
 
 // resolveExpressFirstArgBinding resolves a same-file `const/let/var <ident> = <rhs>`

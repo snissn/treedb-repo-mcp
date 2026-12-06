@@ -2498,4 +2498,29 @@ func call(ctx context.Context) {
 	if jtbGot[1].Path != "/users/{param}/files/%7Bliteral%7D" || len(jtbGot[1].ParamNames) != 1 || jtbGot[1].ParamNames[0] != "userId" {
 		t.Fatalf("expected /users/{param}/files/%%7Bliteral%%7D with ParamNames=[userId], got %+v", jtbGot[1])
 	}
+
+	// Fastify plugin callbacks inherit server-wide exposeHeadRoutes: false through plugin ancestry.
+	fastifyPluginHead := []byte(`
+const fastify = Fastify({ exposeHeadRoutes: false });
+fastify.register(async function(app) {
+	app.get('/health', handleHealth);
+});
+`)
+	fphGot := ExtractHTTPFromSource("javascript", "plugin_head.js", fastifyPluginHead)
+	if len(fphGot) != 1 || !fphGot[0].NoImplicitHead {
+		t.Fatalf("Fastify plugin callback should inherit exposeHeadRoutes: false from parent fastify instance, got %+v", fphGot)
+	}
+
+	// Python f-string consumer URLs decode escaped {{ / }} as literal %7B / %7D while normalizing {expr}.
+	pyFStrBraces := []byte("requests.get(f\"https://svc/files/{{param}}\")\nrequests.get(f\"https://svc/users/{user_id}/files/{{literal}}\")\n")
+	pfbGot := ExtractHTTPFromSource("python", "fstr_braces.py", pyFStrBraces)
+	if len(pfbGot) != 2 {
+		t.Fatalf("expected 2 Python f-string consumers, got %+v", pfbGot)
+	}
+	if pfbGot[0].Path != "/files/%7Bparam%7D" {
+		t.Fatalf("expected /files/%%7Bparam%%7D for Python f-string escaped braces, got %+v", pfbGot[0])
+	}
+	if pfbGot[1].Path != "/users/{param}/files/%7Bliteral%7D" || len(pfbGot[1].ParamNames) != 1 || pfbGot[1].ParamNames[0] != "user_id" {
+		t.Fatalf("expected /users/{param}/files/%%7Bliteral%%7D with ParamNames=[user_id], got %+v", pfbGot[1])
+	}
 }
