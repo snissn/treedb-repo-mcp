@@ -149,9 +149,10 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		return "/", nil
 	}
 
-	// Strip leading scheme + authority (http://host/path, https://host/path).
-	// Query/fragment are stripped before searching for the path slash so a
-	// query parameter containing "://" or "/" is never mistaken for the path.
+	// Strip leading scheme + authority (http://host/path, https://host/path)
+	// or protocol-relative authority (//host/path). Query/fragment are stripped
+	// before searching for the path slash so a query parameter containing "://"
+	// or "/" is never mistaken for the path.
 	if _, rest, ok := extractLeadingScheme(p); ok {
 		if q := strings.IndexAny(rest, "?#"); q >= 0 {
 			rest = rest[:q]
@@ -160,6 +161,26 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 			p = rest[slash:]
 		} else {
 			p = "/"
+		}
+	} else if strings.HasPrefix(p, "//") && len(p) > 2 && p[2] != '/' {
+		rest := p[2:]
+		if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			rest = rest[:q]
+		}
+		host := rest
+		slash := strings.IndexByte(rest, '/')
+		if slash >= 0 {
+			host = rest[:slash]
+		}
+		// Only treat `//host/path` as a protocol-relative authority when host
+		// looks like a domain/host:port/localhost (not duplicate leading slashes
+		// like `//v1///health///`).
+		if strings.ContainsAny(host, ".:") || strings.EqualFold(host, "localhost") {
+			if slash >= 0 {
+				p = rest[slash:]
+			} else {
+				p = "/"
+			}
 		}
 	}
 
@@ -880,6 +901,25 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				if cm := ginCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 3 {
 					prefixRaw := cm[1]
 					catchAllName := cm[2]
+					if prefixRaw == "" {
+						normPath = "/"
+						paramNames = nil
+					} else {
+						normPath, paramNames = NormalizeHTTPPath(prefixRaw)
+					}
+					if catchAllName != "" {
+						paramNames = append(paramNames, catchAllName)
+					}
+					subtree = true
+				}
+			} else if normLang == "python" && pat.role == RoleProvider {
+				trimmedRaw := strings.TrimSpace(rawPath)
+				if cm := pyPathCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 4 {
+					prefixRaw := cm[1]
+					catchAllName := cm[2]
+					if catchAllName == "" {
+						catchAllName = cm[3]
+					}
 					if prefixRaw == "" {
 						normPath = "/"
 						paramNames = nil
@@ -2930,6 +2970,7 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 
 var (
 	ginCatchAllRE     = regexp.MustCompile(`^(.*)/\*([A-Za-z_][A-Za-z0-9_]*)?$`)
+	pyPathCatchAllRE  = regexp.MustCompile(`^(.*)/(?:<path:([A-Za-z_][A-Za-z0-9_]*)>|\{([A-Za-z_][A-Za-z0-9_]*):path\})$`)
 	fastifyRegisterRE = regexp.MustCompile(`\.register\s*\(`)
 	goNewReqWithCtxRE = regexp.MustCompile(`\bhttp\.NewRequestWithContext\s*\(`)
 )

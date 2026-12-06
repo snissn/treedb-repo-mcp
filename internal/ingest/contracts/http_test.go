@@ -1590,3 +1590,41 @@ fastify.register(async function (app) {
 		t.Fatalf("expected Fastify plugin callback receiver 'app' to emit fastify /v1/users, got %+v", fastifyAppGot)
 	}
 }
+
+func TestExtractHTTP_ProtocolRelativeURLAndPythonPathConverter(t *testing.T) {
+	jsSrc := []byte(`
+fetch('//api.example.com/users');
+fetch('//api.example.com:8443/v2/items?v=1');
+`)
+	jsGot := ExtractHTTPFromSource("javascript", "client.js", jsSrc)
+	jsByID := make(map[string]HTTPContract, len(jsGot))
+	for _, c := range jsGot {
+		jsByID[c.ContractID] = c
+	}
+	for _, want := range []string{"http::GET::/users", "http::GET::/v2/items"} {
+		if _, ok := jsByID[want]; !ok {
+			t.Fatalf("expected protocol-relative URL normalized to %s, got %+v", want, jsGot)
+		}
+	}
+
+	pySrc := []byte(`
+@app.route('/files/<path:name>')
+def serve_flask(name):
+    return name
+
+@router.get('/docs/{doc_path:path}')
+def serve_fastapi(doc_path: str):
+    return doc_path
+`)
+	pyGot := ExtractHTTPFromSource("python", "files.py", pySrc)
+	bySym := make(map[string]HTTPContract, len(pyGot))
+	for _, c := range pyGot {
+		bySym[c.Path] = c
+	}
+	if c, ok := bySym["/files"]; !ok || !c.Subtree || !reflect.DeepEqual(c.ParamNames, []string{"name"}) {
+		t.Fatalf("expected Flask <path:name> to normalize to Subtree=true Path='/files' [name], got %+v", pyGot)
+	}
+	if c, ok := bySym["/docs"]; !ok || !c.Subtree || !reflect.DeepEqual(c.ParamNames, []string{"doc_path"}) {
+		t.Fatalf("expected FastAPI {doc_path:path} to normalize to Subtree=true Path='/docs' [doc_path], got %+v", pyGot)
+	}
+}
