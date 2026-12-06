@@ -1183,3 +1183,32 @@ class RootController {
 		}
 	}
 }
+
+func TestExtractHTTP_ExcludeExpressSettingReads(t *testing.T) {
+	jsSrc := []byte(`
+const env = app.get('env');
+const port = app.get('port');
+app.get('/users', (req, res) => res.json([]));
+app.get('/items', [auth, listItems]);
+fetch('/env');
+`)
+	got := ExtractHTTPFromSource("javascript", "server.js", jsSrc)
+	byKey := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byKey[string(c.Role)+"::"+c.ContractID] = c
+	}
+	for _, bad := range []string{"provider::http::GET::/env", "provider::http::GET::/port"} {
+		if _, found := byKey[bad]; found {
+			t.Fatalf("Express setting read must not emit route provider %s: %+v", bad, got)
+		}
+	}
+	for _, want := range []string{
+		"provider::http::GET::/users",
+		"provider::http::GET::/items",
+		"consumer::http::GET::/env",
+	} {
+		if _, ok := byKey[want]; !ok {
+			t.Fatalf("expected contract %s in %+v", want, got)
+		}
+	}
+}

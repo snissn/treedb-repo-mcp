@@ -668,6 +668,19 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				if !isCompleteCallArg(text, afterQuotePos) {
 					continue
 				}
+				// Express route registration requires at least one handler argument
+				// after the path; 1-arg calls such as `app.get('env')` or
+				// `app.get('port')` are setting reads, not route providers.
+				if pat.framework == "express" && pat.role == RoleProvider {
+					next := skipSpace(text, afterQuotePos)
+					if next >= len(text) || text[next] != ',' {
+						continue
+					}
+					afterComma := skipSpace(text, next+1)
+					if afterComma >= len(text) || text[afterComma] == ')' {
+						continue
+					}
+				}
 			}
 
 			if pat.framework == "gin/echo/chi" && normLang == "go" && pat.methodGrp > 0 && pat.methodGrp*2 < len(m) && m[pat.methodGrp*2] > 0 {

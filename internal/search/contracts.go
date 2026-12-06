@@ -183,9 +183,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 		}
 
-		// Also check parent prefixes (including root "/") for net/http Subtree
-		// providers (e.g. "/v1/tools/" serving "/v1/tools/{param}" or "/" serving "/health").
-		for _, parent := range parentPaths(normPath) {
+		// Also check parent prefixes (including root "/" and parameterized
+		// ancestors like "/users/{param}/files") for net/http Subtree providers.
+		for _, parent := range subtreeAncestorCandidates(normPath) {
 			parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
 			if pErr != nil {
 				return res, pErr
@@ -329,8 +329,9 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 				}
 			}
 
-			// 1b. Parent subtree provider lookup via native path index (including root "/").
-			for _, parent := range parentPaths(c.Path) {
+			// 1b. Parent subtree provider lookup via native path index (including
+			// root "/" and parameterized ancestors like "/users/{param}/files").
+			for _, parent := range subtreeAncestorCandidates(c.Path) {
 				if normPrefix != "" && !pathMatchesPrefix(parent, normPrefix) {
 					continue
 				}
@@ -477,7 +478,49 @@ func isSubtreeMatch(providerPath, consumerPath string) bool {
 	if providerPath == "/" {
 		return consumerPath != "/" && strings.HasPrefix(consumerPath, "/")
 	}
-	return strings.HasPrefix(consumerPath, providerPath+"/")
+	if consumerPath == "/" || providerPath == "" || consumerPath == "" {
+		return false
+	}
+	pSegs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
+	cSegs := strings.Split(strings.TrimPrefix(consumerPath, "/"), "/")
+	if len(pSegs) >= len(cSegs) {
+		return false
+	}
+	for i := range pSegs {
+		if pSegs[i] == cSegs[i] {
+			continue
+		}
+		if pSegs[i] == "{param}" && cSegs[i] != "" {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// subtreeAncestorCandidates returns literal parent prefixes of normPath plus
+// bounded `{param}`-substituted variants of each non-root parent so subtree
+// providers like `/users/{param}/files` are found via the native path index.
+func subtreeAncestorCandidates(normPath string) []string {
+	parents := parentPaths(normPath)
+	if len(parents) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(parents)*2)
+	out := make([]string, 0, len(parents)*2)
+	for _, parent := range parents {
+		if _, dup := seen[parent]; !dup {
+			seen[parent] = struct{}{}
+			out = append(out, parent)
+		}
+		for _, cand := range parameterizedPathCandidates(parent) {
+			if _, dup := seen[cand]; !dup {
+				seen[cand] = struct{}{}
+				out = append(out, cand)
+			}
+		}
+	}
+	return out
 }
 
 // isParameterizedPathMatch reports whether providerPath matches consumerPath by

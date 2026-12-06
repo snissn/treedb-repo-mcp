@@ -365,4 +365,42 @@ export async function load() {
 	if len(lookup.Bridges) != 1 || lookup.Bridges[0].MatchKind != "param" {
 		t.Fatalf("expected 1 param bridge in LookupContract(GET /users/42), got %+v", lookup.Bridges)
 	}
+
+	// Parameterized subtree provider `GET /users/{id}/files/` must match concrete
+	// descendant `/users/42/files/report` in both CrossRepoContractBridges and LookupContract.
+	subtreeBackend := openContractSearchStore(t)
+	subtreeFrontend := openContractSearchStore(t)
+	if err := subtreeBackend.ReplaceFileContracts("files.go", ingestcontracts.ExtractHTTPFromSource("go", "files.go", []byte(`package api
+import "net/http"
+func mount(mux *http.ServeMux) {
+	mux.HandleFunc("GET /users/{id}/files/", serveUserFiles)
+}
+`))); err != nil {
+		t.Fatalf("store subtree backend: %v", err)
+	}
+	if err := subtreeFrontend.ReplaceFileContracts("files.ts", ingestcontracts.ExtractHTTPFromSource("typescript", "files.ts", []byte(`
+export async function download() {
+	await fetch('/users/42/files/report');
+}
+`))); err != nil {
+		t.Fatalf("store subtree frontend: %v", err)
+	}
+	subStores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: subtreeBackend},
+		{Repo: "acme/frontend", Store: subtreeFrontend},
+	}
+	subReport, err := search.CrossRepoContractBridges(subStores, search.CrossRepoMatchOptions{})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges subtree: %v", err)
+	}
+	if len(subReport.Bridges) != 1 || subReport.Bridges[0].Provider.HandlerName != "serveUserFiles" || subReport.Bridges[0].MatchKind != "subtree" {
+		t.Fatalf("expected 1 parameterized subtree bridge, got %+v", subReport.Bridges)
+	}
+	subLookup, err := search.LookupContract(subStores, "GET", "/users/42/files/report")
+	if err != nil {
+		t.Fatalf("LookupContract(GET /users/42/files/report): %v", err)
+	}
+	if len(subLookup.Providers) != 1 || subLookup.Providers[0].HandlerName != "serveUserFiles" || len(subLookup.Bridges) != 1 {
+		t.Fatalf("expected serveUserFiles provider and bridge in LookupContract, got providers=%+v bridges=%+v", subLookup.Providers, subLookup.Bridges)
+	}
 }
