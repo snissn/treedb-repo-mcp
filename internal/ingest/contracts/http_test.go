@@ -2367,4 +2367,24 @@ def install(METHODS):
 	if pmpsGot := ExtractHTTPFromSource("python", "method_param_shadow.py", pyMethodParamShadow); len(pmpsGot) != 0 {
 		t.Fatalf("Python parameter shadowing METHODS constant must not fabricate GET, got %+v", pmpsGot)
 	}
+
+	// Go ServeMux preserves literal colons and angle brackets while normalizing {id}.
+	goServeMuxColon := []byte(`package main
+import "net/http"
+func init() {
+	http.HandleFunc("GET /urn:uuid", handleUrn)
+	http.HandleFunc("GET /users/{id}", handleUser)
+}
+`)
+	gscGot := ExtractHTTPFromSource("go", "mux_colon.go", goServeMuxColon)
+	gscByPath := make(map[string]HTTPContract, len(gscGot))
+	for _, c := range gscGot {
+		gscByPath[c.Path] = c
+	}
+	if _, ok := gscByPath["/urn:uuid"]; !ok {
+		t.Fatalf("expected ServeMux /urn:uuid preserved literally, got %+v", gscGot)
+	}
+	if _, ok := gscByPath["/users/{param}"]; !ok {
+		t.Fatalf("expected ServeMux /users/{id} normalized to /users/{param}, got %+v", gscGot)
+	}
 }

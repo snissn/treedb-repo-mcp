@@ -100,6 +100,10 @@ var (
 	//   {id}, {id:regex}, {id...}
 	pathParamRE = regexp.MustCompile(`:([A-Za-z_]\w*)|<([A-Za-z_]\w*(?::[A-Za-z_]\w*)?)>|\{([^}]+)\}`)
 
+	// Go 1.22+ net/http ServeMux only recognizes brace-delimited wildcards ({id}, {id...});
+	// colons and angle brackets are literal path characters in ServeMux.
+	braceParamRE = regexp.MustCompile(`\{([^}]+)\}`)
+
 	// Multi-slash collapse.
 	multiSlashRE = regexp.MustCompile(`/+`)
 
@@ -232,11 +236,17 @@ func normalizeHTTPPath(raw string, stripQuery bool) (string, []string) {
 	// parenthesized parameter constraints (e.g. `/users/:id([0-9]+)` -> `/users/:id`)
 	// before pathParamRE so constraints do not remain as literal path suffixes.
 	p = stripBalancedBraceParamConstraints(p)
-	p = stripExpressColonParamConstraints(p)
+	if stripQuery {
+		p = stripExpressColonParamConstraints(p)
+	}
 
+	paramRE := pathParamRE
+	if !stripQuery {
+		paramRE = braceParamRE
+	}
 	var paramNames []string
-	p = pathParamRE.ReplaceAllStringFunc(p, func(m string) string {
-		sub := pathParamRE.FindStringSubmatch(m)
+	p = paramRE.ReplaceAllStringFunc(p, func(m string) string {
+		sub := paramRE.FindStringSubmatch(m)
 		var name string
 		for i := 1; i < len(sub); i++ {
 			if sub[i] != "" {
