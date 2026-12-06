@@ -246,7 +246,8 @@ func (s *Store) replaceFileContractsBatchWithOps(updates map[string][]HTTPContra
 			pKey := string(contractPathIndexKey(r.Path, r.Method, rb, fp))
 			byPathMethodRole[pKey] = append(byPathMethodRole[pKey], r)
 
-			if r.Role == ingestcontracts.RoleProvider && IsResidualParamProvider(r.Path) {
+			isMixedCaseFlexible := !r.Subtree && (r.Framework == "express" || r.Framework == "koa" || r.Framework == "nestjs") && r.Path != strings.ToLower(r.Path)
+			if r.Role == ingestcontracts.RoleProvider && (IsResidualParamProvider(r.Path) || isMixedCaseFlexible) {
 				rKey := string(contractResidualIndexKey(r.Path, r.Method, fp))
 				byResidual[rKey] = append(byResidual[rKey], r)
 			}

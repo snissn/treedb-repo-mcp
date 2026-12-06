@@ -861,4 +861,24 @@ fetch('/files/a');
 	if err != nil || len(fcReport.Bridges) != 1 || fcReport.Bridges[0].Consumer.Path != "/files/a" {
 		t.Fatalf("expected only /files/a (not /files) to bridge to fastify.get('/files/*'), err=%v bridges=%+v", err, fcReport.Bridges)
 	}
+
+	// Default Express routes match case-insensitively (`app.get('/Users', h)` <-> `fetch('/users')`)
+	// in both CrossRepoContractBridges and LookupContract without affecting case-sensitive frameworks.
+	expCaseStore := openContractSearchStore(t)
+	if err := expCaseStore.ReplaceFileContracts("case.js", ingestcontracts.ExtractHTTPFromSource("javascript", "case.js", []byte(`
+app.get('/Users', listUsers);
+fetch('/users');
+`))); err != nil {
+		t.Fatalf("store express case contracts: %v", err)
+	}
+	ecStores := []search.RepoContractStore{{Repo: "acme/ec", Store: expCaseStore}}
+	ecReport, err := search.CrossRepoContractBridges(ecStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(ecReport.Bridges) != 1 {
+		t.Fatalf("expected 1 case-insensitive Express bridge (/Users <-> /users), err=%v bridges=%+v", err, ecReport.Bridges)
+	}
+	ecLookup, err := search.LookupContract(ecStores, "GET", "/users")
+	if err != nil || len(ecLookup.Providers) != 1 || len(ecLookup.Consumers) != 1 || len(ecLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /users) to find Express /Users provider+bridge, err=%v p=%+v c=%+v b=%+v",
+			err, ecLookup.Providers, ecLookup.Consumers, ecLookup.Bridges)
+	}
 }

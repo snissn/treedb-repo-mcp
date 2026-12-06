@@ -2962,4 +2962,14 @@ axios.get('/dyn', { baseURL: getBase() });
 	if len(abuGot) != 3 || abuGot[0].Path != "/api/users" || abuGot[1].Path != "/v2/orders" || abuGot[2].Path != "/health" {
 		t.Fatalf("expected Axios baseURL -> /api/users, /v2/orders, /health (and omit dynamic), got %+v", abuGot)
 	}
+
+	// Axios spread-only configs resolve static object spreads and omit unresolved spreads.
+	axiosSpreadBase := []byte(`
+axios.get('/users', { ...{ baseURL: 'https://svc/api' } });
+axios.get('/orders', { ...dynamicCfg });
+`)
+	asbGot := ExtractHTTPFromSource("javascript", "axios_spread_base.js", axiosSpreadBase)
+	if len(asbGot) != 1 || asbGot[0].Path != "/api/users" {
+		t.Fatalf("expected inline spread baseURL -> /api/users and unresolved spread omitted, got %+v", asbGot)
+	}
 }

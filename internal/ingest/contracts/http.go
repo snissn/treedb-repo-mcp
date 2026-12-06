@@ -5656,7 +5656,11 @@ func resolveAxiosRequestBaseURL(text string, afterQuotePos int, verb string) (ba
 		return "", false, false
 	}
 	cfgArg := strings.TrimSpace(segs[cfgIdx])
-	if !isSingleBalancedJSObjectLiteral(cfgArg) {
+	return resolveAxiosBaseURLFromObject(cfgArg, 0)
+}
+
+func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, hasBase bool, dynamic bool) {
+	if depth > 4 || !isSingleBalancedJSObjectLiteral(cfgArg) {
 		return "", false, false
 	}
 	inner := strings.TrimSpace(cfgArg[1 : len(cfgArg)-1])
@@ -5666,7 +5670,22 @@ func resolveAxiosRequestBaseURL(text string, afterQuotePos int, verb string) (ba
 			continue
 		}
 		if strings.HasPrefix(prop, "...") {
-			if hasBase {
+			spreadExpr := strings.TrimSpace(prop[3:])
+			if isSingleBalancedJSObjectLiteral(spreadExpr) {
+				sb, sHas, sDyn := resolveAxiosBaseURLFromObject(spreadExpr, depth+1)
+				if sDyn {
+					hasBase = true
+					dynamic = true
+					baseURL = ""
+				} else if sHas {
+					hasBase = true
+					dynamic = false
+					baseURL = sb
+				}
+			} else {
+				// An unresolved spread (`...opts`) may supply `baseURL` unless
+				// overridden by a later explicit property.
+				hasBase = true
 				dynamic = true
 				baseURL = ""
 			}

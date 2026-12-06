@@ -290,13 +290,84 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 		}
 
+		// Case-insensitive provider lookup for non-lowercase queries against
+		// lowercase Express/Koa/NestJS providers (e.g. `GET /Users` -> `app.get('/users', h)`).
+		lowerNormPath := strings.ToLower(normPath)
+		lowerTrimmedPath := strings.ToLower(trimmedNormPath)
+		if lowerNormPath != normPath {
+			lRecs, lErr := rs.Store.LookupContractsByPath(lowerNormPath, ingestcontracts.RoleProvider)
+			if lErr != nil {
+				return res, lErr
+			}
+			for _, r := range lRecs {
+				if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+					continue
+				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
+				hasTrailingSlashInsensitiveProvider = true
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+			for _, cand := range wholeSegmentParamCandidates(lowerNormPath) {
+				paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+				if pErr != nil {
+					return res, pErr
+				}
+				for _, r := range paramRecs {
+					if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+						continue
+					}
+					if providerGetServesHead(r) {
+						hasImplicitHeadProvider = true
+					}
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+			}
+		}
+		if lowerTrimmedPath != "" && lowerTrimmedPath != trimmedNormPath {
+			ltRecs, ltErr := rs.Store.LookupContractsByPath(lowerTrimmedPath, ingestcontracts.RoleProvider)
+			if ltErr != nil {
+				return res, ltErr
+			}
+			for _, r := range ltRecs {
+				if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+					continue
+				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
+				hasTrimmedSlashInsensitiveProvider = true
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+			for _, cand := range wholeSegmentParamCandidates(lowerTrimmedPath) {
+				paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+				if pErr != nil {
+					return res, pErr
+				}
+				for _, r := range paramRecs {
+					if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+						continue
+					}
+					if providerGetServesHead(r) {
+						hasImplicitHeadProvider = true
+					}
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+			}
+		}
+
 		// Residual completeness pass: stream directly from TreeDB's native
 		// residual-provider secondary index (`r\x1f`) in bounded batches.
 		if scanErr := rs.Store.ScanResidualProvidersFunc(func(r store.HTTPContract) (bool, error) {
 			if !methodMatchesQuery(r, normMethod) {
 				return true, nil
 			}
-			if isParameterizedPathMatch(r.Path, normPath) ||
+			foldMatch := providerIsCaseInsensitive(r) && (strings.EqualFold(r.Path, normPath) ||
+				(trimmedNormPath != "" && strings.EqualFold(r.Path, trimmedNormPath)) ||
+				isParameterizedPathMatchFold(r.Path, normPath, true) ||
+				(trimmedNormPath != "" && isParameterizedPathMatchFold(r.Path, trimmedNormPath, true)))
+			if foldMatch || isParameterizedPathMatch(r.Path, normPath) ||
 				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatch(r.Path, trimmedNormPath)) ||
 				(r.Subtree && isSubtreeMatch(r.Path, normPath)) {
 				if providerGetServesHead(r) {
@@ -354,6 +425,28 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					continue
 				}
 				addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+		}
+	}
+	if hasTrailingSlashInsensitiveProvider && normPath != strings.ToLower(normPath) {
+		for _, altPath := range []string{strings.ToLower(normPath), strings.ToLower(normPath) + "/"} {
+			if altPath == normPath || altPath == "//" {
+				continue
+			}
+			for _, rs := range stores {
+				if rs.Store == nil {
+					continue
+				}
+				cRecs, cErr := rs.Store.LookupContractsByPath(altPath, ingestcontracts.RoleConsumer)
+				if cErr != nil {
+					return res, cErr
+				}
+				for _, r := range cRecs {
+					if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
+						continue
+					}
+					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
 			}
 		}
 	}
@@ -540,6 +633,35 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						}
 					}
 				}
+				// Case-insensitive exact lookup for non-lowercase consumer paths against
+				// lowercase Express/Koa/NestJS providers.
+				for _, lowerCand := range []string{strings.ToLower(c.Path), strings.ToLower(trimmedCPath)} {
+					if lowerCand == "" || lowerCand == c.Path || lowerCand == trimmedCPath {
+						continue
+					}
+					lProvs, lErr := prs.Store.LookupContractsByPath(lowerCand, ingestcontracts.RoleProvider)
+					if lErr != nil {
+						return false, lErr
+					}
+					for _, p := range lProvs {
+						if !providerIsCaseInsensitive(p) || !methodMatchesQuery(p, filterMethod) {
+							continue
+						}
+						if normPrefix != "" && !pathMatchesPrefix(p.Path, normPrefix) {
+							continue
+						}
+						matchKind, factor, ok := exactMethodMatch(p, c)
+						if !ok {
+							continue
+						}
+						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						if bridge, linked := buildContractBridge(epP, epC, matchKind, factor, opts); linked {
+							report.Bridges = append(report.Bridges, bridge)
+							matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+							consumerMatched = true
+						}
+					}
+				}
 			}
 
 			// 1a-param. Whole-segment parameterized provider lookup via native path index
@@ -671,7 +793,21 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						return true, nil
 					}
 					epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
-					if !providerRequiresSlashBoundary(p) && (isParameterizedPathMatch(p.Path, c.Path) || (trimmedCPath != "" && providerIgnoresTrailingSlash(p) && isParameterizedPathMatch(p.Path, trimmedCPath))) {
+					if providerIsCaseInsensitive(p) && (strings.EqualFold(p.Path, c.Path) || (trimmedCPath != "" && strings.EqualFold(p.Path, trimmedCPath))) && p.Path != c.Path && p.Path != trimmedCPath {
+						if matchKind, factor, ok := exactMethodMatch(p, c); ok {
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenParamProvs[id]; !dup {
+								seenParamProvs[id] = struct{}{}
+								if bridge, linked := buildContractBridge(epP, epC, matchKind, factor, opts); linked {
+									report.Bridges = append(report.Bridges, bridge)
+									matchedProvKeys[id] = struct{}{}
+									consumerMatched = true
+								}
+							}
+						}
+					} else if !providerRequiresSlashBoundary(p) && (isParameterizedPathMatch(p.Path, c.Path) ||
+						(trimmedCPath != "" && providerIgnoresTrailingSlash(p) && isParameterizedPathMatch(p.Path, trimmedCPath)) ||
+						(providerIsCaseInsensitive(p) && (isParameterizedPathMatchFold(p.Path, c.Path, true) || (trimmedCPath != "" && isParameterizedPathMatchFold(p.Path, trimmedCPath, true))))) {
 						if _, factor, ok := exactMethodMatch(p, c); ok {
 							id := makeEndpointIdentity(epP)
 							if _, dup := seenParamProvs[id]; !dup {
@@ -753,7 +889,8 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 			if providerIgnoresTrailingSlash(p.HTTPContract) && len(consumerPath) > 1 && strings.HasSuffix(consumerPath, "/") {
 				consumerPath = strings.TrimSuffix(consumerPath, "/")
 			}
-			if !providerRequiresSlashBoundary(p.HTTPContract) && p.Path == consumerPath {
+			exactPathMatch := p.Path == consumerPath || (providerIsCaseInsensitive(p.HTTPContract) && strings.EqualFold(p.Path, consumerPath))
+			if !providerRequiresSlashBoundary(p.HTTPContract) && exactPathMatch {
 				if matchKind, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
 					if bridge, linked := buildContractBridge(p, c, matchKind, factor, opts); linked {
 						report.Bridges = append(report.Bridges, bridge)
@@ -763,7 +900,8 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 				}
 				continue
 			}
-			if !providerRequiresSlashBoundary(p.HTTPContract) && isParameterizedPathMatch(p.Path, consumerPath) {
+			paramPathMatch := isParameterizedPathMatch(p.Path, consumerPath) || (providerIsCaseInsensitive(p.HTTPContract) && isParameterizedPathMatchFold(p.Path, consumerPath, true))
+			if !providerRequiresSlashBoundary(p.HTTPContract) && paramPathMatch {
 				if _, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
 					if bridge, linked := buildContractBridge(p, c, "param", factor*0.95, opts); linked {
 						report.Bridges = append(report.Bridges, bridge)
@@ -807,6 +945,12 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 // requires a trailing slash boundary and therefore does not directly serve unslashed `/files`.
 func providerRequiresSlashBoundary(p store.HTTPContract) bool {
 	return p.Role == ingestcontracts.RoleProvider && p.Subtree && p.Path != "/"
+}
+
+// providerIsCaseInsensitive reports whether a non-subtree provider framework
+// matches route paths case-insensitively by default (Express, Koa, NestJS).
+func providerIsCaseInsensitive(p store.HTTPContract) bool {
+	return providerIgnoresTrailingSlash(p)
 }
 
 // providerIgnoresTrailingSlash reports whether a non-subtree provider framework
@@ -874,7 +1018,11 @@ func isSubtreeMatch(providerPath, consumerPath string) bool {
 // consumer segment, supporting both whole-segment `{param}` and embedded
 // placeholders with literal prefixes/suffixes (e.g. `{param}.json`, `v{param}.json`).
 func segmentMatchesParam(provSeg, consSeg string) bool {
-	if provSeg == consSeg {
+	return segmentMatchesParamFold(provSeg, consSeg, false)
+}
+
+func segmentMatchesParamFold(provSeg, consSeg string, fold bool) bool {
+	if provSeg == consSeg || (fold && strings.EqualFold(provSeg, consSeg)) {
 		return true
 	}
 	if consSeg == "" {
@@ -887,10 +1035,17 @@ func segmentMatchesParam(provSeg, consSeg string) bool {
 		return false
 	}
 	parts := strings.Split(provSeg, "{param}")
-	if !strings.HasPrefix(consSeg, parts[0]) {
+	rem := consSeg
+	if fold {
+		rem = strings.ToLower(consSeg)
+		for i := range parts {
+			parts[i] = strings.ToLower(parts[i])
+		}
+	}
+	if !strings.HasPrefix(rem, parts[0]) {
 		return false
 	}
-	rem := consSeg[len(parts[0]):]
+	rem = rem[len(parts[0]):]
 	last := parts[len(parts)-1]
 	if !strings.HasSuffix(rem, last) {
 		return false
@@ -980,7 +1135,11 @@ func wholeSegmentSubtreeAncestorCandidates(normPath string) []string {
 // substituting one or more concrete consumer segments with `{param}` placeholders
 // in providerPath (same segment count, strictly different paths).
 func isParameterizedPathMatch(providerPath, consumerPath string) bool {
-	if providerPath == consumerPath || providerPath == "/" || consumerPath == "/" {
+	return isParameterizedPathMatchFold(providerPath, consumerPath, false)
+}
+
+func isParameterizedPathMatchFold(providerPath, consumerPath string, fold bool) bool {
+	if providerPath == consumerPath || (fold && strings.EqualFold(providerPath, consumerPath)) || providerPath == "/" || consumerPath == "/" {
 		return false
 	}
 	pSegs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
@@ -990,10 +1149,10 @@ func isParameterizedPathMatch(providerPath, consumerPath string) bool {
 	}
 	matchedParam := false
 	for i := range pSegs {
-		if pSegs[i] == cSegs[i] {
+		if pSegs[i] == cSegs[i] || (fold && strings.EqualFold(pSegs[i], cSegs[i])) {
 			continue
 		}
-		if segmentMatchesParam(pSegs[i], cSegs[i]) {
+		if segmentMatchesParamFold(pSegs[i], cSegs[i], fold) {
 			matchedParam = true
 			continue
 		}
