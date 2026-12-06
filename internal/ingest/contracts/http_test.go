@@ -2659,4 +2659,11 @@ requests.get('https://svc/users/')
 	if got, _ := NormalizeHTTPURL("//api/users"); got != "/users" {
 		t.Fatalf("NormalizeHTTPURL(//api/users) = %q, want /users", got)
 	}
+
+	// Root-relative template substitution `/${tenant}/orders` is a path parameter, not a base URL prefix.
+	jsRootTpl := []byte("fetch(`/${tenant}/orders`);\nfetch(`${API_URL}/orders`);\n")
+	jrtGot := ExtractHTTPFromSource("javascript", "root_tpl.js", jsRootTpl)
+	if len(jrtGot) != 2 || jrtGot[0].Path != "/{param}/orders" || jrtGot[1].Path != "/orders" {
+		t.Fatalf("expected /${tenant}/orders -> /{param}/orders and ${API_URL}/orders -> /orders, got %+v", jrtGot)
+	}
 }

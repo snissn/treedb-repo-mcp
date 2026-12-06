@@ -244,17 +244,19 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 	// rooted provider route like "/{id}".
 	switch paramMode {
 	case paramModeAll, paramModeBraceOnly:
-		if loc := tplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
-			if !strings.HasPrefix(p, "/{") {
+		if !strings.HasPrefix(p, "/") {
+			if loc := tplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
 				p = p[loc[1]:]
 			}
 		}
 	case paramModeJSTemplate:
-		if loc := jsTplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
-			p = p[loc[1]:]
+		if !strings.HasPrefix(p, "/") {
+			if loc := jsTplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
+				p = p[loc[1]:]
+			}
 		}
 	case paramModePythonFString:
-		if !strings.HasPrefix(p, "{{") && !strings.HasPrefix(p, "/{") {
+		if !strings.HasPrefix(p, "{{") && !strings.HasPrefix(p, "/") {
 			if loc := pyFStringBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
 				p = p[loc[1]:]
 			}

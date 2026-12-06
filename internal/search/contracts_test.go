@@ -740,4 +740,37 @@ func init() {
 		t.Fatalf("expected LookupContract(GET https://svc/urn:uuid) to find provider+consumer+bridge, err=%v providers=%+v consumers=%+v bridges=%+v",
 			err, urnLookup.Providers, urnLookup.Consumers, urnLookup.Bridges)
 	}
+
+	// Express routes accept optional trailing slashes by default, matching `fetch('/users/')`
+	// in both CrossRepoContractBridges and LookupContract without collapsing slash-sensitive routes.
+	expSlashBackend := openContractSearchStore(t)
+	expSlashClient := openContractSearchStore(t)
+	if err := expSlashBackend.ReplaceFileContracts("app.js", ingestcontracts.ExtractHTTPFromSource("javascript", "app.js", []byte(`
+app.get('/users', listUsers);
+`))); err != nil {
+		t.Fatalf("store express backend: %v", err)
+	}
+	if err := expSlashClient.ReplaceFileContracts("client.js", ingestcontracts.ExtractHTTPFromSource("javascript", "client.js", []byte(`
+fetch('/users/');
+`))); err != nil {
+		t.Fatalf("store express client: %v", err)
+	}
+	expSlashStores := []search.RepoContractStore{
+		{Repo: "acme/express-api", Store: expSlashBackend},
+		{Repo: "acme/web", Store: expSlashClient},
+	}
+	expSlashReport, err := search.CrossRepoContractBridges(expSlashStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(expSlashReport.Bridges) != 1 {
+		t.Fatalf("expected 1 Express trailing-slash bridge, err=%v bridges=%+v", err, expSlashReport.Bridges)
+	}
+	expLookupSlash, err := search.LookupContract(expSlashStores, "GET", "https://svc/users/")
+	if err != nil || len(expLookupSlash.Providers) != 1 || len(expLookupSlash.Consumers) != 1 || len(expLookupSlash.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET https://svc/users/) to match Express /users, err=%v p=%+v c=%+v b=%+v",
+			err, expLookupSlash.Providers, expLookupSlash.Consumers, expLookupSlash.Bridges)
+	}
+	expLookupNoSlash, err := search.LookupContract(expSlashStores, "GET", "/users")
+	if err != nil || len(expLookupNoSlash.Providers) != 1 || len(expLookupNoSlash.Consumers) != 1 || len(expLookupNoSlash.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /users) to include Express trailing-slash consumer /users/, err=%v p=%+v c=%+v b=%+v",
+			err, expLookupNoSlash.Providers, expLookupNoSlash.Consumers, expLookupNoSlash.Bridges)
+	}
 }

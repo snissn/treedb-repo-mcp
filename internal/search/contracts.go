@@ -172,8 +172,14 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	queryHasParam := strings.Contains(normPath, "{param}")
 	hasExactSubtreeProvider := false
 	hasImplicitHeadProvider := false
+	hasTrailingSlashInsensitiveProvider := false
 	var deferredExactHeadConsumers []ContractEndpoint
+	trimmedNormPath := ""
+	if len(normPath) > 1 && strings.HasSuffix(normPath, "/") {
+		trimmedNormPath = strings.TrimSuffix(normPath, "/")
+	}
 	paramCandidates := wholeSegmentParamCandidates(normPath)
+	trimmedParamCandidates := wholeSegmentParamCandidates(trimmedNormPath)
 	subtreeCandidates := wholeSegmentSubtreeAncestorCandidates(normPath)
 
 	for _, rs := range stores {
@@ -199,9 +205,45 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
 				}
+				if providerIgnoresTrailingSlash(r) {
+					hasTrailingSlashInsensitiveProvider = true
+				}
 				addProvider(ep)
 			} else {
 				addConsumer(ep)
+			}
+		}
+
+		// Trailing-slash-insensitive providers (e.g. Express `app.get('/users', h)`)
+		// also serve requests with a trailing slash (`/users/`).
+		if trimmedNormPath != "" {
+			trimRecs, tErr := rs.Store.LookupContractsByPath(trimmedNormPath, ingestcontracts.RoleProvider)
+			if tErr != nil {
+				return res, tErr
+			}
+			for _, r := range trimRecs {
+				if !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
+					continue
+				}
+				if providerGetServesHead(r) {
+					hasImplicitHeadProvider = true
+				}
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+			for _, cand := range trimmedParamCandidates {
+				paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+				if pErr != nil {
+					return res, pErr
+				}
+				for _, r := range paramRecs {
+					if !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
+						continue
+					}
+					if providerGetServesHead(r) {
+						hasImplicitHeadProvider = true
+					}
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
 			}
 		}
 
@@ -247,7 +289,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			if !methodMatchesQuery(r, normMethod) {
 				return true, nil
 			}
-			if isParameterizedPathMatch(r.Path, normPath) || (r.Subtree && isSubtreeMatch(r.Path, normPath)) {
+			if isParameterizedPathMatch(r.Path, normPath) ||
+				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatch(r.Path, trimmedNormPath)) ||
+				(r.Subtree && isSubtreeMatch(r.Path, normPath)) {
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
 				}
@@ -262,6 +306,28 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	if hasImplicitHeadProvider {
 		for _, ep := range deferredExactHeadConsumers {
 			addConsumer(ep)
+		}
+	}
+
+	// Reverse trailing-slash consumer lookup: when querying a non-root route
+	// served by a trailing-slash-insensitive provider (e.g. Express `/users`),
+	// include consumers calling `/users/`.
+	if hasTrailingSlashInsensitiveProvider && normPath != "/" && !strings.HasSuffix(normPath, "/") {
+		slashPath := normPath + "/"
+		for _, rs := range stores {
+			if rs.Store == nil {
+				continue
+			}
+			cRecs, cErr := rs.Store.LookupContractsByPath(slashPath, ingestcontracts.RoleConsumer)
+			if cErr != nil {
+				return res, cErr
+			}
+			for _, r := range cRecs {
+				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
+					continue
+				}
+				addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
 		}
 	}
 
@@ -280,7 +346,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
 					return true, nil
 				}
-				if (queryHasParam && isParameterizedPathMatch(normPath, r.Path)) ||
+				paramMatch := queryHasParam && (isParameterizedPathMatch(normPath, r.Path) ||
+					(hasTrailingSlashInsensitiveProvider && len(r.Path) > 1 && strings.HasSuffix(r.Path, "/") && isParameterizedPathMatch(normPath, strings.TrimSuffix(r.Path, "/"))))
+				if paramMatch ||
 					(hasExactSubtreeProvider && isSubtreeMatch(normPath, r.Path)) {
 					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
@@ -388,6 +456,10 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 			consumerMatched := false
 
 			// 1a. Exact normalized path provider lookup via native path index.
+			trimmedCPath := ""
+			if len(c.Path) > 1 && strings.HasSuffix(c.Path, "/") {
+				trimmedCPath = strings.TrimSuffix(c.Path, "/")
+			}
 			for _, prs := range stores {
 				if prs.Store == nil {
 					continue
@@ -412,6 +484,30 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						report.Bridges = append(report.Bridges, bridge)
 						matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
 						consumerMatched = true
+					}
+				}
+				if trimmedCPath != "" {
+					trimProvs, tErr := prs.Store.LookupContractsByPath(trimmedCPath, ingestcontracts.RoleProvider)
+					if tErr != nil {
+						return false, tErr
+					}
+					for _, p := range trimProvs {
+						if !providerIgnoresTrailingSlash(p) || !methodMatchesQuery(p, filterMethod) {
+							continue
+						}
+						if normPrefix != "" && !pathMatchesPrefix(p.Path, normPrefix) {
+							continue
+						}
+						matchKind, factor, ok := exactMethodMatch(p, c)
+						if !ok {
+							continue
+						}
+						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						if bridge, linked := buildContractBridge(epP, epC, matchKind, factor, opts); linked {
+							report.Bridges = append(report.Bridges, bridge)
+							matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+							consumerMatched = true
+						}
 					}
 				}
 			}
@@ -449,6 +545,42 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							report.Bridges = append(report.Bridges, bridge)
 							matchedProvKeys[id] = struct{}{}
 							consumerMatched = true
+						}
+					}
+				}
+			}
+			if trimmedCPath != "" {
+				for _, cand := range wholeSegmentParamCandidates(trimmedCPath) {
+					if normPrefix != "" && !pathMatchesPrefix(cand, normPrefix) {
+						continue
+					}
+					for _, prs := range stores {
+						if prs.Store == nil {
+							continue
+						}
+						provs, lErr := prs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+						if lErr != nil {
+							return false, lErr
+						}
+						for _, p := range provs {
+							if !providerIgnoresTrailingSlash(p) || !methodMatchesQuery(p, filterMethod) {
+								continue
+							}
+							_, factor, ok := exactMethodMatch(p, c)
+							if !ok {
+								continue
+							}
+							epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenParamProvs[id]; dup {
+								continue
+							}
+							seenParamProvs[id] = struct{}{}
+							if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+								report.Bridges = append(report.Bridges, bridge)
+								matchedProvKeys[id] = struct{}{}
+								consumerMatched = true
+							}
 						}
 					}
 				}
@@ -506,7 +638,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						return true, nil
 					}
 					epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
-					if isParameterizedPathMatch(p.Path, c.Path) {
+					if isParameterizedPathMatch(p.Path, c.Path) || (trimmedCPath != "" && providerIgnoresTrailingSlash(p) && isParameterizedPathMatch(p.Path, trimmedCPath)) {
 						if _, factor, ok := exactMethodMatch(p, c); ok {
 							id := makeEndpointIdentity(epP)
 							if _, dup := seenParamProvs[id]; !dup {
@@ -584,7 +716,11 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 
 	for ci, c := range consumers {
 		for pi, p := range providers {
-			if p.Path == c.Path {
+			consumerPath := c.Path
+			if providerIgnoresTrailingSlash(p.HTTPContract) && len(consumerPath) > 1 && strings.HasSuffix(consumerPath, "/") {
+				consumerPath = strings.TrimSuffix(consumerPath, "/")
+			}
+			if p.Path == consumerPath {
 				if matchKind, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
 					if bridge, linked := buildContractBridge(p, c, matchKind, factor, opts); linked {
 						report.Bridges = append(report.Bridges, bridge)
@@ -594,7 +730,7 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 				}
 				continue
 			}
-			if isParameterizedPathMatch(p.Path, c.Path) {
+			if isParameterizedPathMatch(p.Path, consumerPath) {
 				if _, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
 					if bridge, linked := buildContractBridge(p, c, "param", factor*0.95, opts); linked {
 						report.Bridges = append(report.Bridges, bridge)
@@ -632,6 +768,20 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 // providerGetServesHead reports whether a GET provider implicitly serves HEAD
 // requests (Go net/http ServeMux, Python Flask, Express, and Fastify v4+ default
 // `exposeHeadRoutes: true` all do this automatically).
+// providerIgnoresTrailingSlash reports whether a non-subtree provider framework
+// accepts an optional trailing slash on non-root routes by default (Express, Koa, NestJS).
+func providerIgnoresTrailingSlash(p store.HTTPContract) bool {
+	if p.Role != ingestcontracts.RoleProvider || p.Subtree {
+		return false
+	}
+	switch p.Framework {
+	case "express", "koa", "nestjs":
+		return true
+	default:
+		return false
+	}
+}
+
 func providerGetServesHead(p store.HTTPContract) bool {
 	if p.NoImplicitHead || p.Method != "GET" {
 		return false
