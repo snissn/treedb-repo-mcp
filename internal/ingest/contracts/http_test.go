@@ -2027,4 +2027,25 @@ func register(r *gin.Engine) {
 	if len(gpaGot) != 1 || gpaGot[0].ContractID != "http::GET::/v2/users" {
 		t.Fatalf("expected api = other to propagate /v2 -> /v2/users, got %+v", gpaGot)
 	}
+
+	// Go group empty relative route `api.GET("", listUsers)` preserves group prefix.
+	goEmptyRel := []byte(`
+package main
+
+func register(r *gin.Engine) {
+	api := r.Group("/users")
+	api.GET("", listUsers)
+}
+`)
+	gerGot := ExtractHTTPFromSource("go", "empty_rel.go", goEmptyRel)
+	if len(gerGot) != 1 || gerGot[0].ContractID != "http::GET::/users" {
+		t.Fatalf("expected api.GET(\"\", listUsers) on /users group -> /users, got %+v", gerGot)
+	}
+
+	// Express 5 named wildcard `/files/*filepath` normalizes to Subtree=true at `/files`.
+	expressWild := []byte(`app.get('/files/*filepath', serveFiles);`)
+	ewGot := ExtractHTTPFromSource("javascript", "express_wild.js", expressWild)
+	if len(ewGot) != 1 || ewGot[0].Path != "/files" || !ewGot[0].Subtree {
+		t.Fatalf("expected Express /files/*filepath -> Path='/files' Subtree=true, got %+v", ewGot)
+	}
 }

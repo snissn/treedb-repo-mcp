@@ -495,7 +495,7 @@ var httpPatterns = []httpPattern{
 	},
 	// Gin / Echo / Chi router verb methods (both TitleCase and UPPERCASE on common router names)
 	{
-		re:         regexp.MustCompile(`(?:^|[^/])\b(?:r|g|e|router|group|api|v\d+|mux|app|srv|server)\.(Get|Post|Put|Delete|Patch|Head|Options|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `](/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		re:         regexp.MustCompile(`(?:^|[^/])\b(?:r|g|e|router|group|api|v\d+|mux|app|srv|server)\.(Get|Post|Put|Delete|Patch|Head|Options|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `]((?:/[^"` + "`" + `]*)?)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
 		role:       RoleProvider,
 		methodGrp:  1,
 		pathGrp:    2,
@@ -506,7 +506,7 @@ var httpPatterns = []httpPattern{
 	},
 	// Arbitrary receiver uppercase verb (Gin/Echo/Fiber: usersGroup.GET("/...", h))
 	{
-		re:         regexp.MustCompile(`\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `](/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		re:         regexp.MustCompile(`\.(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\(\s*["` + "`" + `]((?:/[^"` + "`" + `]*)?)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
 		role:       RoleProvider,
 		methodGrp:  1,
 		pathGrp:    2,
@@ -517,7 +517,7 @@ var httpPatterns = []httpPattern{
 	},
 	// Tracked Go router/group/Chi callback receiver TitleCase verb (e.g. users.Get("/...", h))
 	{
-		re:                       regexp.MustCompile(`\.(Get|Post|Put|Delete|Patch|Head|Options)\(\s*["` + "`" + `](/[^"` + "`" + `]*)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
+		re:                       regexp.MustCompile(`\.(Get|Post|Put|Delete|Patch|Head|Options)\(\s*["` + "`" + `]((?:/[^"` + "`" + `]*)?)["` + "`" + `]\s*(?:,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?))?`),
 		role:                     RoleProvider,
 		methodGrp:                1,
 		pathGrp:                  2,
@@ -991,7 +991,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				} else if strings.HasSuffix(trimmedRaw, "/") {
 					subtree = true
 				}
-			} else if (pat.framework == "gin/echo/chi" || framework == "fastify") && pat.role == RoleProvider {
+			} else if (pat.framework == "gin/echo/chi" || framework == "fastify" || framework == "express") && pat.role == RoleProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
 				if cm := ginCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 3 {
 					prefixRaw := cm[1]
