@@ -206,7 +206,7 @@ func NormalizeHTTPWireLookupPath(raw string, concreteURL bool) (string, []string
 	if concreteURL {
 		pMode = paramModeLiteral
 	}
-	wp, params := normalizeHTTPPathWithOpts(raw, true, pMode, true, true, false, false)
+	wp, params := normalizeHTTPPathWithOpts(raw, true, pMode, true, true, false, false, false)
 	return percentEncodeWirePath(wp), params
 }
 
@@ -262,13 +262,16 @@ func percentEncodeWirePath(p string) string {
 }
 
 func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool) (string, []string) {
-	return normalizeHTTPPathWithOpts(raw, stripQuery, paramMode, preserveTrailingSlash, preserveTrailingSlash, true, false)
+	return normalizeHTTPPathWithOpts(raw, stripQuery, paramMode, preserveTrailingSlash, preserveTrailingSlash, true, false, false)
 }
 
-func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool, preserveInternalSlashes bool, decodePercentEscapes bool, isFetch bool) (string, []string) {
-	p := strings.TrimSpace(raw)
-	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
-		p = strings.TrimSpace(p[1 : len(p)-1])
+func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool, preserveInternalSlashes bool, decodePercentEscapes bool, isFetch bool, preserveWhitespace bool) (string, []string) {
+	p := raw
+	if !preserveWhitespace {
+		p = strings.TrimSpace(raw)
+		if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
+			p = strings.TrimSpace(p[1 : len(p)-1])
+		}
 	}
 	if p == "" {
 		return "/", nil
@@ -1799,7 +1802,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
 				normInput = normalizeFetchURLBackslashes(normInput)
 			}
-			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, pat.isFetchCall)
+			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, pat.isFetchCall, pat.role == RoleProvider)
 			if pat.isFetchCall {
 				normPath = resolveFetchDotSegments(normPath)
 			}
@@ -1807,7 +1810,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if pat.role == RoleConsumer {
 				wp := normPath
 				if strings.ContainsAny(normInput, "%\\") || pMode == paramModeJSTemplate || pMode == paramModePythonFString {
-					wp, _ = normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall)
+					wp, _ = normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall, false)
 					if pat.isFetchCall {
 						wp = resolveFetchDotSegments(wp)
 					}
@@ -1819,28 +1822,26 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			subtree := false
 			if isServeMuxProvider {
-				trimmedRaw := strings.TrimSpace(rawPath)
-				if cm := netHTTPCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 2 {
+				if cm := netHTTPCatchAllRE.FindStringSubmatch(rawPath); len(cm) == 2 {
 					prefixRaw := cm[1]
 					if prefixRaw == "" {
 						normPath = "/"
 					} else {
-						normPath, _ = normalizeHTTPPath(prefixRaw, false, paramModeBraceOnly, false)
+						normPath, _ = normalizeHTTPPathWithOpts(prefixRaw, false, paramModeBraceOnly, false, false, true, false, true)
 					}
 					subtree = true
-				} else if strings.HasSuffix(trimmedRaw, "/") {
+				} else if strings.HasSuffix(rawPath, "/") {
 					subtree = true
 				}
 			} else if (pat.framework == "gin/echo/chi" || framework == "fastify" || framework == "express") && pat.role == RoleProvider {
-				trimmedRaw := strings.TrimSpace(rawPath)
-				if cm := ginCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 3 {
+				if cm := ginCatchAllRE.FindStringSubmatch(rawPath); len(cm) == 3 {
 					prefixRaw := cm[1]
 					catchAllName := cm[2]
 					if prefixRaw == "" {
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, false)
+						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, false, true)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)
@@ -1848,15 +1849,14 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					subtree = true
 				}
 			} else if normLang == "python" && pat.role == RoleProvider {
-				trimmedRaw := strings.TrimSpace(rawPath)
 				var cm []string
 				switch framework {
 				case "fastapi":
-					cm = pyBraceCatchAllRE.FindStringSubmatch(trimmedRaw)
+					cm = pyBraceCatchAllRE.FindStringSubmatch(rawPath)
 				case "flask", "django":
-					cm = pyAngleCatchAllRE.FindStringSubmatch(trimmedRaw)
+					cm = pyAngleCatchAllRE.FindStringSubmatch(rawPath)
 				default:
-					cm = pyPathCatchAllRE.FindStringSubmatch(trimmedRaw)
+					cm = pyPathCatchAllRE.FindStringSubmatch(rawPath)
 				}
 				if len(cm) >= 3 {
 					prefixRaw := cm[1]
@@ -1868,7 +1868,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, false)
+						normPath, paramNames = normalizeHTTPPathWithOpts(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, false, true)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)
@@ -1968,7 +1968,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			wirePath := ""
 			wp := normPath
 			if strings.ContainsRune(rawURL, '%') {
-				wp, _ = normalizeHTTPPathWithOpts(rawURL, true, paramModeLiteral, true, true, false, false)
+				wp, _ = normalizeHTTPPathWithOpts(rawURL, true, paramModeLiteral, true, true, false, false, false)
 			}
 			wp = percentEncodeWirePath(wp)
 			if wp != normPath {
@@ -3380,16 +3380,21 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 			continue
 		}
 		if methodName == "Group" {
-			afterClose := skipSpace(text, closeParen+1)
-			if afterClose < len(text) && text[afterClose] == '.' {
-				continue
-			}
-			chainStart := findGoReceiverStart(text, inLiteral, dotPos)
-			if lhs, _, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart); ok {
-				trackedNames[lhs] = true
-				// Record the assignment operator area so we don't emit a reset
-				// for this same `.Group(...)` assignment.
-				groupAssignStarts[chainStart] = true
+			if paramName, bodyStart, _, ok := parseChiGroupCallback(text, inLiteral, openParen, closeParen); ok {
+				trackedNames[paramName] = true
+				routeBodyStarts[bodyStart] = true
+			} else {
+				afterClose := skipSpace(text, closeParen+1)
+				if afterClose < len(text) && text[afterClose] == '.' {
+					continue
+				}
+				chainStart := findGoReceiverStart(text, inLiteral, dotPos)
+				if lhs, _, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart); ok {
+					trackedNames[lhs] = true
+					// Record the assignment operator area so we don't emit a reset
+					// for this same `.Group(...)` assignment.
+					groupAssignStarts[chainStart] = true
+				}
 			}
 		} else if methodName == "Route" {
 			if paramName, bodyStart, _, ok := parseChiRouteCallback(text, inLiteral, openParen, closeParen); ok {
@@ -3612,6 +3617,17 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 		argPrefix, argStatic := extractStaticGoStringArg(text, openParen+1)
 
 		if methodName == "Group" {
+			if paramName, bodyStart, bodyEnd, ok := parseChiGroupCallback(text, inLiteral, openParen, closeParen); ok {
+				b := goRouterGroupBinding{
+					name:      paramName,
+					assignPos: bodyStart,
+					scopeEnd:  bodyEnd,
+					prefix:    parentPrefix,
+					dynamic:   parentDyn,
+				}
+				bindings = append(bindings, b)
+				continue
+			}
 			chainStart := findGoReceiverStart(text, inLiteral, dotPos)
 			lhs, isDecl, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart)
 			if !ok {
@@ -3935,6 +3951,10 @@ func isUnconditionalGoReassignment(text string, inLiteral []bool, pos, outerScop
 	return true
 }
 
+func parseChiGroupCallback(text string, inLiteral []bool, openParen, closeParen int) (paramName string, bodyStart, bodyEnd int, ok bool) {
+	return parseChiCallbackFromPos(text, inLiteral, openParen+1, closeParen)
+}
+
 func parseChiRouteCallback(text string, inLiteral []bool, openParen, closeParen int) (paramName string, bodyStart, bodyEnd int, ok bool) {
 	// Find the top-level comma separating prefix from func(r chi.Router) { ... }.
 	parenDepth, braceDepth, bracketDepth := 0, 0, 0
@@ -3974,7 +3994,11 @@ func parseChiRouteCallback(text string, inLiteral []bool, openParen, closeParen 
 	if commaPos < 0 {
 		return "", 0, 0, false
 	}
-	i := skipSpace(text, commaPos+1)
+	return parseChiCallbackFromPos(text, inLiteral, commaPos+1, closeParen)
+}
+
+func parseChiCallbackFromPos(text string, inLiteral []bool, startPos, closeParen int) (paramName string, bodyStart, bodyEnd int, ok bool) {
+	i := skipSpace(text, startPos)
 	if !strings.HasPrefix(text[i:], "func") {
 		return "", 0, 0, false
 	}

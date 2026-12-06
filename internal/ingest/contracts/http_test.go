@@ -3134,4 +3134,25 @@ api.get('/users', { timeout: 1000 });
 	if jieGot := ExtractHTTPFromSource("javascript", "js_ident_esc.js", jsIdentEsc); len(jieGot) != 1 || jieGot[0].Path != "/api-v1/users" {
 		t.Fatalf("expected fetch('/api\\-v1/users') -> /api-v1/users, got %+v", jieGot)
 	}
+
+	// Chi callback-style Group preserves inherited prefix even when reusing parent receiver name.
+	chiGroupSrc := []byte(`
+package main
+func routes(r chi.Router) {
+	r.Route("/v1", func(r chi.Router) {
+		r.Group(func(r chi.Router) {
+			r.Get("/users", listUsers)
+		})
+	})
+}
+`)
+	if cgGot := ExtractHTTPFromSource("go", "chi_group.go", chiGroupSrc); len(cgGot) != 1 || cgGot[0].Path != "/v1/users" {
+		t.Fatalf("expected Chi r.Route('/v1') + r.Group to preserve /v1/users, got %+v", cgGot)
+	}
+
+	// Provider literals preserve significant trailing whitespace (ServeMux `/users ` != `/users`).
+	muxTrailSpace := []byte("package main\nfunc init() { http.HandleFunc(\"GET /users \", h) }\n")
+	if mtsGot := ExtractHTTPFromSource("go", "mux_space.go", muxTrailSpace); len(mtsGot) != 1 || mtsGot[0].Path != "/users " {
+		t.Fatalf("expected ServeMux \"GET /users \" to preserve trailing space as \"/users \", got %+v", mtsGot)
+	}
 }
