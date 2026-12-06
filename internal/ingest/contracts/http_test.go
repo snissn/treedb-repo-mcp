@@ -524,3 +524,216 @@ class RootController {
 		}
 	}
 }
+
+func TestExtractHTTP_GoRouterGroupPrefixes(t *testing.T) {
+	src := []byte(`package server
+
+func mountGrouped(r *Router, prefix string) {
+	// api := r.Group("/commented")
+	const fake = "r := r.Group(\"/fake\")"
+
+	api := r.Group("/v1")
+	api.GET("/users", listUsers)
+
+	v2 := api.Group("/admin")
+	v2.POST("/keys", createKey)
+
+	api = r.Group("/v2", authMiddleware)
+	api.GET("/orders", listOrders)
+
+	v4 := r.Group("/v4").Group("/items")
+	v4.DELETE("/:id", deleteItem)
+
+	r.Group("/v3").GET("/ping", ping)
+
+	dyn := r.Group(prefix)
+	dyn.GET("/users", dynUsers)
+	sub := dyn.Group("/nested")
+	sub.POST("/keys", dynNested)
+
+	concat := r.Group("/v1/" + prefix)
+	concat.GET("/concat", dynConcat)
+
+	r.Group(prefix).GET("/inline-dyn", dynInline)
+
+	r.Route("/chi", func(r chi.Router) {
+		r.Get("/items", chiItems)
+		r.Route("/sub", func(r chi.Router) {
+			r.Post("/jobs", chiJobs)
+		})
+	})
+
+	r.Route(prefix, func(r chi.Router) {
+		r.Get("/chi-dyn", chiDyn)
+	})
+}
+
+func mountUngrouped(api *Router) {
+	api.GET("/health", healthCheck)
+}
+`)
+
+	got := ExtractHTTPFromSource("go", "routes.go", src)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[c.ContractID] = c
+	}
+
+	wantIDs := []string{
+		"http::GET::/v1/users",
+		"http::POST::/v1/admin/keys",
+		"http::GET::/v2/orders",
+		"http::DELETE::/v4/items/{param}",
+		"http::GET::/v3/ping",
+		"http::GET::/chi/items",
+		"http::POST::/chi/sub/jobs",
+		"http::GET::/health",
+	}
+	for _, id := range wantIDs {
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("missing expected Go grouped contract %s; got %+v", id, got)
+		}
+	}
+
+	badIDs := []string{
+		"http::GET::/users",
+		"http::POST::/keys",
+		"http::GET::/orders",
+		"http::DELETE::/{param}",
+		"http::GET::/ping",
+		"http::GET::/concat",
+		"http::GET::/inline-dyn",
+		"http::GET::/items",
+		"http::POST::/jobs",
+		"http::GET::/chi-dyn",
+		"http::GET::/v2/health",
+	}
+	for _, id := range badIDs {
+		if c, found := byID[id]; found {
+			t.Fatalf("unexpected unprefixed/dynamic/leaked contract %s: %+v", id, c)
+		}
+	}
+}
+
+func TestExtractHTTP_ConsumerURLBoundaryChecks(t *testing.T) {
+	tsSrc := []byte(`
+async function clients(id: string, cfg: any) {
+  await axios.get('/users/' + id);
+  await axios.post('/users/' + id, { active: true });
+  await axios.get('/users/'.concat(id));
+  await fetch('/users/' + id);
+  await fetch('/users/' + id, { method: 'POST' });
+  await fetch('/items/'.concat(id));
+
+  await axios.get('/users');
+  await axios.get('/orgs', cfg);
+  await fetch(` + "`/users/${id}`" + `);
+  await fetch('/sessions', { method: 'POST' });
+}
+`)
+	tsGot := ExtractHTTPFromSource("typescript", "client.ts", tsSrc)
+	tsByID := make(map[string]HTTPContract, len(tsGot))
+	for _, c := range tsGot {
+		tsByID[c.ContractID] = c
+	}
+	for _, want := range []string{
+		"http::GET::/users",
+		"http::GET::/orgs",
+		"http::GET::/users/{param}",
+		"http::POST::/sessions",
+	} {
+		if _, ok := tsByID[want]; !ok {
+			t.Fatalf("missing valid TS consumer %s; got %+v", want, tsGot)
+		}
+	}
+	for _, bad := range []string{
+		"http::POST::/users",
+		"http::GET::/items",
+	} {
+		if c, found := tsByID[bad]; found {
+			t.Fatalf("unexpected partial-URL TS consumer %s: %+v", bad, c)
+		}
+	}
+	// Verify only 1 GET /users (from axios.get('/users'), NOT from axios.get('/users/' + id) or fetch('/users/' + id)).
+	getUsersCount := 0
+	for _, c := range tsGot {
+		if c.ContractID == "http::GET::/users" {
+			getUsersCount++
+			if c.Framework != "axios" {
+				t.Fatalf("expected GET /users to come from axios.get('/users'), got %+v", c)
+			}
+		}
+	}
+	if getUsersCount != 1 {
+		t.Fatalf("expected exactly 1 GET /users consumer, got %d (%+v)", getUsersCount, tsGot)
+	}
+
+	pySrc := []byte(`
+def call_apis(uid):
+    requests.get('/users/' + uid)
+    requests.post('/orders/{}'.format(uid))
+    requests.delete('/items/%s' % uid)
+    httpx.get('/accounts/' + uid, timeout=5)
+    httpx.request('PATCH', '/profiles/' + uid)
+
+    requests.get('/users', timeout=5)
+    httpx.get(f'/users/{uid}')
+`)
+	pyGot := ExtractHTTPFromSource("python", "client.py", pySrc)
+	pyByID := make(map[string]HTTPContract, len(pyGot))
+	for _, c := range pyGot {
+		pyByID[c.ContractID] = c
+	}
+	for _, want := range []string{
+		"http::GET::/users",
+		"http::GET::/users/{param}",
+	} {
+		if _, ok := pyByID[want]; !ok {
+			t.Fatalf("missing valid Python consumer %s; got %+v", want, pyGot)
+		}
+	}
+	for _, bad := range []string{
+		"http::POST::/orders/{param}",
+		"http::DELETE::/items/%s",
+		"http::GET::/accounts",
+		"http::PATCH::/profiles",
+	} {
+		if c, found := pyByID[bad]; found {
+			t.Fatalf("unexpected partial-URL Python consumer %s: %+v", bad, c)
+		}
+	}
+	if len(pyGot) != 2 {
+		t.Fatalf("expected exactly 2 valid Python consumers, got %d: %+v", len(pyGot), pyGot)
+	}
+
+	goSrc := []byte(`package client
+
+import "net/http"
+
+func callGo(id string) {
+	_, _ = http.Get("/users/" + id)
+	_, _ = http.Post("/orders/" + id, "application/json", nil)
+	_, _ = http.PostForm("/forms/" + id, nil)
+	_, _ = http.NewRequest("DELETE", "/items/" + id, nil)
+
+	_, _ = http.Get("https://api.svc/users")
+	_, _ = http.NewRequest("POST", "https://api.svc/orders", nil)
+}
+`)
+	goGot := ExtractHTTPFromSource("go", "client.go", goSrc)
+	if len(goGot) != 2 {
+		t.Fatalf("expected exactly 2 valid Go consumers, got %d: %+v", len(goGot), goGot)
+	}
+	goByID := make(map[string]HTTPContract, len(goGot))
+	for _, c := range goGot {
+		goByID[c.ContractID] = c
+	}
+	for _, want := range []string{
+		"http::GET::/users",
+		"http::POST::/orders",
+	} {
+		if _, ok := goByID[want]; !ok {
+			t.Fatalf("missing valid Go consumer %s; got %+v", want, goGot)
+		}
+	}
+}

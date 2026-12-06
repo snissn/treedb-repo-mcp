@@ -517,6 +517,7 @@ var (
 	nestClassKwRE     = regexp.MustCompile(`\bclass\b`)
 	nestObjPathPropRE = regexp.MustCompile(`\bpath\s*:\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
 	nestDirectPathRE  = regexp.MustCompile(`^\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
+	goGroupOrRouteRE  = regexp.MustCompile(`\.(Group|Route)\s*\(`)
 )
 
 var prefilterMarkers = map[string][][]byte{
@@ -604,6 +605,10 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	if (normLang == "typescript" || normLang == "javascript") && strings.Contains(text, "@Controller") {
 		nestScopes = findNestControllerScopes(text, inLiteral)
 	}
+	var goGroupBindings []goRouterGroupBinding
+	if normLang == "go" && (strings.Contains(text, ".Group") || strings.Contains(text, ".Route")) {
+		goGroupBindings = findGoRouterGroupBindings(text, inLiteral)
+	}
 
 	sortedSyms := make([]symbols.Symbol, len(fileSymbols))
 	copy(sortedSyms, fileSymbols)
@@ -636,6 +641,30 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			lineNum := lineAtOffset(lineOffsets, matchStart)
 			rawPath := extractSubmatch(text, m, pat.pathGrp)
+
+			// Require that the captured quoted URL/path literal comprises the
+			// complete call argument (followed by ',' or ')'), so partial
+			// expressions like axios.get('/users/' + id) or http.Get("/users/" + id)
+			// do not emit false contracts for the prefix alone.
+			if pat.pathGrp > 0 && pat.pathGrp*2+1 < len(m) && m[pat.pathGrp*2] >= 0 {
+				afterQuotePos := m[pat.pathGrp*2+1] + 1
+				if !isCompleteCallArg(text, afterQuotePos) {
+					continue
+				}
+			}
+
+			if pat.framework == "gin/echo/chi" && normLang == "go" && pat.methodGrp > 0 && pat.methodGrp*2 < len(m) && m[pat.methodGrp*2] > 0 {
+				dotPos := m[pat.methodGrp*2] - 1
+				if dotPos >= 0 && dotPos < len(text) && text[dotPos] == '.' {
+					prefix, dynamic := resolveGoReceiverPrefix(text, inLiteral, dotPos, goGroupBindings, 0)
+					if dynamic {
+						continue
+					}
+					if prefix != "" {
+						rawPath = joinRoutePrefix(prefix, rawPath)
+					}
+				}
+			}
 
 			if pat.framework == "nestjs" && len(nestScopes) > 0 {
 				if prefix, ok := enclosingNestPrefix(nestScopes, m[0]); ok && prefix != "" {
@@ -1593,4 +1622,445 @@ func joinRoutePrefix(prefix, sub string) string {
 		p = "/" + p
 	}
 	return p + "/" + s
+}
+
+// isCompleteCallArg reports whether the quoted literal ending just before
+// afterQuotePos constitutes the entire call argument (i.e. the next non-space
+// byte is ',' or ')'), rejecting partial expressions such as `'/users/' + id`
+// or `'/users/{}'.format(id)`.
+func isCompleteCallArg(text string, afterQuotePos int) bool {
+	pos := skipSpace(text, afterQuotePos)
+	return pos < len(text) && (text[pos] == ',' || text[pos] == ')')
+}
+
+type goRouterGroupBinding struct {
+	name      string
+	assignPos int
+	scopeEnd  int
+	prefix    string
+	dynamic   bool
+}
+
+func isGoIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isGoIdentPart(c byte) bool {
+	return isGoIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// findGoRouterGroupBindings scans Go source (with comments masked and string
+// literals marked in inLiteral) for Gin/Echo/Fiber `.Group(...)` variable
+// bindings and Chi `.Route(prefix, func(r chi.Router) { ... })` scoped
+// bindings. Static prefixes are resolved and chained in source order; dynamic
+// prefixes mark the receiver as dynamic so routes registered on it are omitted
+// rather than emitted without their prefix.
+func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBinding {
+	matches := goGroupOrRouteRE.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var bindings []goRouterGroupBinding
+	for _, m := range matches {
+		dotPos := m[0]
+		if dotPos < len(inLiteral) && inLiteral[dotPos] {
+			continue
+		}
+		methodName := text[m[2]:m[3]]
+		openParen := m[1] - 1
+		closeParen := findMatchingCloseParen(text, inLiteral, openParen)
+		if closeParen < 0 {
+			continue
+		}
+
+		parentPrefix, parentDyn := resolveGoReceiverPrefix(text, inLiteral, dotPos, bindings, 0)
+		argPrefix, argStatic := extractStaticGoStringArg(text, openParen+1)
+
+		if methodName == "Group" {
+			// Skip intermediate calls in a chain such as r.Group("/v1").Group("/v2");
+			// the terminal .Group(...) call resolves the full chain via resolveGoReceiverPrefix.
+			afterClose := skipSpace(text, closeParen+1)
+			if afterClose < len(text) && text[afterClose] == '.' {
+				continue
+			}
+			chainStart := findGoReceiverStart(text, inLiteral, dotPos)
+			lhs, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart)
+			if !ok {
+				continue
+			}
+			scopeEnd := findEnclosingGoBlockEnd(text, inLiteral, chainStart)
+			b := goRouterGroupBinding{
+				name:      lhs,
+				assignPos: closeParen + 1,
+				scopeEnd:  scopeEnd,
+			}
+			if parentDyn || !argStatic {
+				b.dynamic = true
+			} else {
+				b.prefix = joinRoutePrefix(parentPrefix, argPrefix)
+			}
+			bindings = append(bindings, b)
+			continue
+		}
+
+		if methodName == "Route" {
+			paramName, bodyStart, bodyEnd, ok := parseChiRouteCallback(text, inLiteral, openParen, closeParen)
+			if !ok {
+				continue
+			}
+			b := goRouterGroupBinding{
+				name:      paramName,
+				assignPos: bodyStart,
+				scopeEnd:  bodyEnd,
+			}
+			if parentDyn || !argStatic {
+				b.dynamic = true
+			} else {
+				b.prefix = joinRoutePrefix(parentPrefix, argPrefix)
+			}
+			bindings = append(bindings, b)
+		}
+	}
+	return bindings
+}
+
+func resolveGoReceiverPrefix(text string, inLiteral []bool, dotPos int, bindings []goRouterGroupBinding, depth int) (string, bool) {
+	if depth > 16 || dotPos <= 0 {
+		return "", false
+	}
+	i := dotPos - 1
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+		i--
+	}
+	if i < 0 {
+		return "", false
+	}
+
+	// Chained call: `<recv>.Group("/v1").GET(...)` or `<recv>.Group("/v1").Group("/v2")`.
+	if text[i] == ')' {
+		openParen := findMatchingOpenParen(text, inLiteral, i)
+		if openParen <= 0 {
+			return "", false
+		}
+		j := openParen - 1
+		for j >= 0 && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n') {
+			j--
+		}
+		nameEnd := j + 1
+		for j >= 0 && isGoIdentPart(text[j]) {
+			j--
+		}
+		if text[j+1:nameEnd] != "Group" {
+			return "", false
+		}
+		for j >= 0 && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n') {
+			j--
+		}
+		if j < 0 || text[j] != '.' {
+			return "", false
+		}
+		parentPrefix, parentDyn := resolveGoReceiverPrefix(text, inLiteral, j, bindings, depth+1)
+		if parentDyn {
+			return "", true
+		}
+		argPrefix, argStatic := extractStaticGoStringArg(text, openParen+1)
+		if !argStatic {
+			return "", true
+		}
+		return joinRoutePrefix(parentPrefix, argPrefix), false
+	}
+
+	// Identifier or selector chain: `api.GET(...)` or `s.api.GET(...)`.
+	if !isGoIdentPart(text[i]) {
+		return "", false
+	}
+	end := i + 1
+	for i >= 0 && (isGoIdentPart(text[i]) || text[i] == '.') {
+		i--
+	}
+	recv := strings.TrimLeft(text[i+1:end], ".")
+	if recv == "" || !isGoIdentStart(recv[0]) {
+		return "", false
+	}
+
+	// Pick the most recent in-scope binding for recv preceding dotPos.
+	for k := len(bindings) - 1; k >= 0; k-- {
+		b := bindings[k]
+		if b.name == recv && b.assignPos <= dotPos && dotPos <= b.scopeEnd {
+			return b.prefix, b.dynamic
+		}
+	}
+	return "", false
+}
+
+func extractStaticGoStringArg(text string, startPos int) (string, bool) {
+	i := skipSpace(text, startPos)
+	if i >= len(text) {
+		return "", false
+	}
+	switch text[i] {
+	case '"':
+		j := i + 1
+		for j < len(text) && text[j] != '\n' {
+			if text[j] == '\\' && j+1 < len(text) {
+				j += 2
+				continue
+			}
+			if text[j] == '"' {
+				if !isCompleteCallArg(text, j+1) {
+					return "", false
+				}
+				return text[i+1 : j], true
+			}
+			j++
+		}
+	case '`':
+		j := i + 1
+		for j < len(text) {
+			if text[j] == '`' {
+				if !isCompleteCallArg(text, j+1) {
+					return "", false
+				}
+				return text[i+1 : j], true
+			}
+			j++
+		}
+	}
+	return "", false
+}
+
+func findGoReceiverStart(text string, inLiteral []bool, dotPos int) int {
+	pos := dotPos
+	for depth := 0; depth < 16 && pos > 0; depth++ {
+		i := pos - 1
+		for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+			i--
+		}
+		if i < 0 {
+			return 0
+		}
+		if text[i] == ')' {
+			openParen := findMatchingOpenParen(text, inLiteral, i)
+			if openParen < 0 {
+				return pos
+			}
+			j := openParen - 1
+			for j >= 0 && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n') {
+				j--
+			}
+			for j >= 0 && isGoIdentPart(text[j]) {
+				j--
+			}
+			pos = j + 1
+			for j >= 0 && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n') {
+				j--
+			}
+			if j >= 0 && text[j] == '.' {
+				pos = j
+				continue
+			}
+			return pos
+		}
+		if isGoIdentPart(text[i]) {
+			for i >= 0 && (isGoIdentPart(text[i]) || text[i] == '.') {
+				i--
+			}
+			return i + 1
+		}
+		return pos
+	}
+	return pos
+}
+
+func parseGoGroupAssignLHS(text string, inLiteral []bool, chainStart int) (string, bool) {
+	i := chainStart - 1
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+		i--
+	}
+	if i < 0 || text[i] != '=' {
+		return "", false
+	}
+	if i > 0 {
+		prev := text[i-1]
+		if prev == '=' || prev == '!' || prev == '<' || prev == '>' {
+			return "", false
+		}
+		if prev == ':' {
+			i--
+		}
+	}
+	i--
+	for i >= 0 && (text[i] == ' ' || text[i] == '\t') {
+		i--
+	}
+	if i < 0 || !isGoIdentPart(text[i]) {
+		return "", false
+	}
+	end := i + 1
+	for i >= 0 && (isGoIdentPart(text[i]) || text[i] == '.') {
+		i--
+	}
+	lhs := strings.TrimLeft(text[i+1:end], ".")
+	if lhs == "" || !isGoIdentStart(lhs[0]) {
+		return "", false
+	}
+	if i+1 < len(inLiteral) && inLiteral[i+1] {
+		return "", false
+	}
+	return lhs, true
+}
+
+func parseChiRouteCallback(text string, inLiteral []bool, openParen, closeParen int) (paramName string, bodyStart, bodyEnd int, ok bool) {
+	// Find the top-level comma separating prefix from func(r chi.Router) { ... }.
+	parenDepth, braceDepth, bracketDepth := 0, 0, 0
+	commaPos := -1
+	for i := openParen + 1; i < closeParen; i++ {
+		if i < len(inLiteral) && inLiteral[i] {
+			continue
+		}
+		switch text[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ',':
+			if parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 {
+				commaPos = i
+			}
+		}
+		if commaPos >= 0 {
+			break
+		}
+	}
+	if commaPos < 0 {
+		return "", 0, 0, false
+	}
+	i := skipSpace(text, commaPos+1)
+	if !strings.HasPrefix(text[i:], "func") {
+		return "", 0, 0, false
+	}
+	i = skipSpace(text, i+4)
+	if i >= closeParen || text[i] != '(' {
+		return "", 0, 0, false
+	}
+	paramClose := findMatchingCloseParen(text, inLiteral, i)
+	if paramClose < 0 || paramClose >= closeParen {
+		return "", 0, 0, false
+	}
+	pStart := skipSpace(text, i+1)
+	pEnd := pStart
+	for pEnd < paramClose && isGoIdentPart(text[pEnd]) {
+		pEnd++
+	}
+	if pEnd == pStart || !isGoIdentStart(text[pStart]) {
+		return "", 0, 0, false
+	}
+	paramName = text[pStart:pEnd]
+	bStart := skipSpace(text, paramClose+1)
+	if bStart >= closeParen || text[bStart] != '{' {
+		return "", 0, 0, false
+	}
+	bEnd := findMatchingCloseBrace(text, inLiteral, bStart)
+	if bEnd < 0 || bEnd > closeParen {
+		return "", 0, 0, false
+	}
+	return paramName, bStart, bEnd, true
+}
+
+func findMatchingCloseParen(text string, inLiteral []bool, openParen int) int {
+	if openParen < 0 || openParen >= len(text) || text[openParen] != '(' {
+		return -1
+	}
+	depth := 1
+	for i := openParen + 1; i < len(text); i++ {
+		if i < len(inLiteral) && inLiteral[i] {
+			continue
+		}
+		if text[i] == '(' {
+			depth++
+		} else if text[i] == ')' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findMatchingOpenParen(text string, inLiteral []bool, closeParen int) int {
+	if closeParen < 0 || closeParen >= len(text) || text[closeParen] != ')' {
+		return -1
+	}
+	depth := 1
+	for i := closeParen - 1; i >= 0; i-- {
+		if i < len(inLiteral) && inLiteral[i] {
+			continue
+		}
+		if text[i] == ')' {
+			depth++
+		} else if text[i] == '(' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findMatchingCloseBrace(text string, inLiteral []bool, openBrace int) int {
+	if openBrace < 0 || openBrace >= len(text) || text[openBrace] != '{' {
+		return -1
+	}
+	depth := 1
+	for i := openBrace + 1; i < len(text); i++ {
+		if i < len(inLiteral) && inLiteral[i] {
+			continue
+		}
+		if text[i] == '{' {
+			depth++
+		} else if text[i] == '}' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findEnclosingGoBlockEnd(text string, inLiteral []bool, pos int) int {
+	depth := 0
+	for i := pos - 1; i >= 0; i-- {
+		if i < len(inLiteral) && inLiteral[i] {
+			continue
+		}
+		if text[i] == '}' {
+			depth++
+		} else if text[i] == '{' {
+			if depth == 0 {
+				if end := findMatchingCloseBrace(text, inLiteral, i); end >= 0 {
+					return end
+				}
+				return len(text)
+			}
+			depth--
+		}
+	}
+	return len(text)
 }
