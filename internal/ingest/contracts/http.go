@@ -1810,6 +1810,7 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 	resolvedMethod := ""
 	hasExplicitMethod := false
 	sawDynamicMethod := false
+	sawProto := false
 
 	for i < n && braceDepth > 0 {
 		i = skipSpace(text, i)
@@ -1839,6 +1840,8 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 				key := decodeRouteLiteralEscapes(text[i+1 : end-1])
 				if key == "method" {
 					isMethodKey = true
+				} else if key == "__proto__" {
+					sawProto = true
 				}
 			}
 			i = end
@@ -1854,6 +1857,8 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 			if key, ok := parseStaticJSStringLiteral(inner); ok {
 				if key == "method" {
 					isMethodKey = true
+				} else if key == "__proto__" {
+					sawProto = true
 				}
 			} else {
 				// Dynamic computed property key (e.g. [key], [getKey()], [`meth${x}`])
@@ -1871,6 +1876,8 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 			ident := text[start:i]
 			if ident == "method" {
 				isMethodKey = true
+			} else if ident == "__proto__" {
+				sawProto = true
 			} else if ident == "get" || ident == "set" || ident == "async" {
 				// Accessor/method property syntax such as `get method() { return 'POST'; }`
 				// or `get ['method']() { ... }` or `get [k]() { ... }`.
@@ -2005,7 +2012,7 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 		return "", 0, false
 	}
 
-	if sawDynamicMethod {
+	if sawDynamicMethod || (!hasExplicitMethod && sawProto) {
 		return "", 0, false
 	}
 	if hasExplicitMethod {
@@ -2422,6 +2429,8 @@ func extractNestControllerPrefix(args string) (string, bool) {
 					hasPrefix = false
 					prefix = ""
 				}
+			} else if jsObjectKeyMatches(key, "__proto__") && !hasPrefix {
+				dynamic = true
 			}
 		}
 		if dynamic {
@@ -3964,6 +3973,8 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 				hasPrefix = false
 				prefix = ""
 			}
+		} else if jsObjectKeyMatches(key, "__proto__") && !hasPrefix {
+			dynamic = true
 		}
 	}
 	if dynamic {

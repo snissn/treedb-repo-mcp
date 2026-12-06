@@ -2316,4 +2316,10 @@ function install(router) {
 	if jpsGot := ExtractHTTPFromSource("javascript", "js_param_shadow.js", jsParamShadow); len(jpsGot) != 0 {
 		t.Fatalf("JS parameter shadowing mounted Express router must not fabricate /v1/users, got %+v", jpsGot)
 	}
+
+	// Fetch options with __proto__ supplying method must not fabricate GET.
+	fetchProto := []byte(`fetch('/orders', { __proto__: { method: 'POST' } });`)
+	if fpGot := ExtractHTTPFromSource("javascript", "fetch_proto.js", fetchProto); len(fpGot) != 0 {
+		t.Fatalf("fetch options with __proto__ must not fabricate GET, got %+v", fpGot)
+	}
 }
