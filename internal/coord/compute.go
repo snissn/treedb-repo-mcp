@@ -1189,6 +1189,17 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	if in.HostPressure != nil {
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
+	if in.WaitIfBusy {
+		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, now); existingOffer != nil {
+			s.mu.Unlock()
+			return ComputeLeaseResult{
+				Acquired: false,
+				Lease:    existingOffer,
+				Reason: fmt.Sprintf("pending_ack compute lease offer %s on %s is already awaiting your accept (deadline %s); call compute_lease(action=\"accept\", lease_id=%q, agent_id=%q)",
+					existingOffer.LeaseID, existingOffer.HostID, existingOffer.AckDeadlineISO, existingOffer.LeaseID, agentID),
+			}, nil
+		}
+	}
 	candidates := s.evaluateHostsLocked(in, now)
 	chosen := pickBestCandidate(candidates, explicitHost)
 	if chosen == nil {
@@ -1202,16 +1213,6 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 			}
 		}
 		if in.WaitIfBusy {
-			if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, now); existingOffer != nil {
-				s.mu.Unlock()
-				return ComputeLeaseResult{
-					Acquired: false,
-					Lease:    existingOffer,
-					Reason: fmt.Sprintf("pending_ack compute lease offer %s on %s is already awaiting your accept (deadline %s); call compute_lease(action=\"accept\", lease_id=%q, agent_id=%q)",
-						existingOffer.LeaseID, existingOffer.HostID, existingOffer.AckDeadlineISO, existingOffer.LeaseID, agentID),
-					Candidates: candidates,
-				}, nil
-			}
 			waiter, pos, wErr := s.enqueueComputeWaiterLocked(in, wd, reqSlots, reqExclusive, reqEstMem, ttl, now)
 			s.mu.Unlock()
 			if wErr != nil {

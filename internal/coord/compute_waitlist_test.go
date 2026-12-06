@@ -369,19 +369,26 @@ func TestComputeWaitlistPendingOfferReservesMemoryAndDedupesRetry(t *testing.T) 
 	}
 
 	// Deduplication: agy-a retrying acquire(wait_if_busy=true) while holding pending_ack
-	// must return its existing offer and NOT enqueue a duplicate waiter!
+	// must return its existing offer and NOT enqueue a duplicate waiter or acquire a
+	// second lease even when spare capacity becomes available!
+	highMem := 32.0
+	if _, err := svc.ReportComputePressure(ctx, ComputePressureInput{
+		HostID: "host111", MemAvailGB: &highMem, SwapPressure: "normal", Load1: 1.0,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	retryA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
 		AutoPick: true, AgentID: "agy-a", Workload: "go-test-race", WaitIfBusy: true,
 	})
 	if err != nil {
 		t.Fatalf("retry acquire agy-a: %v", err)
 	}
-	if retryA.Queued || retryA.Lease == nil || retryA.Lease.LeaseID != pendingA[0].LeaseID {
-		t.Fatalf("expected retry to return existing pending_ack offer %s without queueing, got %+v", pendingA[0].LeaseID, retryA)
+	if retryA.Acquired || retryA.Queued || retryA.Lease == nil || retryA.Lease.LeaseID != pendingA[0].LeaseID {
+		t.Fatalf("expected retry to return existing pending_ack offer %s without acquiring/queueing, got %+v", pendingA[0].LeaseID, retryA)
 	}
-	snap, _ = svc.ComputePoolSnapshot(ctx)
-	if snap.WaitlistCount != 1 || snap.Waitlist[0].AgentID != "agy-b" {
-		t.Fatalf("expected no duplicate waiter created for agy-a, got waitlist=%+v", snap.Waitlist)
+	activeA, _ := svc.ListComputeLeases(ctx, "host111", "agy-a", "active")
+	if len(activeA) != 0 {
+		t.Fatalf("expected 0 duplicate active leases for agy-a, got %+v", activeA)
 	}
 }
 
