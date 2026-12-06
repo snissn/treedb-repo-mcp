@@ -5154,6 +5154,12 @@ func jsObjectKeyMatches(key, target string) bool {
 	if key == target {
 		return true
 	}
+	if len(key) >= 2 && key[0] == '[' && key[len(key)-1] == ']' {
+		if lit, ok := parseStaticJSStringLiteral(strings.TrimSpace(key[1 : len(key)-1])); ok {
+			return lit == target
+		}
+		return false
+	}
 	if len(key) >= 2 && ((key[0] == '\'' && key[len(key)-1] == '\'') || (key[0] == '"' && key[len(key)-1] == '"')) {
 		return decodeRouteLiteralEscapes(key[1:len(key)-1]) == target
 	}
@@ -5788,11 +5794,40 @@ func resolveAxiosDefaultBaseURL(text string, inLiteral []bool, siteOffset int) (
 	if !strings.Contains(text, "defaults") || !strings.Contains(text, "baseURL") {
 		return "", false, false
 	}
-	for _, m := range axiosDefaultsBaseURLRE.FindAllStringSubmatchIndex(text, -1) {
+	matches := axiosDefaultsBaseURLRE.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return "", false, false
+	}
+	type bodySpan struct{ start, end int }
+	var fnBodies []bodySpan
+	fnParamRE := regexp.MustCompile(`(?m)(?:\bfunction(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\)|\([^)]*\)\s*=>|\b[A-Za-z_$][A-Za-z0-9_$]*\s*=>)`)
+	for _, pm := range fnParamRE.FindAllStringIndex(text, -1) {
+		if pm[0] < len(inLiteral) && inLiteral[pm[0]] {
+			continue
+		}
+		bodyOpen := skipSpace(text, pm[1])
+		if bodyOpen < len(text) && text[bodyOpen] == '{' {
+			if closeB := findMatchingCloseBrace(text, inLiteral, bodyOpen); closeB > bodyOpen {
+				fnBodies = append(fnBodies, bodySpan{start: bodyOpen, end: closeB})
+			}
+		}
+	}
+	for _, m := range matches {
 		if m[0] >= siteOffset {
 			break
 		}
 		if m[0] < len(inLiteral) && inLiteral[m[0]] {
+			continue
+		}
+		// Skip assignments inside a deferred function body that does not enclose siteOffset.
+		inDeferredFn := false
+		for _, fb := range fnBodies {
+			if fb.start <= m[0] && m[0] < fb.end && !(fb.start <= siteOffset && siteOffset < fb.end) {
+				inDeferredFn = true
+				break
+			}
+		}
+		if inDeferredFn {
 			continue
 		}
 		rhs := strings.TrimSpace(text[m[2]:m[3]])
@@ -5910,6 +5945,28 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 			continue
 		}
 		key := strings.TrimSpace(prop[:colon])
+		if len(key) >= 2 && key[0] == '[' && key[len(key)-1] == ']' {
+			innerExpr := strings.TrimSpace(key[1 : len(key)-1])
+			if litKey, ok := parseStaticJSStringLiteral(innerExpr); ok {
+				if litKey == "baseURL" {
+					rawVal := strings.TrimSpace(prop[colon+1:])
+					hasBase = true
+					if lit, ok := parseStaticJSStringLiteral(rawVal); ok {
+						baseURL = lit
+						dynamic = false
+					} else {
+						baseURL = ""
+						dynamic = true
+					}
+				}
+			} else {
+				// Dynamic computed property (`[key]: ...`) may supply/override `baseURL`.
+				hasBase = true
+				dynamic = true
+				baseURL = ""
+			}
+			continue
+		}
 		if jsObjectKeyMatches(key, "baseURL") {
 			rawVal := strings.TrimSpace(prop[colon+1:])
 			hasBase = true

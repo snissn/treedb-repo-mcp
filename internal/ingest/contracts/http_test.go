@@ -3099,4 +3099,23 @@ api.get('/users', { timeout: 1 });
 	if vbcGot := ExtractHTTPFromSource("javascript", "var_block_client.js", varBlockClient); len(vbcGot) != 0 {
 		t.Fatalf("expected block-scoped var api = axios.create() to remain client outside block, got %+v", vbcGot)
 	}
+
+	// Deferred function assigning `axios.defaults.baseURL` does not affect outer calls.
+	deferredAxiosDef := []byte(`
+function unused() { axios.defaults.baseURL = 'https://svc/api'; }
+axios.get('/users');
+`)
+	if dadGot := ExtractHTTPFromSource("javascript", "deferred_axios_def.js", deferredAxiosDef); len(dadGot) != 1 || dadGot[0].Path != "/users" {
+		t.Fatalf("expected deferred function axios.defaults.baseURL not to affect outer axios.get('/users'), got %+v", dadGot)
+	}
+
+	// Computed `['baseURL']` resolves statically; unresolved `[key]` omits unless overridden.
+	computedAxiosBase := []byte(`
+axios.get('/users', { ['baseURL']: 'https://svc/api' });
+axios.get('/orders', { [dynKey]: 'https://svc/v1' });
+axios.get('/items', { [dynKey]: 'https://svc/v1', baseURL: 'https://svc/v2' });
+`)
+	if cabGot := ExtractHTTPFromSource("javascript", "computed_axios_base.js", computedAxiosBase); len(cabGot) != 2 || cabGot[0].Path != "/api/users" || cabGot[1].Path != "/v2/items" {
+		t.Fatalf("expected computed ['baseURL']->/api/users, unresolved [dynKey] omitted, overridden->/v2/items, got %+v", cabGot)
+	}
 }
