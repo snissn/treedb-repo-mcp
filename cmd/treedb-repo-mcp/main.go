@@ -21,6 +21,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/treedb-repo-mcp/internal/config"
+	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/crypto"
 	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/facts"
@@ -1002,6 +1003,9 @@ func runDaemon(args []string) error {
 	if err := srv.SetProfile(profile); err != nil {
 		return err
 	}
+	waitSweeper := srv.StartComputeWaitlistSweeper(ctx, coord.ComputeWaitlistSweeperConfig{
+		Logf: log.Printf,
+	})
 	serveErr := d.ServeWithReady(ctx, srv, func() {
 		if !*skipInitialSync {
 			waitInit = d.StartInitialSync(ctx)
@@ -1011,6 +1015,7 @@ func runDaemon(args []string) error {
 	if waitInit != nil {
 		waitInit()
 	}
+	waitSweeper()
 	waitBG()
 	return serveErr
 }
