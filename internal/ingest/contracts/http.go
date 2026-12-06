@@ -299,9 +299,14 @@ func canonicalizePercentEscapes(p string) string {
 			lo, ok2 := hexVal(p[i+2])
 			if ok1 && ok2 {
 				val := (hi << 4) | lo
-				if val == '/' {
+				switch val {
+				case '/':
 					b.WriteString("%2F")
-				} else {
+				case '{':
+					b.WriteString("%7B")
+				case '}':
+					b.WriteString("%7D")
+				default:
 					b.WriteByte(val)
 				}
 				i += 3
@@ -2403,7 +2408,7 @@ func extractNestControllerPrefix(args string) (string, bool) {
 				}
 				continue
 			}
-			if key == "path" || key == "'path'" || key == `"path"` {
+			if jsObjectKeyMatches(key, "path") {
 				valExpr := strings.TrimSpace(seg[colon+1:])
 				if val, ok := parseStaticJSStringLiteral(valExpr); ok {
 					prefix = strings.TrimSpace(val)
@@ -3873,7 +3878,7 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 			}
 			continue
 		}
-		if key == "prefix" || key == "'prefix'" || key == `"prefix"` {
+		if jsObjectKeyMatches(key, "prefix") {
 			valExpr := strings.TrimSpace(seg[colon+1:])
 			if val, ok := parseStaticJSStringLiteral(valExpr); ok {
 				prefix = strings.TrimSpace(val)
@@ -4033,11 +4038,30 @@ func decodeRouteLiteralEscapesMode(raw string, hexAsRawByte bool) string {
 			b.WriteByte(raw[i])
 			i++
 		default:
+			if hexAsRawByte && next >= '0' && next <= '7' && i+4 <= n &&
+				raw[i+2] >= '0' && raw[i+2] <= '7' && raw[i+3] >= '0' && raw[i+3] <= '7' {
+				v := int(raw[i+1]-'0')*64 + int(raw[i+2]-'0')*8 + int(raw[i+3]-'0')
+				if v <= 255 {
+					b.WriteByte(byte(v))
+					i += 4
+					continue
+				}
+			}
 			b.WriteByte(raw[i])
 			i++
 		}
 	}
 	return b.String()
+}
+
+func jsObjectKeyMatches(key, target string) bool {
+	if key == target {
+		return true
+	}
+	if len(key) >= 2 && ((key[0] == '\'' && key[len(key)-1] == '\'') || (key[0] == '"' && key[len(key)-1] == '"')) {
+		return decodeRouteLiteralEscapes(key[1:len(key)-1]) == target
+	}
+	return false
 }
 
 func isJSAccessorForKey(seg, targetKey string) bool {

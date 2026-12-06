@@ -2240,4 +2240,26 @@ fastify.register(parent, { prefix: '/outer' });
 	if feaGot := ExtractHTTPFromSource("javascript", "fetch_esc_acc.js", fetchEscAccessor); len(feaGot) != 0 {
 		t.Fatalf("expected escaped fetch getter key to leave method unresolved, got %+v", feaGot)
 	}
+
+	// Percent-encoded braces %7Bparam%7D stay escaped rather than becoming wildcard {param}.
+	if got, _ := NormalizeHTTPPath("/files/%7Bparam%7D"); got != "/files/%7Bparam%7D" {
+		t.Fatalf("expected /files/%%7Bparam%%7D preserved without turning into wildcard, got %q", got)
+	}
+
+	// Escaped quoted prefix option key in Fastify options resolves prefix.
+	fastifyEscKey := []byte(`fastify.register(async function(f) { f.get('/users', h); }, { '\u0070refix': '/v1' });`)
+	fekFastify := ExtractHTTPFromSource("javascript", "fastify_esc_key.js", fastifyEscKey)
+	if len(fekFastify) != 1 || fekFastify[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected escaped Fastify '\\u0070refix' -> /v1/users, got %+v", fekFastify)
+	}
+
+	// Go 3-digit octal byte escapes decode as raw UTF-8 bytes (\303\251 == 'é').
+	goOctal := []byte(`package main
+import "net/http"
+func init() { http.HandleFunc("GET /caf\303\251", handleCafe) }
+`)
+	goOctGot := ExtractHTTPFromSource("go", "octal.go", goOctal)
+	if len(goOctGot) != 1 || goOctGot[0].Path != "/café" {
+		t.Fatalf("expected Go octal \\303\\251 -> /café, got %+v", goOctGot)
+	}
 }
