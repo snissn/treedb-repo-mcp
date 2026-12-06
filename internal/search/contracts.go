@@ -146,7 +146,8 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 		providers = append(providers, ep)
 	}
 
-	paramCandidates, paramComplete := parameterizedPathCandidatesWithCompleteness(normPath)
+	paramCandidates := wholeSegmentParamCandidates(normPath)
+	subtreeCandidates := wholeSegmentSubtreeAncestorCandidates(normPath)
 
 	for _, rs := range stores {
 		if rs.Store == nil {
@@ -168,8 +169,8 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 		}
 
-		// Also check parameterized provider paths (e.g. "/users/{param}" serving
-		// concrete query "/users/42") through the native TreeDB path index.
+		// Check whole-segment parameterized provider paths (<=6 segments, exhaustive)
+		// through the native TreeDB path index.
 		for _, cand := range paramCandidates {
 			paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
 			if pErr != nil {
@@ -182,23 +183,10 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 		}
-		if !paramComplete {
-			if scanErr := rs.Store.ScanContractsFunc(ingestcontracts.RoleProvider, func(r store.HTTPContract) (bool, error) {
-				if !methodMatchesQuery(r, normMethod) {
-					return true, nil
-				}
-				if isParameterizedPathMatch(r.Path, normPath) {
-					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
-				}
-				return true, nil
-			}); scanErr != nil {
-				return res, scanErr
-			}
-		}
 
-		// Also check parent prefixes (including root "/" and parameterized
-		// ancestors like "/users/{param}/files") for net/http Subtree providers.
-		for _, parent := range subtreeAncestorCandidates(normPath) {
+		// Check parent prefixes (including root "/" and <=6-segment whole-segment
+		// parameterized ancestors) for Subtree providers via native path index.
+		for _, parent := range subtreeCandidates {
 			parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
 			if pErr != nil {
 				return res, pErr
@@ -209,6 +197,21 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
+		}
+
+		// Residual completeness pass: match any provider whose path cannot be
+		// enumerated by <=6-segment whole-segment native probes (embedded `{param}`
+		// such as `/api/v{param}/users` or >6-segment parameterized/subtree routes).
+		if scanErr := rs.Store.ScanContractsFunc(ingestcontracts.RoleProvider, func(r store.HTTPContract) (bool, error) {
+			if !methodMatchesQuery(r, normMethod) || !isResidualParamProvider(r.Path) {
+				return true, nil
+			}
+			if isParameterizedPathMatch(r.Path, normPath) || (r.Subtree && isSubtreeMatch(r.Path, normPath)) {
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+			return true, nil
+		}); scanErr != nil {
+			return res, scanErr
 		}
 	}
 
@@ -267,8 +270,30 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 		return st.ScanContractsFunc(role, fn)
 	}
 
+	// Pre-scan ONLY residual providers whose path cannot be enumerated by <=6-segment
+	// whole-segment native path-index point probes (providers containing embedded
+	// `{param}` segments like `/api/v{param}/users`, or >6-segment parameterized
+	// routes). On typical repos this slice is empty (zero Go-heap provider index).
+	var residualProviders []ContractEndpoint
+	for _, prs := range stores {
+		if prs.Store == nil {
+			continue
+		}
+		if err := streamRole(prs.Store, ingestcontracts.RoleProvider, func(p store.HTTPContract) (bool, error) {
+			if !methodMatchesQuery(p, filterMethod) || !isResidualParamProvider(p.Path) {
+				return true, nil
+			}
+			residualProviders = append(residualProviders, ContractEndpoint{Repo: prs.Repo, HTTPContract: p})
+			return true, nil
+		}); err != nil {
+			return ContractMatchReport{}, err
+		}
+	}
+
 	// Pass 1: Stream consumers in bounded batches and seek matching providers
-	// via TreeDB's native path secondary index (exact path + parent subtree paths).
+	// via TreeDB's native path secondary index (exact path + <=6-segment
+	// whole-segment parameterized paths + parent subtree paths), plus the
+	// tiny residual slice for embedded/deep parameterized providers.
 	for _, crs := range stores {
 		if crs.Store == nil {
 			continue
@@ -310,11 +335,10 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 				}
 			}
 
-			// 1a-param. Parameterized provider lookup via native path index
-			// (e.g. concrete consumer "/users/42" matching provider "/users/{param}").
-			paramCands, paramComplete := parameterizedPathCandidatesWithCompleteness(c.Path)
+			// 1a-param. Whole-segment parameterized provider lookup via native path index
+			// (exhaustive for all <=6-segment whole-segment parameterized providers).
 			seenParamProvs := make(map[endpointIdentity]struct{})
-			for _, cand := range paramCands {
+			for _, cand := range wholeSegmentParamCandidates(c.Path) {
 				if normPrefix != "" && !pathMatchesPrefix(cand, normPrefix) {
 					continue
 				}
@@ -348,42 +372,11 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 					}
 				}
 			}
-			// Preserve matching completeness for deep (>6-segment) or cap-exceeding
-			// paths by scanning providers when the point-probe candidate set is not exhaustive.
-			if !paramComplete {
-				for _, prs := range stores {
-					if prs.Store == nil {
-						continue
-					}
-					if sErr := streamRole(prs.Store, ingestcontracts.RoleProvider, func(p store.HTTPContract) (bool, error) {
-						if !methodMatchesQuery(p, filterMethod) || !isParameterizedPathMatch(p.Path, c.Path) {
-							return true, nil
-						}
-						_, factor, ok := exactMethodMatch(p, c)
-						if !ok {
-							return true, nil
-						}
-						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
-						id := makeEndpointIdentity(epP)
-						if _, dup := seenParamProvs[id]; dup {
-							return true, nil
-						}
-						seenParamProvs[id] = struct{}{}
-						if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
-							report.Bridges = append(report.Bridges, bridge)
-							matchedProvKeys[id] = struct{}{}
-							consumerMatched = true
-						}
-						return true, nil
-					}); sErr != nil {
-						return false, sErr
-					}
-				}
-			}
 
 			// 1b. Parent subtree provider lookup via native path index (including
-			// root "/" and parameterized ancestors like "/users/{param}/files").
-			for _, parent := range subtreeAncestorCandidates(c.Path) {
+			// root "/" and <=6-segment whole-segment parameterized ancestors).
+			seenSubtreeProvs := make(map[endpointIdentity]struct{})
+			for _, parent := range wholeSegmentSubtreeAncestorCandidates(c.Path) {
 				if normPrefix != "" && !pathMatchesPrefix(parent, normPrefix) {
 					continue
 				}
@@ -403,9 +396,43 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							continue
 						}
 						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenSubtreeProvs[id]; dup {
+							continue
+						}
+						seenSubtreeProvs[id] = struct{}{}
 						if bridge, linked := buildContractBridge(epP, epC, "subtree", 0.85, opts); linked {
 							report.Bridges = append(report.Bridges, bridge)
-							matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+							matchedProvKeys[id] = struct{}{}
+							consumerMatched = true
+						}
+					}
+				}
+			}
+
+			// 1c. Residual completeness check against embedded-param and >6-segment
+			// parameterized/subtree providers collected in the pre-scan.
+			for _, epP := range residualProviders {
+				p := epP.HTTPContract
+				if isParameterizedPathMatch(p.Path, c.Path) {
+					if _, factor, ok := exactMethodMatch(p, c); ok {
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenParamProvs[id]; !dup {
+							seenParamProvs[id] = struct{}{}
+							if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+								report.Bridges = append(report.Bridges, bridge)
+								matchedProvKeys[id] = struct{}{}
+								consumerMatched = true
+							}
+						}
+					}
+				} else if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p, c) {
+					id := makeEndpointIdentity(epP)
+					if _, dup := seenSubtreeProvs[id]; !dup {
+						seenSubtreeProvs[id] = struct{}{}
+						if bridge, linked := buildContractBridge(epP, epC, "subtree", 0.85, opts); linked {
+							report.Bridges = append(report.Bridges, bridge)
+							matchedProvKeys[id] = struct{}{}
 							consumerMatched = true
 						}
 					}
@@ -589,10 +616,70 @@ func segmentMatchesParam(provSeg, consSeg string) bool {
 	return pos < len(rem)
 }
 
-// subtreeAncestorCandidates returns literal parent prefixes of normPath plus
-// bounded `{param}`-substituted variants of each non-root parent so subtree
-// providers like `/users/{param}/files` are found via the native path index.
-func subtreeAncestorCandidates(normPath string) []string {
+const maxExactWholeParamSegments = 6
+
+// isResidualParamProvider reports whether a provider path cannot be guaranteed
+// to be found by <=6-segment whole-segment native path-index point probes alone:
+// either it has an embedded `{param}` inside a segment (e.g. `/api/v{param}/users`,
+// `/files/{param}.json`) or it has >6 segments with at least one `{param}`.
+func isResidualParamProvider(providerPath string) bool {
+	if !strings.Contains(providerPath, "{param}") {
+		return false
+	}
+	segs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
+	if len(segs) > maxExactWholeParamSegments {
+		return true
+	}
+	for _, s := range segs {
+		if s != "{param}" && strings.Contains(s, "{param}") {
+			return true
+		}
+	}
+	return false
+}
+
+// wholeSegmentParamCandidates returns the complete set of whole-segment
+// `{param}` substitutions for paths with <=6 concrete segments (at most 63
+// point probes against TreeDB's native path secondary index). Paths with >6
+// segments are covered completely by the residual provider pass.
+func wholeSegmentParamCandidates(normPath string) []string {
+	if normPath == "" || normPath == "/" {
+		return nil
+	}
+	segs := strings.Split(strings.TrimPrefix(normPath, "/"), "/")
+	if len(segs) > maxExactWholeParamSegments {
+		return nil
+	}
+	var concreteIdxs []int
+	for i, s := range segs {
+		if s != "" && s != "{param}" {
+			concreteIdxs = append(concreteIdxs, i)
+		}
+	}
+	k := len(concreteIdxs)
+	if k == 0 {
+		return nil
+	}
+	limit := 1 << k
+	buf := make([]string, len(segs))
+	out := make([]string, 0, limit-1)
+	for mask := 1; mask < limit; mask++ {
+		copy(buf, segs)
+		for bit := 0; bit < k; bit++ {
+			if mask&(1<<bit) != 0 {
+				buf[concreteIdxs[bit]] = "{param}"
+			}
+		}
+		out = append(out, "/"+strings.Join(buf, "/"))
+	}
+	return out
+}
+
+// wholeSegmentSubtreeAncestorCandidates returns literal parent prefixes of
+// normPath plus complete whole-segment `{param}` variants for each parent with
+// <=6 segments. Deeper or embedded-parameter subtree providers are covered by
+// the residual provider pass.
+func wholeSegmentSubtreeAncestorCandidates(normPath string) []string {
 	parents := parentPaths(normPath)
 	if len(parents) == 0 {
 		return nil
@@ -604,7 +691,7 @@ func subtreeAncestorCandidates(normPath string) []string {
 			seen[parent] = struct{}{}
 			out = append(out, parent)
 		}
-		for _, cand := range parameterizedPathCandidates(parent) {
+		for _, cand := range wholeSegmentParamCandidates(parent) {
 			if _, dup := seen[cand]; !dup {
 				seen[cand] = struct{}{}
 				out = append(out, cand)
@@ -638,167 +725,6 @@ func isParameterizedPathMatch(providerPath, consumerPath string) bool {
 		return false
 	}
 	return matchedParam
-}
-
-// segmentParamVariants returns bounded `{param}`-substituted variants of a
-// single concrete path segment (whole-segment `{param}` plus common embedded
-// suffix/prefix variants such as `{param}.json` or `prefix-{param}`).
-func segmentParamVariants(seg string) []string {
-	if seg == "" || seg == "{param}" {
-		return nil
-	}
-	variants := []string{"{param}"}
-	seen := map[string]struct{}{"{param}": {}}
-	add := func(v string) {
-		if v == "" || v == seg {
-			return
-		}
-		if _, dup := seen[v]; dup {
-			return
-		}
-		seen[v] = struct{}{}
-		variants = append(variants, v)
-	}
-	if lastDot := strings.LastIndexByte(seg, '.'); lastDot > 0 && lastDot < len(seg)-1 {
-		add("{param}" + seg[lastDot:])
-	}
-	if firstDot := strings.IndexByte(seg, '.'); firstDot > 0 && firstDot < len(seg)-1 {
-		add("{param}" + seg[firstDot:])
-	}
-	for _, sep := range []byte{'-', '_'} {
-		if idx := strings.IndexByte(seg, sep); idx > 0 && idx < len(seg)-1 {
-			add(seg[:idx+1] + "{param}")
-		}
-		if idx := strings.LastIndexByte(seg, sep); idx > 0 && idx < len(seg)-1 {
-			add("{param}" + seg[idx:])
-		}
-	}
-	return variants
-}
-
-func parameterizedPathCandidates(normPath string) []string {
-	cands, _ := parameterizedPathCandidatesWithCompleteness(normPath)
-	return cands
-}
-
-// parameterizedPathCandidatesWithCompleteness returns bounded `{param}`-substituted
-// provider path candidates for a normalized concrete path and reports whether
-// the returned set is exhaustive for whole-segment/embedded substitutions.
-func parameterizedPathCandidatesWithCompleteness(normPath string) ([]string, bool) {
-	if normPath == "" || normPath == "/" {
-		return nil, true
-	}
-	segs := strings.Split(strings.TrimPrefix(normPath, "/"), "/")
-	var concreteIdxs []int
-	for i, s := range segs {
-		if s != "" && s != "{param}" {
-			concreteIdxs = append(concreteIdxs, i)
-		}
-	}
-	k := len(concreteIdxs)
-	if k == 0 {
-		return nil, true
-	}
-	const maxCandidates = 128
-	buf := make([]string, len(segs))
-	seen := make(map[string]struct{}, 32)
-	var out []string
-	truncated := false
-	emit := func(path string) bool {
-		if path == normPath {
-			return true
-		}
-		if _, dup := seen[path]; dup {
-			return true
-		}
-		if len(out) >= maxCandidates {
-			truncated = true
-			return false
-		}
-		seen[path] = struct{}{}
-		out = append(out, path)
-		return true
-	}
-
-	embeddedSegCount := 0
-	for _, idx := range concreteIdxs {
-		copy(buf, segs)
-		variants := segmentParamVariants(segs[idx])
-		if len(variants) > 1 {
-			embeddedSegCount++
-		}
-		for _, v := range variants {
-			buf[idx] = v
-			if !emit("/" + strings.Join(buf, "/")) {
-				return out, false
-			}
-		}
-	}
-
-	if k <= 6 {
-		limit := 1 << k
-		for mask := 1; mask < limit; mask++ {
-			if mask&(mask-1) == 0 {
-				continue
-			}
-			copy(buf, segs)
-			for bit := 0; bit < k; bit++ {
-				if mask&(1<<bit) != 0 {
-					buf[concreteIdxs[bit]] = "{param}"
-				}
-			}
-			if !emit("/" + strings.Join(buf, "/")) {
-				return out, false
-			}
-		}
-		for _, idx := range concreteIdxs {
-			variants := segmentParamVariants(segs[idx])
-			if len(variants) <= 1 {
-				continue
-			}
-			for _, other := range concreteIdxs {
-				if other == idx {
-					continue
-				}
-				copy(buf, segs)
-				buf[other] = "{param}"
-				for _, v := range variants[1:] {
-					buf[idx] = v
-					if !emit("/" + strings.Join(buf, "/")) {
-						return out, false
-					}
-				}
-			}
-		}
-		// Multi-segment combinations of 2+ embedded-parameter segments (e.g.
-		// `/files/{param}.json/thumbs/{param}.png`) are not enumerated above;
-		// report complete=false so callers run the exact predicate fallback.
-		if embeddedSegCount >= 2 {
-			return out, false
-		}
-		return out, !truncated
-	}
-	// For >6 concrete segments, emit 2- and 3-segment substitutions up to the cap
-	// and mark complete=false so callers fall back to a provider scan for >3 params.
-	for i := 0; i < k; i++ {
-		copy(buf, segs)
-		buf[concreteIdxs[i]] = "{param}"
-		for j := i + 1; j < k; j++ {
-			buf[concreteIdxs[j]] = "{param}"
-			if !emit("/" + strings.Join(buf, "/")) {
-				return out, false
-			}
-			for l := j + 1; l < k; l++ {
-				buf[concreteIdxs[l]] = "{param}"
-				if !emit("/" + strings.Join(buf, "/")) {
-					return out, false
-				}
-				buf[concreteIdxs[l]] = segs[concreteIdxs[l]]
-			}
-			buf[concreteIdxs[j]] = segs[concreteIdxs[j]]
-		}
-	}
-	return out, false
 }
 
 func buildContractBridge(p, c ContractEndpoint, matchKind string, factor float64, opts CrossRepoMatchOptions) (ContractBridge, bool) {

@@ -508,4 +508,58 @@ fetch('/files/a.json/thumbs/b.webp');
 	if len(meLookup.Providers) != 1 || meLookup.Providers[0].HandlerName != "serveThumb" || len(meLookup.Bridges) != 1 {
 		t.Fatalf("expected serveThumb in LookupContract multi-embedded, got providers=%+v bridges=%+v", meLookup.Providers, meLookup.Bridges)
 	}
+
+	// Non-punctuation embedded prefix `/api/v:version/users` matching `/api/v42/users`,
+	// and deep 4-param subtree `GET /orgs/{org}/repos/{repo}/items/{item}/files/{path}/`
+	// matching `/orgs/acme/repos/repo/items/42/files/docs/report`.
+	resBackend := openContractSearchStore(t)
+	resFrontend := openContractSearchStore(t)
+	if err := resBackend.ReplaceFileContracts("v.js", ingestcontracts.ExtractHTTPFromSource("javascript", "v.js", []byte(`
+app.get('/api/v:version/users', listVersionedUsers);
+`))); err != nil {
+		t.Fatalf("store embedded-prefix backend: %v", err)
+	}
+	if err := resBackend.ReplaceFileContracts("deep_sub.go", ingestcontracts.ExtractHTTPFromSource("go", "deep_sub.go", []byte(`package api
+import "net/http"
+func mount(mux *http.ServeMux) {
+	mux.HandleFunc("GET /orgs/{org}/repos/{repo}/items/{item}/files/{path}/", serveDeepFiles)
+}
+`))); err != nil {
+		t.Fatalf("store deep-subtree backend: %v", err)
+	}
+	if err := resFrontend.ReplaceFileContracts("client.ts", ingestcontracts.ExtractHTTPFromSource("typescript", "client.ts", []byte(`
+fetch('/api/v42/users');
+fetch('/orgs/acme/repos/repo/items/42/files/docs/report');
+`))); err != nil {
+		t.Fatalf("store residual frontend: %v", err)
+	}
+	resStores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: resBackend},
+		{Repo: "acme/frontend", Store: resFrontend},
+	}
+	resReport, err := search.CrossRepoContractBridges(resStores, search.CrossRepoMatchOptions{})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges residual: %v", err)
+	}
+	foundV := false
+	foundDeepSub := false
+	for _, b := range resReport.Bridges {
+		if b.Provider.HandlerName == "listVersionedUsers" && b.Consumer.Path == "/api/v42/users" {
+			foundV = true
+		}
+		if b.Provider.HandlerName == "serveDeepFiles" && b.Consumer.Path == "/orgs/acme/repos/repo/items/42/files/docs/report" && b.MatchKind == "subtree" {
+			foundDeepSub = true
+		}
+	}
+	if !foundV || !foundDeepSub {
+		t.Fatalf("expected residual bridges for /api/v42/users and deep 4-param subtree, got %+v", resReport.Bridges)
+	}
+	vLookup, err := search.LookupContract(resStores, "GET", "/api/v42/users")
+	if err != nil || len(vLookup.Providers) != 1 || len(vLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(/api/v42/users) match, err=%v providers=%+v bridges=%+v", err, vLookup.Providers, vLookup.Bridges)
+	}
+	dsLookup, err := search.LookupContract(resStores, "GET", "/orgs/acme/repos/repo/items/42/files/docs/report")
+	if err != nil || len(dsLookup.Providers) != 1 || len(dsLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(deep subtree) match, err=%v providers=%+v bridges=%+v", err, dsLookup.Providers, dsLookup.Bridges)
+	}
 }
