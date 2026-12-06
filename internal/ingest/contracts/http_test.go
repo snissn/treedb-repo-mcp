@@ -3079,4 +3079,24 @@ router.get('/users', listUsers);
 	if dfrRGot := ExtractHTTPFromSource("javascript", "deferred_fn_router.js", deferredFnRouter); len(dfrRGot) != 1 || dfrRGot[0].Role != RoleProvider || dfrRGot[0].Path != "/users" {
 		t.Fatalf("expected deferred function axios assignment not to suppress outer Express router provider, got %+v", dfrRGot)
 	}
+
+	// Same-file `axios.defaults.baseURL` applies to subsequent axios calls (and dynamic defaults omit).
+	axiosDefaults := []byte(`
+axios.defaults.baseURL = 'https://svc/api';
+axios.get('/users');
+axios.defaults.baseURL = envBase;
+axios.get('/orders');
+`)
+	if adGot := ExtractHTTPFromSource("javascript", "axios_defaults.js", axiosDefaults); len(adGot) != 1 || adGot[0].Path != "/api/users" {
+		t.Fatalf("expected static axios.defaults.baseURL -> /api/users and dynamic default omitted, got %+v", adGot)
+	}
+
+	// `var` client declarations remain active beyond ordinary blocks.
+	varBlockClient := []byte(`
+{ var api = axios.create(); }
+api.get('/users', { timeout: 1 });
+`)
+	if vbcGot := ExtractHTTPFromSource("javascript", "var_block_client.js", varBlockClient); len(vbcGot) != 0 {
+		t.Fatalf("expected block-scoped var api = axios.create() to remain client outside block, got %+v", vbcGot)
+	}
 }

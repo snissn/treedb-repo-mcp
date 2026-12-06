@@ -1719,7 +1719,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 
 			if pat.framework == "axios" && pat.role == RoleConsumer && afterQuotePos >= 0 && !HasLeadingHTTPURLScheme(rawPath) && !strings.HasPrefix(strings.TrimSpace(rawPath), "//") {
 				verb := strings.ToLower(strings.TrimSpace(extractSubmatch(text, m, pat.methodGrp)))
-				if baseURL, hasBase, dynBase := resolveAxiosRequestBaseURL(text, afterQuotePos, verb); dynBase {
+				baseURL, hasBase, dynBase := resolveAxiosRequestBaseURL(text, afterQuotePos, verb)
+				if !hasBase && !dynBase {
+					baseURL, hasBase, dynBase = resolveAxiosDefaultBaseURL(text, inLiteral, matchStart)
+				}
+				if dynBase {
 					continue
 				} else if hasBase && baseURL != "" {
 					rawPath = strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(strings.TrimSpace(rawPath), "/")
@@ -5778,6 +5782,59 @@ type jsClientBinding struct {
 	isClient  bool
 }
 
+var axiosDefaultsBaseURLRE = regexp.MustCompile(`(?m)\baxios\.defaults\.baseURL\s*=\s*([^\n;]+)`)
+
+func resolveAxiosDefaultBaseURL(text string, inLiteral []bool, siteOffset int) (baseURL string, hasBase bool, dynamic bool) {
+	if !strings.Contains(text, "defaults") || !strings.Contains(text, "baseURL") {
+		return "", false, false
+	}
+	for _, m := range axiosDefaultsBaseURLRE.FindAllStringSubmatchIndex(text, -1) {
+		if m[0] >= siteOffset {
+			break
+		}
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
+			continue
+		}
+		rhs := strings.TrimSpace(text[m[2]:m[3]])
+		inQ := byte(0)
+		for i := 0; i < len(rhs); i++ {
+			c := rhs[i]
+			if inQ != 0 {
+				if c == '\\' && i+1 < len(rhs) {
+					i++
+					continue
+				}
+				if c == inQ {
+					inQ = 0
+				}
+				continue
+			}
+			if c == '\'' || c == '"' || c == '`' {
+				inQ = c
+			} else if c == '/' && i+1 < len(rhs) && rhs[i+1] == '/' {
+				rhs = strings.TrimSpace(rhs[:i])
+				break
+			}
+		}
+		if rhs == "undefined" || rhs == "null" {
+			baseURL = ""
+			hasBase = false
+			dynamic = false
+			continue
+		}
+		if lit, ok := parseStaticJSStringLiteral(rhs); ok {
+			baseURL = lit
+			hasBase = lit != ""
+			dynamic = false
+		} else {
+			baseURL = ""
+			hasBase = true
+			dynamic = true
+		}
+	}
+	return baseURL, hasBase, dynamic
+}
+
 // resolveAxiosRequestBaseURL inspects the optional config object argument of an
 // `axios.<verb>(url, [data,] config)` call for a `baseURL` property (last-write-wins).
 // For get/delete/head/options, config is arg 1; for post/put/patch, config is arg 2.
@@ -5874,7 +5931,7 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 // or function parameters of the same names so shadowing/nested scopes are
 // respected when checking a receiver at a specific offset.
 func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
-	clientRE := regexp.MustCompile(`(?m)(?:\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)|(?:^|[^.\w$])([A-Za-z_$][\w$]*))\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:axios\.create|ky\.(?:create|extend)|got\.extend|ofetch\.create|superagent\.agent)\s*\(`)
+	clientRE := regexp.MustCompile(`(?m)(?:\b(const|let|var)\s+([A-Za-z_$][\w$]*)|(?:^|[^.\w$])([A-Za-z_$][\w$]*))\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:axios\.create|ky\.(?:create|extend)|got\.extend|ofetch\.create|superagent\.agent)\s*\(`)
 	clientNames := make(map[string]bool)
 	var out []jsClientBinding
 	scopeEndFor := func(pos int) int {
@@ -5902,17 +5959,22 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 		name     string
 		pos      int
 		isDecl   bool
+		isVar    bool
 		isClient bool
 	}
 	var rawAssigns []rawAssign
 	for _, m := range clientRE.FindAllStringSubmatchIndex(text, -1) {
 		nameStart, nameEnd := -1, -1
 		isDecl := false
-		if len(m) >= 4 && m[2] >= 0 {
-			nameStart, nameEnd = m[2], m[3]
-			isDecl = true
-		} else if len(m) >= 6 && m[4] >= 0 {
+		isVar := false
+		if len(m) >= 6 && m[4] >= 0 {
 			nameStart, nameEnd = m[4], m[5]
+			isDecl = true
+			if m[2] >= 0 && text[m[2]:m[3]] == "var" {
+				isVar = true
+			}
+		} else if len(m) >= 8 && m[6] >= 0 {
+			nameStart, nameEnd = m[6], m[7]
 		}
 		if nameStart < 0 || (nameStart < len(inLiteral) && inLiteral[nameStart]) {
 			continue
@@ -5924,73 +5986,26 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			name:     name,
 			pos:      nameStart,
 			isDecl:   isDecl,
+			isVar:    isVar,
 			isClient: true,
 		})
 	}
 	if len(clientNames) == 0 {
 		return nil
 	}
-	// Collect all lexical variable declarations (including uninitialized `let api;`)
-	// for clientNames so plain assignments inside nested blocks inherit the owning
-	// binding's scope instead of expiring at the inner block's closing brace.
+	type fnBodySpan struct {
+		start int
+		end   int
+	}
+	var fnBodies []fnBodySpan
 	type lexicalDecl struct {
 		name     string
 		declPos  int
 		scopeEnd int
 	}
 	var decls []lexicalDecl
-	varDeclRE := regexp.MustCompile(`(?m)\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)`)
-	for _, m := range varDeclRE.FindAllStringSubmatchIndex(text, -1) {
-		if len(m) < 4 || m[2] < 0 || (m[2] < len(inLiteral) && inLiteral[m[2]]) {
-			continue
-		}
-		name := text[m[2]:m[3]]
-		if !clientNames[name] {
-			continue
-		}
-		decls = append(decls, lexicalDecl{
-			name:     name,
-			declPos:  m[2],
-			scopeEnd: scopeEndFor(m[2]),
-		})
-	}
-	// Record non-client declarations and plain reassignments of the same identifier
-	// names so an outer or inner Express router binding (or reassignment back to a
-	// router) is not masked by an unrelated client.
-	declRE := regexp.MustCompile(`(?m)(?:\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*=[^=>])`)
-	for _, m := range declRE.FindAllStringSubmatchIndex(text, -1) {
-		nameStart, nameEnd := -1, -1
-		isDecl := false
-		if len(m) >= 4 && m[2] >= 0 {
-			nameStart, nameEnd = m[2], m[3]
-			isDecl = true
-		} else if len(m) >= 6 && m[4] >= 0 {
-			nameStart, nameEnd = m[4], m[5]
-		}
-		if nameStart < 0 || (nameStart < len(inLiteral) && inLiteral[nameStart]) {
-			continue
-		}
-		if clientPos[nameStart] {
-			continue
-		}
-		name := text[nameStart:nameEnd]
-		if !clientNames[name] {
-			continue
-		}
-		rawAssigns = append(rawAssigns, rawAssign{
-			name:     name,
-			pos:      nameStart,
-			isDecl:   isDecl,
-			isClient: false,
-		})
-	}
-	type fnBodySpan struct {
-		start int
-		end   int
-	}
-	var fnBodies []fnBodySpan
-	// Also record function/arrow parameters that shadow a client name within their
-	// function body scope (e.g. `function install(api) { api.get('/users', h); }`).
+	// Record function/arrow bodies and parameters first so `var` hoisting and
+	// deferred-function scoping both know the exact enclosing function spans.
 	paramRE := regexp.MustCompile(`(?m)(?:\bfunction(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>)`)
 	for _, pm := range paramRE.FindAllStringSubmatchIndex(text, -1) {
 		if pm[0] < len(inLiteral) && inLiteral[pm[0]] {
@@ -6084,6 +6099,71 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			})
 		}
 	}
+	fnOrModuleScopeEndFor := func(pos int) int {
+		bestEnd := len(text)
+		for _, fb := range fnBodies {
+			if fb.start <= pos && pos < fb.end && fb.end < bestEnd {
+				bestEnd = fb.end
+			}
+		}
+		return bestEnd
+	}
+	// Collect all lexical variable declarations (including uninitialized `let api;`)
+	// for clientNames; `var` is function/module-scoped while `const`/`let` are block-scoped.
+	varDeclRE := regexp.MustCompile(`(?m)\b(const|let|var)\s+([A-Za-z_$][\w$]*)`)
+	for _, m := range varDeclRE.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 6 || m[4] < 0 || (m[4] < len(inLiteral) && inLiteral[m[4]]) {
+			continue
+		}
+		name := text[m[4]:m[5]]
+		if !clientNames[name] {
+			continue
+		}
+		se := scopeEndFor(m[4])
+		if text[m[2]:m[3]] == "var" {
+			se = fnOrModuleScopeEndFor(m[4])
+		}
+		decls = append(decls, lexicalDecl{
+			name:     name,
+			declPos:  m[4],
+			scopeEnd: se,
+		})
+	}
+	// Record non-client declarations and plain reassignments of the same identifier
+	// names so an outer or inner Express router binding (or reassignment back to a
+	// router) is not masked by an unrelated client.
+	declRE := regexp.MustCompile(`(?m)(?:\b(const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*=[^=>])`)
+	for _, m := range declRE.FindAllStringSubmatchIndex(text, -1) {
+		nameStart, nameEnd := -1, -1
+		isDecl := false
+		isVar := false
+		if len(m) >= 6 && m[4] >= 0 {
+			nameStart, nameEnd = m[4], m[5]
+			isDecl = true
+			if m[2] >= 0 && text[m[2]:m[3]] == "var" {
+				isVar = true
+			}
+		} else if len(m) >= 8 && m[6] >= 0 {
+			nameStart, nameEnd = m[6], m[7]
+		}
+		if nameStart < 0 || (nameStart < len(inLiteral) && inLiteral[nameStart]) {
+			continue
+		}
+		if clientPos[nameStart] {
+			continue
+		}
+		name := text[nameStart:nameEnd]
+		if !clientNames[name] {
+			continue
+		}
+		rawAssigns = append(rawAssigns, rawAssign{
+			name:     name,
+			pos:      nameStart,
+			isDecl:   isDecl,
+			isVar:    isVar,
+			isClient: false,
+		})
+	}
 	owningScopeEnd := func(name string, pos int) int {
 		bestDeclPos := -1
 		bestScopeEnd := len(text)
@@ -6106,8 +6186,13 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 		return bestScopeEnd
 	}
 	for _, a := range rawAssigns {
-		se := scopeEndFor(a.pos)
-		if !a.isDecl {
+		var se int
+		switch {
+		case a.isDecl && a.isVar:
+			se = fnOrModuleScopeEndFor(a.pos)
+		case a.isDecl:
+			se = scopeEndFor(a.pos)
+		default:
 			se = owningScopeEnd(a.name, a.pos)
 		}
 		out = append(out, jsClientBinding{
