@@ -1500,3 +1500,53 @@ fetch('/literal-after-getter', { get method() { return 'GET'; }, method: 'DELETE
 		}
 	}
 }
+
+func TestExtractHTTP_FastifyComputedPrefixAndFlaskConditionalMethods(t *testing.T) {
+	jsSrc := []byte(`
+fastify.register(async function (fastify) {
+	fastify.get('/users', listUsers);
+}, { ['prefix']: '/v1' });
+
+fastify.register(async function (fastify) {
+	fastify.get('/hidden', hiddenHandler);
+}, { prefix: '/v1', [dynKey]: '/v2' });
+`)
+	jsGot := ExtractHTTPFromSource("javascript", "server.js", jsSrc)
+	jsByID := make(map[string]HTTPContract, len(jsGot))
+	for _, c := range jsGot {
+		jsByID[c.ContractID] = c
+	}
+	if _, ok := jsByID["http::GET::/v1/users"]; !ok {
+		t.Fatalf("expected computed ['prefix']: '/v1' -> /v1/users, got %+v", jsGot)
+	}
+	for _, bad := range []string{"http::GET::/users", "http::GET::/v1/hidden", "http::GET::/hidden"} {
+		if _, found := jsByID[bad]; found {
+			t.Fatalf("unexpected Fastify route %s in %+v", bad, jsGot)
+		}
+	}
+
+	pySrc := []byte(`
+@app.route('/orders', methods=['GET'] if False else ['POST'])
+def conditional_orders():
+    return {}
+
+@app.route('/items', methods=['POST', 'PATCH'])
+def literal_items():
+    return {}
+`)
+	pyGot := ExtractHTTPFromSource("python", "app.py", pySrc)
+	pyByID := make(map[string]HTTPContract, len(pyGot))
+	for _, c := range pyGot {
+		pyByID[c.ContractID] = c
+	}
+	for _, want := range []string{"http::POST::/items", "http::PATCH::/items"} {
+		if _, ok := pyByID[want]; !ok {
+			t.Fatalf("expected literal Flask route %s in %+v", want, pyGot)
+		}
+	}
+	for _, bad := range []string{"http::GET::/orders", "http::POST::/orders"} {
+		if _, found := pyByID[bad]; found {
+			t.Fatalf("conditional Flask methods expression must be left unresolved, got %s in %+v", bad, pyGot)
+		}
+	}
+}

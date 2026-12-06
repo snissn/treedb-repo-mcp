@@ -1895,13 +1895,58 @@ func extractQuotedVerbs(val string) []string {
 	if !((open == '[' && closeCh == ']') || (open == '(' && closeCh == ')') || (open == '{' && closeCh == '}')) {
 		return nil
 	}
-	matches := quotedVerbRE.FindAllStringSubmatch(val[1:len(val)-1], -1)
-	if len(matches) == 0 {
+	// Verify the opening delimiter matches the very last character (rejects
+	// compound expressions such as `['GET'] if False else ['POST']`).
+	depth := 0
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c == '\'' || c == '"' {
+			q := c
+			i++
+			for i < len(val) {
+				if val[i] == '\\' && i+1 < len(val) {
+					i += 2
+					continue
+				}
+				if val[i] == q {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == open {
+			depth++
+		} else if c == closeCh {
+			depth--
+			if depth == 0 && i != len(val)-1 {
+				return nil
+			}
+		}
+	}
+	if depth != 0 {
 		return nil
 	}
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		out = append(out, m[1])
+	// Every non-empty element must be a single static quoted HTTP verb literal.
+	segs := splitTopLevelComma(val[1 : len(val)-1])
+	var out []string
+	for _, seg := range segs {
+		s := strings.TrimSpace(seg)
+		if s == "" {
+			continue
+		}
+		verb, ok := parseStaticPythonStringLiteral(s)
+		if !ok {
+			return nil
+		}
+		verb = strings.TrimSpace(verb)
+		if verb == "" || !pyIdentRE.MatchString(verb) {
+			return nil
+		}
+		out = append(out, verb)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -3033,6 +3078,28 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 			continue
 		}
 		key := strings.TrimSpace(seg[:colon])
+		if strings.HasPrefix(key, "[") && strings.HasSuffix(key, "]") {
+			innerKey := strings.TrimSpace(key[1 : len(key)-1])
+			if staticKey, ok := parseStaticJSStringLiteral(innerKey); ok {
+				if staticKey == "prefix" {
+					valExpr := strings.TrimSpace(seg[colon+1:])
+					if val, ok := parseStaticJSStringLiteral(valExpr); ok {
+						prefix = strings.TrimSpace(val)
+						hasPrefix = true
+						dynamic = false
+					} else {
+						dynamic = true
+						hasPrefix = false
+						prefix = ""
+					}
+				}
+			} else {
+				dynamic = true
+				hasPrefix = false
+				prefix = ""
+			}
+			continue
+		}
 		if key == "prefix" || key == "'prefix'" || key == `"prefix"` {
 			valExpr := strings.TrimSpace(seg[colon+1:])
 			if val, ok := parseStaticJSStringLiteral(valExpr); ok {
