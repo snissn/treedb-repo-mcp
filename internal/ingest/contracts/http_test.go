@@ -2301,4 +2301,16 @@ func register(r *gin.Engine) {
 	if len(femvGot) != 1 || femvGot[0].Method != "POST" {
 		t.Fatalf("expected decoded fetch method '\\x50OST' -> POST, got %+v", femvGot)
 	}
+
+	// JS function parameter shadowing a mounted Express router must not leak outer prefix.
+	jsParamShadow := []byte(`
+const router = Router();
+app.use('/v1', router);
+function install(router) {
+  router.get('/users', listUsers);
+}
+`)
+	if jpsGot := ExtractHTTPFromSource("javascript", "js_param_shadow.js", jsParamShadow); len(jpsGot) != 0 {
+		t.Fatalf("JS parameter shadowing mounted Express router must not fabricate /v1/users, got %+v", jpsGot)
+	}
 }

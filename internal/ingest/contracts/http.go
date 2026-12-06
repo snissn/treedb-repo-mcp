@@ -3433,6 +3433,37 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 				mountsByTarget[name] = []mountEdge{{dynamic: true}}
 			}
 		}
+		// Also mark any mounted router name shadowed by a JS/TS function or arrow
+		// parameter (e.g. `function install(router) { router.get('/users', h); }`)
+		// as ambiguous/dynamic so outer mount prefixes cannot leak into helpers.
+		jsParamRE := regexp.MustCompile(`(?m)(?:\bfunction(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>)`)
+		for _, pm := range jsParamRE.FindAllStringSubmatchIndex(text, -1) {
+			if pm[0] < len(inLiteral) && inLiteral[pm[0]] {
+				continue
+			}
+			params := ""
+			if len(pm) >= 4 && pm[2] >= 0 {
+				params = text[pm[2]:pm[3]]
+			} else if len(pm) >= 6 && pm[4] >= 0 {
+				params = text[pm[4]:pm[5]]
+			} else if len(pm) >= 8 && pm[6] >= 0 {
+				params = text[pm[6]:pm[7]]
+			}
+			for _, seg := range splitTopLevelComma(params) {
+				p := strings.TrimSpace(seg)
+				if eq := strings.IndexByte(p, '='); eq >= 0 {
+					p = strings.TrimSpace(p[:eq])
+				}
+				if colon := strings.IndexByte(p, ':'); colon >= 0 {
+					p = strings.TrimSpace(p[:colon])
+				}
+				p = strings.TrimPrefix(p, "...")
+				p = strings.TrimSpace(p)
+				if _, mounted := mountsByTarget[p]; mounted {
+					mountsByTarget[p] = []mountEdge{{dynamic: true}}
+				}
+			}
+		}
 	}
 
 	resolved := make(map[string]expressRouterPrefix)
