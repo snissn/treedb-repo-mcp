@@ -2200,4 +2200,21 @@ fastify.register(async function (parent) {
 	if got, _ := NormalizeHTTPPath("/files/a%2fb"); got != "/files/a%2Fb" {
 		t.Fatalf("expected encoded slash %%2f preserved as %%2F, got %q", got)
 	}
+
+	// Named Fastify plugin registering another named Fastify plugin resolves deterministically.
+	fastifyNamedChain := []byte(`
+async function child(c) {
+  c.get('/users', listUsers);
+}
+async function parent(p) {
+  p.register(child, { prefix: '/inner' });
+}
+fastify.register(parent, { prefix: '/outer' });
+`)
+	for iter := 0; iter < 10; iter++ {
+		fncGot := ExtractHTTPFromSource("javascript", "named_chain.js", fastifyNamedChain)
+		if len(fncGot) != 1 || fncGot[0].ContractID != "http::GET::/outer/inner/users" {
+			t.Fatalf("iter %d: expected named->named Fastify plugin -> /outer/inner/users, got %+v", iter, fncGot)
+		}
+	}
 }

@@ -586,7 +586,16 @@ func (s *Store) ScanContractsByPathPrefixFunc(pathPrefix string, role ingestcont
 		return nil
 	}
 	normPrefix, _ := ingestcontracts.NormalizeHTTPPath(pathPrefix)
-	if normPrefix == "/" {
+	return s.ScanContractsByNormalizedPathPrefixFunc(normPrefix, role, fn)
+}
+
+// ScanContractsByNormalizedPathPrefixFunc is like ScanContractsByPathPrefixFunc
+// but assumes normPrefix is already normalized (avoiding double percent-decoding).
+func (s *Store) ScanContractsByNormalizedPathPrefixFunc(normPrefix string, role ingestcontracts.Role, fn func(HTTPContract) (bool, error)) error {
+	if s == nil || fn == nil {
+		return nil
+	}
+	if normPrefix == "" || normPrefix == "/" {
 		return s.ScanContractsFunc(role, fn)
 	}
 	prefix := make([]byte, 0, 2+len(normPrefix))

@@ -106,6 +106,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	rawQuery := strings.TrimSpace(qMethod + " " + qPath)
 
 	// Allow callers to pass a canonical "http::METHOD::/path" in rawPath.
+	// Canonical IDs already contain a normalized path and must not be
+	// normalized a second time (which would double-decode literal `%20`, etc.).
+	isCanonicalID := false
 	if strings.HasPrefix(qPath, "http::") {
 		parts := strings.SplitN(qPath, "::", 3)
 		if len(parts) == 3 {
@@ -113,10 +116,14 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				qMethod = parts[1]
 			}
 			qPath = parts[2]
+			isCanonicalID = true
 		}
 	}
 
-	normPath, _ := ingestcontracts.NormalizeHTTPPath(qPath)
+	normPath := qPath
+	if !isCanonicalID {
+		normPath, _ = ingestcontracts.NormalizeHTTPPath(qPath)
+	}
 	normMethod := ""
 	if qMethod != "" {
 		normMethod = ingestcontracts.NormalizeHTTPMethod(qMethod)
@@ -262,7 +269,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			if rs.Store == nil {
 				continue
 			}
-			if scanErr := rs.Store.ScanContractsByPathPrefixFunc(scanPrefix, ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
+			if scanErr := rs.Store.ScanContractsByNormalizedPathPrefixFunc(scanPrefix, ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
 				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
 					return true, nil
 				}

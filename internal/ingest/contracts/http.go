@@ -3610,32 +3610,19 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 			dynamic:    dynamic,
 		})
 	}
-	for pluginName, regs := range namedPluginRegs {
-		if len(regs) == 0 {
-			continue
-		}
-		effectiveReg := func(r namedPluginReg) (string, bool) {
-			effPrefix := r.prefix
-			effDyn := r.dynamic
-			if parentPrefix, matched, parentDyn := enclosingFastifyPrefixForReceiver(scopes, r.callPos, r.parentRecv); matched {
-				if parentDyn {
-					effDyn = true
-					effPrefix = ""
-				} else if !effDyn && parentPrefix != "" {
-					effPrefix = joinRoutePrefix(parentPrefix, effPrefix)
-				}
-			}
-			return effPrefix, effDyn
-		}
-		mergedPrefix, mergedDynamic := effectiveReg(regs[0])
-		for _, r := range regs[1:] {
-			ep, ed := effectiveReg(r)
-			if mergedDynamic || ed || ep != mergedPrefix {
-				mergedDynamic = true
-				mergedPrefix = ""
-				break
-			}
-		}
+	type namedPluginBody struct {
+		pluginName string
+		start      int
+		end        int
+		paramName  string
+	}
+	var namedBodies []namedPluginBody
+	namedPluginNames := make([]string, 0, len(namedPluginRegs))
+	for pluginName := range namedPluginRegs {
+		namedPluginNames = append(namedPluginNames, pluginName)
+	}
+	sort.Strings(namedPluginNames)
+	for _, pluginName := range namedPluginNames {
 		quoted := regexp.QuoteMeta(pluginName)
 		fnRE := regexp.MustCompile(`(?m)(?:\b(?:async\s+)?function\s+` + quoted + `\s*\(([^)]*)\)[^{;\n]*\{|\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:async\s*)?(?:function\s*)?\(([^)]*)\)\s*(?:=>)?\s*\{)`)
 		for _, fm := range fnRE.FindAllStringSubmatchIndex(text, -1) {
@@ -3657,14 +3644,100 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 			if paramName == "" {
 				continue
 			}
-			scopes = append(scopes, fastifyRegisterScope{
-				start:     bodyStart,
-				end:       bodyEnd,
-				paramName: paramName,
-				prefix:    mergedPrefix,
-				dynamic:   mergedDynamic,
+			namedBodies = append(namedBodies, namedPluginBody{
+				pluginName: pluginName,
+				start:      bodyStart,
+				end:        bodyEnd,
+				paramName:  paramName,
 			})
 		}
+	}
+
+	type resolvedNamed struct {
+		prefix  string
+		dynamic bool
+	}
+	resolvedNamedMap := make(map[string]resolvedNamed, len(namedPluginNames))
+	visitingNamed := make(map[string]bool)
+
+	var resolveNamed func(pluginName string) resolvedNamed
+	resolveNamed = func(pluginName string) resolvedNamed {
+		if res, ok := resolvedNamedMap[pluginName]; ok {
+			return res
+		}
+		if visitingNamed[pluginName] {
+			return resolvedNamed{dynamic: true}
+		}
+		visitingNamed[pluginName] = true
+		defer delete(visitingNamed, pluginName)
+
+		regs := namedPluginRegs[pluginName]
+		if len(regs) == 0 {
+			res := resolvedNamed{}
+			resolvedNamedMap[pluginName] = res
+			return res
+		}
+		effectiveReg := func(r namedPluginReg) (string, bool) {
+			effPrefix := r.prefix
+			effDyn := r.dynamic
+			// Check enclosing inline scopes first, then enclosing named plugin bodies
+			// (innermost first) so named->named plugin chains resolve deterministically.
+			bestParentStart := -1
+			parentPrefix := ""
+			parentDyn := false
+			matchedParent := false
+			if ip, matched, idyn := enclosingFastifyPrefixForReceiver(scopes, r.callPos, r.parentRecv); matched {
+				matchedParent = true
+				parentPrefix = ip
+				parentDyn = idyn
+				for _, sc := range scopes {
+					if r.callPos >= sc.start && r.callPos <= sc.end && sc.paramName == r.parentRecv && sc.start > bestParentStart {
+						bestParentStart = sc.start
+					}
+				}
+			}
+			for _, nb := range namedBodies {
+				if r.callPos >= nb.start && r.callPos <= nb.end && nb.paramName == r.parentRecv && nb.start > bestParentStart {
+					bestParentStart = nb.start
+					pr := resolveNamed(nb.pluginName)
+					matchedParent = true
+					parentPrefix = pr.prefix
+					parentDyn = pr.dynamic
+				}
+			}
+			if matchedParent {
+				if parentDyn {
+					effDyn = true
+					effPrefix = ""
+				} else if !effDyn && parentPrefix != "" {
+					effPrefix = joinRoutePrefix(parentPrefix, effPrefix)
+				}
+			}
+			return effPrefix, effDyn
+		}
+		mergedPrefix, mergedDynamic := effectiveReg(regs[0])
+		for _, r := range regs[1:] {
+			ep, ed := effectiveReg(r)
+			if mergedDynamic || ed || ep != mergedPrefix {
+				mergedDynamic = true
+				mergedPrefix = ""
+				break
+			}
+		}
+		res := resolvedNamed{prefix: mergedPrefix, dynamic: mergedDynamic}
+		resolvedNamedMap[pluginName] = res
+		return res
+	}
+
+	for _, nb := range namedBodies {
+		res := resolveNamed(nb.pluginName)
+		scopes = append(scopes, fastifyRegisterScope{
+			start:     nb.start,
+			end:       nb.end,
+			paramName: nb.paramName,
+			prefix:    res.prefix,
+			dynamic:   res.dynamic,
+		})
 	}
 	return scopes
 }
