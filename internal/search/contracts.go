@@ -125,7 +125,11 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 
 	normPath := qPath
 	if !isCanonicalID {
-		normPath, _ = ingestcontracts.NormalizeHTTPPath(qPath)
+		if strings.Contains(qPath, "://") || strings.HasPrefix(qPath, "//") {
+			normPath, _ = ingestcontracts.NormalizeHTTPURL(qPath)
+		} else {
+			normPath, _ = ingestcontracts.NormalizeHTTPPath(qPath)
+		}
 	}
 	normMethod := ""
 	if qMethod != "" {
@@ -629,7 +633,10 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 // requests (Go net/http ServeMux, Python Flask, Express, and Fastify v4+ default
 // `exposeHeadRoutes: true` all do this automatically).
 func providerGetServesHead(p store.HTTPContract) bool {
-	return p.Method == "GET" && (p.Framework == "net/http" || p.Framework == "flask" || p.Framework == "express" || p.Framework == "fastify")
+	if p.NoImplicitHead || p.Method != "GET" {
+		return false
+	}
+	return p.Framework == "net/http" || p.Framework == "flask" || p.Framework == "express" || p.Framework == "fastify"
 }
 
 func exactMethodMatch(p, c store.HTTPContract) (matchKind string, factor float64, ok bool) {

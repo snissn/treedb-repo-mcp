@@ -701,4 +701,43 @@ fetch('/health', { method: 'HEAD' });
 	if err != nil || len(fastifyReport.Bridges) != 1 {
 		t.Fatalf("expected 1 Fastify GET->HEAD bridge, err=%v bridges=%+v", err, fastifyReport.Bridges)
 	}
+
+	// Fastify route-level `exposeHeadRoute: false` opts out of implicit HEAD matching.
+	fastifyOptOutBackend := openContractSearchStore(t)
+	fastifyOptOutClient := openContractSearchStore(t)
+	if err := fastifyOptOutBackend.ReplaceFileContracts("server.js", ingestcontracts.ExtractHTTPFromSource("javascript", "server.js", []byte(`
+fastify.get('/users', { exposeHeadRoute: false }, listUsers);
+`))); err != nil {
+		t.Fatalf("store fastify opt-out backend: %v", err)
+	}
+	if err := fastifyOptOutClient.ReplaceFileContracts("probe.js", ingestcontracts.ExtractHTTPFromSource("javascript", "probe.js", []byte(`
+fetch('/users', { method: 'HEAD' });
+`))); err != nil {
+		t.Fatalf("store fastify opt-out client: %v", err)
+	}
+	optOutStores := []search.RepoContractStore{
+		{Repo: "acme/fastify-optout", Store: fastifyOptOutBackend},
+		{Repo: "acme/probe", Store: fastifyOptOutClient},
+	}
+	optOutReport, err := search.CrossRepoContractBridges(optOutStores, search.CrossRepoMatchOptions{Method: "HEAD"})
+	if err != nil || len(optOutReport.Bridges) != 0 {
+		t.Fatalf("expected 0 bridges when exposeHeadRoute: false, err=%v bridges=%+v", err, optOutReport.Bridges)
+	}
+
+	// Concrete URL query in LookupContract preserves literal colons (https://svc/urn:uuid -> /urn:uuid).
+	urnStore := openContractSearchStore(t)
+	if err := urnStore.ReplaceFileContracts("urn.go", ingestcontracts.ExtractHTTPFromSource("go", "urn.go", []byte(`package api
+import "net/http"
+func init() {
+	http.HandleFunc("GET /urn:uuid", handleUrn)
+	http.Get("https://svc/urn:uuid")
+}
+`))); err != nil {
+		t.Fatalf("store urn contracts: %v", err)
+	}
+	urnLookup, err := search.LookupContract([]search.RepoContractStore{{Repo: "acme/urn", Store: urnStore}}, "GET", "https://svc/urn:uuid")
+	if err != nil || len(urnLookup.Providers) != 1 || len(urnLookup.Consumers) != 1 || len(urnLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET https://svc/urn:uuid) to find provider+consumer+bridge, err=%v providers=%+v consumers=%+v bridges=%+v",
+			err, urnLookup.Providers, urnLookup.Consumers, urnLookup.Bridges)
+	}
 }

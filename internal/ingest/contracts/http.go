@@ -48,8 +48,9 @@ type HTTPContract struct {
 	Line        int      `json:"line"` // 1-based inclusive
 	SymbolName  string   `json:"symbol_name,omitempty"`
 	HandlerName string   `json:"handler_name,omitempty"`
-	Confidence  float64  `json:"confidence"` // 0.0 - 1.0
-	Subtree     bool     `json:"subtree,omitempty"`
+	Confidence     float64  `json:"confidence"` // 0.0 - 1.0
+	Subtree        bool     `json:"subtree,omitempty"`
+	NoImplicitHead bool     `json:"no_implicit_head,omitempty"`
 }
 
 // CanonicalContractID builds the canonical HTTP contract identifier
@@ -150,6 +151,13 @@ func extractLeadingScheme(s string) (scheme, rest string, ok bool) {
 //   - Collapses duplicate slashes, ensures a leading '/', and trims trailing '/' (except root).
 func NormalizeHTTPPath(raw string) (string, []string) {
 	return normalizeHTTPPath(raw, true, false)
+}
+
+// NormalizeHTTPURL normalizes a concrete consumer URL (e.g.
+// "https://svc/urn:uuid"), preserving literal colons and angle brackets while
+// still stripping scheme/authority/query and normalizing brace interpolations.
+func NormalizeHTTPURL(raw string) (string, []string) {
+	return normalizeHTTPPath(raw, true, true)
 }
 
 func normalizeHTTPPath(raw string, stripQuery, braceOnlyParams bool) (string, []string) {
@@ -1170,24 +1178,30 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 
+			noImplicitHead := false
+			if framework == "fastify" && pat.role == RoleProvider && afterQuotePos >= 0 {
+				noImplicitHead = fastifyRouteDisablesHead(text, inLiteral, afterQuotePos)
+			}
+
 			for _, method := range methods {
 				method = NormalizeHTTPMethod(method)
 				cid := CanonicalContractID(method, normPath)
 				c := HTTPContract{
-					ContractID:  cid,
-					Method:      method,
-					Path:        normPath,
-					RawPath:     rawPath,
-					ParamNames:  paramNames,
-					Role:        pat.role,
-					Framework:   framework,
-					Lang:        normLang,
-					FilePath:    filePath,
-					Line:        lineNum,
-					SymbolName:  symName,
-					HandlerName: handlerName,
-					Confidence:  confidence,
-					Subtree:     subtree,
+					ContractID:     cid,
+					Method:         method,
+					Path:           normPath,
+					RawPath:        rawPath,
+					ParamNames:     paramNames,
+					Role:           pat.role,
+					Framework:      framework,
+					Lang:           normLang,
+					FilePath:       filePath,
+					Line:           lineNum,
+					SymbolName:     symName,
+					HandlerName:    handlerName,
+					Confidence:     confidence,
+					Subtree:        subtree,
+					NoImplicitHead: noImplicitHead,
 				}
 				sitePos := matchStart
 				if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] >= 0 {
@@ -4862,6 +4876,46 @@ func inferPythonWebFramework(text string, inLiteral []bool, recv string) string 
 		return "fastapi"
 	}
 	return ""
+}
+
+// fastifyRouteDisablesHead reports whether a Fastify route registration opts
+// out of automatic sibling HEAD route generation via `{ exposeHeadRoute: false }`
+// (or server-wide `exposeHeadRoutes: false` when not overridden to `true`).
+func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int) bool {
+	if args, ok := scanBalancedCallArgs(text, afterQuotePos); ok {
+		segs := splitTopLevelComma(args)
+		if len(segs) >= 2 {
+			optArg := strings.TrimSpace(segs[1])
+			if isSingleBalancedJSObjectLiteral(optArg) {
+				inner := strings.TrimSpace(optArg[1 : len(optArg)-1])
+				for _, prop := range splitTopLevelComma(inner) {
+					prop = strings.TrimSpace(prop)
+					colon := strings.IndexByte(prop, ':')
+					if colon < 0 {
+						continue
+					}
+					key := strings.TrimSpace(prop[:colon])
+					if jsObjectKeyMatches(key, "exposeHeadRoute") {
+						val := strings.TrimSpace(prop[colon+1:])
+						if val == "false" {
+							return true
+						}
+						if val == "true" {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	serverOptOutRE := regexp.MustCompile(`\bexposeHeadRoutes\s*:\s*false\b`)
+	for _, loc := range serverOptOutRE.FindAllStringIndex(text, -1) {
+		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // scanQuotedLiteralEnd scans from the opening quote at openPos to one byte past
