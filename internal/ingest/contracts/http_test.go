@@ -2552,4 +2552,18 @@ api.get('/users', listUsers);
 	if jteGot[2].Path != "/users/{param}/files/$%7Blit%7D" || len(jteGot[2].ParamNames) != 1 || jteGot[2].ParamNames[0] != "userId" {
 		t.Fatalf("expected /users/{param}/files/$%%7Blit%%7D with ParamNames=[userId], got %+v", jteGot[2])
 	}
+
+	// JS template substitutions containing ternary `?` in absolute URLs and quoted
+	// braces/slashes (e.g. id.replace("}", "/")) must not prematurely truncate or split.
+	jsTplComplex := []byte("fetch(`https://svc/users/${active ? id : fallback}/details`);\nfetch(`/users/${id.replace(\"}\", \"/\")}`);\n")
+	jtcGot := ExtractHTTPFromSource("javascript", "tpl_complex.js", jsTplComplex)
+	if len(jtcGot) != 2 {
+		t.Fatalf("expected 2 complex JS template consumers, got %+v", jtcGot)
+	}
+	if jtcGot[0].Path != "/users/{param}/details" {
+		t.Fatalf("expected /users/{param}/details for absolute template ternary URL, got %+v", jtcGot[0])
+	}
+	if jtcGot[1].Path != "/users/{param}" {
+		t.Fatalf("expected /users/{param} for template expression with quoted brace, got %+v", jtcGot[1])
+	}
 }

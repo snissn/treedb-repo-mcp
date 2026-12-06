@@ -187,7 +187,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 		// before searching for the path slash so a query parameter containing "://"
 		// or "/" is never mistaken for the path.
 		if _, rest, ok := extractLeadingScheme(p); ok {
-			if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			if q := indexTopLevelQueryOrFragment(rest); q >= 0 {
 				rest = rest[:q]
 			}
 			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
@@ -197,7 +197,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 			}
 		} else if strings.HasPrefix(p, "//") && len(p) > 2 && p[2] != '/' {
 			rest := p[2:]
-			if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			if q := indexTopLevelQueryOrFragment(rest); q >= 0 {
 				rest = rest[:q]
 			}
 			host := rest
@@ -284,31 +284,15 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 				continue
 			}
 			if p[i] == '$' && i+1 < len(p) && p[i+1] == '{' {
-				depth := 1
-				j := i + 2
-				for j < len(p) && depth > 0 {
-					if p[j] == '\\' && j+1 < len(p) {
-						j += 2
-						continue
-					}
-					if p[j] == '{' {
-						depth++
-					} else if p[j] == '}' {
-						depth--
-					}
-					if depth > 0 {
-						j++
-					}
-				}
-				if depth == 0 {
+				if closeIdx := findMatchingExprBrace(p, i+1); closeIdx > i+1 {
 					flushLit(&b, p[litStart:i])
-					expr := strings.TrimSpace(p[i+2 : j])
+					expr := strings.TrimSpace(p[i+2 : closeIdx])
 					name := cleanParamExpr(expr)
 					if name != "" {
 						paramNames = append(paramNames, name)
 					}
 					b.WriteString("{param}")
-					i = j + 1
+					i = closeIdx + 1
 					litStart = i
 					continue
 				}
@@ -330,20 +314,8 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 					i += 2
 					continue
 				}
-				depth := 1
-				j := i + 1
-				for j < len(p) && depth > 0 {
-					if p[j] == '{' {
-						depth++
-					} else if p[j] == '}' {
-						depth--
-					}
-					if depth > 0 {
-						j++
-					}
-				}
-				if depth == 0 {
-					expr := strings.TrimSpace(p[i+1 : j])
+				if closeIdx := findMatchingExprBrace(p, i); closeIdx > i {
+					expr := strings.TrimSpace(p[i+1 : closeIdx])
 					if cut := strings.IndexAny(expr, "!:"); cut >= 0 {
 						expr = strings.TrimSpace(expr[:cut])
 					}
@@ -352,7 +324,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 						paramNames = append(paramNames, name)
 					}
 					b.WriteString("{param}")
-					i = j + 1
+					i = closeIdx + 1
 					continue
 				}
 				b.WriteString("%7B")
@@ -494,6 +466,57 @@ func canonicalizePercentEscapes(p string) string {
 	return b.String()
 }
 
+// findMatchingExprBrace locates the closing `}` matching the `{` at openBrace,
+// skipping quoted string literals ('...', "...", `...` with nested `${...}`)
+// and nested `{...}` blocks inside template/f-string expressions.
+func findMatchingExprBrace(s string, openBrace int) int {
+	if openBrace < 0 || openBrace >= len(s) || s[openBrace] != '{' {
+		return -1
+	}
+	depth := 1
+	for i := openBrace + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '\'', '"':
+			q := s[i]
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+					continue
+				}
+				if s[i] == q {
+					break
+				}
+			}
+		case '`':
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+					continue
+				}
+				if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+					if closeIdx := findMatchingExprBrace(s, i+1); closeIdx > i+1 {
+						i = closeIdx
+						continue
+					}
+				}
+				if s[i] == '`' {
+					break
+				}
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func indexTopLevelQueryOrFragment(p string) int {
 	braceDepth := 0
 	parenDepth := 0
@@ -504,6 +527,10 @@ func indexTopLevelQueryOrFragment(p string) int {
 		}
 		switch p[i] {
 		case '{':
+			if closeIdx := findMatchingExprBrace(p, i); closeIdx > i {
+				i = closeIdx
+				continue
+			}
 			braceDepth++
 		case '}':
 			if braceDepth > 0 {
