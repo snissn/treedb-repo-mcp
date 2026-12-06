@@ -1129,9 +1129,81 @@ func maskComments(src []byte, lang string) (string, []bool) {
 			blank(start, i)
 			continue
 		}
+		if isJS && c == '/' && isJSRegexStart(buf, i) {
+			if end, ok := scanJSRegexLiteral(buf, i); ok {
+				markLiteral(i, end)
+				i = end
+				continue
+			}
+		}
 		i++
 	}
 	return string(buf), inLiteral
+}
+
+func isJSRegexStart(buf []byte, pos int) bool {
+	j := pos - 1
+	for j >= 0 && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\r') {
+		j--
+	}
+	if j < 0 {
+		return true
+	}
+	prev := buf[j]
+	switch prev {
+	case '(', '[', '{', '}', ',', ';', ':', '=', '!', '&', '|', '?', '~', '^', '+', '-', '*', '%', '<', '>', '\n':
+		return true
+	}
+	if isIdentPart(prev) {
+		end := j + 1
+		for j >= 0 && isIdentPart(buf[j]) {
+			j--
+		}
+		kw := string(buf[j+1 : end])
+		switch kw {
+		case "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "await", "yield", "else", "do":
+			return true
+		}
+	}
+	return false
+}
+
+func scanJSRegexLiteral(buf []byte, start int) (int, bool) {
+	n := len(buf)
+	if start >= n || buf[start] != '/' {
+		return start, false
+	}
+	i := start + 1
+	if i >= n || buf[i] == '/' || buf[i] == '*' || buf[i] == '\n' {
+		return start, false
+	}
+	inClass := false
+	for i < n && buf[i] != '\n' {
+		c := buf[i]
+		if c == '\\' && i+1 < n && buf[i+1] != '\n' {
+			i += 2
+			continue
+		}
+		if c == '[' {
+			inClass = true
+			i++
+			continue
+		}
+		if c == ']' && inClass {
+			inClass = false
+			i++
+			continue
+		}
+		if c == '/' && !inClass {
+			i++
+			for i < n && ((buf[i] >= 'a' && buf[i] <= 'z') || (buf[i] >= 'A' && buf[i] <= 'Z')) {
+				i++
+			}
+			return i, true
+		}
+		i++
+	}
+	return start, false
 }
 
 func skipJSString(text string, i int) int {
@@ -1234,11 +1306,15 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 		return "", 0, false
 	}
 
-	// Scan top-level properties of the options object literal.
+	// Scan all top-level properties of the options object literal (last-write-wins)
+	// so a later spread (`...options`) or overriding `method` property is not
+	// missed by an early return.
 	i++ // consume '{'
 	braceDepth = 1
 	parenDepth = 0
 	bracketDepth = 0
+	resolvedMethod := ""
+	hasExplicitMethod := false
 	sawDynamicMethod := false
 
 	for i < n && braceDepth > 0 {
@@ -1253,9 +1329,11 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 			i++
 			continue
 		}
-		// Spread properties (`{ ...opts }`) may supply a dynamic method.
+		// Spread properties (`{ ...opts }`) may override any earlier method.
 		if text[i] == '.' && i+2 < n && text[i+1] == '.' && text[i+2] == '.' {
 			sawDynamicMethod = true
+			hasExplicitMethod = false
+			resolvedMethod = ""
 		}
 
 		// Parse property key at top level of options object.
@@ -1284,6 +1362,7 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 		if isMethodKey {
 			if i < n && text[i] == ':' {
 				i = skipSpace(text, i+1)
+				matchedLiteral := false
 				if i < n && (text[i] == '\'' || text[i] == '"' || text[i] == '`') {
 					q := text[i]
 					end := skipJSString(text, i)
@@ -1291,15 +1370,25 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 						val := strings.TrimSpace(text[i+1 : end-1])
 						if q != '`' || !strings.Contains(val, "${") {
 							if val != "" && pyIdentRE.MatchString(val) {
-								return val, 0.90, true
+								resolvedMethod = val
+								hasExplicitMethod = true
+								sawDynamicMethod = false
+								matchedLiteral = true
 							}
 						}
 					}
+					i = end
 				}
-				sawDynamicMethod = true
+				if !matchedLiteral {
+					sawDynamicMethod = true
+					hasExplicitMethod = false
+					resolvedMethod = ""
+				}
 			} else if i < n && (text[i] == ',' || text[i] == '}' || text[i] == '=') {
 				// Shorthand `{ method }` has a dynamic value.
 				sawDynamicMethod = true
+				hasExplicitMethod = false
+				resolvedMethod = ""
 			}
 		}
 
@@ -1343,6 +1432,9 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 
 	if sawDynamicMethod {
 		return "", 0, false
+	}
+	if hasExplicitMethod {
+		return resolvedMethod, 0.90, true
 	}
 	return "GET", 0.70, true
 }

@@ -737,3 +737,41 @@ func callGo(id string) {
 		}
 	}
 }
+
+func TestExtractHTTP_JSRegexBacktickAndFetchOptionsOverride(t *testing.T) {
+	tsSrc := []byte(`
+const re = /` + "`" + `/g;
+const reClass = /[` + "`" + `\/]/i;
+app.get('/live', handler);
+
+const options = { method: 'POST' };
+fetch('/overridden-by-spread', { method: 'GET', ...options });
+fetch('/overridden-by-literal', { ...options, method: 'POST' });
+fetch('/overridden-by-second', { method: 'GET', method: 'DELETE' });
+fetch('/overridden-by-dyn', { method: 'GET', method: dynVar });
+`)
+	got := ExtractHTTPFromSource("typescript", "app.ts", tsSrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[string(c.Role)+"::"+c.ContractID] = c
+	}
+
+	for _, want := range []string{
+		"provider::http::GET::/live",
+		"consumer::http::POST::/overridden-by-literal",
+		"consumer::http::DELETE::/overridden-by-second",
+	} {
+		if _, ok := byID[want]; !ok {
+			t.Fatalf("expected contract %s in %+v", want, got)
+		}
+	}
+	for _, bad := range []string{
+		"consumer::http::GET::/overridden-by-spread",
+		"consumer::http::GET::/overridden-by-dyn",
+		"consumer::http::GET::/overridden-by-second",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected false contract %s in %+v", bad, got)
+		}
+	}
+}
