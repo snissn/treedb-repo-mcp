@@ -103,9 +103,13 @@ var (
 	//   {id}, {id:regex}, {id...}
 	pathParamRE = regexp.MustCompile(`:([A-Za-z_]\w*)|<([A-Za-z_]\w*(?::[A-Za-z_]\w*)?)>|\{([^}]+)\}`)
 
-	// Go 1.22+ net/http ServeMux only recognizes brace-delimited wildcards ({id}, {id...});
-	// colons and angle brackets are literal path characters in ServeMux.
-	braceParamRE = regexp.MustCompile(`\{([^}]+)\}`)
+	// Go 1.22+ net/http ServeMux and FastAPI recognize brace-delimited wildcards ({id});
+	// Flask/Django recognize angle-bracket converters (<int:id>, <id>);
+	// Express/Fastify/Koa/NestJS recognize colon parameters (:id).
+	braceParamRE         = regexp.MustCompile(`\{([^}]+)\}`)
+	angleParamRE         = regexp.MustCompile(`<([A-Za-z_]\w*(?::[A-Za-z_]\w*)?)>`)
+	colonParamRE         = regexp.MustCompile(`:([A-Za-z_]\w*)`)
+	braceAndAngleParamRE = regexp.MustCompile(`<([A-Za-z_]\w*(?::[A-Za-z_]\w*)?)>|\{([^}]+)\}`)
 
 	// Multi-slash collapse.
 	multiSlashRE = regexp.MustCompile(`/+`)
@@ -156,6 +160,9 @@ type pathParamMode int
 const (
 	paramModeAll pathParamMode = iota
 	paramModeBraceOnly
+	paramModeAngleOnly
+	paramModeColonOnly
+	paramModeBraceAndAngle
 	paramModeJSTemplate
 	paramModePythonFString
 	paramModeLiteral
@@ -378,15 +385,31 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		// Normalize balanced brace-delimited route parameters with regex quantifiers
 		// (e.g. Chi `/users/{id:[0-9]{1,6}}` -> `/users/{id}`) and Express 4 inline
 		// parenthesized parameter constraints (e.g. `/users/:id([0-9]+)` -> `/users/:id`)
-		// before pathParamRE so constraints do not remain as literal path suffixes.
-		p = stripBalancedBraceParamConstraints(p)
-		if paramMode == paramModeAll {
+		// before paramRE so constraints do not remain as literal path suffixes.
+		if paramMode == paramModeAll || paramMode == paramModeBraceOnly || paramMode == paramModeBraceAndAngle {
+			p = stripBalancedBraceParamConstraints(p)
+		}
+		if paramMode == paramModeAll || paramMode == paramModeColonOnly {
 			p = stripExpressColonParamConstraints(p)
+		}
+		// Frameworks whose route syntax does not treat `{...}` as a parameter
+		// (Flask/Django, Express/Fastify/Koa/NestJS) match literal braces, which
+		// are percent-encoded as %7B/%7D in consumer URLs.
+		if paramMode == paramModeAngleOnly || paramMode == paramModeColonOnly {
+			p = strings.ReplaceAll(p, "{", "%7B")
+			p = strings.ReplaceAll(p, "}", "%7D")
 		}
 
 		paramRE := pathParamRE
-		if paramMode == paramModeBraceOnly {
+		switch paramMode {
+		case paramModeBraceOnly:
 			paramRE = braceParamRE
+		case paramModeAngleOnly:
+			paramRE = angleParamRE
+		case paramModeColonOnly:
+			paramRE = colonParamRE
+		case paramModeBraceAndAngle:
+			paramRE = braceAndAngleParamRE
 		}
 		p = paramRE.ReplaceAllStringFunc(p, func(m string) string {
 			sub := paramRE.FindStringSubmatch(m)
@@ -1449,10 +1472,28 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				continue
 			}
 
+			if normLang == "python" && pat.role == RoleProvider && framework == "fastapi/flask" {
+				recv := extractPythonDecoratorReceiver(text, matchStart)
+				if fw := inferPythonWebFramework(text, inLiteral, recv); fw != "" {
+					framework = fw
+				}
+			}
+
 			isServeMuxProvider := pat.isNetHTTP && pat.role == RoleProvider
 			pMode := paramModeAll
 			if isServeMuxProvider {
 				pMode = paramModeBraceOnly
+			} else if pat.role == RoleProvider {
+				switch framework {
+				case "fastapi":
+					pMode = paramModeBraceOnly
+				case "flask", "django":
+					pMode = paramModeAngleOnly
+				case "fastapi/flask":
+					pMode = paramModeBraceAndAngle
+				case "express", "fastify", "koa", "nestjs":
+					pMode = paramModeColonOnly
+				}
 			} else if pat.role == RoleConsumer {
 				pMode = paramModeLiteral
 				if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] > 0 {
@@ -1531,13 +1572,6 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 
 			symName := resolveSymbolName(normLang, pat.role, lineNum, handlerName, lines, sortedSyms)
-
-			if normLang == "python" && pat.role == RoleProvider && framework == "fastapi/flask" {
-				recv := extractPythonDecoratorReceiver(text, matchStart)
-				if fw := inferPythonWebFramework(text, inLiteral, recv); fw != "" {
-					framework = fw
-				}
-			}
 
 			noImplicitHead := false
 			if framework == "fastify" && pat.role == RoleProvider && afterQuotePos >= 0 {
@@ -2914,11 +2948,21 @@ func joinRoutePrefix(prefix, sub string) string {
 	if p == "" {
 		return s
 	}
-	if s == "" || s == "/" {
+	if s == "" {
 		if strings.HasPrefix(p, "/") {
 			return p
 		}
 		return "/" + p
+	}
+	if s == "/" {
+		p = strings.TrimRight(p, "/")
+		if p == "" {
+			return "/"
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		return p + "/"
 	}
 	p = strings.TrimRight(p, "/")
 	s = strings.TrimLeft(s, "/")

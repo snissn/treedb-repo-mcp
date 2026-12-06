@@ -2691,4 +2691,49 @@ fetch('https://svc/a//b');
 	if len(fdsGot) != 3 || fdsGot[0].Path != "/a//b" || fdsGot[1].Path != "/a/b" || fdsGot[2].Path != "/a//b" {
 		t.Fatalf("expected Fastify /a//b and fetch /a/b vs /a//b to preserve duplicate slashes, got %+v", fdsGot)
 	}
+
+	// Router prefix joining distinguishes empty route suffix ("") from root slash ("/").
+	pyRouterSlash := []byte(`
+from fastapi import APIRouter
+router = APIRouter(prefix="/v1")
+
+@router.get("/")
+def list_v1():
+    return []
+
+@router.get("")
+def list_v1_noslash():
+    return []
+`)
+	prsGot := ExtractHTTPFromSource("python", "router_slash.py", pyRouterSlash)
+	if len(prsGot) != 2 || prsGot[0].Path != "/v1/" || prsGot[1].Path != "/v1" {
+		t.Fatalf("expected APIRouter('/v1') + '/' -> /v1/ and '' -> /v1, got %+v", prsGot)
+	}
+
+	// Framework-specific provider parameter syntax: FastAPI preserves literal `:search`,
+	// Flask preserves literal `:search` and `{lit}` as `%7Blit%7D`.
+	pyParamSyntax := []byte(`
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.post('/users:search')
+def search_users():
+    return []
+`)
+	ppsGot := ExtractHTTPFromSource("python", "fastapi_colon.py", pyParamSyntax)
+	if len(ppsGot) != 1 || ppsGot[0].Path != "/users:search" {
+		t.Fatalf("expected FastAPI /users:search to preserve literal colon, got %+v", ppsGot)
+	}
+	flaskBraceLit := []byte(`
+from flask import Flask
+app = Flask(__name__)
+
+@app.get('/files/{lit}')
+def get_lit():
+    return {}
+`)
+	fblGot := ExtractHTTPFromSource("python", "flask_brace.py", flaskBraceLit)
+	if len(fblGot) != 1 || fblGot[0].Path != "/files/%7Blit%7D" {
+		t.Fatalf("expected Flask /files/{lit} to preserve literal braces as %%7Blit%%7D, got %+v", fblGot)
+	}
 }
