@@ -1292,9 +1292,10 @@ func (m *MultiDaemon) runBackfillWorker(ctx context.Context) {
 						mr.EmbedStatus.SetProgress(done, total)
 						m.RecordEmbedBackfillProgress(mr.Name, "code", done, total)
 					})
+					bfCanceled := bfCtx.Err() != nil
 					bfCancel()
 					if err != nil {
-						if bfCtx.Err() == nil {
+						if !bfCanceled {
 							m.logf("[%s] background GPU embedding backfill error: %v", mr.Name, err)
 							mr.EmbedStatus.SetState("error", err.Error())
 						}

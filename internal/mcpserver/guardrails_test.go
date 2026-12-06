@@ -51,6 +51,7 @@ func TestMCPRegisterRepo_SyncGitHubSchemaAndDefaults(t *testing.T) {
 	overrideDir := filepath.Join(tmp, "override")
 	initGuardrailsGitRepo(t, overrideDir)
 
+	t.Setenv("GITHUB_TOKEN", "test-token")
 	stubGH, err := ingest.NewGitHubClient("http://127.0.0.1:1/graphql")
 	if err != nil {
 		t.Fatalf("NewGitHubClient: %v", err)

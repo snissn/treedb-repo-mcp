@@ -34,6 +34,7 @@ func TestRegisterRepo_SyncGitHubDefaultsAndOverrides(t *testing.T) {
 
 	// Provide a stub GitHubClient pointing at an invalid endpoint so tests never
 	// hit the real GitHub API; DisableGitHub=false is verified via resolved config.
+	t.Setenv("GITHUB_TOKEN", "test-token")
 	stubGH, err := ingest.NewGitHubClient("http://127.0.0.1:1/graphql")
 	if err != nil {
 		t.Fatalf("NewGitHubClient: %v", err)
@@ -346,6 +347,7 @@ func TestRemoveRepo_CancelsInFlightSyncPromptly(t *testing.T) {
 	runawayRepo := filepath.Join(tmp, "runaway")
 	initTestGitRepo(t, runawayRepo, map[string]string{"README.md": "# runaway\n"})
 
+	t.Setenv("GITHUB_TOKEN", "test-token")
 	stubGH, err := ingest.NewGitHubClient("http://127.0.0.1:1/graphql")
 	if err != nil {
 		t.Fatalf("NewGitHubClient: %v", err)
