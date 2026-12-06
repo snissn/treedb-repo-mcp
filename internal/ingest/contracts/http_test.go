@@ -2787,4 +2787,12 @@ def search_rest(rest: str):
 	if len(pfeGot) != 1 || pfeGot[0].Path != "/files/%7Bid%7D" {
 		t.Fatalf("expected Python f-string \\u007bid\\u007d -> /files/%%7Bid%%7D, got %+v", pfeGot)
 	}
+
+	// JS/TS template literal consumer URLs with nested template literals inside `${...}`
+	// must skip the nested backticks when locating the outer URL's closing delimiter.
+	jsNestedTpl := []byte("fetch(`/users/${id.replace(`x`, `y`)}/details`);\n")
+	jntGot := ExtractHTTPFromSource("javascript", "nested_tpl.js", jsNestedTpl)
+	if len(jntGot) != 1 || jntGot[0].Path != "/users/{param}/details" {
+		t.Fatalf("expected nested template literal consumer -> /users/{param}/details, got %+v", jntGot)
+	}
 }

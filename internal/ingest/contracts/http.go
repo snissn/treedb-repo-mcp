@@ -5581,17 +5581,36 @@ func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, 
 
 // scanQuotedLiteralEnd scans from the opening quote at openPos to one byte past
 // the matching closing delimiter, respecting backslash escapes (except in Go
-// raw backtick literals). Returns -1 if unterminated.
+// raw backtick literals) and skipping nested `${...}` / `{...}` replacement
+// expressions in JS/TS template literals and Python f-strings. Returns -1 if unterminated.
 func scanQuotedLiteralEnd(text string, openPos int, normLang string) int {
 	if openPos < 0 || openPos >= len(text) {
 		return -1
 	}
 	q := text[openPos]
 	rawBacktick := normLang == "go" && q == '`'
+	jsTpl := (normLang == "javascript" || normLang == "typescript") && q == '`'
+	pyFStr := normLang == "python" && isPythonFStringPrefix(text, openPos)
 	for i := openPos + 1; i < len(text); i++ {
 		if !rawBacktick && text[i] == '\\' && i+1 < len(text) {
 			i++
 			continue
+		}
+		if jsTpl && text[i] == '$' && i+1 < len(text) && text[i+1] == '{' {
+			if closeIdx := findMatchingExprBrace(text, i+1, true); closeIdx > i+1 {
+				i = closeIdx
+				continue
+			}
+		}
+		if pyFStr && text[i] == '{' {
+			if i+1 < len(text) && text[i+1] == '{' {
+				i++
+				continue
+			}
+			if closeIdx := findMatchingExprBrace(text, i, false); closeIdx > i {
+				i = closeIdx
+				continue
+			}
 		}
 		if text[i] == q {
 			return i + 1
