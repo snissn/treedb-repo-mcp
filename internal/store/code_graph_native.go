@@ -10,18 +10,36 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
 
+// Attribution: The precomputed depth-1/2/3 incoming reachability tier design
+// (reach_d1/d2/d3, bounded hub truncation marker, and atomic readiness
+// publication) is inspired by zzet/gortex/internal/reach (Apache-2.0).
+
 const (
-	nativeCGVersion    byte = 2
-	nativeCGFlagIsTest byte = 1 << 0
-	nativeCGSep        byte = 0x1f // ASCII unit separator (strictly < 0x20 printable UTF-8)
-	nativeCGSepPrev    byte = 0x1e // Immediate lexicographic predecessor of nativeCGSep
+	nativeCGVersion          byte = 2
+	nativeCGFlagIsTest       byte = 1 << 0
+	nativeCGSep              byte = 0x1f // ASCII unit separator (strictly < 0x20 printable UTF-8)
+	nativeCGSepPrev          byte = 0x1e // Immediate lexicographic predecessor of nativeCGSep
+	nativeCGReachVersion     byte = 1
+	nativeCGReachFlagTrunc   byte = 1 << 0
+	nativeCGReachEntryIsTest byte = 1 << 0
+
+	// DefaultCodeGraphReachCap caps total precomputed incoming reach entries
+	// across depths 1..3 per symbol so high-fan-in hubs never blow up build
+	// time or storage.
+	DefaultCodeGraphReachCap = 512
+	defaultReachFrontierCap  = 40
 )
 
-var nativeCGMetaDocID = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
+var (
+	nativeCGMetaDocID      = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
+	nativeCGReachMetaDocID = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'c', 'h'}
+	nativeReachGen         atomic.Uint64
+)
 
 // NativeCodeGraphEdge is a compact, zero-JSON AST call-graph edge stored
 // natively in TreeDB's index-free BSON collection `code_graph_adj`.
@@ -655,6 +673,7 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
+	nativeReachGen.Add(1)
 
 	oldIDs, err := s.collectNativeParentOwnedIDs(cleanupParents)
 	if err != nil {
@@ -768,13 +787,19 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			return err
 		}
 	}
+	// Invalidate precomputed reach index marker so readers never observe stale
+	// reach entries after incremental edge mutations.
+	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err == nil && found {
+		_, _ = s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID})
+	}
 	return nil
 }
 
 // MarkNativeCodeGraphReady writes the readiness marker even for repositories
 // with zero extracted edges so queries know the native `code_graph_adj`
 // collection is active and do not fall back to legacy RepoEdges. It also
-// reclaims any legacy v3 `\x00cg/` UserRoot keys on in-place upgrades.
+// reclaims any legacy v3 `\x00cg/` UserRoot keys on in-place upgrades and
+// builds the precomputed depth-3 incoming reachability index.
 func (s *Store) MarkNativeCodeGraphReady() error {
 	if s == nil || s.CodeGraphAdj == nil || s.readOnly {
 		return nil
@@ -785,6 +810,9 @@ func (s *Store) MarkNativeCodeGraphReady() error {
 		return err
 	}
 	s.cleanupLegacyUserRootCodeGraph()
+	if _, err := s.RebuildCodeGraphReachIndex(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -837,6 +865,7 @@ func (s *Store) ClearNativeCodeGraph() error {
 	if s == nil || s.CodeGraphAdj == nil || s.readOnly {
 		return nil
 	}
+	nativeReachGen.Add(1)
 	const batchSize = 4096
 	for {
 		ids := make([][]byte, 0, batchSize)
@@ -1000,4 +1029,516 @@ func (v *NativeGraphView) ScanCallees(
 		return err
 	}
 	return nil
+}
+
+// NativeReachEntry is one compact precomputed incoming-reachability entry
+// stored in a depth tier (D1, D2, or D3) of a NativeReachRecord.
+// Per-depth tiering and bounded hub truncation are inspired by
+// zzet/gortex/internal/reach (Apache-2.0).
+type NativeReachEntry struct {
+	CallerName          string
+	CallerQualifiedName string
+	CallerKind          string
+	CallerStartLine     int
+	CallerEndLine       int
+	CalleeName          string
+	CalleeQualifiedName string
+	Lang                string
+	Path                string
+	Line                int
+	Snippet             string
+	IsTest              bool
+}
+
+// NativeReachRecord holds precomputed depth-1, depth-2, and depth-3 incoming
+// reachability tiers for a single bare lowercase callee symbol.
+// Tiers are disjoint: each caller symbol (CallerQualifiedName@Path) appears
+// in at most one tier (its shortest hop distance from the seed).
+type NativeReachRecord struct {
+	D1        []NativeReachEntry
+	D2        []NativeReachEntry
+	D3        []NativeReachEntry
+	Truncated bool
+}
+
+// NativeReachStats summarizes a RebuildCodeGraphReachIndex pass.
+type NativeReachStats struct {
+	SymbolsIndexed   int
+	EntriesD1        int
+	EntriesD2        int
+	EntriesD3        int
+	TruncatedSymbols int
+}
+
+func appendNativeReachID(dst []byte, calleeLower string) []byte {
+	c := sanitizeKeyToken(calleeLower)
+	dst = append(dst, 'x', nativeCGSep)
+	dst = append(dst, c...)
+	return dst
+}
+
+func encodeNativeReachID(calleeLower string) []byte {
+	return appendNativeReachID(nil, calleeLower)
+}
+
+func encodeNativeReachRecord(dst []byte, rec NativeReachRecord) []byte {
+	dst = dst[:0]
+	var flags byte
+	if rec.Truncated {
+		flags |= nativeCGReachFlagTrunc
+	}
+	dst = append(dst, nativeCGReachVersion, flags)
+	tiers := [3][]NativeReachEntry{rec.D1, rec.D2, rec.D3}
+	for _, tier := range tiers {
+		dst = binary.AppendUvarint(dst, uint64(len(tier)))
+		for _, e := range tier {
+			var eFlags byte
+			if e.IsTest {
+				eFlags |= nativeCGReachEntryIsTest
+			}
+			dst = append(dst, eFlags)
+			dst = binary.AppendUvarint(dst, uint64(max(e.CallerStartLine, 0)))
+			dst = binary.AppendUvarint(dst, uint64(max(e.CallerEndLine, 0)))
+			dst = binary.AppendUvarint(dst, uint64(max(e.Line, 0)))
+			dst = appendUvarintString(dst, e.CallerName)
+			callerQual := e.CallerQualifiedName
+			if callerQual == e.CallerName {
+				callerQual = ""
+			}
+			dst = appendUvarintString(dst, callerQual)
+			dst = appendUvarintString(dst, e.CallerKind)
+			dst = appendUvarintString(dst, e.CalleeName)
+			calleeQual := e.CalleeQualifiedName
+			if calleeQual == e.CalleeName {
+				calleeQual = ""
+			}
+			dst = appendUvarintString(dst, calleeQual)
+			dst = appendUvarintString(dst, e.Lang)
+			dst = appendUvarintString(dst, e.Path)
+			dst = appendUvarintString(dst, e.Snippet)
+		}
+	}
+	return dst
+}
+
+func decodeNativeReachRecord(raw []byte) (NativeReachRecord, error) {
+	var rec NativeReachRecord
+	if len(raw) < 2 {
+		return rec, errors.New("short native code graph reach record")
+	}
+	if raw[0] != nativeCGReachVersion {
+		return rec, fmt.Errorf("unsupported native code graph reach version %d", raw[0])
+	}
+	rec.Truncated = raw[1]&nativeCGReachFlagTrunc != 0
+	pos := 2
+	var tiers [3][]NativeReachEntry
+	for t := 0; t < 3; t++ {
+		count, read := binary.Uvarint(raw[pos:])
+		if read <= 0 {
+			return rec, errors.New("corrupt native reach tier count")
+		}
+		pos += read
+		if count == 0 {
+			continue
+		}
+		entries := make([]NativeReachEntry, 0, min(count, 4096))
+		for i := uint64(0); i < count; i++ {
+			if pos >= len(raw) {
+				return rec, errors.New("truncated native reach entry flags")
+			}
+			e := NativeReachEntry{
+				IsTest: raw[pos]&nativeCGReachEntryIsTest != 0,
+			}
+			pos++
+			var n uint64
+			var r int
+			var err error
+			if n, r = binary.Uvarint(raw[pos:]); r <= 0 {
+				return rec, errors.New("corrupt native reach caller_start_line")
+			}
+			e.CallerStartLine = int(n)
+			pos += r
+			if n, r = binary.Uvarint(raw[pos:]); r <= 0 {
+				return rec, errors.New("corrupt native reach caller_end_line")
+			}
+			e.CallerEndLine = int(n)
+			pos += r
+			if n, r = binary.Uvarint(raw[pos:]); r <= 0 {
+				return rec, errors.New("corrupt native reach line")
+			}
+			e.Line = int(n)
+			pos += r
+			if e.CallerName, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			if e.CallerQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			if e.CallerQualifiedName == "" {
+				e.CallerQualifiedName = e.CallerName
+			}
+			if e.CallerKind, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			if e.CalleeName, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			if e.CalleeQualifiedName, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			if e.CalleeQualifiedName == "" {
+				e.CalleeQualifiedName = e.CalleeName
+			}
+			if e.Lang, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			if e.Path, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			if e.Snippet, pos, err = readUvarintString(raw, pos); err != nil {
+				return rec, err
+			}
+			entries = append(entries, e)
+		}
+		tiers[t] = entries
+	}
+	rec.D1 = tiers[0]
+	rec.D2 = tiers[1]
+	rec.D3 = tiers[2]
+	return rec, nil
+}
+
+func nativeBareSymbolName(sym string) string {
+	sym = strings.TrimSpace(sym)
+	for _, sep := range []string{"::", "."} {
+		if idx := strings.LastIndex(sym, sep); idx >= 0 && idx+len(sep) < len(sym) {
+			return sym[idx+len(sep):]
+		}
+	}
+	return sym
+}
+
+// HasCodeGraphReachIndex reports whether the precomputed depth-3 incoming
+// reachability index marker exists in `code_graph_adj`.
+func (s *Store) HasCodeGraphReachIndex() bool {
+	if s == nil || s.CodeGraphAdj == nil {
+		return false
+	}
+	_, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID)
+	return err == nil && found
+}
+
+// HasReachIndex reports whether the precomputed depth-3 incoming reachability
+// index marker exists in `code_graph_adj`.
+func (v *NativeGraphView) HasReachIndex() bool {
+	if v == nil || v.col == nil {
+		return false
+	}
+	_, found, err := getIntoWithRetry(v.col, nativeCGReachMetaDocID)
+	return err == nil && found
+}
+
+// GetCodeGraphReach performs an O(1) point lookup of the precomputed
+// depth-1/2/3 incoming reachability record for bare lowercase calleeLower.
+func (v *NativeGraphView) GetCodeGraphReach(calleeLower string) (NativeReachRecord, bool, error) {
+	if v == nil || v.col == nil || calleeLower == "" {
+		return NativeReachRecord{}, false, nil
+	}
+	id := encodeNativeReachID(calleeLower)
+	doc, found, err := getIntoWithRetry(v.col, id)
+	if err != nil || !found {
+		return NativeReachRecord{}, false, err
+	}
+	payload, err := unwrapBSONBinary(doc)
+	if err != nil {
+		return NativeReachRecord{}, false, err
+	}
+	rec, err := decodeNativeReachRecord(payload)
+	if err != nil {
+		return NativeReachRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// ClearCodeGraphReachIndex deletes the precomputed reachability records and
+// readiness marker from `code_graph_adj` while preserving adjacency edges.
+func (s *Store) ClearCodeGraphReachIndex() error {
+	if s == nil || s.CodeGraphAdj == nil || s.readOnly {
+		return nil
+	}
+	s.codeGraphMu.Lock()
+	defer s.codeGraphMu.Unlock()
+	nativeReachGen.Add(1)
+	return s.deleteAllReachRecordsLocked()
+}
+
+func (s *Store) deleteAllReachRecordsLocked() error {
+	var ids [][]byte
+	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err == nil && found {
+		ids = append(ids, append([]byte(nil), nativeCGReachMetaDocID...))
+	}
+	prefix := []byte{'x', nativeCGSep}
+	afterID := []byte{'x', nativeCGSepPrev}
+	_, err := s.CodeGraphAdj.ScanDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+		if !bytes.HasPrefix(rec.ID, prefix) {
+			return false, nil
+		}
+		ids = append(ids, append([]byte(nil), rec.ID...))
+		return true, nil
+	})
+	if err != nil {
+		return fmt.Errorf("scan existing native reach records: %w", err)
+	}
+	return s.deleteNativeIDsSorted(ids)
+}
+
+// RebuildCodeGraphReachIndex builds and atomically publishes the precomputed
+// depth-1/2/3 incoming reachability index in `code_graph_adj` using
+// DefaultCodeGraphReachCap.
+func (s *Store) RebuildCodeGraphReachIndex() (NativeReachStats, error) {
+	return s.RebuildCodeGraphReachIndexWithCap(DefaultCodeGraphReachCap)
+}
+
+// RebuildCodeGraphReachIndexWithCap builds and atomically publishes the
+// precomputed depth-1/2/3 incoming reachability index in `code_graph_adj`
+// with a per-symbol total entry cap to bound high-fan-in hubs.
+func (s *Store) RebuildCodeGraphReachIndexWithCap(maxEntriesPerSymbol int) (NativeReachStats, error) {
+	var stats NativeReachStats
+	if s == nil || s.CodeGraphAdj == nil {
+		return stats, nil
+	}
+	if s.readOnly {
+		return stats, errors.New("store: cannot rebuild native code graph reach index in read-only mode")
+	}
+	if maxEntriesPerSymbol <= 0 {
+		maxEntriesPerSymbol = DefaultCodeGraphReachCap
+	}
+
+	// Step 1: Snapshot all reverse adjacency edges under RLock.
+	rev := make(map[string][]NativeCodeGraphEdge, 256)
+	s.codeGraphMu.RLock()
+	startGen := nativeReachGen.Load()
+	revPrefix := []byte{'r', nativeCGSep}
+	revAfter := []byte{'r', nativeCGSepPrev}
+	_, scanErr := s.CodeGraphAdj.ScanDocumentsAfterFunc(revAfter, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+		if !bytes.HasPrefix(rec.ID, revPrefix) {
+			return false, nil
+		}
+		rest := rec.ID[len(revPrefix):]
+		sepIdx := bytes.IndexByte(rest, nativeCGSep)
+		if sepIdx <= 0 {
+			return true, nil
+		}
+		calleeLower := unescapeKeyToken(string(rest[:sepIdx]))
+		parentPart := rest[sepIdx+1:]
+		if pSep := bytes.IndexByte(parentPart, nativeCGSep); pSep >= 0 {
+			parentPart = parentPart[pSep+1:]
+		}
+		parentID := unescapeKeyToken(string(parentPart))
+		payload, err := unwrapBSONBinary(rec.Document)
+		if err != nil {
+			return true, nil
+		}
+		_, _ = decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
+			rev[calleeLower] = append(rev[calleeLower], e)
+			return true
+		})
+		return true, nil
+	})
+	s.codeGraphMu.RUnlock()
+	if scanErr != nil {
+		return stats, fmt.Errorf("scan native code graph reverse edges: %w", scanErr)
+	}
+
+	// Step 2: Deduplicate & deterministically sort each callee's incoming edges
+	// to match search.Engine.lookupCallers ordering.
+	type edgeDedupKey struct {
+		callerQual string
+		path       string
+		line       int
+	}
+	seeds := make([]string, 0, len(rev))
+	for calleeLower, edges := range rev {
+		seeds = append(seeds, calleeLower)
+		seen := make(map[edgeDedupKey]struct{}, len(edges))
+		dedup := edges[:0]
+		for _, e := range edges {
+			cq := e.CallerQualifiedName
+			if cq == "" {
+				cq = e.CallerName
+			}
+			dk := edgeDedupKey{callerQual: cq, path: e.Path, line: e.Line}
+			if _, ok := seen[dk]; ok {
+				continue
+			}
+			seen[dk] = struct{}{}
+			e.CallerQualifiedName = cq
+			dedup = append(dedup, e)
+		}
+		sort.SliceStable(dedup, func(i, j int) bool {
+			if dedup[i].IsTest != dedup[j].IsTest {
+				return !dedup[i].IsTest
+			}
+			iExact := strings.EqualFold(dedup[i].CalleeQualifiedName, calleeLower)
+			jExact := strings.EqualFold(dedup[j].CalleeQualifiedName, calleeLower)
+			if iExact != jExact {
+				return iExact
+			}
+			if dedup[i].Path != dedup[j].Path {
+				return dedup[i].Path < dedup[j].Path
+			}
+			return dedup[i].Line < dedup[j].Line
+		})
+		rev[calleeLower] = dedup
+	}
+	sort.Strings(seeds)
+
+	// Step 3: Compute bounded depth-1/2/3 incoming reachability tiers per seed.
+	type kvSpan struct {
+		idOff, idLen   int
+		docOff, docLen int
+	}
+	spans := make([]kvSpan, 0, len(seeds))
+	idSlab := make([]byte, 0, len(seeds)*24)
+	docSlab := make([]byte, 0, len(seeds)*256)
+	var payloadScratch []byte
+
+	for _, seedLower := range seeds {
+		visitedSym := map[string]struct{}{seedLower: {}}
+		seenCaller := make(map[string]struct{}, 16)
+		frontier := []string{seedLower}
+		var rec NativeReachRecord
+		totalEntries := 0
+		capReached := false
+
+		for hop := 1; hop <= 3 && len(frontier) > 0; hop++ {
+			var nextFrontier []string
+			for _, cur := range frontier {
+				curBareLower := strings.ToLower(nativeBareSymbolName(cur))
+				edges := rev[curBareLower]
+				for _, ed := range edges {
+					callerQual := ed.CallerQualifiedName
+					if callerQual == "" {
+						callerQual = ed.CallerName
+					}
+					if strings.EqualFold(callerQual, seedLower) || strings.EqualFold(ed.CallerName, seedLower) {
+						continue
+					}
+					symKey := callerQual + "@" + ed.Path
+					if _, dup := seenCaller[symKey]; dup {
+						continue
+					}
+					if totalEntries >= maxEntriesPerSymbol {
+						rec.Truncated = true
+						capReached = true
+						break
+					}
+					seenCaller[symKey] = struct{}{}
+					totalEntries++
+					entry := NativeReachEntry{
+						CallerName:          ed.CallerName,
+						CallerQualifiedName: callerQual,
+						CallerKind:          ed.CallerKind,
+						CallerStartLine:     ed.CallerStartLine,
+						CallerEndLine:       ed.CallerEndLine,
+						CalleeName:          ed.CalleeName,
+						CalleeQualifiedName: ed.CalleeQualifiedName,
+						Lang:                ed.Lang,
+						Path:                ed.Path,
+						Line:                ed.Line,
+						Snippet:             ed.Snippet,
+						IsTest:              ed.IsTest,
+					}
+					switch hop {
+					case 1:
+						rec.D1 = append(rec.D1, entry)
+					case 2:
+						rec.D2 = append(rec.D2, entry)
+					case 3:
+						rec.D3 = append(rec.D3, entry)
+					}
+					if hop < 3 {
+						nextKey := strings.ToLower(callerQual)
+						if _, seen := visitedSym[nextKey]; !seen && ed.CallerKind != "file" && !ed.IsTest {
+							visitedSym[nextKey] = struct{}{}
+							if len(nextFrontier) < defaultReachFrontierCap {
+								nextFrontier = append(nextFrontier, callerQual)
+							} else {
+								rec.Truncated = true
+							}
+						}
+					}
+				}
+				if capReached {
+					break
+				}
+			}
+			if capReached {
+				break
+			}
+			frontier = nextFrontier
+		}
+
+		if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
+			continue
+		}
+		stats.SymbolsIndexed++
+		stats.EntriesD1 += len(rec.D1)
+		stats.EntriesD2 += len(rec.D2)
+		stats.EntriesD3 += len(rec.D3)
+		if rec.Truncated {
+			stats.TruncatedSymbols++
+		}
+
+		idOff := len(idSlab)
+		idSlab = appendNativeReachID(idSlab, seedLower)
+		idLen := len(idSlab) - idOff
+		payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
+		docOff := len(docSlab)
+		docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
+		docLen := len(docSlab) - docOff
+		spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
+	}
+
+	type kvDoc struct {
+		id  []byte
+		doc []byte
+	}
+	items := make([]kvDoc, len(spans))
+	for i, sp := range spans {
+		items[i] = kvDoc{
+			id:  idSlab[sp.idOff : sp.idOff+sp.idLen : sp.idOff+sp.idLen],
+			doc: docSlab[sp.docOff : sp.docOff+sp.docLen : sp.docOff+sp.docLen],
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return bytes.Compare(items[i].id, items[j].id) < 0
+	})
+
+	// Step 4: Publish atomically under write lock; abort if edges mutated concurrently.
+	s.codeGraphMu.Lock()
+	defer s.codeGraphMu.Unlock()
+	if nativeReachGen.Load() != startGen {
+		return NativeReachStats{}, nil
+	}
+	if err := s.deleteAllReachRecordsLocked(); err != nil {
+		return stats, err
+	}
+	if len(items) > 0 {
+		ids := make([][]byte, len(items))
+		docs := make([][]byte, len(items))
+		for i, it := range items {
+			ids[i] = it.id
+			docs[i] = it.doc
+		}
+		if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs); err != nil {
+			return stats, fmt.Errorf("insert native reach records: %w", err)
+		}
+	}
+	metaPayload := binary.AppendUvarint([]byte{nativeCGReachVersion}, uint64(maxEntriesPerSymbol))
+	metaDoc := wrapBSONBinary(metaPayload)
+	if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs([][]byte{nativeCGReachMetaDocID}, [][]byte{metaDoc}); err != nil {
+		return stats, fmt.Errorf("write native reach readiness marker: %w", err)
+	}
+	return stats, nil
 }
