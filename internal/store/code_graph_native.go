@@ -1060,10 +1060,18 @@ type NativeReachEntry struct {
 // Tiers are disjoint: each caller symbol (CallerQualifiedName@Path) appears
 // in at most one tier (its shortest hop distance from the seed).
 type NativeReachRecord struct {
-	D1        []NativeReachEntry
-	D2        []NativeReachEntry
-	D3        []NativeReachEntry
-	Truncated bool
+	D1             []NativeReachEntry
+	D2             []NativeReachEntry
+	D3             []NativeReachEntry
+	Truncated      bool
+	TruncatedDepth uint8 // 0 = untruncated, 1..3 = earliest hop depth that lost results
+}
+
+func (r *NativeReachRecord) markTruncatedAt(depth uint8) {
+	r.Truncated = true
+	if depth > 0 && (r.TruncatedDepth == 0 || depth < r.TruncatedDepth) {
+		r.TruncatedDepth = depth
+	}
 }
 
 // NativeReachStats summarizes a RebuildCodeGraphReachIndex pass.
@@ -1091,6 +1099,7 @@ func encodeNativeReachRecord(dst []byte, rec NativeReachRecord) []byte {
 	var flags byte
 	if rec.Truncated {
 		flags |= nativeCGReachFlagTrunc
+		flags |= (rec.TruncatedDepth & 0x03) << 1
 	}
 	dst = append(dst, nativeCGReachVersion, flags)
 	tiers := [3][]NativeReachEntry{rec.D1, rec.D2, rec.D3}
@@ -1135,6 +1144,7 @@ func decodeNativeReachRecord(raw []byte) (NativeReachRecord, error) {
 		return rec, fmt.Errorf("unsupported native code graph reach version %d", raw[0])
 	}
 	rec.Truncated = raw[1]&nativeCGReachFlagTrunc != 0
+	rec.TruncatedDepth = (raw[1] >> 1) & 0x03
 	pos := 2
 	var tiers [3][]NativeReachEntry
 	for t := 0; t < 3; t++ {
@@ -1491,7 +1501,7 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 					continue
 				}
 				if totalEntries >= maxEntriesPerSymbol {
-					rec.Truncated = true
+					rec.markTruncatedAt(uint8(hop))
 					capReached = true
 					break
 				}
@@ -1526,7 +1536,7 @@ func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int
 						if len(nextFrontier) < defaultReachFrontierCap {
 							nextFrontier = append(nextFrontier, callerQual)
 						} else {
-							rec.Truncated = true
+							rec.markTruncatedAt(uint8(hop + 1))
 						}
 					}
 				}

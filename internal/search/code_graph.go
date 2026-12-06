@@ -1625,7 +1625,7 @@ func computeBlastRadiusFromReach(
 	}
 	tiers := [3][]store.NativeReachEntry{rec.D1, rec.D2, rec.D3}
 	total := 0
-	truncated := rec.Truncated
+	truncated := rec.Truncated && (rec.TruncatedDepth == 0 || maxDepth >= int(rec.TruncatedDepth))
 
 	if summaryOnly {
 		for hop := 1; hop <= maxDepth && hop <= 3; hop++ {
