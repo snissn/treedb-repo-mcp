@@ -4,12 +4,48 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/buger/jsonparser"
 
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
 	"github.com/snissn/treedb-repo-mcp/internal/jsoncodec"
 )
+
+// StartComputeWaitlistSweeper runs a periodic background sweeper (default 5s)
+// against the server's active coord.Service so both single-repo and multi-repo
+// daemons expire stale waiters and advance pending_ack offers.
+func (s *Server) StartComputeWaitlistSweeper(ctx context.Context, cfg coord.ComputeWaitlistSweeperConfig) func() {
+	if s == nil {
+		return func() {}
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = coord.DefaultComputeWaitlistSweepInterval
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(cfg.Interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c, err := s.activeCoord()
+				if err != nil || c == nil {
+					continue
+				}
+				if err := c.AdvanceComputeWaitlist(ctx); err != nil && cfg.Logf != nil && ctx.Err() == nil {
+					cfg.Logf("compute waitlist sweep error: %v", err)
+				}
+			}
+		}
+	}()
+	return wg.Wait
+}
 
 type computeHostParams struct {
 	Action          string   `json:"action"`

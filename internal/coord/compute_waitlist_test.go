@@ -384,3 +384,62 @@ func TestComputeWaitlistPendingOfferReservesMemoryAndDedupesRetry(t *testing.T) 
 		t.Fatalf("expected no duplicate waiter created for agy-a, got waitlist=%+v", snap.Waitlist)
 	}
 }
+
+func TestComputeWaitlistDirectAcquireRemovesMatchingWaiter(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	_, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 2, Tags: []string{"linux"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Holder acquires short-TTL lease filling host111.
+	held, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "agy-holder", Workload: "go-test-race", TTLSec: 60,
+	})
+	if err != nil || !held.Acquired {
+		t.Fatalf("holder acquire: err=%v res=%+v", err, held)
+	}
+
+	// agy-a queues with wait_if_busy=true.
+	qA, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "agy-a", Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !qA.Queued {
+		t.Fatalf("expected agy-a queued, got err=%v res=%+v", err, qA)
+	}
+
+	// Blocking lease expires before the next sweeper tick; agy-a retries and acquires directly.
+	now = now.Add(65 * time.Second)
+	direct, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "agy-a", Workload: "go-test-race", WaitIfBusy: true,
+	})
+	if err != nil || !direct.Acquired {
+		t.Fatalf("expected direct acquire after holder expiry, got err=%v res=%+v", err, direct)
+	}
+
+	// Matching waiter must have been atomically removed.
+	snap, _ := svc.ComputePoolSnapshot(ctx)
+	if snap.WaitlistCount != 0 {
+		t.Fatalf("expected matching waiter removed on direct acquire, got waitlist=%+v", snap.Waitlist)
+	}
+
+	// Releasing the direct lease must NOT issue a duplicate pending_ack offer to agy-a.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: direct.Lease.LeaseID, AgentID: "agy-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingA, _ := svc.ListComputeLeases(ctx, "host111", "agy-a", "pending_ack")
+	if len(pendingA) != 0 {
+		t.Fatalf("expected 0 duplicate pending_ack offers for agy-a after release, got %+v", pendingA)
+	}
+}

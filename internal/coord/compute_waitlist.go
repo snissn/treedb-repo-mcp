@@ -254,6 +254,26 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 	return nil
 }
 
+// removeMatchingWaitersLocked deletes any queued waiters for (agentID, workload)
+// whose host constraint is satisfied by a direct acquisition on chosenHostID.
+// Caller must hold s.mu.Lock().
+func (s *Service) removeMatchingWaitersLocked(agentID, workload, explicitHost, chosenHostID string) {
+	if s.computeWaiterCol == nil {
+		return
+	}
+	all := s.loadAllComputeWaitersRawLocked()
+	for _, w := range all {
+		if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
+			continue
+		}
+		wh := normalizeHostID(w.HostID)
+		if wh != "" && wh != explicitHost && wh != chosenHostID {
+			continue
+		}
+		_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
+	}
+}
+
 // enqueueComputeWaiterLocked deduplicates or inserts a FIFO waiter record.
 // Caller must hold s.mu.Lock().
 func (s *Service) enqueueComputeWaiterLocked(in ComputeAcquireInput, wd workloadDefaults, reqSlots int, reqExclusive bool, reqEstMem float64, leaseTTL int64, now time.Time) (ComputeWaiterRecord, int, error) {
