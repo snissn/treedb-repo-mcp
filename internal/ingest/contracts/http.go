@@ -2314,6 +2314,16 @@ func resolvePythonConstVerbs(text string, inLiteral []bool, ident string) []stri
 			}
 		}
 	}
+	// Reject if `ident` undergoes any in-place mutation (slice/index assignment,
+	// augmented assignment, list mutator method, or `del`).
+	quotedIdent := regexp.QuoteMeta(ident)
+	mutRE := regexp.MustCompile(`(?m)(?:\b` + quotedIdent + `\s*(?:\[[^\]]*\]\s*=|[+\-*/%&|^]=|\.(?:append|extend|insert|pop|remove|clear|reverse|sort)\s*\()|\bdel\s+` + quotedIdent + `\b)`)
+	for _, mm := range mutRE.FindAllStringIndex(text, -1) {
+		if mm[0] < len(inLiteral) && inLiteral[mm[0]] {
+			continue
+		}
+		return nil
+	}
 	rhs = strings.TrimRight(rhs, "; \t\r")
 	return extractQuotedVerbs(rhs)
 }
@@ -2612,7 +2622,51 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 	}
 
 	if len(trackedNames) > 0 {
-		for _, am := range goAssignResetRE.FindAllStringSubmatchIndex(text, -1) {
+		allAssigns := goAssignResetRE.FindAllStringSubmatchIndex(text, -1)
+		// Transitive alias discovery: if `alias := api` assigns a tracked router
+		// to a new identifier, add `alias` to trackedNames so its binding and
+		// subsequent reassignments/shadows are tracked too.
+		for pass := 0; pass < 4; pass++ {
+			added := false
+			for _, am := range allAssigns {
+				nameStart, nameEnd := am[2], am[3]
+				opEnd := am[5]
+				if nameStart < len(inLiteral) && inLiteral[nameStart] {
+					continue
+				}
+				if opEnd < len(text) && text[opEnd] == '=' {
+					continue
+				}
+				name := text[nameStart:nameEnd]
+				if trackedNames[name] {
+					continue
+				}
+				rhsStart := skipSpace(text, opEnd)
+				if groupAssignStarts[rhsStart] {
+					continue
+				}
+				rhsEnd := rhsStart
+				for rhsEnd < len(text) && (isGoIdentPart(text[rhsEnd]) || text[rhsEnd] == '.') {
+					rhsEnd++
+				}
+				afterRHS := rhsEnd
+				for afterRHS < len(text) && (text[afterRHS] == ' ' || text[afterRHS] == '\t') {
+					afterRHS++
+				}
+				if rhsEnd > rhsStart && (afterRHS >= len(text) || text[afterRHS] == '\n' || text[afterRHS] == '\r' || text[afterRHS] == ';' || text[afterRHS] == '}') {
+					rhsName := text[rhsStart:rhsEnd]
+					if trackedNames[rhsName] {
+						trackedNames[name] = true
+						added = true
+					}
+				}
+			}
+			if !added {
+				break
+			}
+		}
+
+		for _, am := range allAssigns {
 			nameStart, nameEnd := am[2], am[3]
 			opStart, opEnd := am[4], am[5]
 			if nameStart < len(inLiteral) && inLiteral[nameStart] {

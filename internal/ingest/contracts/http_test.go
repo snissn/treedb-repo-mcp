@@ -2413,4 +2413,32 @@ app.use('/v1', router);
 	if jdsGot := ExtractHTTPFromSource("javascript", "js_destruct_shadow.js", jsDestructShadow); len(jdsGot) != 0 {
 		t.Fatalf("JS destructuring shadowing mounted Express router must not fabricate /v1/users, got %+v", jdsGot)
 	}
+
+	// Go router alias `alias := api` propagates `api`'s group prefix.
+	goRouterAlias := []byte(`
+package main
+
+func register(r *gin.Engine) {
+	api := r.Group("/v1")
+	alias := api
+	alias.GET("/users", listUsers)
+}
+`)
+	graGot := ExtractHTTPFromSource("go", "router_alias.go", goRouterAlias)
+	if len(graGot) != 1 || graGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected Go router alias alias := api -> /v1/users, got %+v", graGot)
+	}
+
+	// Python in-place mutation `METHODS[:] = ['POST']` invalidates module-level METHODS constant.
+	pyInPlaceMut := []byte(`
+METHODS = ['GET']
+METHODS[:] = ['POST']
+
+@app.route('/orders', methods=METHODS)
+def create_order():
+    return {}
+`)
+	if pipGot := ExtractHTTPFromSource("python", "inplace_mut.py", pyInPlaceMut); len(pipGot) != 0 {
+		t.Fatalf("mutated Python METHODS constant must not fabricate GET, got %+v", pipGot)
+	}
 }
