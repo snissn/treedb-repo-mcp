@@ -1426,3 +1426,45 @@ class LiteralAfterSpreadController {
 		}
 	}
 }
+
+func TestExtractHTTP_ChiRegexQuantifierParamAndProviderTemplatePrefix(t *testing.T) {
+	goSrc := []byte(`package api
+import "github.com/go-chi/chi/v5"
+func mount(r chi.Router) {
+	r.Get("/users/{id:[0-9]{1,6}}", getUser)
+	r.Get("/orgs/{org:[a-z]{2,10}}/items/{item:[0-9]{1,4}}", getOrgItem)
+}
+`)
+	goGot := ExtractHTTPFromSource("go", "routes.go", goSrc)
+	goByHandler := make(map[string]HTTPContract, len(goGot))
+	for _, c := range goGot {
+		goByHandler[c.HandlerName] = c
+	}
+	if c, ok := goByHandler["getUser"]; !ok || c.Path != "/users/{param}" || !reflect.DeepEqual(c.ParamNames, []string{"id"}) {
+		t.Fatalf("expected /users/{id:[0-9]{1,6}} -> /users/{param} [id], got %+v", c)
+	}
+	if c, ok := goByHandler["getOrgItem"]; !ok || c.Path != "/orgs/{param}/items/{param}" || !reflect.DeepEqual(c.ParamNames, []string{"org", "item"}) {
+		t.Fatalf("expected multi-quantifier Chi route -> /orgs/{param}/items/{param} [org item], got %+v", c)
+	}
+
+	jsSrc := []byte(`
+const API_PREFIX = '/v1';
+app.get(` + "`${API_PREFIX}/users`" + `, listUsers);
+app.get('/health', healthCheck);
+fetch(` + "`${API_URL}/users`" + `);
+`)
+	jsGot := ExtractHTTPFromSource("javascript", "app.js", jsSrc)
+	jsByKey := make(map[string]HTTPContract, len(jsGot))
+	for _, c := range jsGot {
+		jsByKey[string(c.Role)+"::"+c.ContractID] = c
+	}
+	if _, bad := jsByKey["provider::http::GET::/users"]; bad {
+		t.Fatalf("template-interpolated provider route must not strip ${API_PREFIX} and emit /users: %+v", jsGot)
+	}
+	if _, ok := jsByKey["provider::http::GET::/health"]; !ok {
+		t.Fatalf("expected static provider /health, got %+v", jsGot)
+	}
+	if _, ok := jsByKey["consumer::http::GET::/users"]; !ok {
+		t.Fatalf("expected consumer fetch(${API_URL}/users) -> /users, got %+v", jsGot)
+	}
+}

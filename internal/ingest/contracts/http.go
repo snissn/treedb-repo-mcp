@@ -194,6 +194,11 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		return "{" + cleanParamExpr(expr) + "}"
 	})
 
+	// Normalize balanced brace-delimited route parameters with regex quantifiers
+	// (e.g. Chi `/users/{id:[0-9]{1,6}}` -> `/users/{id}`) before pathParamRE so
+	// nested `{m,n}` quantifiers do not leave a stray trailing `}`.
+	p = stripBalancedBraceParamConstraints(p)
+
 	var paramNames []string
 	p = pathParamRE.ReplaceAllStringFunc(p, func(m string) string {
 		sub := pathParamRE.FindStringSubmatch(m)
@@ -235,6 +240,51 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		}
 	}
 	return p, paramNames
+}
+
+func stripBalancedBraceParamConstraints(p string) string {
+	if !strings.Contains(p, "{") {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	n := len(p)
+	for i := 0; i < n; {
+		if p[i] != '{' {
+			b.WriteByte(p[i])
+			i++
+			continue
+		}
+		depth := 1
+		j := i + 1
+		for j < n && depth > 0 {
+			if p[j] == '\\' && j+1 < n {
+				j += 2
+				continue
+			}
+			switch p[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+			j++
+		}
+		if depth != 0 {
+			b.WriteByte(p[i])
+			i++
+			continue
+		}
+		inner := p[i+1 : j-1]
+		if colon := strings.IndexByte(inner, ':'); colon >= 0 {
+			inner = inner[:colon]
+		}
+		b.WriteByte('{')
+		b.WriteString(inner)
+		b.WriteByte('}')
+		i = j
+	}
+	return b.String()
 }
 
 func cleanParamExpr(expr string) string {
@@ -758,6 +808,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 
 			if pat.role == RoleConsumer && !isLikelyHTTPConsumerTarget(rawPath) {
+				continue
+			}
+			// Provider routes containing JS/TS template interpolations (e.g.
+			// ``app.get(`${API_PREFIX}/users`, handler)``) have a dynamic runtime path
+			// segment/prefix; omit them rather than stripping `${API_PREFIX}` and
+			// fabricating an unprefixed `/users` provider.
+			if pat.role == RoleProvider && strings.Contains(rawPath, "${") {
 				continue
 			}
 
