@@ -2766,4 +2766,25 @@ func call() {
 	if len(jatGot) != 2 || jatGot[0].Path != "/users" || jatGot[1].Path != "/orders" {
 		t.Fatalf("expected interpolated authority with '/' to resolve to /users and /orders, got %+v", jatGot)
 	}
+
+	// Catch-all provider prefixes retain framework-specific param syntax (FastAPI `:search` stays literal).
+	pyCatchAllColon := []byte(`
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get('/users:search/{rest:path}')
+def search_rest(rest: str):
+    return {}
+`)
+	pcacGot := ExtractHTTPFromSource("python", "catchall_colon.py", pyCatchAllColon)
+	if len(pcacGot) != 1 || pcacGot[0].Path != "/users:search" || !pcacGot[0].Subtree {
+		t.Fatalf("expected FastAPI catch-all prefix /users:search with Subtree=true, got %+v", pcacGot)
+	}
+
+	// Python f-string Unicode-escaped braces (\u007b / \u007d) decode to literal %7B / %7D, not {param}.
+	pyFStrEsc := []byte(`requests.get(f"https://svc/files/\u007bid\u007d")`)
+	pfeGot := ExtractHTTPFromSource("python", "fstr_esc.py", pyFStrEsc)
+	if len(pfeGot) != 1 || pfeGot[0].Path != "/files/%7Bid%7D" {
+		t.Fatalf("expected Python f-string \\u007bid\\u007d -> /files/%%7Bid%%7D, got %+v", pfeGot)
+	}
 }

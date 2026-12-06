@@ -349,16 +349,47 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		}
 		p = b.String()
 	case paramModePythonFString:
-		// Python f-string consumer URL: doubled `{{` / `}}` evaluate to literal
-		// `{` / `}` (encoded as %7B / %7D on the wire), while single `{expr}`
-		// replacement fields normalize to {param}.
+		// Python f-string consumer URL: identify replacement fields `{expr}` and
+		// doubled literal braces `{{` / `}}` BEFORE decoding backslash escapes
+		// (so `\u007bid\u007d` decodes to literal `%7Bid%7D` instead of `{param}`),
+		// and stop at decoded `?`/`#` delimiters when stripQuery is enabled.
+		flushLit := func(b *strings.Builder, seg string) bool {
+			if seg == "" {
+				return false
+			}
+			if strings.ContainsRune(seg, '\\') {
+				seg = decodeRouteLiteralEscapes(seg)
+			}
+			stopped := false
+			if stripQuery {
+				if q := strings.IndexAny(seg, "?#"); q >= 0 {
+					seg = seg[:q]
+					stopped = true
+				}
+			}
+			seg = strings.ReplaceAll(seg, "{", "%7B")
+			seg = strings.ReplaceAll(seg, "}", "%7D")
+			b.WriteString(seg)
+			return stopped
+		}
 		var b strings.Builder
 		b.Grow(len(p))
+		litStart := 0
+		stopped := false
 		for i := 0; i < len(p); {
+			if p[i] == '\\' && i+1 < len(p) {
+				i += 2
+				continue
+			}
 			if p[i] == '{' {
+				if flushLit(&b, p[litStart:i]) {
+					stopped = true
+					break
+				}
 				if i+1 < len(p) && p[i+1] == '{' {
 					b.WriteString("%7B")
 					i += 2
+					litStart = i
 					continue
 				}
 				if closeIdx := findMatchingExprBrace(p, i, false); closeIdx > i {
@@ -372,24 +403,34 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 					}
 					b.WriteString("{param}")
 					i = closeIdx + 1
+					litStart = i
 					continue
 				}
 				b.WriteString("%7B")
 				i++
+				litStart = i
 				continue
 			}
 			if p[i] == '}' {
+				if flushLit(&b, p[litStart:i]) {
+					stopped = true
+					break
+				}
 				if i+1 < len(p) && p[i+1] == '}' {
 					b.WriteString("%7D")
 					i += 2
+					litStart = i
 					continue
 				}
 				b.WriteString("%7D")
 				i++
+				litStart = i
 				continue
 			}
-			b.WriteByte(p[i])
 			i++
+		}
+		if !stopped {
+			flushLit(&b, p[litStart:])
 		}
 		p = b.String()
 	default:
@@ -1379,10 +1420,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						q = text[pathEnd]
 					}
 					// Go raw string literals (`...`) do not process backslash escapes.
-					// JS/TS template literal consumer URLs defer escape decoding until
-					// paramModeJSTemplate identifies real unescaped `${...}` substitutions.
+					// JS/TS template literal and Python f-string consumer URLs defer
+					// escape decoding until real substitution boundaries are identified.
 					deferJSTplDecode := pat.role == RoleConsumer && (normLang == "javascript" || normLang == "typescript") && q == '`'
-					if !(normLang == "go" && q == '`') && !deferJSTplDecode {
+					deferPyFStrDecode := pat.role == RoleConsumer && normLang == "python" && pathStart > 0 && isPythonFStringPrefix(text, pathStart-1)
+					if !(normLang == "go" && q == '`') && !deferJSTplDecode && !deferPyFStrDecode {
 						if normLang == "go" {
 							rawPath = decodeGoRouteLiteralEscapes(rawPath)
 						} else {
@@ -1599,7 +1641,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = NormalizeHTTPPath(prefixRaw)
+						normPath, paramNames = normalizeHTTPPath(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)
@@ -1618,7 +1660,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						normPath = "/"
 						paramNames = nil
 					} else {
-						normPath, paramNames = NormalizeHTTPPath(prefixRaw)
+						normPath, paramNames = normalizeHTTPPath(prefixRaw, !isServeMuxProvider, pMode, preserveTrailing)
 					}
 					if catchAllName != "" {
 						paramNames = append(paramNames, catchAllName)
