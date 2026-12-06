@@ -839,13 +839,24 @@ func (s *TraceStore) scanFilteredSpansWithStats(ctx context.Context, f spanScanF
 		var more bool
 		var err error
 		if s.opts.EnableEngineRLS {
-			idSet, evalErr := s.spansCol.EvaluateIndexPredicate(rlsCtx, collections.IndexedScalarPredicate{
-				IndexName: indexName,
-				Op:        collections.IndexedPredicateEq,
-				Value:     val,
+			qRes, qErr := s.spansCol.QueryRowsWithIndexes(rlsCtx, collections.IndexedRowQueryRequest{
+				Predicates: []collections.IndexedScalarPredicate{{
+					IndexName: indexName,
+					Op:        collections.IndexedPredicateEq,
+					Value:     val,
+				}},
+				Limit: eqLimit + 1,
 			})
-			ids = idSet.IDs
-			err = evalErr
+			err = qErr
+			if err == nil {
+				if len(qRes.Rows) > eqLimit {
+					more = true
+				}
+				ids = make([][]byte, 0, min(len(qRes.Rows), eqLimit))
+				for i := 0; i < len(qRes.Rows) && i < eqLimit; i++ {
+					ids = append(ids, qRes.Rows[i].ID)
+				}
+			}
 		} else {
 			ids, more, err = s.spansCol.FindByIndexValueLimit(indexName, val, eqLimit)
 		}

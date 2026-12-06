@@ -111,17 +111,17 @@ func TestEncryptAtRestAndEngineRLSFlags(t *testing.T) {
 		t.Fatalf("resolveEncryptionKeyRing(keyenv) = (%v, %v), want non-nil ring", ring, err)
 	}
 
-	// Flag & env binding for --traces-engine-rls and --encrypt-at-rest.
+	// Flag & env binding for --traces-engine-rls and --encrypt-at-rest (daemon-only flags).
 	t.Setenv("TREEDB_TRACES_ENGINE_RLS", "1")
 	t.Setenv("TREEDB_ENCRYPT_AT_REST", "1")
 	t.Setenv("TREEDB_ENCRYPT_KEY_FILE", keyPath)
 	fs := flag.NewFlagSet("sec", flag.ContinueOnError)
-	var cf commonFlags
-	bindCommonFlags(fs, &cf)
+	var sf tracesSecurityFlags
+	bindTracesSecurityFlags(fs, &sf)
 	if err := fs.Parse(nil); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if !cf.tracesEngineRLS || !cf.encryptAtRest || cf.encryptKeyFile != keyPath {
-		t.Fatalf("unexpected bound flags: rls=%v enc=%v file=%q", cf.tracesEngineRLS, cf.encryptAtRest, cf.encryptKeyFile)
+	if !sf.tracesEngineRLS || !sf.encryptAtRest || sf.encryptKeyFile != keyPath {
+		t.Fatalf("unexpected bound flags: rls=%v enc=%v file=%q", sf.tracesEngineRLS, sf.encryptAtRest, sf.encryptKeyFile)
 	}
 }
