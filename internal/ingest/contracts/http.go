@@ -546,6 +546,51 @@ func normalizeFetchURLBackslashes(raw string) string {
 	return strings.ReplaceAll(raw[:end], "\\", "/") + raw[end:]
 }
 
+// normalizeFetchJSTemplateBackslashes converts escaped literal backslashes
+// (`\\`, `\x5c`, `\u005c`) in the non-expression chunks of a raw JS/TS template
+// literal into `/` before any `?` or `#` delimiter so authority/path extraction
+// sees Fetch-normalized separators while preserving `${...}` boundaries.
+func normalizeFetchJSTemplateBackslashes(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] == '?' || raw[i] == '#' {
+			b.WriteString(raw[i:])
+			break
+		}
+		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
+			if closeIdx := findMatchingExprBrace(raw, i+1, true); closeIdx > i+1 {
+				b.WriteString(raw[i : closeIdx+1])
+				i = closeIdx + 1
+				continue
+			}
+		}
+		if raw[i] == '\\' && i+1 < len(raw) {
+			if raw[i+1] == '\\' {
+				b.WriteByte('/')
+				i += 2
+				continue
+			}
+			if raw[i+1] == 'x' && i+4 <= len(raw) && strings.EqualFold(raw[i+2:i+4], "5c") {
+				b.WriteByte('/')
+				i += 4
+				continue
+			}
+			if raw[i+1] == 'u' && i+6 <= len(raw) && strings.EqualFold(raw[i+2:i+6], "005c") {
+				b.WriteByte('/')
+				i += 6
+				continue
+			}
+			b.WriteString(raw[i : i+2])
+			i += 2
+			continue
+		}
+		b.WriteByte(raw[i])
+		i++
+	}
+	return b.String()
+}
+
 // resolveFetchDotSegments applies WHATWG URL dot-segment resolution (`.` / `..`
 // and percent-encoded `%2e` variants) to a normalized Fetch consumer path.
 func resolveFetchDotSegments(p string) string {
@@ -1648,8 +1693,12 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify"))
 			normInput := rawPath
-			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
-				normInput = normalizeFetchURLBackslashes(normInput)
+			if pat.isFetchCall && strings.ContainsRune(normInput, '\\') {
+				if pMode == paramModeLiteral {
+					normInput = normalizeFetchURLBackslashes(normInput)
+				} else if pMode == paramModeJSTemplate {
+					normInput = normalizeFetchJSTemplateBackslashes(normInput)
+				}
 			}
 			normPath, paramNames := normalizeHTTPPath(normInput, !isServeMuxProvider, pMode, preserveTrailing)
 			if pat.isFetchCall {
@@ -5594,7 +5643,7 @@ type jsClientBinding struct {
 // or function parameters of the same names so shadowing/nested scopes are
 // respected when checking a receiver at a specific offset.
 func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
-	clientRE := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:axios\.create|ky\.(?:create|extend)|got\.extend|ofetch\.create|superagent\.agent)\s*\(`)
+	clientRE := regexp.MustCompile(`(?m)(?:\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)|(?:^|[^.\w$])([A-Za-z_$][\w$]*))\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:axios\.create|ky\.(?:create|extend)|got\.extend|ofetch\.create|superagent\.agent)\s*\(`)
 	clientNames := make(map[string]bool)
 	var out []jsClientBinding
 	scopeEndFor := func(pos int) int {
@@ -5619,40 +5668,53 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 	}
 	clientPos := make(map[int]bool)
 	for _, m := range clientRE.FindAllStringSubmatchIndex(text, -1) {
-		if len(m) < 4 || m[2] < 0 || (m[0] < len(inLiteral) && inLiteral[m[0]]) {
+		nameStart, nameEnd := -1, -1
+		if len(m) >= 4 && m[2] >= 0 {
+			nameStart, nameEnd = m[2], m[3]
+		} else if len(m) >= 6 && m[4] >= 0 {
+			nameStart, nameEnd = m[4], m[5]
+		}
+		if nameStart < 0 || (nameStart < len(inLiteral) && inLiteral[nameStart]) {
 			continue
 		}
-		name := text[m[2]:m[3]]
+		name := text[nameStart:nameEnd]
 		clientNames[name] = true
-		clientPos[m[2]] = true
+		clientPos[nameStart] = true
 		out = append(out, jsClientBinding{
 			name:      name,
-			assignPos: m[2],
-			scopeEnd:  scopeEndFor(m[0]),
+			assignPos: nameStart,
+			scopeEnd:  scopeEndFor(nameStart),
 			isClient:  true,
 		})
 	}
 	if len(clientNames) == 0 {
 		return nil
 	}
-	// Record non-client declarations/assignments of the same identifier names so
-	// an outer or inner Express router binding is not masked by an unrelated client.
-	declRE := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=`)
+	// Record non-client declarations and plain reassignments of the same identifier
+	// names so an outer or inner Express router binding (or reassignment back to a
+	// router) is not masked by an unrelated client.
+	declRE := regexp.MustCompile(`(?m)(?:\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*=[^=>])`)
 	for _, m := range declRE.FindAllStringSubmatchIndex(text, -1) {
-		if len(m) < 4 || m[2] < 0 || (m[0] < len(inLiteral) && inLiteral[m[0]]) {
+		nameStart, nameEnd := -1, -1
+		if len(m) >= 4 && m[2] >= 0 {
+			nameStart, nameEnd = m[2], m[3]
+		} else if len(m) >= 6 && m[4] >= 0 {
+			nameStart, nameEnd = m[4], m[5]
+		}
+		if nameStart < 0 || (nameStart < len(inLiteral) && inLiteral[nameStart]) {
 			continue
 		}
-		if clientPos[m[2]] {
+		if clientPos[nameStart] {
 			continue
 		}
-		name := text[m[2]:m[3]]
+		name := text[nameStart:nameEnd]
 		if !clientNames[name] {
 			continue
 		}
 		out = append(out, jsClientBinding{
 			name:      name,
-			assignPos: m[2],
-			scopeEnd:  scopeEndFor(m[0]),
+			assignPos: nameStart,
+			scopeEnd:  scopeEndFor(nameStart),
 			isClient:  false,
 		})
 	}

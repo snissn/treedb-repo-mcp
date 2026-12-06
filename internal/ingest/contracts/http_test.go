@@ -2922,4 +2922,24 @@ api.get('/orders', { timeout: 1 });
 	if docRelGot := ExtractHTTPFromSource("javascript", "doc_rel.js", []byte(`fetch('api/users');`)); len(docRelGot) != 0 {
 		t.Fatalf("expected document-relative fetch('api/users') to be omitted, got %+v", docRelGot)
 	}
+
+	// Fetch template literal URLs normalize escaped backslashes before authority extraction.
+	jsTplBackslash := []byte("fetch(`https://svc\\\\api/users`);\n")
+	jtbBSGot := ExtractHTTPFromSource("javascript", "tpl_backslash.js", jsTplBackslash)
+	if len(jtbBSGot) != 1 || jtbBSGot[0].Path != "/api/users" {
+		t.Fatalf("expected fetch(`https://svc\\\\api/users`) -> /api/users, got %+v", jtbBSGot)
+	}
+
+	// Plain assignments without declaration keywords update HTTP-client vs router classification.
+	jsReassignClient := []byte(`
+let api;
+api = axios.create();
+api.get('/remote', { timeout: 1000 });
+api = express.Router();
+api.get('/local', listLocal);
+`)
+	jrcGot := ExtractHTTPFromSource("javascript", "reassign_client.js", jsReassignClient)
+	if len(jrcGot) != 1 || jrcGot[0].ContractID != "http::GET::/local" {
+		t.Fatalf("expected reassigned api to exclude axios /remote and emit router /local, got %+v", jrcGot)
+	}
 }
