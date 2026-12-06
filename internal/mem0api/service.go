@@ -48,6 +48,7 @@ type cachedVectorSearcher struct {
 	searcher *collections.VectorIndexSearcher
 	token    collections.CollectionStateToken
 	lastUsed uint64
+	evicted  bool
 }
 
 // Service implements the mem0 unified vector + graph gateway backed 100% by
@@ -101,6 +102,7 @@ func (s *Service) Close() error {
 	var firstErr error
 	for _, e := range entries {
 		e.mu.Lock()
+		e.evicted = true
 		if e.searcher != nil {
 			if err := e.searcher.Close(); err != nil && firstErr == nil {
 				firstErr = err
@@ -145,6 +147,7 @@ func (s *Service) getVectorSearcherEntry(storageName string) *cachedVectorSearch
 
 	for _, victim := range evicted {
 		victim.mu.Lock()
+		victim.evicted = true
 		if victim.searcher != nil {
 			_ = victim.searcher.Close()
 			victim.searcher = nil
@@ -167,6 +170,7 @@ func (s *Service) removeVectorSearcher(storageName string) {
 		return
 	}
 	e.mu.Lock()
+	e.evicted = true
 	if e.searcher != nil {
 		_ = e.searcher.Close()
 		e.searcher = nil
@@ -1205,6 +1209,9 @@ func (s *Service) runFilteredSearcher(
 	entry := s.getVectorSearcherEntry(storageName)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	if entry.evicted {
+		return nil, collections.ErrVectorIndexSearchUnavailable
+	}
 
 	curTok, tokErr := col.CaptureStateToken()
 	if entry.searcher != nil && (tokErr != nil || !curTok.Available() || !entry.token.Available() || entry.token != curTok) {
