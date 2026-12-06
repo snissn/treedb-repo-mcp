@@ -206,10 +206,14 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 			if slash >= 0 {
 				host = rest[:slash]
 			}
-			// Only treat `//host/path` as a protocol-relative authority when host
-			// looks like a domain/host:port/localhost (not duplicate leading slashes
-			// like `//v1///health///`).
-			if strings.ContainsAny(host, ".:") || strings.EqualFold(host, "localhost") {
+			// For concrete/template consumer URLs, any non-empty protocol-relative
+			// `//host/path` (including single-label hostnames like `//api/users`)
+			// is a URL authority per RFC 3986 / WHATWG URL. For route patterns
+			// (`paramModeAll`/`paramModeBraceOnly`), only treat `//host/path` as an
+			// authority when host looks like a domain/host:port/localhost so
+			// duplicate leading slashes like `//v1///health///` collapse cleanly.
+			isConsumerMode := paramMode == paramModeLiteral || paramMode == paramModeJSTemplate || paramMode == paramModePythonFString
+			if (isConsumerMode && host != "") || strings.ContainsAny(host, ".:") || strings.EqualFold(host, "localhost") {
 				if slash >= 0 {
 					p = rest[slash:]
 				} else {
@@ -1394,7 +1398,8 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					}
 				}
 			}
-			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, pMode, pat.role == RoleConsumer)
+			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify"))
+			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, pMode, preserveTrailing)
 			subtree := false
 			if isServeMuxProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)

@@ -2632,4 +2632,31 @@ func init() {
 	if got, _ := NormalizeHTTPURL("https://svc/a/"); got != "/a/" {
 		t.Fatalf("NormalizeHTTPURL(https://svc/a/) = %q, want /a/", got)
 	}
+
+	// Slash-sensitive provider frameworks (Flask/FastAPI/Gin/Chi/Fastify) preserve trailing slashes
+	// matching consumer URLs such as `requests.get('https://svc/users/')`.
+	pyTrail := []byte(`
+from flask import Flask
+app = Flask(__name__)
+
+@app.get('/users/')
+def list_users():
+    return []
+
+requests.get('https://svc/users/')
+`)
+	ptGot := ExtractHTTPFromSource("python", "flask_trail.py", pyTrail)
+	if len(ptGot) != 2 || ptGot[0].Path != "/users/" || ptGot[1].Path != "/users/" {
+		t.Fatalf("expected Flask provider and consumer both at /users/, got %+v", ptGot)
+	}
+
+	// Protocol-relative consumer URL with single-label hostname `//api/users` strips authority -> `/users`.
+	jsProtoRel := []byte(`fetch('//api/users');`)
+	jprGot := ExtractHTTPFromSource("javascript", "proto_rel_single.js", jsProtoRel)
+	if len(jprGot) != 1 || jprGot[0].Path != "/users" {
+		t.Fatalf("expected fetch('//api/users') -> /users, got %+v", jprGot)
+	}
+	if got, _ := NormalizeHTTPURL("//api/users"); got != "/users" {
+		t.Fatalf("NormalizeHTTPURL(//api/users) = %q, want /users", got)
+	}
 }
