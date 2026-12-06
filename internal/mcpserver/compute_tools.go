@@ -60,6 +60,9 @@ type computeLeaseParams struct {
 	RequireTags  []string                    `json:"require_tags"`
 	Force        bool                        `json:"force"`
 	TTLSec       int64                       `json:"ttl_sec"`
+	WaitIfBusy   bool                        `json:"wait_if_busy"`
+	WaitTTLSec   int64                       `json:"wait_ttl_sec"`
+	WaiterID     string                      `json:"waiter_id"`
 	Reason       string                      `json:"reason"`
 	Status       string                      `json:"status"`
 	HostPressure *coord.ComputePressureInput `json:"host_pressure"`
@@ -199,6 +202,12 @@ func decodeComputeLeaseParams(data []byte, out *computeLeaseParams) error {
 			out.Force, err = jsoncodec.Bool(val, dt)
 		case "ttl_sec":
 			out.TTLSec, err = jsoncodec.Int64(val, dt)
+		case "wait_if_busy":
+			out.WaitIfBusy, err = jsoncodec.Bool(val, dt)
+		case "wait_ttl_sec":
+			out.WaitTTLSec, err = jsoncodec.Int64(val, dt)
+		case "waiter_id":
+			out.WaiterID, err = jsoncodec.String(val, dt, &scratch)
 		case "reason", "summary":
 			out.Reason, err = jsoncodec.String(val, dt, &scratch)
 		case "status":
@@ -344,6 +353,12 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 			return errToolResult(err.Error())
 		}
 		return jsonToolResult(map[string]any{"leases": leases, "count": len(leases)})
+	case "status":
+		snap, err := coordSvc.ComputePoolSnapshot(ctx)
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(snap)
 	case "recommend":
 		rec, err := coordSvc.RecommendComputeHost(ctx, coord.ComputeAcquireInput{
 			HostID:       params.HostID,
@@ -387,7 +402,38 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 			RequireTags:  params.RequireTags,
 			Force:        params.Force,
 			TTLSec:       params.TTLSec,
+			WaitIfBusy:   params.WaitIfBusy,
+			WaitTTLSec:   params.WaitTTLSec,
 			HostPressure: params.HostPressure,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "accept":
+		res, err := coordSvc.AcceptComputeLease(ctx, coord.ComputeAcceptInput{
+			LeaseID:   params.LeaseID,
+			AgentID:   aid,
+			SessionID: sid,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "decline":
+		res, err := coordSvc.DeclineComputeLease(ctx, coord.ComputeDeclineInput{
+			LeaseID:   params.LeaseID,
+			AgentID:   aid,
+			SessionID: sid,
+		})
+		if err != nil {
+			return errToolResult(err.Error())
+		}
+		return jsonToolResult(res)
+	case "cancel_wait":
+		res, err := coordSvc.CancelComputeWait(ctx, coord.ComputeCancelWaitInput{
+			WaiterID: params.WaiterID,
+			AgentID:  aid,
 		})
 		if err != nil {
 			return errToolResult(err.Error())
@@ -433,6 +479,6 @@ func (s *Server) handleComputeLeaseTool(ctx context.Context, args []byte) toolCa
 		}
 		return jsonToolResult(res)
 	default:
-		return errToolResult(fmt.Sprintf("unknown compute_lease action %q (want list, recommend, acquire, heartbeat, renew, release, or override)", params.Action))
+		return errToolResult(fmt.Sprintf("unknown compute_lease action %q (want list, status, recommend, acquire, accept, decline, cancel_wait, heartbeat, renew, release, or override)", params.Action))
 	}
 }
