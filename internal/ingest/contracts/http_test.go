@@ -2077,4 +2077,22 @@ func register(r *gin.Engine) {
 	if len(grmGot) != 1 || grmGot[0].Path != `/foo\u0073` {
 		t.Fatalf("expected Go raw-string ServeMux literal to preserve /foo\\u0073, got %+v", grmGot)
 	}
+
+	// Same-file named Fastify plugin applies registration prefix to its routes.
+	fastifyNamedPlugin := []byte(`
+async function routes(fastify) {
+  fastify.get('/users', listUsers);
+}
+fastify.register(routes, { prefix: '/v1' });
+`)
+	fnpGot := ExtractHTTPFromSource("javascript", "named_plugin.js", fastifyNamedPlugin)
+	if len(fnpGot) != 1 || fnpGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected named Fastify plugin route -> /v1/users, got %+v", fnpGot)
+	}
+
+	// Express optional parameter route `/users/:id?/edit` must not truncate to `/users/{param}`.
+	expressOptParam := []byte(`app.get('/users/:id?/edit', editUser);`)
+	if eopGot := ExtractHTTPFromSource("javascript", "opt_param.js", expressOptParam); len(eopGot) != 0 {
+		t.Fatalf("Express optional parameter route must not fabricate truncated /users/{param}, got %+v", eopGot)
+	}
 }

@@ -988,6 +988,12 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if pat.role == RoleProvider && strings.Contains(rawPath, "${") {
 				continue
 			}
+			// Express/Fastify provider routes with top-level optional-parameter
+			// modifiers (e.g. `/users/:id?/edit`) represent multiple distinct
+			// paths and must not be truncated at `?` as if it were a query string.
+			if pat.role == RoleProvider && (framework == "express" || framework == "fastify") && indexTopLevelQueryOrFragment(rawPath) >= 0 {
+				continue
+			}
 
 			normPath, paramNames := NormalizeHTTPPath(rawPath)
 			subtree := false
@@ -3438,6 +3444,11 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 	if len(locs) == 0 {
 		return nil
 	}
+	type namedPluginReg struct {
+		prefix  string
+		dynamic bool
+	}
+	namedPluginRegs := make(map[string][]namedPluginReg)
 	var scopes []fastifyRegisterScope
 	for _, loc := range locs {
 		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
@@ -3492,6 +3503,12 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 			}
 		}
 		if bodyStart < 0 {
+			if arg0 := strings.TrimSpace(text[arg0Start:arg0End]); jsIdentRE.MatchString(arg0) {
+				namedPluginRegs[arg0] = append(namedPluginRegs[arg0], namedPluginReg{
+					prefix:  prefix,
+					dynamic: dynamic,
+				})
+			}
 			continue
 		}
 		bodyEnd := findMatchingCloseBrace(text, inLiteral, bodyStart)
@@ -3508,6 +3525,49 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 			prefix:     prefix,
 			dynamic:    dynamic,
 		})
+	}
+	for pluginName, regs := range namedPluginRegs {
+		if len(regs) == 0 {
+			continue
+		}
+		mergedPrefix := regs[0].prefix
+		mergedDynamic := regs[0].dynamic
+		for _, r := range regs[1:] {
+			if mergedDynamic || r.dynamic || r.prefix != mergedPrefix {
+				mergedDynamic = true
+				mergedPrefix = ""
+				break
+			}
+		}
+		quoted := regexp.QuoteMeta(pluginName)
+		fnRE := regexp.MustCompile(`(?m)(?:\b(?:async\s+)?function\s+` + quoted + `\s*\(([^)]*)\)[^{;\n]*\{|\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:async\s*)?(?:function\s*)?\(([^)]*)\)\s*(?:=>)?\s*\{)`)
+		for _, fm := range fnRE.FindAllStringSubmatchIndex(text, -1) {
+			if fm[0] < len(inLiteral) && inLiteral[fm[0]] {
+				continue
+			}
+			bodyStart := fm[1] - 1
+			bodyEnd := findMatchingCloseBrace(text, inLiteral, bodyStart)
+			if bodyEnd < 0 {
+				continue
+			}
+			params := ""
+			if len(fm) >= 4 && fm[2] >= 0 {
+				params = text[fm[2]:fm[3]]
+			} else if len(fm) >= 6 && fm[4] >= 0 {
+				params = text[fm[4]:fm[5]]
+			}
+			paramName := extractFirstCallbackParam("(" + params + ")")
+			if paramName == "" {
+				continue
+			}
+			scopes = append(scopes, fastifyRegisterScope{
+				start:     bodyStart,
+				end:       bodyEnd,
+				paramName: paramName,
+				prefix:    mergedPrefix,
+				dynamic:   mergedDynamic,
+			})
+		}
 	}
 	return scopes
 }
