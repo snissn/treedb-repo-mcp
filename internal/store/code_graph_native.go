@@ -1391,9 +1391,141 @@ func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int) ([]strin
 	return seeds, cur, nil
 }
 
-// scanSortedCallersLocked scans incoming reverse adjacency edges for
-// calleeLower directly from TreeDB, deduplicates them, and sorts them in the
-// exact deterministic order expected by search.Engine.lookupCallers.
+type rankedCallerEdge struct {
+	edge   NativeCodeGraphEdge
+	symKey string
+	exact  bool
+	seq    uint64
+}
+
+// callerEdgeLess defines the exact deterministic ordering expected by
+// search.Engine.lookupCallers: non-test before test, exact qualified callee
+// match before bare match, Path ascending, Line ascending, scan order tiebreak.
+func callerEdgeLess(a, b rankedCallerEdge) bool {
+	if a.edge.IsTest != b.edge.IsTest {
+		return !a.edge.IsTest
+	}
+	if a.exact != b.exact {
+		return a.exact
+	}
+	if a.edge.Path != b.edge.Path {
+		return a.edge.Path < b.edge.Path
+	}
+	if a.edge.Line != b.edge.Line {
+		return a.edge.Line < b.edge.Line
+	}
+	return a.seq < b.seq
+}
+
+// boundedCallerTopK retains at most limit distinct caller symbols (keyed by
+// CallerQualifiedName@Path) with the smallest (best) edge under callerEdgeLess.
+// Internally it maintains a max-heap rooted at the worst retained edge so
+// high-fan-in scans never materialize more than O(limit) edges in RAM.
+type boundedCallerTopK struct {
+	limit int
+	items []rankedCallerEdge
+	bySym map[string]int
+}
+
+func newBoundedCallerTopK(limit int) boundedCallerTopK {
+	if limit < 1 {
+		limit = 1
+	}
+	initCap := min(limit, 32)
+	return boundedCallerTopK{
+		limit: limit,
+		items: make([]rankedCallerEdge, 0, initCap),
+		bySym: make(map[string]int, initCap),
+	}
+}
+
+func (h *boundedCallerTopK) swap(i, j int) {
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+	h.bySym[h.items[i].symKey] = i
+	h.bySym[h.items[j].symKey] = j
+}
+
+// worse returns true if items[i] is strictly worse (larger under callerEdgeLess)
+// than items[j]. The max-heap keeps the worst retained edge at index 0.
+func (h *boundedCallerTopK) worse(i, j int) bool {
+	return callerEdgeLess(h.items[j], h.items[i])
+}
+
+func (h *boundedCallerTopK) siftUp(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !h.worse(i, parent) {
+			break
+		}
+		h.swap(i, parent)
+		i = parent
+	}
+}
+
+func (h *boundedCallerTopK) siftDown(i int) {
+	n := len(h.items)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		if right := left + 1; right < n && h.worse(right, left) {
+			worst = right
+		}
+		if !h.worse(worst, i) {
+			break
+		}
+		h.swap(i, worst)
+		i = worst
+	}
+}
+
+func (h *boundedCallerTopK) offer(cand rankedCallerEdge) {
+	if idx, ok := h.bySym[cand.symKey]; ok {
+		if callerEdgeLess(cand, h.items[idx]) {
+			h.items[idx] = cand
+			// cand is strictly better (smaller) than the previous entry, so
+			// in a max-heap it can only move down toward the leaves.
+			h.siftDown(idx)
+		}
+		return
+	}
+	if len(h.items) < h.limit {
+		idx := len(h.items)
+		h.items = append(h.items, cand)
+		h.bySym[cand.symKey] = idx
+		h.siftUp(idx)
+		return
+	}
+	if !callerEdgeLess(cand, h.items[0]) {
+		return
+	}
+	delete(h.bySym, h.items[0].symKey)
+	h.items[0] = cand
+	h.bySym[cand.symKey] = 0
+	h.siftDown(0)
+}
+
+func (h *boundedCallerTopK) sortedEdges() []NativeCodeGraphEdge {
+	if len(h.items) == 0 {
+		return nil
+	}
+	sort.Slice(h.items, func(i, j int) bool {
+		return callerEdgeLess(h.items[i], h.items[j])
+	})
+	out := make([]NativeCodeGraphEdge, len(h.items))
+	for i, it := range h.items {
+		out[i] = it.edge
+	}
+	return out
+}
+
+// scanSortedCallersLocked streams incoming reverse adjacency edges for
+// calleeLower directly from TreeDB and selects at most remainingCap+1 distinct
+// fresh callers in the exact deterministic order expected by
+// search.Engine.lookupCallers, using O(remainingCap) working memory regardless
+// of symbol fan-in.
 // Caller must hold s.codeGraphMu (RLock or Lock).
 func (s *Store) scanSortedCallersLocked(
 	calleeLower string,
@@ -1408,36 +1540,35 @@ func (s *Store) scanSortedCallersLocked(
 	if calleeLower == "" {
 		return nil, nil
 	}
+	keepLimit := max(remainingCap, 0) + 1
+	top := newBoundedCallerTopK(keepLimit)
 	view := &NativeGraphView{col: s.CodeGraphAdj}
-	type edgeDedupKey struct {
-		callerQual string
-		path       string
-		line       int
-	}
-	seen := make(map[edgeDedupKey]struct{}, 16)
-	var freshNonTest map[string]struct{}
-	if remainingCap > 0 {
-		freshNonTest = make(map[string]struct{}, 16)
-	}
-	var dedup []NativeCodeGraphEdge
+	var seq uint64
 	collect := func(e NativeCodeGraphEdge) bool {
 		cq := e.CallerQualifiedName
 		if cq == "" {
 			cq = e.CallerName
 		}
-		dk := edgeDedupKey{callerQual: cq, path: e.Path, line: e.Line}
-		if _, ok := seen[dk]; ok {
+		if strings.EqualFold(cq, seedLower) || strings.EqualFold(e.CallerName, seedLower) {
 			return true
 		}
-		seen[dk] = struct{}{}
+		symKey := cq + "@" + e.Path
+		if _, already := seenCaller[symKey]; already {
+			return true
+		}
 		e.CallerQualifiedName = cq
-		dedup = append(dedup, e)
-		if freshNonTest != nil && !e.IsTest &&
-			!strings.EqualFold(cq, seedLower) && !strings.EqualFold(e.CallerName, seedLower) {
-			symKey := cq + "@" + e.Path
-			if _, already := seenCaller[symKey]; !already {
-				freshNonTest[symKey] = struct{}{}
-			}
+		seq++
+		top.offer(rankedCallerEdge{
+			edge:   e,
+			symKey: symKey,
+			exact:  strings.EqualFold(e.CalleeQualifiedName, targetSym),
+			seq:    seq,
+		})
+		// When remainingCap <= 0, computeSeedReachLocked only needs to know
+		// whether at least one fresh caller exists to mark truncation at this
+		// hop, so stop scanning immediately on the first eligible edge.
+		if remainingCap <= 0 && len(top.items) >= 1 {
+			return false
 		}
 		return true
 	}
@@ -1445,28 +1576,14 @@ func (s *Store) scanSortedCallersLocked(
 		return nil, err
 	}
 	// Non-test callers always sort strictly before test callers. If fresh
-	// non-test callers alone already exceed remainingCap, partition '1' can
-	// never contribute an entry before truncation triggers.
-	if remainingCap <= 0 || len(freshNonTest) <= remainingCap {
+	// non-test callers alone already fill keepLimit (remainingCap+1),
+	// partition '1' can never contribute an entry before truncation triggers.
+	if len(top.items) < keepLimit {
 		if _, err := view.scanCallerPartition(calleeLower, '1', nil, collect); err != nil {
 			return nil, err
 		}
 	}
-	sort.SliceStable(dedup, func(i, j int) bool {
-		if dedup[i].IsTest != dedup[j].IsTest {
-			return !dedup[i].IsTest
-		}
-		iExact := strings.EqualFold(dedup[i].CalleeQualifiedName, targetSym)
-		jExact := strings.EqualFold(dedup[j].CalleeQualifiedName, targetSym)
-		if iExact != jExact {
-			return iExact
-		}
-		if dedup[i].Path != dedup[j].Path {
-			return dedup[i].Path < dedup[j].Path
-		}
-		return dedup[i].Line < dedup[j].Line
-	})
-	return dedup, nil
+	return top.sortedEdges(), nil
 }
 
 // computeSeedReachLocked computes the bounded depth-1/2/3 incoming reachability

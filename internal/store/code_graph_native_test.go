@@ -606,3 +606,184 @@ func TestNativeCodeGraph_ReachIndexStreamingMultiBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeCodeGraph_ReachIndexHighFanInBoundedScanParity(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open rw: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	mkEdge := func(caller, callee, calleeQual, path, parent string, line int, isTest bool) store.NativeCodeGraphEdge {
+		return store.NativeCodeGraphEdge{
+			CallerName:          caller,
+			CallerLower:         strings.ToLower(caller),
+			CallerQualifiedName: caller,
+			CallerKind:          "func",
+			CallerStartLine:     max(line-1, 1),
+			CallerEndLine:       line + 2,
+			CalleeName:          callee,
+			CalleeLower:         strings.ToLower(callee),
+			CalleeQualifiedName: calleeQual,
+			Lang:                "go",
+			Path:                path,
+			TopDir:              "pkg",
+			ParentID:            parent,
+			Line:                line,
+			IsTest:              isTest,
+			Snippet:             calleeQual + "()",
+		}
+	}
+
+	batch := make(map[string][]store.NativeCodeGraphEdge, 1030)
+
+	// 1,000 non-exact non-test callers in lexicographically early files pkg/a_000.go..pkg/a_999.go.
+	for i := 0; i < 1000; i++ {
+		path := fmt.Sprintf("pkg/a_%03d.go", i)
+		pID := store.EncodeParentID(path)
+		caller := fmt.Sprintf("BareCaller%03d", i)
+		batch[pID] = []store.NativeCodeGraphEdge{
+			mkEdge(caller, "Target", "other.Target", path, pID, 20, false),
+		}
+	}
+
+	// 4 exact-match non-test callers in lexicographically late files pkg/z_exact_00.go..pkg/z_exact_03.go.
+	// z_exact_01.go has multiple call sites from the same caller (later non-exact, later exact, earlier exact)
+	// to verify bounded top-K deduplicates by caller symbol and retains the best call site without
+	// consuming extra slots.
+	for i := 0; i < 4; i++ {
+		path := fmt.Sprintf("pkg/z_exact_%02d.go", i)
+		pID := store.EncodeParentID(path)
+		caller := fmt.Sprintf("ExactCaller%02d", i)
+		edges := []store.NativeCodeGraphEdge{
+			mkEdge(caller, "Target", "Target", path, pID, 25, false),
+		}
+		if i == 1 {
+			edges = []store.NativeCodeGraphEdge{
+				mkEdge(caller, "Target", "other.Target", path, pID, 50, false),
+				mkEdge(caller, "Target", "Target", path, pID, 30, false),
+				mkEdge(caller, "Target", "Target", path, pID, 10, false),
+			}
+		}
+		batch[pID] = edges
+	}
+
+	// 20 test callers that must sort strictly after all non-test callers.
+	for i := 0; i < 20; i++ {
+		path := fmt.Sprintf("pkg/t_%02d_test.go", i)
+		pID := store.EncodeParentID(path)
+		caller := fmt.Sprintf("TestCaller%02d", i)
+		batch[pID] = []store.NativeCodeGraphEdge{
+			mkEdge(caller, "Target", "Target", path, pID, 15, true),
+		}
+	}
+
+	// Separate hop-2 boundary check (remainingCap == 0 fast path):
+	//   Leaf has 3 D1 callers (Mid0..Mid2); Mid0 has 50 D2 callers (Top00..Top49).
+	//   NoD2 has 3 D1 callers (Solo0..Solo2) and 0 D2 callers.
+	pHop := store.EncodeParentID("pkg/hop.go")
+	hopEdges := make([]store.NativeCodeGraphEdge, 0, 60)
+	for i := 0; i < 3; i++ {
+		hopEdges = append(hopEdges,
+			mkEdge(fmt.Sprintf("Mid%d", i), "Leaf", "Leaf", "pkg/hop.go", pHop, 10+i, false),
+			mkEdge(fmt.Sprintf("Solo%d", i), "NoD2", "NoD2", "pkg/hop.go", pHop, 100+i, false),
+		)
+	}
+	for i := 0; i < 50; i++ {
+		hopEdges = append(hopEdges,
+			mkEdge(fmt.Sprintf("Top%02d", i), "Mid0", "Mid0", "pkg/hop.go", pHop, 200+i, false),
+		)
+	}
+	batch[pHop] = hopEdges
+
+	if err := st.ReplaceFileCodeGraphEdgesBatch(batch, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+	}
+
+	// Case 1: cap=8 -> 4 late exact callers + 4 earliest bare callers, TruncatedDepth=1, 0 test callers.
+	if _, err := st.RebuildCodeGraphReachIndexWithCap(8); err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndexWithCap(8): %v", err)
+	}
+	view, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot(8): %v", err)
+	}
+	rec, found, err := view.GetCodeGraphReach("target")
+	_ = view.Close()
+	if err != nil || !found {
+		t.Fatalf("GetCodeGraphReach(target) cap=8: found=%v err=%v", found, err)
+	}
+	if !rec.Truncated || rec.TruncatedDepth != 1 {
+		t.Fatalf("expected Truncated=true TruncatedDepth=1, got truncated=%v depth=%d", rec.Truncated, rec.TruncatedDepth)
+	}
+	if len(rec.D1) != 8 || len(rec.D2) != 0 || len(rec.D3) != 0 {
+		t.Fatalf("expected 8/0/0 entries, got %d/%d/%d", len(rec.D1), len(rec.D2), len(rec.D3))
+	}
+	wantCallers := []string{
+		"ExactCaller00", "ExactCaller01", "ExactCaller02", "ExactCaller03",
+		"BareCaller000", "BareCaller001", "BareCaller002", "BareCaller003",
+	}
+	for i, want := range wantCallers {
+		if rec.D1[i].CallerName != want {
+			t.Fatalf("D1[%d]: got caller %q (%s:%d), want %q", i, rec.D1[i].CallerName, rec.D1[i].Path, rec.D1[i].Line, want)
+		}
+		if rec.D1[i].IsTest {
+			t.Fatalf("D1[%d]: unexpected test caller %q", i, rec.D1[i].CallerName)
+		}
+	}
+	if rec.D1[1].Line != 10 || rec.D1[1].CalleeQualifiedName != "Target" {
+		t.Fatalf("ExactCaller01 should pick best exact call site (line 10, Target), got line=%d callee=%q", rec.D1[1].Line, rec.D1[1].CalleeQualifiedName)
+	}
+
+	// Case 2: cap=1006 -> all 1004 non-test callers + first 2 test callers, TruncatedDepth=1.
+	if _, err := st.RebuildCodeGraphReachIndexWithCap(1006); err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndexWithCap(1006): %v", err)
+	}
+	view, err = st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot(1006): %v", err)
+	}
+	rec1006, found, err := view.GetCodeGraphReach("target")
+	_ = view.Close()
+	if err != nil || !found {
+		t.Fatalf("GetCodeGraphReach(target) cap=1006: found=%v err=%v", found, err)
+	}
+	if !rec1006.Truncated || rec1006.TruncatedDepth != 1 || len(rec1006.D1) != 1006 {
+		t.Fatalf("cap=1006: got truncated=%v depth=%d len=%d", rec1006.Truncated, rec1006.TruncatedDepth, len(rec1006.D1))
+	}
+	if !rec1006.D1[1004].IsTest || rec1006.D1[1004].CallerName != "TestCaller00" ||
+		!rec1006.D1[1005].IsTest || rec1006.D1[1005].CallerName != "TestCaller01" {
+		t.Fatalf("expected TestCaller00/TestCaller01 at tail, got %+v / %+v", rec1006.D1[1004], rec1006.D1[1005])
+	}
+
+	// Case 3: cap=3 -> Leaf fills D1 exactly (3), D2 triggers remainingCap==0 early-stop -> TruncatedDepth=2;
+	// NoD2 fills D1 exactly (3) with no D2 callers -> Truncated=false, TruncatedDepth=0.
+	if _, err := st.RebuildCodeGraphReachIndexWithCap(3); err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndexWithCap(3): %v", err)
+	}
+	view, err = st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot(3): %v", err)
+	}
+	leafRec, foundLeaf, errLeaf := view.GetCodeGraphReach("leaf")
+	noD2Rec, foundNoD2, errNoD2 := view.GetCodeGraphReach("nod2")
+	_ = view.Close()
+	if errLeaf != nil || !foundLeaf || errNoD2 != nil || !foundNoD2 {
+		t.Fatalf("GetCodeGraphReach(leaf/nod2): leaf=(%v,%v) nod2=(%v,%v)", foundLeaf, errLeaf, foundNoD2, errNoD2)
+	}
+	if len(leafRec.D1) != 3 || len(leafRec.D2) != 0 || !leafRec.Truncated || leafRec.TruncatedDepth != 2 {
+		t.Fatalf("leaf cap=3: expected d1=3 d2=0 truncated=true depth=2, got d1=%d d2=%d truncated=%v depth=%d",
+			len(leafRec.D1), len(leafRec.D2), leafRec.Truncated, leafRec.TruncatedDepth)
+	}
+	if len(noD2Rec.D1) != 3 || noD2Rec.Truncated || noD2Rec.TruncatedDepth != 0 {
+		t.Fatalf("nod2 cap=3: expected d1=3 truncated=false depth=0, got d1=%d truncated=%v depth=%d",
+			len(noD2Rec.D1), noD2Rec.Truncated, noD2Rec.TruncatedDepth)
+	}
+}
