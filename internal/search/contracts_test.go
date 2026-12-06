@@ -679,4 +679,26 @@ func init() { http.HandleFunc("GET /files/%2520", servePct) }
 		t.Fatalf("expected LookupContract(%q) to find /files/%%2520, err=%v providers=%+v",
 			pctContracts[0].ContractID, err, pctLookup.Providers)
 	}
+
+	// Fastify GET routes implicitly serve HEAD requests by default (exposeHeadRoutes: true).
+	fastifyBackend := openContractSearchStore(t)
+	fastifyClient := openContractSearchStore(t)
+	if err := fastifyBackend.ReplaceFileContracts("server.js", ingestcontracts.ExtractHTTPFromSource("javascript", "server.js", []byte(`
+fastify.get('/health', handleHealth);
+`))); err != nil {
+		t.Fatalf("store fastify backend: %v", err)
+	}
+	if err := fastifyClient.ReplaceFileContracts("probe.js", ingestcontracts.ExtractHTTPFromSource("javascript", "probe.js", []byte(`
+fetch('/health', { method: 'HEAD' });
+`))); err != nil {
+		t.Fatalf("store fastify client: %v", err)
+	}
+	fastifyStores := []search.RepoContractStore{
+		{Repo: "acme/fastify-api", Store: fastifyBackend},
+		{Repo: "acme/probe", Store: fastifyClient},
+	}
+	fastifyReport, err := search.CrossRepoContractBridges(fastifyStores, search.CrossRepoMatchOptions{Method: "HEAD"})
+	if err != nil || len(fastifyReport.Bridges) != 1 {
+		t.Fatalf("expected 1 Fastify GET->HEAD bridge, err=%v bridges=%+v", err, fastifyReport.Bridges)
+	}
 }
