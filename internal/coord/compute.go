@@ -1269,8 +1269,9 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		s.mu.Unlock()
 		return ComputeLeaseResult{}, err
 	}
-	// Atomically remove any matching queued waiter now fulfilled by this direct grant.
-	s.removeMatchingWaitersLocked(agentID, wd.Name, explicitHost, chosen.Host.HostID)
+	// Atomically remove any matching queued waiter or expired pending_ack offer
+	// now fulfilled by this direct grant.
+	s.removeMatchingWaitersLocked(agentID, wd.Name, explicitHost, chosen.Host.HostID, now)
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
 	if s.computeShadows == nil {
 		s.computeShadows = make(map[string][]computeShadowEntry)

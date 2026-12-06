@@ -254,23 +254,43 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 	return nil
 }
 
-// removeMatchingWaitersLocked deletes any queued waiters for (agentID, workload)
-// whose host constraint is satisfied by a direct acquisition on chosenHostID.
-// Caller must hold s.mu.Lock().
-func (s *Service) removeMatchingWaitersLocked(agentID, workload, explicitHost, chosenHostID string) {
-	if s.computeWaiterCol == nil {
-		return
+// removeMatchingWaitersLocked deletes any queued waiters AND any matching expired
+// pending_ack offers for (agentID, workload) whose host constraint is satisfied by
+// a direct acquisition on chosenHostID, so the sweeper cannot later requeue a
+// fulfilled request. Caller must hold s.mu.Lock().
+func (s *Service) removeMatchingWaitersLocked(agentID, workload, explicitHost, chosenHostID string, now time.Time) {
+	if s.computeWaiterCol != nil {
+		all := s.loadAllComputeWaitersRawLocked()
+		for _, w := range all {
+			if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
+				continue
+			}
+			wh := normalizeHostID(w.HostID)
+			if wh != "" && wh != explicitHost && wh != chosenHostID {
+				continue
+			}
+			_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
+		}
 	}
-	all := s.loadAllComputeWaitersRawLocked()
-	for _, w := range all {
-		if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
-			continue
+	if s.computeLeaseCol != nil {
+		nowUnix := now.Unix()
+		leases := s.loadComputeLeasesLocked(now)
+		for _, l := range leases {
+			if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
+				continue
+			}
+			if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+				continue
+			}
+			wh := ""
+			if l.WaiterMeta != nil {
+				wh = normalizeHostID(l.WaiterMeta.HostID)
+			}
+			if wh != "" && wh != explicitHost && wh != chosenHostID && l.HostID != chosenHostID {
+				continue
+			}
+			_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
 		}
-		wh := normalizeHostID(w.HostID)
-		if wh != "" && wh != explicitHost && wh != chosenHostID {
-			continue
-		}
-		_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
 	}
 }
 

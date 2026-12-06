@@ -449,4 +449,27 @@ func TestComputeWaitlistDirectAcquireRemovesMatchingWaiter(t *testing.T) {
 	if len(pendingA) != 0 {
 		t.Fatalf("expected 0 duplicate pending_ack offers for agy-a after release, got %+v", pendingA)
 	}
+
+	// Also verify that retrying after a pending_ack offer expires (before sweep) removes
+	// the expired offer atomically so a later sweep does NOT requeue it for an active agent.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{AgentID: "agy-a", Status: "working"}); err != nil {
+		t.Fatal(err)
+	}
+	h2, _ := svc.AcquireComputeLease(ctx, ComputeAcquireInput{AutoPick: true, AgentID: "agy-h2", Workload: "go-test-race"})
+	_, _ = svc.AcquireComputeLease(ctx, ComputeAcquireInput{AutoPick: true, AgentID: "agy-a", Workload: "go-test-race", WaitIfBusy: true})
+	_, _ = svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: h2.Lease.LeaseID, AgentID: "agy-h2"})
+	// Advance past 60s ack deadline WITHOUT running sweeper, then retry acquire directly.
+	now = now.Add(65 * time.Second)
+	direct2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{AutoPick: true, AgentID: "agy-a", Workload: "go-test-race", WaitIfBusy: true})
+	if err != nil || !direct2.Acquired {
+		t.Fatalf("expected direct acquire after expired offer, got err=%v res=%+v", err, direct2)
+	}
+	// Sweeping now must NOT requeue the expired offer!
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = svc.ComputePoolSnapshot(ctx)
+	if snap.WaitlistCount != 0 {
+		t.Fatalf("expected expired offer deleted on direct acquire (not requeued by sweep), got waitlist=%+v", snap.Waitlist)
+	}
 }
