@@ -1648,4 +1648,13 @@ fastify.register(async child => {
 	if _, ok := fcByID["http::GET::/v1/scoped"]; !ok {
 		t.Fatalf("child.get('/scoped') must inherit /v1, got %+v", fcGot)
 	}
+
+	compoundFetch := []byte(`
+fetch('/compound-opts', { method: 'GET' } && { method: 'POST' });
+fetch('/valid-opts', { method: 'PUT' });
+`)
+	cfGot := ExtractHTTPFromSource("javascript", "compound.js", compoundFetch)
+	if len(cfGot) != 1 || cfGot[0].ContractID != "http::PUT::/valid-opts" {
+		t.Fatalf("compound fetch options must remain unresolved, got %+v", cfGot)
+	}
 }

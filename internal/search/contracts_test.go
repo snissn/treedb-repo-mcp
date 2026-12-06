@@ -475,4 +475,37 @@ export async function load() {
 	if len(deepLookup.Providers) != 1 || deepLookup.Providers[0].HandlerName != "getDeepItem" || len(deepLookup.Bridges) != 1 {
 		t.Fatalf("expected getDeepItem in LookupContract deep, got providers=%+v bridges=%+v", deepLookup.Providers, deepLookup.Bridges)
 	}
+
+	// Multiple embedded-parameter segments `/files/:name.json/thumbs/:thumb.webp`
+	// must match concrete `/files/a.json/thumbs/b.webp` in both bridges and lookup.
+	multiEmbBackend := openContractSearchStore(t)
+	multiEmbFrontend := openContractSearchStore(t)
+	if err := multiEmbBackend.ReplaceFileContracts("thumbs.js", ingestcontracts.ExtractHTTPFromSource("javascript", "thumbs.js", []byte(`
+app.get('/files/:name.json/thumbs/:thumb.webp', serveThumb);
+`))); err != nil {
+		t.Fatalf("store multi-embedded backend: %v", err)
+	}
+	if err := multiEmbFrontend.ReplaceFileContracts("thumbs_client.js", ingestcontracts.ExtractHTTPFromSource("javascript", "thumbs_client.js", []byte(`
+fetch('/files/a.json/thumbs/b.webp');
+`))); err != nil {
+		t.Fatalf("store multi-embedded frontend: %v", err)
+	}
+	meStores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: multiEmbBackend},
+		{Repo: "acme/frontend", Store: multiEmbFrontend},
+	}
+	meReport, err := search.CrossRepoContractBridges(meStores, search.CrossRepoMatchOptions{})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges multi-embedded: %v", err)
+	}
+	if len(meReport.Bridges) != 1 || meReport.Bridges[0].Provider.HandlerName != "serveThumb" {
+		t.Fatalf("expected 1 multi-embedded bridge, got %+v", meReport.Bridges)
+	}
+	meLookup, err := search.LookupContract(meStores, "GET", "/files/a.json/thumbs/b.webp")
+	if err != nil {
+		t.Fatalf("LookupContract multi-embedded: %v", err)
+	}
+	if len(meLookup.Providers) != 1 || meLookup.Providers[0].HandlerName != "serveThumb" || len(meLookup.Bridges) != 1 {
+		t.Fatalf("expected serveThumb in LookupContract multi-embedded, got providers=%+v bridges=%+v", meLookup.Providers, meLookup.Bridges)
+	}
 }

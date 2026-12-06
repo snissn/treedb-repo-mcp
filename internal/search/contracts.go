@@ -720,9 +720,14 @@ func parameterizedPathCandidatesWithCompleteness(normPath string) ([]string, boo
 		return true
 	}
 
+	embeddedSegCount := 0
 	for _, idx := range concreteIdxs {
 		copy(buf, segs)
-		for _, v := range segmentParamVariants(segs[idx]) {
+		variants := segmentParamVariants(segs[idx])
+		if len(variants) > 1 {
+			embeddedSegCount++
+		}
+		for _, v := range variants {
 			buf[idx] = v
 			if !emit("/" + strings.Join(buf, "/")) {
 				return out, false
@@ -764,6 +769,12 @@ func parameterizedPathCandidatesWithCompleteness(normPath string) ([]string, boo
 					}
 				}
 			}
+		}
+		// Multi-segment combinations of 2+ embedded-parameter segments (e.g.
+		// `/files/{param}.json/thumbs/{param}.png`) are not enumerated above;
+		// report complete=false so callers run the exact predicate fallback.
+		if embeddedSegCount >= 2 {
+			return out, false
 		}
 		return out, !truncated
 	}

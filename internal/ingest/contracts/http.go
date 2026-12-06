@@ -1794,6 +1794,17 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 	nextProp:
 	}
 
+	// Verify the closing `}` terminates the options argument (followed by `)` or `,`);
+	// compound expressions like `{ method: 'GET' } && { method: 'POST' }` must remain unresolved.
+	afterObjPos := i
+	if afterObjPos < n && text[afterObjPos] == '}' {
+		afterObjPos++
+	}
+	afterObjPos = skipSpace(text, afterObjPos)
+	if afterObjPos < n && text[afterObjPos] != ')' && text[afterObjPos] != ',' {
+		return "", 0, false
+	}
+
 	if sawDynamicMethod {
 		return "", 0, false
 	}
