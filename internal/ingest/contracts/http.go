@@ -1440,7 +1440,8 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 				if i < n && (text[i] == '\'' || text[i] == '"' || text[i] == '`') {
 					q := text[i]
 					end := skipJSString(text, i)
-					if end-i >= 2 && text[end-1] == q {
+					afterVal := skipSpace(text, end)
+					if end-i >= 2 && text[end-1] == q && (afterVal >= n || text[afterVal] == ',' || text[afterVal] == '}') {
 						val := strings.TrimSpace(text[i+1 : end-1])
 						if q != '`' || !strings.Contains(val, "${") {
 							if val != "" && pyIdentRE.MatchString(val) {

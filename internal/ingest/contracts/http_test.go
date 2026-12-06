@@ -1093,3 +1093,28 @@ def loop_route():
 		}
 	}
 }
+
+func TestExtractHTTP_FetchMethodCompoundExpressionBoundary(t *testing.T) {
+	tsSrc := []byte(`
+fetch('/concat', { method: 'P' + 'OST' });
+fetch('/ternary', { method: 'GET' ? 'POST' : 'DELETE' });
+fetch('/valid', { method: 'POST', headers: {} });
+`)
+	got := ExtractHTTPFromSource("typescript", "client.ts", tsSrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[c.ContractID] = c
+	}
+	if _, ok := byID["http::POST::/valid"]; !ok {
+		t.Fatalf("expected valid POST /valid, got %+v", got)
+	}
+	for _, bad := range []string{
+		"http::P::/concat",
+		"http::GET::/concat",
+		"http::GET::/ternary",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected compound-expression contract %s in %+v", bad, got)
+		}
+	}
+}
