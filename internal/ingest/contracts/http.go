@@ -535,6 +535,17 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 	return p, paramNames
 }
 
+// normalizeFetchURLBackslashes converts literal `\` to `/` before any `?` or `#`
+// delimiter per WHATWG URL special-scheme parsing (used by Fetch before authority
+// and path extraction).
+func normalizeFetchURLBackslashes(raw string) string {
+	end := strings.IndexAny(raw, "?#")
+	if end < 0 {
+		return strings.ReplaceAll(raw, "\\", "/")
+	}
+	return strings.ReplaceAll(raw[:end], "\\", "/") + raw[end:]
+}
+
 // resolveFetchDotSegments applies WHATWG URL dot-segment resolution (`.` / `..`
 // and percent-encoded `%2e` variants) to a normalized Fetch consumer path.
 func resolveFetchDotSegments(p string) string {
@@ -1636,8 +1647,15 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify"))
-			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, pMode, preserveTrailing)
+			normInput := rawPath
+			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
+				normInput = normalizeFetchURLBackslashes(normInput)
+			}
+			normPath, paramNames := normalizeHTTPPath(normInput, !isServeMuxProvider, pMode, preserveTrailing)
 			if pat.isFetchCall {
+				if pMode == paramModeJSTemplate && strings.ContainsRune(normPath, '\\') {
+					normPath = strings.ReplaceAll(normPath, "\\", "/")
+				}
 				normPath = resolveFetchDotSegments(normPath)
 			}
 			subtree := false
@@ -5646,13 +5664,55 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			params = text[pm[6]:pm[7]]
 		}
 		bodyOpen := skipSpace(text, pm[1])
-		fnScopeEnd := len(text)
+		fnScopeEnd := scopeEndFor(pm[0])
 		if bodyOpen < len(text) && text[bodyOpen] == '{' {
 			if closeB := findMatchingCloseBrace(text, inLiteral, bodyOpen); closeB >= 0 {
 				fnScopeEnd = closeB
 			}
-		} else {
-			fnScopeEnd = scopeEndFor(pm[0])
+		} else if bodyOpen < len(text) {
+			// Concise expression-bodied arrow: bound the parameter scope to the
+			// end of the expression (first top-level ';', '\n', ',', ')', ']', or '}').
+			pDepth, bDepth, cDepth := 0, 0, 0
+			limit := fnScopeEnd
+			for i := bodyOpen; i < limit; i++ {
+				if i < len(inLiteral) && inLiteral[i] {
+					continue
+				}
+				switch text[i] {
+				case '(':
+					pDepth++
+				case ')':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnScopeEnd = i
+						i = limit
+					} else if pDepth > 0 {
+						pDepth--
+					}
+				case '[':
+					bDepth++
+				case ']':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnScopeEnd = i
+						i = limit
+					} else if bDepth > 0 {
+						bDepth--
+					}
+				case '{':
+					cDepth++
+				case '}':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnScopeEnd = i
+						i = limit
+					} else if cDepth > 0 {
+						cDepth--
+					}
+				case ';', ',', '\n':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnScopeEnd = i
+						i = limit
+					}
+				}
+			}
 		}
 		for _, seg := range splitTopLevelComma(params) {
 			p := strings.TrimSpace(seg)

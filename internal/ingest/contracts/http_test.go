@@ -2897,4 +2897,23 @@ router.get('/users', listUsers);
 	if len(eamGot) != 1 || eamGot[0].ContractID != "http::GET::/v1/users" {
 		t.Fatalf("expected mounting alias api to propagate /v1 to original router, got %+v", eamGot)
 	}
+
+	// Concise arrow parameter shadowing only lasts for the arrow expression body;
+	// subsequent sibling calls on the outer axios.create() client stay excluded.
+	conciseArrowClient := []byte(`
+const api = axios.create();
+const install = (api) => api.get('/users', listUsers);
+api.get('/orders', { timeout: 1 });
+`)
+	cacGot := ExtractHTTPFromSource("javascript", "concise_arrow_client.js", conciseArrowClient)
+	if len(cacGot) != 1 || cacGot[0].ContractID != "http::GET::/users" {
+		t.Fatalf("expected only arrow-body api.get('/users') (not sibling axios call /orders), got %+v", cacGot)
+	}
+
+	// Fetch normalizes URL backslashes to forward slashes before authority/path extraction.
+	jsFetchBackslash := []byte("fetch('https://svc/api\\\\users');\nfetch('https://svc\\\\items');\n")
+	jfbGot := ExtractHTTPFromSource("javascript", "fetch_backslash.js", jsFetchBackslash)
+	if len(jfbGot) != 2 || jfbGot[0].Path != "/api/users" || jfbGot[1].Path != "/items" {
+		t.Fatalf("expected Fetch backslashes -> /api/users and /items, got %+v", jfbGot)
+	}
 }
