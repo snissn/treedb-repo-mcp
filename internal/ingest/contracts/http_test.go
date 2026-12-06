@@ -3155,4 +3155,10 @@ func routes(r chi.Router) {
 	if mtsGot := ExtractHTTPFromSource("go", "mux_space.go", muxTrailSpace); len(mtsGot) != 1 || mtsGot[0].Path != "/users " {
 		t.Fatalf("expected ServeMux \"GET /users \" to preserve trailing space as \"/users \", got %+v", mtsGot)
 	}
+
+	// Template literals containing ')' inside Axios config do not truncate scanBalancedCallArgs.
+	axiosTplParen := []byte("axios.get('/users', { headers: { 'X-Test': `)` }, baseURL: '/api' });\n")
+	if atpGot := ExtractHTTPFromSource("javascript", "axios_tpl_paren.js", axiosTplParen); len(atpGot) != 1 || atpGot[0].Path != "/api/users" {
+		t.Fatalf("expected Axios config with template ')' to resolve /api/users, got %+v", atpGot)
+	}
 }

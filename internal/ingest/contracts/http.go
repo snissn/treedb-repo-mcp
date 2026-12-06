@@ -2488,6 +2488,12 @@ func skipJSString(text string, i int) int {
 			i += 2
 			continue
 		}
+		if q == '`' && text[i] == '$' && i+1 < len(text) && text[i+1] == '{' {
+			if closeB := findMatchingExprBrace(text, i+1, true); closeB > i+1 {
+				i = closeB + 1
+				continue
+			}
+		}
 		if text[i] == q {
 			return i + 1
 		}
@@ -2877,6 +2883,10 @@ func scanBalancedCallArgs(text string, startPos int) (string, bool) {
 	parenDepth := 1
 	for i < n && parenDepth > 0 {
 		c := text[i]
+		if c == '`' {
+			i = skipJSString(text, i)
+			continue
+		}
 		if c == '"' || c == '\'' {
 			if i+2 < n && text[i+1] == c && text[i+2] == c {
 				i += 3

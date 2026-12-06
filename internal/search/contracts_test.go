@@ -1147,4 +1147,19 @@ fetch('/a b');
 	if err != nil || len(eedReport.Bridges) != 1 {
 		t.Fatalf("expected exactly 1 bridge for embedded-param case-insensitive Express route (no residual duplicate), err=%v bridges=%+v", err, eedReport.Bridges)
 	}
+
+	// Case-folded parameterized LookupContract(GET /USERS/42) propagates trailing-slash
+	// insensitivity so `fetch('/users/42/')` is returned in Consumers and Bridges.
+	expFoldSlash := openContractSearchStore(t)
+	if err := expFoldSlash.ReplaceFileContracts("fold_slash.js", ingestcontracts.ExtractHTTPFromSource("javascript", "fold_slash.js", []byte(`
+app.get('/users/:id', getUser);
+fetch('/users/42/');
+`))); err != nil {
+		t.Fatalf("store express fold_slash contracts: %v", err)
+	}
+	efsLookup, err := search.LookupContract([]search.RepoContractStore{{Repo: "acme/efs", Store: expFoldSlash}}, "GET", "/USERS/42")
+	if err != nil || len(efsLookup.Providers) != 1 || len(efsLookup.Consumers) != 1 || len(efsLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /USERS/42) to find /users/:id provider + /users/42/ consumer + bridge, err=%v p=%+v c=%+v b=%+v",
+			err, efsLookup.Providers, efsLookup.Consumers, efsLookup.Bridges)
+	}
 }
