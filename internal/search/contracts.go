@@ -137,6 +137,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	var providers []ContractEndpoint
 	var consumers []ContractEndpoint
 	seenProviders := make(map[endpointIdentity]struct{})
+	seenConsumers := make(map[endpointIdentity]struct{})
 	addProvider := func(ep ContractEndpoint) {
 		id := makeEndpointIdentity(ep)
 		if _, dup := seenProviders[id]; dup {
@@ -145,7 +146,17 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 		seenProviders[id] = struct{}{}
 		providers = append(providers, ep)
 	}
+	addConsumer := func(ep ContractEndpoint) {
+		id := makeEndpointIdentity(ep)
+		if _, dup := seenConsumers[id]; dup {
+			return
+		}
+		seenConsumers[id] = struct{}{}
+		consumers = append(consumers, ep)
+	}
 
+	queryHasParam := strings.Contains(normPath, "{param}")
+	hasExactSubtreeProvider := false
 	paramCandidates := wholeSegmentParamCandidates(normPath)
 	subtreeCandidates := wholeSegmentSubtreeAncestorCandidates(normPath)
 
@@ -163,9 +174,12 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 			ep := ContractEndpoint{Repo: rs.Repo, HTTPContract: r}
 			if r.Role == ingestcontracts.RoleProvider {
+				if r.Subtree {
+					hasExactSubtreeProvider = true
+				}
 				addProvider(ep)
 			} else {
-				consumers = append(consumers, ep)
+				addConsumer(ep)
 			}
 		}
 
@@ -214,6 +228,32 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 		}
 	}
 
+	// Reverse consumer lookup: when querying a parameterized route (e.g.
+	// `http::GET::/users/{param}`) or a path with a Subtree provider (e.g.
+	// `http::GET::/api`), retrieve matching concrete consumers via bounded
+	// native TreeDB path-prefix streaming so LookupContract returns the same
+	// bridges as CrossRepoContractBridges.
+	if queryHasParam || hasExactSubtreeProvider {
+		scanPrefix := staticSegmentPrefixBeforeParam(normPath)
+		for _, rs := range stores {
+			if rs.Store == nil {
+				continue
+			}
+			if scanErr := rs.Store.ScanContractsByPathPrefixFunc(scanPrefix, ingestcontracts.RoleConsumer, func(r store.HTTPContract) (bool, error) {
+				if !methodMatchesQuery(r, normMethod) {
+					return true, nil
+				}
+				if (queryHasParam && isParameterizedPathMatch(normPath, r.Path)) ||
+					(hasExactSubtreeProvider && isSubtreeMatch(normPath, r.Path)) {
+					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+				return true, nil
+			}); scanErr != nil {
+				return res, scanErr
+			}
+		}
+	}
+
 	sortEndpoints(providers)
 	sortEndpoints(consumers)
 	report := matchEndpoints(providers, consumers, CrossRepoMatchOptions{})
@@ -222,6 +262,27 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	res.Consumers = consumers
 	res.Bridges = report.Bridges
 	return res, nil
+}
+
+// staticSegmentPrefixBeforeParam returns the longest leading static segment
+// prefix of normPath before the first segment containing "{param}".
+func staticSegmentPrefixBeforeParam(normPath string) string {
+	trimmed := strings.TrimPrefix(normPath, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	parts := strings.Split(trimmed, "/")
+	var staticParts []string
+	for _, seg := range parts {
+		if strings.Contains(seg, "{param}") {
+			break
+		}
+		staticParts = append(staticParts, seg)
+	}
+	if len(staticParts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(staticParts, "/")
 }
 
 type endpointIdentity struct {

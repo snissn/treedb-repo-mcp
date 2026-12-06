@@ -562,4 +562,48 @@ fetch('/orgs/acme/repos/repo/items/42/files/docs/report');
 	if err != nil || len(dsLookup.Providers) != 1 || len(dsLookup.Bridges) != 1 {
 		t.Fatalf("expected LookupContract(deep subtree) match, err=%v providers=%+v bridges=%+v", err, dsLookup.Providers, dsLookup.Bridges)
 	}
+
+	// Reverse lookup by provider's canonical parameterized/subtree ID must also
+	// include matching concrete consumers and bridges.
+	vParamLookup, err := search.LookupContract(resStores, "", "http::GET::/api/v{param}/users")
+	if err != nil || len(vParamLookup.Providers) != 1 || len(vParamLookup.Consumers) != 1 || len(vParamLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(http::GET::/api/v{param}/users) concrete consumer+bridge, err=%v providers=%+v consumers=%+v bridges=%+v",
+			err, vParamLookup.Providers, vParamLookup.Consumers, vParamLookup.Bridges)
+	}
+	dsParamLookup, err := search.LookupContract(resStores, "GET", "/orgs/{param}/repos/{param}/items/{param}/files/{param}")
+	if err != nil || len(dsParamLookup.Providers) != 1 || len(dsParamLookup.Consumers) != 1 || len(dsParamLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(deep subtree canonical) concrete consumer+bridge, err=%v providers=%+v consumers=%+v bridges=%+v",
+			err, dsParamLookup.Providers, dsParamLookup.Consumers, dsParamLookup.Bridges)
+	}
+
+	paramBackend := openContractSearchStore(t)
+	paramFrontend := openContractSearchStore(t)
+	if err := paramBackend.ReplaceFileContracts("users.go", ingestcontracts.ExtractHTTPFromSource("go", "users.go", []byte(`package api
+func register(r *gin.Engine) {
+	r.GET("/users/:id", getUser)
+}
+`))); err != nil {
+		t.Fatalf("store param backend: %v", err)
+	}
+	if err := paramFrontend.ReplaceFileContracts("users.ts", ingestcontracts.ExtractHTTPFromSource("typescript", "users.ts", []byte(`
+fetch('/users/42');
+fetch('/users/42/posts');
+`))); err != nil {
+		t.Fatalf("store param frontend: %v", err)
+	}
+	paramStores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: paramBackend},
+		{Repo: "acme/frontend", Store: paramFrontend},
+	}
+	uLookup, err := search.LookupContract(paramStores, "", "http::GET::/users/{param}")
+	if err != nil {
+		t.Fatalf("LookupContract(http::GET::/users/{param}): %v", err)
+	}
+	if len(uLookup.Providers) != 1 || len(uLookup.Consumers) != 1 || len(uLookup.Bridges) != 1 {
+		t.Fatalf("expected 1 provider, 1 concrete consumer (/users/42 only), 1 bridge; got providers=%+v consumers=%+v bridges=%+v",
+			uLookup.Providers, uLookup.Consumers, uLookup.Bridges)
+	}
+	if uLookup.Consumers[0].Path != "/users/42" {
+		t.Fatalf("expected consumer /users/42, got %+v", uLookup.Consumers)
+	}
 }
