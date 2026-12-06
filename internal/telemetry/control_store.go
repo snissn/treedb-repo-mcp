@@ -2512,11 +2512,14 @@ func (c *ControlStore) RepoQueries24h(now time.Time) map[string]int {
 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.closed || c.eventsCol == nil {
+	if c.closed {
 		return out
 	}
 	c.eventsMu.RLock()
 	defer c.eventsMu.RUnlock()
+	if c.eventsCol == nil {
+		return out
+	}
 	var truncated bool
 	var err error
 	if evtReader, rErr := doccodec.NewReader(c.eventsCol); rErr == nil {

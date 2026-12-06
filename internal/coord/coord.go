@@ -1506,7 +1506,7 @@ func (s *Service) countUnreadForSessionLocked(agentID, sessionID string, nowUnix
 
 // ListMessages returns recent messages across all agents for dashboard / owner inspection.
 func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []MessageRecord {
-	if s == nil || s.msgCol == nil {
+	if s == nil {
 		return nil
 	}
 	limit := opts.Limit
@@ -1524,7 +1524,7 @@ func (s *Service) ListMessages(_ context.Context, opts MessageListOptions) []Mes
 	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
 
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.msgCol == nil {
 		s.mu.RUnlock()
 		return nil
 	}
@@ -2643,7 +2643,7 @@ func (s *Service) OverrideLease(_ context.Context, in OverrideLeaseInput) (Lease
 
 // InspectLease returns the current hydrated lease record for resource, or nil if none.
 func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord, error) {
-	if s == nil || s.leaseCol == nil {
+	if s == nil {
 		return nil, nil
 	}
 	key := normalizeResourceKey(resource)
@@ -2651,7 +2651,7 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 		return nil, errors.New("resource is required")
 	}
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.leaseCol == nil {
 		s.mu.RUnlock()
 		return nil, nil
 	}
@@ -2675,7 +2675,7 @@ func (s *Service) InspectLease(_ context.Context, resource string) (*LeaseRecord
 // InspectLeaseByID returns the current hydrated lease record matching leaseID
 // via TreeDB's agent_leases.lease_id secondary index, or nil if none.
 func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRecord, error) {
-	if s == nil || s.leaseCol == nil {
+	if s == nil {
 		return nil, nil
 	}
 	lid := strings.TrimSpace(leaseID)
@@ -2683,7 +2683,7 @@ func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRec
 		return nil, errors.New("lease_id is required")
 	}
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.leaseCol == nil {
 		s.mu.RUnlock()
 		return nil, nil
 	}
@@ -2702,7 +2702,7 @@ func (s *Service) InspectLeaseByID(_ context.Context, leaseID string) (*LeaseRec
 
 // ListLeases returns leases matching f, with live active/stale state hydrated against now.
 func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
-	if s == nil || s.leaseCol == nil {
+	if s == nil {
 		return nil
 	}
 	limit := f.Limit
@@ -2721,7 +2721,7 @@ func (s *Service) ListLeases(_ context.Context, f LeaseFilter) []LeaseRecord {
 	}
 
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.leaseCol == nil {
 		s.mu.RUnlock()
 		return nil
 	}
@@ -2931,7 +2931,7 @@ func (s *Service) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, error
 
 // ListTurnsAndSessions returns recent turns and per-session summaries from coord_turns.
 func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinutes, limit int) ([]SessionSummary, []TurnRecord) {
-	if s == nil || s.turnCol == nil {
+	if s == nil {
 		return nil, nil
 	}
 	if limit <= 0 {
@@ -2945,7 +2945,7 @@ func (s *Service) ListTurnsAndSessions(repo, agentID, status string, sinceMinute
 	statusLower := strings.ToLower(strings.TrimSpace(status))
 
 	s.mu.RLock()
-	if s.closed {
+	if s.closed || s.turnCol == nil {
 		s.mu.RUnlock()
 		return nil, nil
 	}

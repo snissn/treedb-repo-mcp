@@ -2231,7 +2231,7 @@ func (s *Service) PopPiggybackMessages(ctx context.Context, agentID string, limi
 // "session:"+canonSessionLower when canonical so switching aliases mid-session
 // neither re-scans nor drops messages.
 func (s *Service) PopPiggybackMessagesForSession(ctx context.Context, agentID, sessionID string, limit int) []MessageRecord {
-	if s == nil || s.msgCol == nil {
+	if s == nil {
 		return nil
 	}
 	aid := trimRunes(agentID, 120)
@@ -2362,7 +2362,7 @@ func (s *Service) MarkDeliveredForSession(_ context.Context, agentID, sessionID 
 }
 
 func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, messageIDs []string, mode string, claimOnly bool) (map[string]struct{}, bool) {
-	if s == nil || s.readOnly || s.msgCol == nil || len(messageIDs) == 0 {
+	if s == nil || s.readOnly || len(messageIDs) == 0 {
 		return nil, true
 	}
 	low := strings.ToLower(strings.TrimSpace(agentID))
@@ -2378,7 +2378,7 @@ func (s *Service) markDeliveredForSessionInternal(agentID, sessionID string, mes
 	func() {
 		unlock := s.lockWrite()
 		defer unlock()
-		if s.closed {
+		if s.closed || s.msgCol == nil {
 			complete = false
 			return
 		}

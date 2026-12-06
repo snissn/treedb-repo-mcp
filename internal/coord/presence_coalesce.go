@@ -502,10 +502,8 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			protected[strings.ToLower(strings.TrimSpace(snap.AgentID))] = true
 		}
 	}
-	if s.leaseCol != nil {
-		for _, l := range s.ListLeases(context.Background(), LeaseFilter{Status: "active", Limit: 500}) {
-			protected[strings.ToLower(strings.TrimSpace(l.HolderAgentID))] = true
-		}
+	for _, l := range s.ListLeases(context.Background(), LeaseFilter{Status: "active", Limit: 500}) {
+		protected[strings.ToLower(strings.TrimSpace(l.HolderAgentID))] = true
 	}
 
 	s.mu.RLock()
