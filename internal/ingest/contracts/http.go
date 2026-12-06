@@ -376,7 +376,7 @@ var httpPatterns = []httpPattern{
 		languages:  []string{"go"},
 	},
 	{
-		re:         regexp.MustCompile(`\bhttp\.NewRequest(?:WithContext)?\(\s*(?:[^,]+,\s*)?(?:["` + "`" + `](\w+)["` + "`" + `]|(http\.Method(?:Get|Post|Put|Delete|Patch|Head|Options)))\s*,\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
+		re:         regexp.MustCompile(`\bhttp\.NewRequest\(\s*(?:["` + "`" + `](\w+)["` + "`" + `]|(http\.Method(?:Get|Post|Put|Delete|Patch|Head|Options)))\s*,\s*["` + "`" + `]([^"` + "`" + `]+)["` + "`" + `]`),
 		role:       RoleConsumer,
 		methodGrp:  1, // falls back to group 2 in extractor
 		pathGrp:    3,
@@ -829,6 +829,61 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				if prev, exists := bestByKey[dk]; !exists || c.Confidence > prev.Confidence {
 					bestByKey[dk] = c
 				}
+			}
+		}
+	}
+
+	// Balanced-argument extraction for Go `http.NewRequestWithContext(ctxExpr, method, url, body)`
+	// so nested commas inside the context expression (e.g. `context.WithValue(ctx, k, v)`)
+	// do not break method/URL extraction.
+	if normLang == "go" && strings.Contains(text, "NewRequestWithContext") {
+		for _, loc := range goNewReqWithCtxRE.FindAllStringIndex(text, -1) {
+			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+				continue
+			}
+			openParen := loc[1] - 1
+			closeParen := findMatchingCloseParen(text, inLiteral, openParen)
+			if closeParen < 0 {
+				continue
+			}
+			segs := splitTopLevelComma(text[openParen+1 : closeParen])
+			if len(segs) < 3 {
+				continue
+			}
+			methodArg := strings.TrimSpace(segs[1])
+			urlArg := strings.TrimSpace(segs[2])
+			verb := parseGoHTTPMethodArg(methodArg)
+			if verb == "" {
+				continue
+			}
+			rawURL, ok := parseStaticGoStringLiteral(urlArg)
+			if !ok || !isLikelyHTTPConsumerTarget(rawURL) {
+				continue
+			}
+			normPath, paramNames := NormalizeHTTPPath(rawURL)
+			normMethod := NormalizeHTTPMethod(verb)
+			if normMethod == "" {
+				continue
+			}
+			lineNum := lineAtOffset(lineOffsets, loc[0])
+			enclosingSym := findEnclosingSymbol(sortedSyms, lineNum)
+			c := HTTPContract{
+				ContractID: CanonicalContractID(normMethod, normPath),
+				Method:     normMethod,
+				Path:       normPath,
+				RawPath:    rawURL,
+				ParamNames: paramNames,
+				Role:       RoleConsumer,
+				Framework:  "net/http",
+				Lang:       normLang,
+				FilePath:   filePath,
+				Line:       lineNum,
+				SymbolName: enclosingSym,
+				Confidence: 0.90,
+			}
+			dk := dedupKey{role: c.Role, contractID: c.ContractID, line: c.Line}
+			if prev, exists := bestByKey[dk]; !exists || c.Confidence > prev.Confidence {
+				bestByKey[dk] = c
 			}
 		}
 	}
@@ -1822,42 +1877,80 @@ func extractNestControllerPrefix(args string) (string, bool) {
 	if val, ok := parseStaticJSStringLiteral(args); ok {
 		return strings.TrimSpace(val), false
 	}
-	// Object options form: `@Controller({ path: 'users', ... })`.
+	// Object options form: `@Controller({ path: 'users', ... })` — scan all
+	// top-level properties with last-write-wins so a later spread (`...opts`)
+	// or computed key (`[k]: ...`) overrides an earlier static `path`.
 	if strings.HasPrefix(args, "{") && strings.HasSuffix(args, "}") {
 		inner := strings.TrimSpace(args[1 : len(args)-1])
 		if inner == "" {
 			return "", false
 		}
-		foundPath := false
+		prefix := ""
+		hasPrefix := false
+		dynamic := false
 		for _, seg := range splitTopLevelComma(inner) {
 			seg = strings.TrimSpace(seg)
 			if seg == "" {
 				continue
 			}
 			if strings.HasPrefix(seg, "...") {
-				return "", true
+				dynamic = true
+				hasPrefix = false
+				prefix = ""
+				continue
 			}
 			colon := strings.IndexByte(seg, ':')
 			if colon < 0 {
 				if seg == "path" {
-					return "", true
+					dynamic = true
+					hasPrefix = false
+					prefix = ""
 				}
 				continue
 			}
 			key := strings.TrimSpace(seg[:colon])
+			if strings.HasPrefix(key, "[") && strings.HasSuffix(key, "]") {
+				innerKey := strings.TrimSpace(key[1 : len(key)-1])
+				if staticKey, ok := parseStaticJSStringLiteral(innerKey); ok {
+					if staticKey == "path" {
+						valExpr := strings.TrimSpace(seg[colon+1:])
+						if val, ok := parseStaticJSStringLiteral(valExpr); ok {
+							prefix = strings.TrimSpace(val)
+							hasPrefix = true
+							dynamic = false
+						} else {
+							dynamic = true
+							hasPrefix = false
+							prefix = ""
+						}
+					}
+				} else {
+					dynamic = true
+					hasPrefix = false
+					prefix = ""
+				}
+				continue
+			}
 			if key == "path" || key == "'path'" || key == `"path"` {
-				foundPath = true
 				valExpr := strings.TrimSpace(seg[colon+1:])
 				if val, ok := parseStaticJSStringLiteral(valExpr); ok {
-					return strings.TrimSpace(val), false
+					prefix = strings.TrimSpace(val)
+					hasPrefix = true
+					dynamic = false
+				} else {
+					dynamic = true
+					hasPrefix = false
+					prefix = ""
 				}
-				return "", true
 			}
 		}
-		if !foundPath {
-			return "", false
+		if dynamic {
+			return "", true
 		}
-		return "", true
+		if hasPrefix {
+			return prefix, false
+		}
+		return "", false
 	}
 	return "", true
 }
@@ -2641,7 +2734,58 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 var (
 	ginCatchAllRE     = regexp.MustCompile(`^(.*)/\*([A-Za-z_][A-Za-z0-9_]*)?$`)
 	fastifyRegisterRE = regexp.MustCompile(`\.register\s*\(`)
+	goNewReqWithCtxRE = regexp.MustCompile(`\bhttp\.NewRequestWithContext\s*\(`)
 )
+
+func parseGoHTTPMethodArg(arg string) string {
+	s := strings.TrimSpace(arg)
+	if s == "" {
+		return ""
+	}
+	if val, ok := parseStaticGoStringLiteral(s); ok {
+		if pyIdentRE.MatchString(val) {
+			return val
+		}
+		return ""
+	}
+	if strings.HasPrefix(s, "http.Method") {
+		rest := strings.TrimPrefix(s, "http.Method")
+		switch rest {
+		case "Get", "Post", "Put", "Delete", "Patch", "Head", "Options":
+			return strings.ToUpper(rest)
+		}
+	}
+	return ""
+}
+
+func parseStaticGoStringLiteral(expr string) (string, bool) {
+	s := strings.TrimSpace(expr)
+	if len(s) < 2 {
+		return "", false
+	}
+	switch s[0] {
+	case '"':
+		i := 1
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if s[i] == '"' {
+				if i != len(s)-1 {
+					return "", false
+				}
+				return s[1:i], true
+			}
+			i++
+		}
+	case '`':
+		if idx := strings.IndexByte(s[1:], '`'); idx >= 0 && idx+1 == len(s)-1 {
+			return s[1 : len(s)-1], true
+		}
+	}
+	return "", false
+}
 
 type fastifyRegisterScope struct {
 	start   int

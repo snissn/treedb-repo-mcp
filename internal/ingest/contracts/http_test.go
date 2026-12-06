@@ -1372,3 +1372,57 @@ fastify.register(async function (fastify) {
 		}
 	}
 }
+
+func TestExtractHTTP_GoNewRequestWithContextAndNestJSOptionsSpread(t *testing.T) {
+	goSrc := []byte(`package client
+import (
+	"context"
+	"net/http"
+)
+func send(ctx context.Context) {
+	_, _ = http.NewRequestWithContext(context.WithValue(ctx, "k", "v"), "POST", "https://service/orders", nil)
+	_, _ = http.NewRequestWithContext(ctx, http.MethodDelete, "https://service/items", nil)
+	_, _ = http.NewRequestWithContext(ctx, "GET", "https://service/users/"+id, nil)
+}
+`)
+	goGot := ExtractHTTPFromSource("go", "client.go", goSrc)
+	goByID := make(map[string]HTTPContract, len(goGot))
+	for _, c := range goGot {
+		goByID[c.ContractID] = c
+	}
+	for _, want := range []string{"http::POST::/orders", "http::DELETE::/items"} {
+		if _, ok := goByID[want]; !ok {
+			t.Fatalf("expected NewRequestWithContext consumer %s in %+v", want, goGot)
+		}
+	}
+	if _, bad := goByID["http::GET::/users"]; bad {
+		t.Fatalf("concatenated URL in NewRequestWithContext must not emit /users: %+v", goGot)
+	}
+
+	tsSrc := []byte(`
+@Controller({ path: 'v1', ...options })
+class SpreadOverrideController {
+	@Get('users')
+	list() {}
+}
+
+@Controller({ ...options, path: 'v2' })
+class LiteralAfterSpreadController {
+	@Get('orders')
+	listOrders() {}
+}
+`)
+	tsGot := ExtractHTTPFromSource("typescript", "ctrl.ts", tsSrc)
+	tsByID := make(map[string]HTTPContract, len(tsGot))
+	for _, c := range tsGot {
+		tsByID[c.ContractID] = c
+	}
+	if _, ok := tsByID["http::GET::/v2/orders"]; !ok {
+		t.Fatalf("expected /v2/orders when literal path follows spread, got %+v", tsGot)
+	}
+	for _, bad := range []string{"http::GET::/v1/users", "http::GET::/users"} {
+		if _, found := tsByID[bad]; found {
+			t.Fatalf("spread after path must mark controller dynamic and omit %s: %+v", bad, tsGot)
+		}
+	}
+}
