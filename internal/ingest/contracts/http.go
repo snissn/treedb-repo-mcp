@@ -1068,7 +1068,7 @@ func extractMethods(text string, inLiteral []bool, m []int, pat httpPattern) ([]
 		return []string{verb}, conf
 	}
 	if pat.isFlaskRoute {
-		return extractFlaskRouteMethods(text, m[1]), pat.confidence
+		return extractFlaskRouteMethods(text, inLiteral, m[1]), pat.confidence
 	}
 	if pat.methodGrp > 0 {
 		if v := extractSubmatch(text, m, pat.methodGrp); v != "" {
@@ -1834,7 +1834,7 @@ func isIdentPart(c byte) bool {
 // keyword argument is present; when `methods=` is present with a variable name,
 // it attempts same-file constant resolution and leaves the method unresolved
 // (returning nil) if it cannot be statically determined.
-func extractFlaskRouteMethods(text string, afterURLPos int) []string {
+func extractFlaskRouteMethods(text string, inLiteral []bool, afterURLPos int) []string {
 	args, ok := scanBalancedCallArgs(text, afterURLPos)
 	if !ok {
 		return nil
@@ -1862,7 +1862,7 @@ func extractFlaskRouteMethods(text string, afterURLPos int) []string {
 			return verbs
 		}
 		if pyIdentRE.MatchString(val) {
-			if verbs := resolvePythonConstVerbs(text, val); len(verbs) > 0 {
+			if verbs := resolvePythonConstVerbs(text, inLiteral, val); len(verbs) > 0 {
 				return verbs
 			}
 		}
@@ -2037,13 +2037,32 @@ func extractQuotedVerbs(val string) []string {
 	return out
 }
 
-func resolvePythonConstVerbs(text, ident string) []string {
+func resolvePythonConstVerbs(text string, inLiteral []bool, ident string) []string {
 	assignRE := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n]+)$`)
-	matches := assignRE.FindAllStringSubmatch(text, -1)
-	if len(matches) != 1 || len(matches[0]) < 2 {
+	locs := assignRE.FindAllStringSubmatchIndex(text, -1)
+	var rhs string
+	found := 0
+	for _, m := range locs {
+		if len(m) < 4 {
+			continue
+		}
+		// Skip assignments inside string literals / docstrings.
+		identStart := m[0]
+		for identStart < m[1] && (text[identStart] == ' ' || text[identStart] == '\t') {
+			identStart++
+		}
+		if identStart < len(inLiteral) && inLiteral[identStart] {
+			continue
+		}
+		found++
+		if found > 1 {
+			return nil
+		}
+		rhs = strings.TrimSpace(text[m[2]:m[3]])
+	}
+	if found != 1 {
 		return nil
 	}
-	rhs := strings.TrimSpace(matches[0][1])
 	rhs = strings.TrimRight(rhs, "; \t\r")
 	return extractQuotedVerbs(rhs)
 }

@@ -1714,4 +1714,24 @@ class CompoundCtrl {
 	if ncGot := ExtractHTTPFromSource("typescript", "nc.ts", nestCompound); len(ncGot) != 0 {
 		t.Fatalf("compound NestJS @Controller({} && { path: 'v1' }) must not emit unprefixed route: %+v", ncGot)
 	}
+
+	pyDocstringConst := []byte(`"""
+Example:
+IMPORTED_METHODS = ['GET']
+REAL_METHODS = ['GET']
+"""
+REAL_METHODS = ['POST']
+
+@app.route('/imported', methods=IMPORTED_METHODS)
+def imported_route():
+    return {}
+
+@app.route('/real', methods=REAL_METHODS)
+def real_route():
+    return {}
+`)
+	pyDocGot := ExtractHTTPFromSource("python", "doc.py", pyDocstringConst)
+	if len(pyDocGot) != 1 || pyDocGot[0].ContractID != "http::POST::/real" {
+		t.Fatalf("docstring assignment must be ignored in resolvePythonConstVerbs, got %+v", pyDocGot)
+	}
 }
