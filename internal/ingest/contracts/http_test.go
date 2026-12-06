@@ -3118,4 +3118,20 @@ axios.get('/items', { [dynKey]: 'https://svc/v1', baseURL: 'https://svc/v2' });
 	if cabGot := ExtractHTTPFromSource("javascript", "computed_axios_base.js", computedAxiosBase); len(cabGot) != 2 || cabGot[0].Path != "/api/users" || cabGot[1].Path != "/v2/items" {
 		t.Fatalf("expected computed ['baseURL']->/api/users, unresolved [dynKey] omitted, overridden->/v2/items, got %+v", cabGot)
 	}
+
+	// Object/class method bodies bound deferred client reassignments so outer calls are unaffected.
+	methodBodyReassign := []byte(`
+let api = axios.create();
+const hooks = { unused() { api = express.Router(); } };
+api.get('/users', { timeout: 1000 });
+`)
+	if mbrGot := ExtractHTTPFromSource("javascript", "method_body_reassign.js", methodBodyReassign); len(mbrGot) != 0 {
+		t.Fatalf("expected object method reassignment not to turn outer axios client into Express provider, got %+v", mbrGot)
+	}
+
+	// JavaScript identity escapes (`\-`) decode before Fetch URL backslash normalization.
+	jsIdentEsc := []byte("fetch('/api\\-v1/users');\n")
+	if jieGot := ExtractHTTPFromSource("javascript", "js_ident_esc.js", jsIdentEsc); len(jieGot) != 1 || jieGot[0].Path != "/api-v1/users" {
+		t.Fatalf("expected fetch('/api\\-v1/users') -> /api-v1/users, got %+v", jieGot)
+	}
 }

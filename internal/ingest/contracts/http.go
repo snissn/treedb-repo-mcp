@@ -502,7 +502,11 @@ func decodeTemplateToTokens(raw string, jsTemplate bool) (string, []string) {
 			return
 		}
 		if strings.ContainsRune(seg, '\\') {
-			seg = decodeRouteLiteralEscapes(seg)
+			if jsTemplate {
+				seg = decodeJSRouteLiteralEscapes(seg)
+			} else {
+				seg = decodeRouteLiteralEscapes(seg)
+			}
 		}
 		seg = strings.ReplaceAll(seg, "{", "%7B")
 		seg = strings.ReplaceAll(seg, "}", "%7D")
@@ -1578,6 +1582,8 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					if !(normLang == "go" && q == '`') && !deferJSTplDecode && !deferPyFStrDecode {
 						if normLang == "go" {
 							rawPath = decodeGoRouteLiteralEscapes(rawPath)
+						} else if normLang == "javascript" || normLang == "typescript" {
+							rawPath = decodeJSRouteLiteralEscapes(rawPath)
 						} else {
 							rawPath = decodeRouteLiteralEscapes(rawPath)
 						}
@@ -4993,16 +4999,20 @@ func isSingleBalancedJSObjectLiteral(s string) bool {
 // surrogate pairs, \u{H...}, \UHHHHHHHH) so escaped route spellings match
 // unescaped runtime routes.
 func decodeRouteLiteralEscapes(raw string) string {
-	return decodeRouteLiteralEscapesMode(raw, false)
+	return decodeRouteLiteralEscapesMode(raw, false, false)
+}
+
+func decodeJSRouteLiteralEscapes(raw string) string {
+	return decodeRouteLiteralEscapesMode(raw, false, true)
 }
 
 // decodeGoRouteLiteralEscapes decodes Go interpreted string-literal escapes,
 // preserving \xHH as raw bytes rather than UTF-8-encoded codepoints.
 func decodeGoRouteLiteralEscapes(raw string) string {
-	return decodeRouteLiteralEscapesMode(raw, true)
+	return decodeRouteLiteralEscapesMode(raw, true, false)
 }
 
-func decodeRouteLiteralEscapesMode(raw string, hexAsRawByte bool) string {
+func decodeRouteLiteralEscapesMode(raw string, hexAsRawByte bool, jsIdentityEscapes bool) string {
 	if !strings.ContainsRune(raw, '\\') {
 		return raw
 	}
@@ -5142,6 +5152,12 @@ func decodeRouteLiteralEscapesMode(raw string, hexAsRawByte bool) string {
 					i += 4
 					continue
 				}
+			}
+			if jsIdentityEscapes {
+				// ECMAScript NonEscapeCharacter identity escape (`\-` -> `-`, `\a` -> `a`).
+				b.WriteByte(next)
+				i += 2
+				continue
 			}
 			b.WriteByte(raw[i])
 			i++
@@ -5788,6 +5804,32 @@ type jsClientBinding struct {
 	isClient  bool
 }
 
+type jsFnBodySpan struct {
+	start int
+	end   int
+}
+
+var jsMethodHeadRE = regexp.MustCompile(`(?m)(?:^|[;{,]\s*)(?:(?:async|static|get|set)\s+)*(?:\*\s*)?(?:([A-Za-z_$][\w$]*)|\[[^\]]+\])\s*\([^)]*\)\s*\{`)
+
+func appendJSMethodBodySpans(text string, inLiteral []bool, out []jsFnBodySpan) []jsFnBodySpan {
+	for _, mm := range jsMethodHeadRE.FindAllStringSubmatchIndex(text, -1) {
+		bracePos := mm[1] - 1
+		if bracePos < 0 || (bracePos < len(inLiteral) && inLiteral[bracePos]) {
+			continue
+		}
+		if len(mm) >= 4 && mm[2] >= 0 {
+			switch text[mm[2]:mm[3]] {
+			case "if", "for", "while", "switch", "catch", "with", "function":
+				continue
+			}
+		}
+		if closeB := findMatchingCloseBrace(text, inLiteral, bracePos); closeB > bracePos {
+			out = append(out, jsFnBodySpan{start: bracePos, end: closeB})
+		}
+	}
+	return out
+}
+
 var axiosDefaultsBaseURLRE = regexp.MustCompile(`(?m)\baxios\.defaults\.baseURL\s*=\s*([^\n;]+)`)
 
 func resolveAxiosDefaultBaseURL(text string, inLiteral []bool, siteOffset int) (baseURL string, hasBase bool, dynamic bool) {
@@ -5798,8 +5840,7 @@ func resolveAxiosDefaultBaseURL(text string, inLiteral []bool, siteOffset int) (
 	if len(matches) == 0 {
 		return "", false, false
 	}
-	type bodySpan struct{ start, end int }
-	var fnBodies []bodySpan
+	var fnBodies []jsFnBodySpan
 	fnParamRE := regexp.MustCompile(`(?m)(?:\bfunction(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\)|\([^)]*\)\s*=>|\b[A-Za-z_$][A-Za-z0-9_$]*\s*=>)`)
 	for _, pm := range fnParamRE.FindAllStringIndex(text, -1) {
 		if pm[0] < len(inLiteral) && inLiteral[pm[0]] {
@@ -5808,10 +5849,11 @@ func resolveAxiosDefaultBaseURL(text string, inLiteral []bool, siteOffset int) (
 		bodyOpen := skipSpace(text, pm[1])
 		if bodyOpen < len(text) && text[bodyOpen] == '{' {
 			if closeB := findMatchingCloseBrace(text, inLiteral, bodyOpen); closeB > bodyOpen {
-				fnBodies = append(fnBodies, bodySpan{start: bodyOpen, end: closeB})
+				fnBodies = append(fnBodies, jsFnBodySpan{start: bodyOpen, end: closeB})
 			}
 		}
 	}
+	fnBodies = appendJSMethodBodySpans(text, inLiteral, fnBodies)
 	for _, m := range matches {
 		if m[0] >= siteOffset {
 			break
@@ -6050,11 +6092,7 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 	if len(clientNames) == 0 {
 		return nil
 	}
-	type fnBodySpan struct {
-		start int
-		end   int
-	}
-	var fnBodies []fnBodySpan
+	var fnBodies []jsFnBodySpan
 	type lexicalDecl struct {
 		name     string
 		declPos  int
@@ -6128,7 +6166,7 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			}
 		}
 		if bodyOpen < len(text) && fnScopeEnd > bodyOpen {
-			fnBodies = append(fnBodies, fnBodySpan{start: bodyOpen, end: fnScopeEnd})
+			fnBodies = append(fnBodies, jsFnBodySpan{start: bodyOpen, end: fnScopeEnd})
 		}
 		for _, seg := range splitTopLevelComma(params) {
 			p := strings.TrimSpace(seg)
@@ -6156,6 +6194,7 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			})
 		}
 	}
+	fnBodies = appendJSMethodBodySpans(text, inLiteral, fnBodies)
 	fnOrModuleScopeEndFor := func(pos int) int {
 		bestEnd := len(text)
 		for _, fb := range fnBodies {
