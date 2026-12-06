@@ -149,10 +149,10 @@ func extractLeadingScheme(s string) (scheme, rest string, ok bool) {
 //   - Normalizes :param, {param}, <type:param>, <param>, and ${expr} segments to {param}.
 //   - Collapses duplicate slashes, ensures a leading '/', and trims trailing '/' (except root).
 func NormalizeHTTPPath(raw string) (string, []string) {
-	return normalizeHTTPPath(raw, true)
+	return normalizeHTTPPath(raw, true, false)
 }
 
-func normalizeHTTPPath(raw string, stripQuery bool) (string, []string) {
+func normalizeHTTPPath(raw string, stripQuery, braceOnlyParams bool) (string, []string) {
 	p := strings.TrimSpace(raw)
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
 		p = strings.TrimSpace(p[1 : len(p)-1])
@@ -236,12 +236,12 @@ func normalizeHTTPPath(raw string, stripQuery bool) (string, []string) {
 	// parenthesized parameter constraints (e.g. `/users/:id([0-9]+)` -> `/users/:id`)
 	// before pathParamRE so constraints do not remain as literal path suffixes.
 	p = stripBalancedBraceParamConstraints(p)
-	if stripQuery {
+	if !braceOnlyParams {
 		p = stripExpressColonParamConstraints(p)
 	}
 
 	paramRE := pathParamRE
-	if !stripQuery {
+	if braceOnlyParams {
 		paramRE = braceParamRE
 	}
 	var paramNames []string
@@ -1097,16 +1097,18 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				continue
 			}
 
-			normPath, paramNames := normalizeHTTPPath(rawPath, !(pat.isNetHTTP && pat.role == RoleProvider))
+			isServeMuxProvider := pat.isNetHTTP && pat.role == RoleProvider
+			braceOnly := isServeMuxProvider || pat.role == RoleConsumer
+			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, braceOnly)
 			subtree := false
-			if pat.isNetHTTP && pat.role == RoleProvider {
+			if isServeMuxProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
 				if cm := netHTTPCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 2 {
 					prefixRaw := cm[1]
 					if prefixRaw == "" {
 						normPath = "/"
 					} else {
-						normPath, _ = normalizeHTTPPath(prefixRaw, false)
+						normPath, _ = normalizeHTTPPath(prefixRaw, false, true)
 					}
 					subtree = true
 				} else if strings.HasSuffix(trimmedRaw, "/") {
@@ -3483,6 +3485,31 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 				bindingPos[name] = make(map[int]struct{})
 			}
 			bindingPos[name][nameStart] = struct{}{}
+		}
+		// Also capture object/array destructuring declarations (e.g. `let { router } = other`,
+		// `const [router] = arr`, `let { r: router } = other`).
+		jsDestructRE := regexp.MustCompile(`(?m)\b(?:const|let|var)\s*(\{[^}]*\}|\[[^\]]*\])\s*=`)
+		jsIdentTokRE := regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`)
+		for _, dm := range jsDestructRE.FindAllStringSubmatchIndex(text, -1) {
+			if len(dm) < 4 || (dm[0] < len(inLiteral) && inLiteral[dm[0]]) {
+				continue
+			}
+			patStart := dm[2]
+			patBody := text[dm[2]:dm[3]]
+			for _, im := range jsIdentTokRE.FindAllStringIndex(patBody, -1) {
+				tokStart := patStart + im[0]
+				if tokStart < len(inLiteral) && inLiteral[tokStart] {
+					continue
+				}
+				name := patBody[im[0]:im[1]]
+				if _, mounted := mountsByTarget[name]; !mounted {
+					continue
+				}
+				if bindingPos[name] == nil {
+					bindingPos[name] = make(map[int]struct{})
+				}
+				bindingPos[name][tokStart] = struct{}{}
+			}
 		}
 		for name, positions := range bindingPos {
 			if len(positions) > 1 {

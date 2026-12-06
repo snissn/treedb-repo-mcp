@@ -2387,4 +2387,27 @@ func init() {
 	if _, ok := gscByPath["/users/{param}"]; !ok {
 		t.Fatalf("expected ServeMux /users/{id} normalized to /users/{param}, got %+v", gscGot)
 	}
+
+	// Consumer URL paths also preserve literal colons (matching ServeMux /urn:uuid).
+	goConsumerColon := []byte(`package main
+import "net/http"
+func call() { http.Get("https://svc/urn:uuid") }
+`)
+	gccGot := ExtractHTTPFromSource("go", "cons_colon.go", goConsumerColon)
+	if len(gccGot) != 1 || gccGot[0].Path != "/urn:uuid" {
+		t.Fatalf("expected consumer URL /urn:uuid preserved literally, got %+v", gccGot)
+	}
+
+	// JS destructuring declaration shadowing a mounted Express router must not leak outer prefix.
+	jsDestructShadow := []byte(`
+const router = Router();
+app.use('/v1', router);
+{
+  let { router } = other;
+  router.get('/users', listUsers);
+}
+`)
+	if jdsGot := ExtractHTTPFromSource("javascript", "js_destruct_shadow.js", jsDestructShadow); len(jdsGot) != 0 {
+		t.Fatalf("JS destructuring shadowing mounted Express router must not fabricate /v1/users, got %+v", jdsGot)
+	}
 }
