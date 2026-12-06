@@ -164,8 +164,10 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 	}
 
 	// Strip query string and fragment before param normalization so query
-	// interpolations like ?id=${id} do not become path parameters.
-	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+	// interpolations like ?id=${id} do not become path parameters, while
+	// ignoring `?`/`#` inside balanced `{...}` parameter regex constraints
+	// such as `/users/{id:(?:[0-9]+)}`.
+	if idx := indexTopLevelQueryOrFragment(p); idx >= 0 {
 		p = p[:idx]
 	}
 
@@ -240,6 +242,29 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		}
 	}
 	return p, paramNames
+}
+
+func indexTopLevelQueryOrFragment(p string) int {
+	depth := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\\' && i+1 < len(p) {
+			i++
+			continue
+		}
+		switch p[i] {
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case '?', '#':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func stripBalancedBraceParamConstraints(p string) string {
@@ -1584,8 +1609,51 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 			for i < n && isIdentPart(text[i]) {
 				i++
 			}
-			if text[start:i] == "method" {
+			ident := text[start:i]
+			if ident == "method" {
 				isMethodKey = true
+			} else if ident == "get" || ident == "set" || ident == "async" {
+				// Accessor/method property syntax such as `get method() { return 'POST'; }`
+				// or `get ['method']() { ... }` or `get [k]() { ... }`.
+				afterMod := skipSpace(text, i)
+				if afterMod < n && text[afterMod] != ':' && text[afterMod] != ',' && text[afterMod] != '}' && text[afterMod] != '=' && text[afterMod] != '(' {
+					i = afterMod
+					if text[i] == '\'' || text[i] == '"' {
+						q := text[i]
+						end := skipJSString(text, i)
+						if end-i >= 2 && text[end-1] == q && text[i+1:end-1] == "method" {
+							sawDynamicMethod = true
+							hasExplicitMethod = false
+							resolvedMethod = ""
+						}
+						i = end
+					} else if text[i] == '[' {
+						closeBracket := findMatchingCloseBracket(text, inLiteral, i)
+						if closeBracket < 0 {
+							sawDynamicMethod = true
+							hasExplicitMethod = false
+							resolvedMethod = ""
+							break
+						}
+						inner := strings.TrimSpace(text[i+1 : closeBracket])
+						if key, ok := parseStaticJSStringLiteral(inner); !ok || key == "method" {
+							sawDynamicMethod = true
+							hasExplicitMethod = false
+							resolvedMethod = ""
+						}
+						i = closeBracket + 1
+					} else if isIdentStart(text[i]) {
+						mStart := i
+						for i < n && isIdentPart(text[i]) {
+							i++
+						}
+						if text[mStart:i] == "method" {
+							sawDynamicMethod = true
+							hasExplicitMethod = false
+							resolvedMethod = ""
+						}
+					}
+				}
 			}
 		}
 

@@ -1468,3 +1468,35 @@ fetch(` + "`${API_URL}/users`" + `);
 		t.Fatalf("expected consumer fetch(${API_URL}/users) -> /users, got %+v", jsGot)
 	}
 }
+
+func TestExtractHTTP_ChiNonCapturingGroupAndFetchMethodGetter(t *testing.T) {
+	goSrc := []byte(`package api
+import "github.com/go-chi/chi/v5"
+func mount(r chi.Router) {
+	r.Get("/users/{id:(?:[0-9]+)}", getUser)
+}
+`)
+	goGot := ExtractHTTPFromSource("go", "routes.go", goSrc)
+	if len(goGot) != 1 || goGot[0].Path != "/users/{param}" || !reflect.DeepEqual(goGot[0].ParamNames, []string{"id"}) {
+		t.Fatalf("expected /users/{id:(?:[0-9]+)} -> /users/{param} [id], got %+v", goGot)
+	}
+
+	jsSrc := []byte(`
+fetch('/getter-only', { get method() { return 'POST'; } });
+fetch('/getter-override', { method: 'GET', get method() { return 'POST'; } });
+fetch('/literal-after-getter', { get method() { return 'GET'; }, method: 'DELETE' });
+`)
+	jsGot := ExtractHTTPFromSource("javascript", "client.js", jsSrc)
+	jsByID := make(map[string]HTTPContract, len(jsGot))
+	for _, c := range jsGot {
+		jsByID[c.ContractID] = c
+	}
+	if _, ok := jsByID["http::DELETE::/literal-after-getter"]; !ok {
+		t.Fatalf("expected DELETE /literal-after-getter, got %+v", jsGot)
+	}
+	for _, bad := range []string{"http::GET::/getter-only", "http::GET::/getter-override"} {
+		if _, found := jsByID[bad]; found {
+			t.Fatalf("getter accessor for method must leave method unresolved, got %s in %+v", bad, jsGot)
+		}
+	}
+}
