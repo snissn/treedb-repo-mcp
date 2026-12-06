@@ -2234,4 +2234,10 @@ fastify.register(parent, { prefix: '/outer' });
 	if len(fmcGot) != 1 || fmcGot[0].ContractID != "http::GET::/outer/middle/inner/users" {
 		t.Fatalf("expected named->inline->named Fastify plugin -> /outer/middle/inner/users, got %+v", fmcGot)
 	}
+
+	// Fetch quoted accessor key with unicode escape leaves method unresolved (omitted).
+	fetchEscAccessor := []byte(`fetch('/orders', { method: 'GET', get '\u006dethod'() { return 'POST'; } });`)
+	if feaGot := ExtractHTTPFromSource("javascript", "fetch_esc_acc.js", fetchEscAccessor); len(feaGot) != 0 {
+		t.Fatalf("expected escaped fetch getter key to leave method unresolved, got %+v", feaGot)
+	}
 }

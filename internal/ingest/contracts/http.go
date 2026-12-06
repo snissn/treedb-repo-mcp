@@ -1873,7 +1873,7 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 					if text[i] == '\'' || text[i] == '"' {
 						q := text[i]
 						end := skipJSString(text, i)
-						if end-i >= 2 && text[end-1] == q && text[i+1:end-1] == "method" {
+						if end-i >= 2 && text[end-1] == q && decodeRouteLiteralEscapes(text[i+1:end-1]) == "method" {
 							sawDynamicMethod = true
 							hasExplicitMethod = false
 							resolvedMethod = ""
@@ -4068,7 +4068,7 @@ func isJSAccessorForKey(seg, targetKey string) bool {
 	if rest[0] == '\'' || rest[0] == '"' {
 		q := rest[0]
 		end := skipJSString(rest, 0)
-		return end >= 2 && rest[end-1] == q && rest[1:end-1] == targetKey
+		return end >= 2 && rest[end-1] == q && decodeRouteLiteralEscapes(rest[1:end-1]) == targetKey
 	}
 	end := 0
 	for end < len(rest) && isIdentPart(rest[end]) {
