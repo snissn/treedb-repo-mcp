@@ -2744,4 +2744,26 @@ def get_lit():
 	if len(jedGot) != 3 || jedGot[0].Path != "/files/" || jedGot[1].Path != "/files/" || jedGot[2].Path != "/files/" || len(jedGot[2].ParamNames) != 0 {
 		t.Fatalf("expected escaped query/fragment delimiters in template URLs to truncate at /files/, got %+v", jedGot)
 	}
+
+	// Concrete URL query delimiters (`?`/`#`) are not suppressed by literal braces or parens.
+	goLitQuery := []byte(`package main
+import "net/http"
+func call() {
+	http.Get("https://svc/files/{id?x}/details")
+}
+`)
+	glqOut := ExtractHTTPFromSource("go", "lit_query.go", goLitQuery)
+	if len(glqOut) != 1 || glqOut[0].Path != "/files/%7Bid" {
+		t.Fatalf("expected concrete URL https://svc/files/{id?x}/details -> /files/%%7Bid, got %+v", glqOut)
+	}
+	if got, _ := NormalizeHTTPURL("https://svc/files/{id?x}/details"); got != "/files/%7Bid" {
+		t.Fatalf("NormalizeHTTPURL(https://svc/files/{id?x}/details) = %q, want /files/%%7Bid", got)
+	}
+
+	// Interpolated authority expressions containing '/' must not terminate the authority early.
+	jsAuthTpl := []byte("fetch(`https://${getHost('/api')}/users`);\nfetch(`//${getHost('/api')}/orders`);\n")
+	jatGot := ExtractHTTPFromSource("javascript", "auth_tpl.js", jsAuthTpl)
+	if len(jatGot) != 2 || jatGot[0].Path != "/users" || jatGot[1].Path != "/orders" {
+		t.Fatalf("expected interpolated authority with '/' to resolve to /users and /orders, got %+v", jatGot)
+	}
 }

@@ -197,27 +197,33 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 	}
 
 	jsExprSyntax := paramMode == paramModeJSTemplate
+	findQueryOrFrag := func(s string) int {
+		if paramMode == paramModeLiteral {
+			return strings.IndexAny(s, "?#")
+		}
+		return indexTopLevelQueryOrFragment(s, jsExprSyntax)
+	}
 	if stripQuery {
 		// Strip leading scheme + authority (http://host/path, https://host/path)
 		// or protocol-relative authority (//host/path). Query/fragment are stripped
 		// before searching for the path slash so a query parameter containing "://"
 		// or "/" is never mistaken for the path.
 		if _, rest, ok := extractLeadingScheme(p); ok {
-			if q := indexTopLevelQueryOrFragment(rest, jsExprSyntax); q >= 0 {
+			if q := findQueryOrFrag(rest); q >= 0 {
 				rest = rest[:q]
 			}
-			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			if slash := indexTopLevelSlash(rest, paramMode); slash >= 0 {
 				p = rest[slash:]
 			} else {
 				p = "/"
 			}
 		} else if strings.HasPrefix(p, "//") && len(p) > 2 && p[2] != '/' {
 			rest := p[2:]
-			if q := indexTopLevelQueryOrFragment(rest, jsExprSyntax); q >= 0 {
+			if q := findQueryOrFrag(rest); q >= 0 {
 				rest = rest[:q]
 			}
 			host := rest
-			slash := strings.IndexByte(rest, '/')
+			slash := indexTopLevelSlash(rest, paramMode)
 			if slash >= 0 {
 				host = rest[:slash]
 			}
@@ -241,7 +247,7 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, pre
 		// interpolations like ?id=${id} do not become path parameters, while
 		// ignoring `?`/`#` inside balanced `{...}` parameter regex constraints
 		// such as `/users/{id:(?:[0-9]+)}`.
-		if idx := indexTopLevelQueryOrFragment(p, jsExprSyntax); idx >= 0 {
+		if idx := findQueryOrFrag(p); idx >= 0 {
 			p = p[:idx]
 		}
 	}
@@ -708,6 +714,50 @@ func canStartJSRegexLiteral(s string, exprStart, pos int) bool {
 		return true
 	}
 	return false
+}
+
+// indexTopLevelSlash locates the first '/' outside template/f-string
+// replacement expressions so slashes inside an interpolated authority
+// (e.g. `https://${getHost('/api')}/users`) do not terminate the authority early.
+func indexTopLevelSlash(s string, paramMode pathParamMode) int {
+	switch paramMode {
+	case paramModeJSTemplate:
+		for i := 0; i < len(s); i++ {
+			if s[i] == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+				if closeIdx := findMatchingExprBrace(s, i+1, true); closeIdx > i+1 {
+					i = closeIdx
+					continue
+				}
+			}
+			if s[i] == '/' {
+				return i
+			}
+		}
+		return -1
+	case paramModePythonFString:
+		for i := 0; i < len(s); i++ {
+			if s[i] == '{' {
+				if i+1 < len(s) && s[i+1] == '{' {
+					i++
+					continue
+				}
+				if closeIdx := findMatchingExprBrace(s, i, false); closeIdx > i {
+					i = closeIdx
+					continue
+				}
+			}
+			if s[i] == '/' {
+				return i
+			}
+		}
+		return -1
+	default:
+		return strings.IndexByte(s, '/')
+	}
 }
 
 func indexTopLevelQueryOrFragment(p string, jsSyntax bool) int {
