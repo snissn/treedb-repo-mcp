@@ -841,17 +841,41 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			lineNum := lineAtOffset(lineOffsets, matchStart)
 			rawPath := extractSubmatch(text, m, pat.pathGrp)
-			if pat.pathGrp > 0 && pat.pathGrp*2+1 < len(m) && m[pat.pathGrp*2] > 0 && strings.ContainsRune(rawPath, '\\') {
-				q := text[m[pat.pathGrp*2]-1]
-				if endPos := m[pat.pathGrp*2+1]; endPos >= 0 && endPos < len(text) && (text[endPos] == '`' || text[endPos] == '"' || text[endPos] == '\'') {
-					q = text[endPos]
+			afterQuotePos := -1
+			if pat.pathGrp > 0 && pat.pathGrp*2+1 < len(m) && m[pat.pathGrp*2] >= 0 {
+				pathStart := m[pat.pathGrp*2]
+				pathEnd := m[pat.pathGrp*2+1]
+				afterQuotePos = pathEnd + 1
+				// RE2 has no backreferences, so patterns using ["'`] can stop
+				// early at a different interior quote (e.g. `fetch("/users?name='Alice'")`
+				// or `app.get("/it's-alive", h)`) or an escaped quote. Re-scan to the
+				// matching closing delimiter when the opening delimiter is a quote.
+				if pathStart > 0 && pathEnd < len(text) {
+					openQ := text[pathStart-1]
+					if openQ == '"' || openQ == '\'' || openQ == '`' {
+						realEnd := scanQuotedLiteralEnd(text, pathStart-1, normLang)
+						if realEnd > pathStart && realEnd-1 != pathEnd {
+							rawPath = text[pathStart : realEnd-1]
+							pathEnd = realEnd - 1
+							afterQuotePos = realEnd
+							if realEnd > m[1] {
+								m[1] = realEnd
+							}
+						}
+					}
 				}
-				// Go raw string literals (`...`) do not process backslash escapes.
-				if !(normLang == "go" && q == '`') {
-					if normLang == "go" {
-						rawPath = decodeGoRouteLiteralEscapes(rawPath)
-					} else {
-						rawPath = decodeRouteLiteralEscapes(rawPath)
+				if strings.ContainsRune(rawPath, '\\') && pathStart > 0 {
+					q := text[pathStart-1]
+					if pathEnd >= 0 && pathEnd < len(text) && (text[pathEnd] == '`' || text[pathEnd] == '"' || text[pathEnd] == '\'') {
+						q = text[pathEnd]
+					}
+					// Go raw string literals (`...`) do not process backslash escapes.
+					if !(normLang == "go" && q == '`') {
+						if normLang == "go" {
+							rawPath = decodeGoRouteLiteralEscapes(rawPath)
+						} else {
+							rawPath = decodeRouteLiteralEscapes(rawPath)
+						}
 					}
 				}
 			}
@@ -860,8 +884,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			// complete call argument (followed by ',' or ')'), so partial
 			// expressions like axios.get('/users/' + id) or http.Get("/users/" + id)
 			// do not emit false contracts for the prefix alone.
-			if pat.pathGrp > 0 && pat.pathGrp*2+1 < len(m) && m[pat.pathGrp*2] >= 0 {
-				afterQuotePos := m[pat.pathGrp*2+1] + 1
+			if afterQuotePos >= 0 {
 				if !isCompleteCallArg(text, afterQuotePos) {
 					continue
 				}
@@ -4415,4 +4438,25 @@ func inferPythonWebFramework(text string, inLiteral []bool, recv string) string 
 		return "fastapi"
 	}
 	return ""
+}
+
+// scanQuotedLiteralEnd scans from the opening quote at openPos to one byte past
+// the matching closing delimiter, respecting backslash escapes (except in Go
+// raw backtick literals). Returns -1 if unterminated.
+func scanQuotedLiteralEnd(text string, openPos int, normLang string) int {
+	if openPos < 0 || openPos >= len(text) {
+		return -1
+	}
+	q := text[openPos]
+	rawBacktick := normLang == "go" && q == '`'
+	for i := openPos + 1; i < len(text); i++ {
+		if !rawBacktick && text[i] == '\\' && i+1 < len(text) {
+			i++
+			continue
+		}
+		if text[i] == q {
+			return i + 1
+		}
+	}
+	return -1
 }

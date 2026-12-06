@@ -2128,4 +2128,20 @@ router.get('/users', listUsers);
 	if len(emaGot) != 1 || emaGot[0].ContractID != "http::GET::/v1/users" {
 		t.Fatalf("expected app.use([auth], router) to preserve /v1 prefix -> /v1/users, got %+v", emaGot)
 	}
+
+	// Interior mismatched quotes inside double-quoted URL/route literals must scan to matching closing quote.
+	innerQuoteJS := []byte(`
+fetch("/users?name='Alice'", { method: 'POST' });
+app.get("/it's-alive", handleAlive);
+`)
+	iqGot := ExtractHTTPFromSource("javascript", "inner_quote.js", innerQuoteJS)
+	iqByID := make(map[string]HTTPContract, len(iqGot))
+	for _, c := range iqGot {
+		iqByID[c.ContractID] = c
+	}
+	for _, want := range []string{"http::POST::/users", "http::GET::/it's-alive"} {
+		if _, ok := iqByID[want]; !ok {
+			t.Fatalf("expected %s in %+v", want, iqGot)
+		}
+	}
 }
