@@ -2275,4 +2275,30 @@ def install(router):
 	if ppsGot := ExtractHTTPFromSource("python", "param_shadow.py", pyParamShadow); len(ppsGot) != 0 {
 		t.Fatalf("Python parameter shadowing tracked router must not fabricate /v1/users, got %+v", ppsGot)
 	}
+
+	// Go multi-variable declaration shadowing tracked router must not leak outer prefix.
+	goMultiShadow := []byte(`
+package main
+
+func register(r *gin.Engine) {
+	api := r.Group("/v1")
+	{
+		api, err := newRouter()
+		api.GET("/health", h)
+		_ = err
+	}
+	api.GET("/users", h)
+}
+`)
+	gmsGot := ExtractHTTPFromSource("go", "multi_shadow.go", goMultiShadow)
+	if len(gmsGot) != 1 || gmsGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected only /v1/users (multi-var shadow must not fabricate /v1/health), got %+v", gmsGot)
+	}
+
+	// Fetch escaped method value '\x50OST' decodes to POST.
+	fetchEscMethodVal := []byte(`fetch('/orders', { method: '\x50OST' });`)
+	femvGot := ExtractHTTPFromSource("javascript", "fetch_esc_val.js", fetchEscMethodVal)
+	if len(femvGot) != 1 || femvGot[0].Method != "POST" {
+		t.Fatalf("expected decoded fetch method '\\x50OST' -> POST, got %+v", femvGot)
+	}
 }

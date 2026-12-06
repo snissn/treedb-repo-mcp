@@ -1926,6 +1926,7 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 					if end-i >= 2 && text[end-1] == q && (afterVal >= n || text[afterVal] == ',' || text[afterVal] == '}') {
 						val := strings.TrimSpace(text[i+1 : end-1])
 						if q != '`' || !strings.Contains(val, "${") {
+							val = strings.TrimSpace(decodeRouteLiteralEscapes(val))
 							if val != "" && pyIdentRE.MatchString(val) {
 								resolvedMethod = val
 								hasExplicitMethod = true
@@ -2487,6 +2488,7 @@ func isGoIdentPart(c byte) bool {
 }
 
 var goAssignResetRE = regexp.MustCompile(`(?:^|[\n;{])\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*(:?=)`)
+var goMultiAssignResetRE = regexp.MustCompile(`(?:^|[\n;{])\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)+)\s*(:?=)`)
 
 // findGoRouterGroupBindings scans Go source (with comments masked and string
 // literals marked in inLiteral) for Gin/Echo/Fiber `.Group(...)` variable
@@ -2506,6 +2508,7 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 		pos           int
 		isReset       bool
 		isFuncParam   bool
+		isMultiAssign bool
 		resetName     string
 		resetStart    int
 		resetRHSStart int
@@ -2579,6 +2582,32 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 			})
 		}
 
+		for _, mm := range goMultiAssignResetRE.FindAllStringSubmatchIndex(text, -1) {
+			lhsStart, lhsEnd := mm[2], mm[3]
+			opStart, opEnd := mm[4], mm[5]
+			if lhsStart < len(inLiteral) && inLiteral[lhsStart] {
+				continue
+			}
+			if opEnd < len(text) && text[opEnd] == '=' {
+				continue
+			}
+			isDecl := text[opStart:opEnd] == ":=" || isGoVarDeclBefore(text, lhsStart)
+			for _, part := range strings.Split(text[lhsStart:lhsEnd], ",") {
+				name := strings.TrimSpace(part)
+				if !trackedNames[name] {
+					continue
+				}
+				events = append(events, groupEvent{
+					pos:           opStart,
+					isReset:       true,
+					isMultiAssign: true,
+					resetName:     name,
+					resetStart:    lhsStart,
+					resetIsDecl:   isDecl,
+				})
+			}
+		}
+
 		// Track Go function/callback parameters that shadow a tracked router
 		// variable name (e.g. `func(api *gin.Engine) { api.GET("/health", h) }`),
 		// excluding `.Route(...)` callbacks whose parameter binding is handled above.
@@ -2642,6 +2671,8 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 				if !hasActiveOuter {
 					continue
 				}
+				isDyn = true
+			} else if ev.isMultiAssign {
 				isDyn = true
 			} else if ev.resetRHSStart > 0 && ev.resetRHSStart < len(text) {
 				// If RHS is a plain identifier referencing a tracked router
