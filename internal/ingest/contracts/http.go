@@ -763,7 +763,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				q := text[m[pat.pathGrp*2]-1]
 				// Go raw string literals (`...`) do not process backslash escapes.
 				if !(normLang == "go" && q == '`') {
-					rawPath = decodeRouteLiteralEscapes(rawPath)
+					if normLang == "go" {
+						rawPath = decodeGoRouteLiteralEscapes(rawPath)
+					} else {
+						rawPath = decodeRouteLiteralEscapes(rawPath)
+					}
 				}
 			}
 
@@ -2529,7 +2533,7 @@ func extractStaticGoStringArg(text string, startPos int) (string, bool) {
 				if !isCompleteCallArg(text, j+1) {
 					return "", false
 				}
-				return decodeRouteLiteralEscapes(text[i+1 : j]), true
+				return decodeGoRouteLiteralEscapes(text[i+1 : j]), true
 			}
 			j++
 		}
@@ -2540,7 +2544,7 @@ func extractStaticGoStringArg(text string, startPos int) (string, bool) {
 				if !isCompleteCallArg(text, j+1) {
 					return "", false
 				}
-				return decodeRouteLiteralEscapes(text[i+1 : j]), true
+				return text[i+1 : j], true
 			}
 			j++
 		}
@@ -3403,10 +3407,21 @@ func isSingleBalancedJSObjectLiteral(s string) bool {
 	return depth == 0
 }
 
-// decodeRouteLiteralEscapes decodes common language string-literal escape
-// sequences (\/, \\, \', \", \xHH, \uHHHH, \u{H...}, \UHHHHHHHH) so escaped
-// route spellings such as `/api/\u0075sers` match runtime `/api/users`.
+// decodeRouteLiteralEscapes decodes common JS/TS/Python string-literal escape
+// sequences (\/, \\, \', \", \`, \xHH as Unicode codepoint, \uHHHH with UTF-16
+// surrogate pairs, \u{H...}, \UHHHHHHHH) so escaped route spellings match
+// unescaped runtime routes.
 func decodeRouteLiteralEscapes(raw string) string {
+	return decodeRouteLiteralEscapesMode(raw, false)
+}
+
+// decodeGoRouteLiteralEscapes decodes Go interpreted string-literal escapes,
+// preserving \xHH as raw bytes rather than UTF-8-encoded codepoints.
+func decodeGoRouteLiteralEscapes(raw string) string {
+	return decodeRouteLiteralEscapesMode(raw, true)
+}
+
+func decodeRouteLiteralEscapesMode(raw string, hexAsRawByte bool) string {
 	if !strings.ContainsRune(raw, '\\') {
 		return raw
 	}
@@ -3452,7 +3467,11 @@ func decodeRouteLiteralEscapes(raw string) string {
 		case 'x':
 			if i+4 <= n {
 				if r, ok := parseHex(raw[i+2 : i+4]); ok {
-					b.WriteRune(r)
+					if hexAsRawByte {
+						b.WriteByte(byte(r))
+					} else {
+						b.WriteRune(r)
+					}
 					i += 4
 					continue
 				}
@@ -3728,11 +3747,13 @@ type pythonRouterPrefix struct {
 func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRouterPrefix {
 	ctorPrefixes := make(map[string]pythonRouterPrefix)
 
+	ctorAssignPos := make(map[int]bool)
 	for _, m := range pyRouterAssignRE.FindAllStringSubmatchIndex(text, -1) {
 		varStart := m[2]
 		if varStart < len(inLiteral) && inLiteral[varStart] {
 			continue
 		}
+		ctorAssignPos[varStart] = true
 		varName := text[m[2]:m[3]]
 		ctor := text[m[4]:m[5]]
 		args, ok := scanBalancedCallArgs(text, m[1])
@@ -3750,6 +3771,30 @@ func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRo
 			continue
 		}
 		ctorPrefixes[varName] = pythonRouterPrefix{prefix: p, dynamic: dyn}
+	}
+
+	// If any tracked router variable also has another assignment in the file
+	// (e.g. module-level `router = FastAPI()` alongside function-local
+	// `router = APIRouter(prefix='/private')`), treat its prefix as ambiguous/dynamic
+	// so unrelated lexical scopes cannot leak prefixes onto each other.
+	if len(ctorPrefixes) > 0 {
+		pyAnyAssignRE := regexp.MustCompile(`(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\s*=[^=]`)
+		for _, am := range pyAnyAssignRE.FindAllStringSubmatchIndex(text, -1) {
+			if len(am) < 4 {
+				continue
+			}
+			varStart := am[2]
+			if varStart < len(inLiteral) && inLiteral[varStart] {
+				continue
+			}
+			if ctorAssignPos[varStart] {
+				continue
+			}
+			varName := text[am[2]:am[3]]
+			if _, tracked := ctorPrefixes[varName]; tracked {
+				ctorPrefixes[varName] = pythonRouterPrefix{dynamic: true}
+			}
+		}
 	}
 
 	// Collect raw same-file mount edges via include_router / register_blueprint.

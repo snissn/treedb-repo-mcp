@@ -1879,4 +1879,33 @@ fetch('/emoji/😀');
 	if len(surGot) != 2 || surGot[0].Path != "/emoji/😀" || surGot[1].Path != "/emoji/😀" {
 		t.Fatalf("expected combined UTF-16 surrogate pair /emoji/😀 for both provider and consumer, got %+v", surGot)
 	}
+
+	// Go \xHH escapes are raw bytes (UTF-8 sequence \xc3\xa9 == 'é'), not runes.
+	goHexBytes := []byte(`
+package main
+import "net/http"
+func init() {
+	http.HandleFunc("/caf\xc3\xa9", handleCafe)
+	http.Get("https://svc/café")
+}
+`)
+	ghbGot := ExtractHTTPFromSource("go", "cafe.go", goHexBytes)
+	if len(ghbGot) != 2 || ghbGot[0].Path != "/café" || ghbGot[1].Path != "/café" {
+		t.Fatalf("expected Go \\xc3\\xa9 byte escape to decode to /café matching consumer, got %+v", ghbGot)
+	}
+
+	// Python function-local APIRouter must not leak prefix onto module-level FastAPI app sharing the name.
+	pyScopeLeak := []byte(`
+router = FastAPI()
+
+def helper():
+    router = APIRouter(prefix='/private')
+
+@router.get('/users')
+def list_users():
+    return []
+`)
+	if pslGot := ExtractHTTPFromSource("python", "scope.py", pyScopeLeak); len(pslGot) != 0 {
+		t.Fatalf("ambiguous Python router binding across scopes must not fabricate /private/users, got %+v", pslGot)
+	}
 }
