@@ -1135,4 +1135,16 @@ fetch('/a b');
 		t.Fatalf("expected LookupContract(http::GET::/a%%62) to find provider + WirePath consumer + bridge, err=%v p=%+v c=%+v b=%+v",
 			err, ewCanonLookup.Providers, ewCanonLookup.Consumers, ewCanonLookup.Bridges)
 	}
+
+	// Embedded-parameter Express route + different-case template consumer emits exactly 1 bridge (no residual duplicate).
+	expEmbDedup := openContractSearchStore(t)
+	if err := expEmbDedup.ReplaceFileContracts("emb_dedup.js", ingestcontracts.ExtractHTTPFromSource("javascript", "emb_dedup.js", []byte(
+		"app.get('/api/v:version', handleVersion);\nfetch(`/API/v${version}`);\n",
+	))); err != nil {
+		t.Fatalf("store express emb_dedup contracts: %v", err)
+	}
+	eedReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/eed", Store: expEmbDedup}}, search.CrossRepoMatchOptions{})
+	if err != nil || len(eedReport.Bridges) != 1 {
+		t.Fatalf("expected exactly 1 bridge for embedded-param case-insensitive Express route (no residual duplicate), err=%v bridges=%+v", err, eedReport.Bridges)
+	}
 }

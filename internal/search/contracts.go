@@ -762,9 +762,14 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							continue
 						}
 						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						id := makeEndpointIdentity(epP)
+						if _, dup := seenParamProvs[id]; dup {
+							continue
+						}
+						seenParamProvs[id] = struct{}{}
 						if bridge, linked := buildContractBridge(epP, epC, matchKind, factor, opts); linked {
 							report.Bridges = append(report.Bridges, bridge)
-							matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+							matchedProvKeys[id] = struct{}{}
 							consumerMatched = true
 						}
 					}
@@ -785,9 +790,14 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 								continue
 							}
 							epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenParamProvs[id]; dup {
+								continue
+							}
+							seenParamProvs[id] = struct{}{}
 							if bridge, linked := buildContractBridge(epP, epC, matchKind, factor, opts); linked {
 								report.Bridges = append(report.Bridges, bridge)
-								matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+								matchedProvKeys[id] = struct{}{}
 								consumerMatched = true
 							}
 						}
@@ -820,9 +830,14 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 								continue
 							}
 							epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenParamProvs[id]; dup {
+								continue
+							}
+							seenParamProvs[id] = struct{}{}
 							if bridge, linked := buildContractBridge(epP, epC, matchKind, factor, opts); linked {
 								report.Bridges = append(report.Bridges, bridge)
-								matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+								matchedProvKeys[id] = struct{}{}
 								consumerMatched = true
 							}
 						}
