@@ -1465,10 +1465,10 @@ func TestDashboardBrandAssetsAndThemeSwitcher(t *testing.T) {
 		`--sans: "Source Sans Pro"`,
 		`:root[data-theme="dark"]`,
 		`treedb-theme`,
-		`id="themeSwitcher"`,
-		`setThemePref('system')`,
-		`setThemePref('light')`,
-		`setThemePref('dark')`,
+		`id="themeToggle"`,
+		`onclick="toggleTheme()"`,
+		`Switch to dark mode`,
+		`Switch to light mode`,
 		`Tree<span class="brand-db">DB</span>`,
 	} {
 		if !strings.Contains(html, marker) {

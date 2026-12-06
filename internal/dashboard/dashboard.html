@@ -9,28 +9,27 @@
 (function(){
   var KEY = 'treedb-theme';
   var mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  function getPref() {
+  function getStored() {
     try {
       var v = localStorage.getItem(KEY);
-      if (v === 'light' || v === 'dark' || v === 'system') return v;
+      if (v === 'light' || v === 'dark') return v;
     } catch (_) {}
-    return 'system';
+    return null;
   }
-  function resolveTheme(pref) {
-    if (pref === 'light' || pref === 'dark') return pref;
+  function osTheme() {
     return (mql && mql.matches) ? 'dark' : 'light';
   }
-  function applyTheme(pref) {
-    var eff = resolveTheme(pref);
-    document.documentElement.dataset.themePref = pref;
+  function applyTheme(stored) {
+    var eff = stored || osTheme();
+    document.documentElement.dataset.themePref = stored || 'system';
     document.documentElement.dataset.theme = eff;
     return eff;
   }
-  applyTheme(getPref());
+  applyTheme(getStored());
   if (mql && mql.addEventListener) {
     mql.addEventListener('change', function() {
-      if (document.documentElement.dataset.themePref === 'system') {
-        applyTheme('system');
+      if (!getStored()) {
+        applyTheme(null);
         if (typeof window.__syncThemeControls === 'function') window.__syncThemeControls();
       }
     });
@@ -231,39 +230,28 @@
     text-overflow: ellipsis;
   }
   .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .theme-switcher {
+  button.theme-toggle {
     display: inline-flex;
-    align-items: stretch;
-    border: 1.5px solid var(--border-ink);
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1.5px solid var(--border-strong);
     border-radius: 7px;
-    overflow: hidden;
     background: var(--card);
-    box-shadow: var(--shadow-sm);
+    color: var(--ink);
+    box-shadow: none;
     flex-shrink: 0;
   }
-  button.theme-opt {
-    border: none;
-    border-right: 1px solid var(--border);
-    border-radius: 0;
-    box-shadow: none;
-    background: transparent;
-    color: var(--muted);
-    padding: 5px 8px;
-    font-size: 11.5px;
-    font-weight: 600;
-    line-height: 1.25;
+  button.theme-toggle:hover:not(:disabled) {
+    background: var(--bg-secondary);
+    border-color: var(--border-ink);
   }
-  button.theme-opt:last-child { border-right: none; }
-  button.theme-opt:hover:not(:disabled) { background: var(--bg); color: var(--ink); border-color: var(--border); }
-  button.theme-opt[aria-pressed="true"] {
-    background: var(--accent);
-    color: var(--on-accent);
-    font-weight: 700;
-  }
-  button.theme-opt[aria-pressed="true"]:hover:not(:disabled) {
-    background: var(--accent-hover);
-    color: var(--on-accent);
-  }
+  .theme-toggle .icon-sun { display: none; }
+  .theme-toggle .icon-moon { display: block; }
+  :root[data-theme="dark"] .theme-toggle .icon-sun { display: block; }
+  :root[data-theme="dark"] .theme-toggle .icon-moon { display: none; }
 
   /* Sticky Unified Tab & Global Scope Bar */
   .scope-bar {
@@ -1385,15 +1373,14 @@
     .controls #lastUpdated {
       display: none;
     }
-    .controls > button {
-      padding: 5px 8px;
-      font-size: 11.5px;
-      min-height: 30px;
+    .controls > button:not(.theme-toggle) {
+      padding: 6px 9px;
+      font-size: 12px;
+      min-height: 32px;
     }
-    button.theme-opt {
-      padding: 4px 6px;
-      font-size: 11px;
-      min-height: 30px;
+    button.theme-toggle {
+      width: 32px;
+      height: 32px;
     }
     .btn-full, .title-full { display: none; }
     .btn-short, .title-short { display: inline; }
@@ -1856,11 +1843,10 @@
     </div>
     <div class="controls">
       <span class="sub mono muted" id="lastUpdated"></span>
-      <div class="theme-switcher" role="group" aria-label="Color theme" id="themeSwitcher">
-        <button type="button" class="theme-opt" data-theme-opt="system" aria-pressed="true" onclick="setThemePref('system')" title="Follow system theme">System</button>
-        <button type="button" class="theme-opt" data-theme-opt="light" aria-pressed="false" onclick="setThemePref('light')" title="Light theme">Light</button>
-        <button type="button" class="theme-opt" data-theme-opt="dark" aria-pressed="false" onclick="setThemePref('dark')" title="Dark theme">Dark</button>
-      </div>
+      <button type="button" class="theme-toggle" id="themeToggle" onclick="toggleTheme()" aria-label="Switch to dark mode" title="Switch to dark mode">
+        <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+      </button>
       <button id="pauseBtn" onclick="togglePause()"><span class="btn-full">Pause Auto-Refresh</span><span class="btn-short">Pause</span></button>
       <button class="primary" onclick="refreshAll()"><span class="btn-full">Refresh Now</span><span class="btn-short">Refresh</span></button>
     </div>
@@ -5776,20 +5762,32 @@ window.addEventListener('hashchange', () => {
 });
 
 function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
+  const eff = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const btn = document.getElementById('themeToggle');
+  if (!btn) return;
+  const label = eff === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+  btn.setAttribute('aria-label', label);
+  btn.setAttribute('title', label);
 }
 window.__syncThemeControls = syncThemeControls;
 
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
+function toggleTheme() {
+  const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const next = current === 'dark' ? 'light' : 'dark';
   const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
+  const os = (mql && mql.matches) ? 'dark' : 'light';
+  try {
+    if (next === os) {
+      localStorage.removeItem('treedb-theme');
+      document.documentElement.dataset.themePref = 'system';
+    } else {
+      localStorage.setItem('treedb-theme', next);
+      document.documentElement.dataset.themePref = next;
+    }
+  } catch (_) {
+    document.documentElement.dataset.themePref = next;
+  }
+  document.documentElement.dataset.theme = next;
   syncThemeControls();
 }
 syncThemeControls();
