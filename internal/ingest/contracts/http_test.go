@@ -1869,4 +1869,14 @@ app.use(p, router);
 	if mmGot := ExtractHTTPFromSource("javascript", "mutable_mount.js", mutableMount); len(mmGot) != 0 {
 		t.Fatalf("mutable Express mount prefix must not emit stale /v1/users, got %+v", mmGot)
 	}
+
+	// JavaScript UTF-16 surrogate pairs must decode to the combined Unicode rune.
+	surrogateJS := []byte(`
+app.get('/emoji/\uD83D\uDE00', handleEmoji);
+fetch('/emoji/😀');
+`)
+	surGot := ExtractHTTPFromSource("javascript", "emoji.js", surrogateJS)
+	if len(surGot) != 2 || surGot[0].Path != "/emoji/😀" || surGot[1].Path != "/emoji/😀" {
+		t.Fatalf("expected combined UTF-16 surrogate pair /emoji/😀 for both provider and consumer, got %+v", surGot)
+	}
 }

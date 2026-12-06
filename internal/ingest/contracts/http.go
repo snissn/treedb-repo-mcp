@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
 )
@@ -3469,6 +3470,15 @@ func decodeRouteLiteralEscapes(raw string) string {
 				}
 			} else if i+6 <= n {
 				if r, ok := parseHex(raw[i+2 : i+6]); ok {
+					if utf16.IsSurrogate(r) && i+12 <= n && raw[i+6] == '\\' && raw[i+7] == 'u' {
+						if r2, ok2 := parseHex(raw[i+8 : i+12]); ok2 {
+							if combined := utf16.DecodeRune(r, r2); combined != '\uFFFD' {
+								b.WriteRune(combined)
+								i += 12
+								continue
+							}
+						}
+					}
 					b.WriteRune(r)
 					i += 6
 					continue
