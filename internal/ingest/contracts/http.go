@@ -223,7 +223,12 @@ func normalizeHTTPPathWithOpts(raw string, stripQuery bool, paramMode pathParamM
 	var exprNames []string
 	if paramMode == paramModeJSTemplate || paramMode == paramModePythonFString {
 		p, exprNames = decodeTemplateToTokens(p, paramMode == paramModeJSTemplate)
-		if isFetch && strings.ContainsRune(p, '\\') {
+	}
+	if isFetch {
+		if strings.ContainsAny(p, "\t\n\r") {
+			p = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(p)
+		}
+		if strings.ContainsRune(p, '\\') {
 			p = normalizeFetchURLBackslashes(p)
 		}
 	}
@@ -4944,6 +4949,34 @@ func decodeRouteLiteralEscapesMode(raw string, hexAsRawByte bool) string {
 		case '/', '\\', '\'', '"', '`':
 			b.WriteByte(next)
 			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'v':
+			b.WriteByte('\v')
+			i += 2
+		case '\n':
+			// Source-level line continuation (`\<LF>`).
+			i += 2
+		case '\r':
+			// Source-level line continuation (`\<CRLF>` or `\<CR>`).
+			if i+2 < n && raw[i+2] == '\n' {
+				i += 3
+			} else {
+				i += 2
+			}
 		case '$':
 			if !hexAsRawByte {
 				b.WriteByte('$')

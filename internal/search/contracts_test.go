@@ -1047,4 +1047,20 @@ func register(mux *http.ServeMux) {
 		t.Fatalf("expected LookupContract(GET https://svc/files/42) to exclude parameterized subtree provider /files/{id}/, err=%v p=%+v",
 			err, mpsLookup.Providers)
 	}
+
+	// Concrete LookupContract(GET /users/42) against Express parameterized provider
+	// `app.get('/users/:id', h)` propagates reverse case-insensitive/trailing-slash flags
+	// so `fetch('/USERS/42')` is returned in Consumers and Bridges.
+	expParamRevStore := openContractSearchStore(t)
+	if err := expParamRevStore.ReplaceFileContracts("param_rev.js", ingestcontracts.ExtractHTTPFromSource("javascript", "param_rev.js", []byte(`
+app.get('/users/:id', getUser);
+fetch('/USERS/42');
+`))); err != nil {
+		t.Fatalf("store express param_rev contracts: %v", err)
+	}
+	eprLookup, err := search.LookupContract([]search.RepoContractStore{{Repo: "acme/epr", Store: expParamRevStore}}, "GET", "/users/42")
+	if err != nil || len(eprLookup.Providers) != 1 || len(eprLookup.Consumers) != 1 || len(eprLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /users/42) to find /users/:id provider + /USERS/42 consumer + bridge, err=%v p=%+v c=%+v b=%+v",
+			err, eprLookup.Providers, eprLookup.Consumers, eprLookup.Bridges)
+	}
 }

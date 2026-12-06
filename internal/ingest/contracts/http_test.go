@@ -3017,4 +3017,12 @@ axios.get('/orders', { baseURL: 'https://svc/v1', get baseURL() { return 'https:
 	if aaGot := ExtractHTTPFromSource("javascript", "axios_accessor.js", axiosAccessor); len(aaGot) != 0 {
 		t.Fatalf("expected Axios baseURL accessor configs to omit consumers, got %+v", aaGot)
 	}
+
+	// Standard JS escapes (\t, \n, \r) and line continuations (\<LF>) in Fetch URLs
+	// decode before Fetch URL normalization (stripping ASCII tab/newline per WHATWG URL).
+	fetchEscapes := []byte("fetch('https://svc/api\\t/users');\nfetch('https://svc/api\\\n/orders');\n")
+	feGot := ExtractHTTPFromSource("javascript", "fetch_escapes.js", fetchEscapes)
+	if len(feGot) != 2 || feGot[0].Path != "/api/users" || feGot[1].Path != "/api/orders" {
+		t.Fatalf("expected JS escape/line-continuation Fetch URLs to normalize to /api/users and /api/orders, got %+v", feGot)
+	}
 }

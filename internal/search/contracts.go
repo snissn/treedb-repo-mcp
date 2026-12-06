@@ -257,6 +257,10 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					if providerGetServesHead(r) {
 						hasImplicitHeadProvider = true
 					}
+					if !r.Subtree && providerIsCaseInsensitive(r) {
+						hasCaseInsensitiveProvider = true
+					}
+					hasTrimmedSlashInsensitiveProvider = true
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 			}
@@ -275,6 +279,12 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				}
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
+				}
+				if !r.Subtree && providerIsCaseInsensitive(r) {
+					hasCaseInsensitiveProvider = true
+				}
+				if providerIgnoresTrailingSlash(r) {
+					hasTrailingSlashInsensitiveProvider = true
 				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
