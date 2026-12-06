@@ -1549,4 +1549,34 @@ def literal_items():
 			t.Fatalf("conditional Flask methods expression must be left unresolved, got %s in %+v", bad, pyGot)
 		}
 	}
+
+	pyUnpackSrc := []byte(`
+METHODS = ['GET'] if False else ['POST']
+STATIC_METHODS = ['PUT']
+
+@app.route('/unpacked', **{'methods': ['POST']})
+def unpacked_opts():
+    return {}
+
+@app.route('/cond-const', methods=METHODS)
+def cond_const():
+    return {}
+
+@app.route('/static-const', methods=STATIC_METHODS)
+def static_const():
+    return {}
+`)
+	pyUnpackGot := ExtractHTTPFromSource("python", "unpack.py", pyUnpackSrc)
+	pyUnpackByID := make(map[string]HTTPContract, len(pyUnpackGot))
+	for _, c := range pyUnpackGot {
+		pyUnpackByID[c.ContractID] = c
+	}
+	if _, ok := pyUnpackByID["http::PUT::/static-const"]; !ok {
+		t.Fatalf("expected PUT /static-const, got %+v", pyUnpackGot)
+	}
+	for _, bad := range []string{"http::GET::/unpacked", "http::GET::/cond-const", "http::POST::/cond-const"} {
+		if _, found := pyUnpackByID[bad]; found {
+			t.Fatalf("unpacked kwargs or conditional const must not fabricate %s: %+v", bad, pyUnpackGot)
+		}
+	}
 }

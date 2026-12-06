@@ -1762,9 +1762,14 @@ func extractFlaskRouteMethods(text string, afterURLPos int) []string {
 		return nil
 	}
 	segments := splitTopLevelComma(args)
+	sawKwargsUnpack := false
 	for _, seg := range segments {
 		seg = strings.TrimSpace(seg)
 		if seg == "" {
+			continue
+		}
+		if strings.HasPrefix(seg, "**") {
+			sawKwargsUnpack = true
 			continue
 		}
 		eq := strings.IndexByte(seg, '=')
@@ -1784,6 +1789,9 @@ func extractFlaskRouteMethods(text string, afterURLPos int) []string {
 			}
 		}
 		// methods= was explicitly specified but could not be statically resolved.
+		return nil
+	}
+	if sawKwargsUnpack {
 		return nil
 	}
 	return []string{"GET"}
@@ -1952,12 +1960,14 @@ func extractQuotedVerbs(val string) []string {
 }
 
 func resolvePythonConstVerbs(text, ident string) []string {
-	assignRE := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(ident) + `\s*=\s*([\[\(\{][^\]\)\}\n]*[\]\)\}])`)
-	m := assignRE.FindStringSubmatch(text)
-	if len(m) < 2 {
+	assignRE := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n]+)$`)
+	matches := assignRE.FindAllStringSubmatch(text, -1)
+	if len(matches) != 1 || len(matches[0]) < 2 {
 		return nil
 	}
-	return extractQuotedVerbs(m[1])
+	rhs := strings.TrimSpace(matches[0][1])
+	rhs = strings.TrimRight(rhs, "; \t\r")
+	return extractQuotedVerbs(rhs)
 }
 
 type nestControllerScope struct {
