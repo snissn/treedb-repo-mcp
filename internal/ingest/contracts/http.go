@@ -1336,7 +1336,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	}
 	var fastifyScopes []fastifyRegisterScope
 	var fastifyInstances map[string]bool
-	var jsClientInstances map[string]bool
+	var jsClientBindings []jsClientBinding
 	if normLang == "typescript" || normLang == "javascript" {
 		if strings.Contains(text, ".register") {
 			fastifyScopes = findFastifyRegisterScopes(text, inLiteral)
@@ -1345,7 +1345,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			fastifyInstances = findFastifyInstanceNames(text, inLiteral)
 		}
 		if strings.Contains(text, "axios") || strings.Contains(text, "ky.") || strings.Contains(text, "got.") || strings.Contains(text, "ofetch") || strings.Contains(text, "superagent") {
-			jsClientInstances = findJSHTTPClientInstanceNames(text, inLiteral)
+			jsClientBindings = findJSHTTPClientBindings(text, inLiteral)
 		}
 	}
 	var goGroupBindings []goRouterGroupBinding
@@ -1507,7 +1507,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					fastifyRootRecv = recv
 					goto afterExpressCheck
 				}
-				if jsClientInstances[recv] {
+				if len(jsClientBindings) > 0 && isActiveJSHTTPClientBinding(jsClientBindings, recv, matchStart) {
 					continue
 				}
 				info, knownRouter := expressRouterPrefixes[recv]
@@ -5512,22 +5512,99 @@ func inferPythonWebFramework(text string, inLiteral []bool, recv string) string 
 	return ""
 }
 
-// findJSHTTPClientInstanceNames collects variable names constructed via known
-// JS/TS HTTP client factories (e.g. `const api = axios.create(...)`, `ky.create(...)`,
-// `got.extend(...)`) so their `.get(...)` calls are not misclassified as Express providers.
-func findJSHTTPClientInstanceNames(text string, inLiteral []bool) map[string]bool {
-	re := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:axios\.create|ky\.(?:create|extend)|got\.extend|ofetch\.create|superagent\.agent)\s*\(`)
-	var out map[string]bool
-	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+type jsClientBinding struct {
+	name      string
+	assignPos int
+	scopeEnd  int
+	isClient  bool
+}
+
+// findJSHTTPClientBindings collects lexically-scoped variable declarations for
+// names that are constructed via known JS/TS HTTP client factories (e.g.
+// `const api = axios.create(...)`), together with any non-client declarations
+// or function parameters of the same names so shadowing/nested scopes are
+// respected when checking a receiver at a specific offset.
+func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
+	clientRE := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:axios\.create|ky\.(?:create|extend)|got\.extend|ofetch\.create|superagent\.agent)\s*\(`)
+	clientNames := make(map[string]bool)
+	var out []jsClientBinding
+	scopeEndFor := func(pos int) int {
+		depth := 0
+		for i := pos - 1; i >= 0; i-- {
+			if i < len(inLiteral) && inLiteral[i] {
+				continue
+			}
+			if text[i] == '}' {
+				depth++
+			} else if text[i] == '{' {
+				if depth == 0 {
+					if closeB := findMatchingCloseBrace(text, inLiteral, i); closeB >= 0 {
+						return closeB
+					}
+					return len(text)
+				}
+				depth--
+			}
+		}
+		return len(text)
+	}
+	clientPos := make(map[int]bool)
+	for _, m := range clientRE.FindAllStringSubmatchIndex(text, -1) {
 		if len(m) < 4 || m[2] < 0 || (m[0] < len(inLiteral) && inLiteral[m[0]]) {
 			continue
 		}
-		if out == nil {
-			out = make(map[string]bool)
+		name := text[m[2]:m[3]]
+		clientNames[name] = true
+		clientPos[m[2]] = true
+		out = append(out, jsClientBinding{
+			name:      name,
+			assignPos: m[2],
+			scopeEnd:  scopeEndFor(m[0]),
+			isClient:  true,
+		})
+	}
+	if len(clientNames) == 0 {
+		return nil
+	}
+	// Record non-client declarations/assignments of the same identifier names so
+	// an outer or inner Express router binding is not masked by an unrelated client.
+	declRE := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=`)
+	for _, m := range declRE.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 || (m[0] < len(inLiteral) && inLiteral[m[0]]) {
+			continue
 		}
-		out[text[m[2]:m[3]]] = true
+		if clientPos[m[2]] {
+			continue
+		}
+		name := text[m[2]:m[3]]
+		if !clientNames[name] {
+			continue
+		}
+		out = append(out, jsClientBinding{
+			name:      name,
+			assignPos: m[2],
+			scopeEnd:  scopeEndFor(m[0]),
+			isClient:  false,
+		})
 	}
 	return out
+}
+
+func isActiveJSHTTPClientBinding(bindings []jsClientBinding, name string, siteOffset int) bool {
+	bestPos := -1
+	bestIsClient := false
+	for _, b := range bindings {
+		if b.name != name {
+			continue
+		}
+		if b.assignPos < siteOffset && siteOffset <= b.scopeEnd {
+			if b.assignPos > bestPos {
+				bestPos = b.assignPos
+				bestIsClient = b.isClient
+			}
+		}
+	}
+	return bestPos >= 0 && bestIsClient
 }
 
 // findFastifyInstanceNames collects variable names constructed via

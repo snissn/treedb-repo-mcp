@@ -2844,4 +2844,19 @@ api.get('/users', { timeout: 1000 });
 	if aciGot := ExtractHTTPFromSource("javascript", "axios_client.js", axiosClientInst); len(aciGot) != 0 {
 		t.Fatalf("expected axios.create() instance calls not to fabricate Express providers, got %+v", aciGot)
 	}
+
+	// Scoped HTTP-client binding in a helper function must not suppress an unrelated Express router of the same name.
+	scopedClientAndRouter := []byte(`
+const api = express.Router();
+api.get('/users', listUsers);
+function makeClient() {
+	const api = axios.create();
+	api.get('/remote', { timeout: 1000 });
+	return api;
+}
+`)
+	scarGot := ExtractHTTPFromSource("javascript", "scoped_client_router.js", scopedClientAndRouter)
+	if len(scarGot) != 1 || scarGot[0].ContractID != "http::GET::/users" {
+		t.Fatalf("expected Express router api.get('/users') to survive nested axios.create() binding, got %+v", scarGot)
+	}
 }

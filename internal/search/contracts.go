@@ -124,9 +124,11 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	}
 
 	normPath := qPath
+	isConcreteURLQuery := false
 	if !isCanonicalID {
 		if strings.Contains(qPath, "://") || strings.HasPrefix(qPath, "//") {
 			normPath, _ = ingestcontracts.NormalizeHTTPURL(qPath)
+			isConcreteURLQuery = true
 		} else {
 			normPath, _ = ingestcontracts.NormalizeHTTPLookupPath(qPath)
 		}
@@ -199,6 +201,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				continue
 			}
 			if r.Role == ingestcontracts.RoleProvider {
+				if isConcreteURLQuery && providerRequiresSlashBoundary(r) {
+					continue
+				}
 				if r.Subtree {
 					hasExactSubtreeProvider = true
 				}
@@ -469,6 +474,9 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 					return false, lErr
 				}
 				for _, p := range provs {
+					if providerRequiresSlashBoundary(p) {
+						continue
+					}
 					if !methodMatchesQuery(p, filterMethod) {
 						continue
 					}
@@ -528,6 +536,9 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						return false, lErr
 					}
 					for _, p := range provs {
+						if providerRequiresSlashBoundary(p) {
+							continue
+						}
 						if !methodMatchesQuery(p, filterMethod) {
 							continue
 						}
@@ -638,7 +649,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						return true, nil
 					}
 					epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
-					if isParameterizedPathMatch(p.Path, c.Path) || (trimmedCPath != "" && providerIgnoresTrailingSlash(p) && isParameterizedPathMatch(p.Path, trimmedCPath)) {
+					if !providerRequiresSlashBoundary(p) && (isParameterizedPathMatch(p.Path, c.Path) || (trimmedCPath != "" && providerIgnoresTrailingSlash(p) && isParameterizedPathMatch(p.Path, trimmedCPath))) {
 						if _, factor, ok := exactMethodMatch(p, c); ok {
 							id := makeEndpointIdentity(epP)
 							if _, dup := seenParamProvs[id]; !dup {
@@ -720,7 +731,7 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 			if providerIgnoresTrailingSlash(p.HTTPContract) && len(consumerPath) > 1 && strings.HasSuffix(consumerPath, "/") {
 				consumerPath = strings.TrimSuffix(consumerPath, "/")
 			}
-			if p.Path == consumerPath {
+			if !providerRequiresSlashBoundary(p.HTTPContract) && p.Path == consumerPath {
 				if matchKind, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
 					if bridge, linked := buildContractBridge(p, c, matchKind, factor, opts); linked {
 						report.Bridges = append(report.Bridges, bridge)
@@ -730,7 +741,7 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 				}
 				continue
 			}
-			if isParameterizedPathMatch(p.Path, consumerPath) {
+			if !providerRequiresSlashBoundary(p.HTTPContract) && isParameterizedPathMatch(p.Path, consumerPath) {
 				if _, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
 					if bridge, linked := buildContractBridge(p, c, "param", factor*0.95, opts); linked {
 						report.Bridges = append(report.Bridges, bridge)
@@ -768,6 +779,13 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 // providerGetServesHead reports whether a GET provider implicitly serves HEAD
 // requests (Go net/http ServeMux, Python Flask, Express, and Fastify v4+ default
 // `exposeHeadRoutes: true` all do this automatically).
+// providerRequiresSlashBoundary reports whether a non-root Go net/http ServeMux
+// subtree/catch-all provider (`/files/` or `/files/{path...}`) requires a trailing
+// slash boundary and therefore does not directly serve unslashed `/files`.
+func providerRequiresSlashBoundary(p store.HTTPContract) bool {
+	return p.Role == ingestcontracts.RoleProvider && p.Subtree && p.Framework == "net/http" && p.Path != "/"
+}
+
 // providerIgnoresTrailingSlash reports whether a non-subtree provider framework
 // accepts an optional trailing slash on non-root routes by default (Express, Koa, NestJS).
 func providerIgnoresTrailingSlash(p store.HTTPContract) bool {

@@ -793,4 +793,34 @@ requests.get('https://svc/users/')
 		t.Fatalf("expected LookupContract(GET /users/) to find Flask /users/ provider+consumer+bridge, err=%v p=%+v c=%+v b=%+v",
 			err, flaskSlashLookup.Providers, flaskSlashLookup.Consumers, flaskSlashLookup.Bridges)
 	}
+
+	// ServeMux catch-all `POST /files/{path...}` requires a slash boundary:
+	// POST `https://svc/files` must NOT bridge, while POST `https://svc/files/` DOES bridge.
+	muxCatchBackend := openContractSearchStore(t)
+	muxCatchClient := openContractSearchStore(t)
+	if err := muxCatchBackend.ReplaceFileContracts("srv.go", ingestcontracts.ExtractHTTPFromSource("go", "srv.go", []byte(`package api
+import "net/http"
+func init() {
+	http.HandleFunc("POST /files/{path...}", handleFiles)
+}
+`))); err != nil {
+		t.Fatalf("store mux catch-all backend: %v", err)
+	}
+	if err := muxCatchClient.ReplaceFileContracts("cli.go", ingestcontracts.ExtractHTTPFromSource("go", "cli.go", []byte(`package cli
+import "net/http"
+func call() {
+	http.Post("https://svc/files", "text/plain", nil)
+	http.Post("https://svc/files/", "text/plain", nil)
+}
+`))); err != nil {
+		t.Fatalf("store mux catch-all client: %v", err)
+	}
+	muxCatchStores := []search.RepoContractStore{
+		{Repo: "acme/srv", Store: muxCatchBackend},
+		{Repo: "acme/cli", Store: muxCatchClient},
+	}
+	muxCatchReport, err := search.CrossRepoContractBridges(muxCatchStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(muxCatchReport.Bridges) != 1 || muxCatchReport.Bridges[0].Consumer.Path != "/files/" {
+		t.Fatalf("expected only POST /files/ (not unslashed POST /files) to bridge to POST /files/{path...}, err=%v bridges=%+v", err, muxCatchReport.Bridges)
+	}
 }
