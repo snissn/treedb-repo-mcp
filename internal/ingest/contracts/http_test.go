@@ -2262,4 +2262,17 @@ func init() { http.HandleFunc("GET /caf\303\251", handleCafe) }
 	if len(goOctGot) != 1 || goOctGot[0].Path != "/café" {
 		t.Fatalf("expected Go octal \\303\\251 -> /café, got %+v", goOctGot)
 	}
+
+	// Python function parameter shadowing a tracked router must not inherit outer prefix.
+	pyParamShadow := []byte(`
+router = APIRouter(prefix='/v1')
+
+def install(router):
+    @router.get('/users')
+    def list_users():
+        return []
+`)
+	if ppsGot := ExtractHTTPFromSource("python", "param_shadow.py", pyParamShadow); len(ppsGot) != 0 {
+		t.Fatalf("Python parameter shadowing tracked router must not fabricate /v1/users, got %+v", ppsGot)
+	}
 }

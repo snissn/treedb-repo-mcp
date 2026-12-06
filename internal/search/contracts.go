@@ -102,7 +102,10 @@ func (e *Engine) LookupContract(repo, method, rawPath string) (ContractLookupRes
 // TreeDB stores using O(1) secondary-index lookups.
 func LookupContract(stores []RepoContractStore, method, rawPath string) (ContractLookupResult, error) {
 	qMethod := strings.TrimSpace(method)
-	qPath := strings.TrimSpace(rawPath)
+	qPath := rawPath
+	if !strings.HasPrefix(qPath, "http::") {
+		qPath = strings.TrimSpace(qPath)
+	}
 	rawQuery := strings.TrimSpace(qMethod + " " + qPath)
 
 	// Allow callers to pass a canonical "http::METHOD::/path" in rawPath.

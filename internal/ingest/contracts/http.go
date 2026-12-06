@@ -3629,7 +3629,7 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 	sort.Strings(namedPluginNames)
 	for _, pluginName := range namedPluginNames {
 		quoted := regexp.QuoteMeta(pluginName)
-		fnRE := regexp.MustCompile(`(?m)(?:\b(?:async\s+)?function\s+` + quoted + `\s*\(([^)]*)\)[^{;\n]*\{|\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:async\s*)?(?:function\s*)?\(([^)]*)\)\s*(?:=>)?\s*\{)`)
+		fnRE := regexp.MustCompile(`(?m)(?:\b(?:async\s+)?function\s+` + quoted + `\s*\(([^)]*)\)[^{;\n]*\{|\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:async\s*)?(?:function\s*)?\(([^)]*)\)\s*(?:=>)?\s*\{|\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\{)`)
 		for _, fm := range fnRE.FindAllStringSubmatchIndex(text, -1) {
 			if fm[0] < len(inLiteral) && inLiteral[fm[0]] {
 				continue
@@ -3644,6 +3644,8 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 				params = text[fm[2]:fm[3]]
 			} else if len(fm) >= 6 && fm[4] >= 0 {
 				params = text[fm[4]:fm[5]]
+			} else if len(fm) >= 8 && fm[6] >= 0 {
+				params = text[fm[6]:fm[7]]
 			}
 			paramName := extractFirstCallbackParam("(" + params + ")")
 			if paramName == "" {
@@ -3691,7 +3693,12 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 			var ancestorPrefixes []string
 			curPos := r.callPos
 			curRecv := r.parentRecv
-			for depth := 0; depth < 16 && curRecv != ""; depth++ {
+			depthExceeded := false
+			for depth := 0; curRecv != ""; depth++ {
+				if depth >= 16 {
+					depthExceeded = true
+					break
+				}
 				bestStart := -1
 				bestInline := -1
 				bestNamed := -1
@@ -3734,6 +3741,10 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 					break
 				}
 				break
+			}
+			if depthExceeded {
+				effDyn = true
+				effPrefix = ""
 			}
 			if !effDyn && len(ancestorPrefixes) > 0 {
 				composed := ""
@@ -4352,6 +4363,29 @@ func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRo
 			varName := text[am[2]:am[3]]
 			if _, tracked := ctorPrefixes[varName]; tracked {
 				ctorPrefixes[varName] = pythonRouterPrefix{dynamic: true}
+			}
+		}
+		// Also mark any tracked router name shadowed by a Python function parameter
+		// (e.g. `def install(router): @router.get('/users')`) as ambiguous/dynamic
+		// so outer router prefixes never leak into parameterized helper functions.
+		pyDefParamRE := regexp.MustCompile(`(?m)^[ \t]*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)\)`)
+		for _, dm := range pyDefParamRE.FindAllStringSubmatchIndex(text, -1) {
+			if len(dm) < 4 || (dm[0] < len(inLiteral) && inLiteral[dm[0]]) {
+				continue
+			}
+			for _, seg := range splitTopLevelComma(text[dm[2]:dm[3]]) {
+				p := strings.TrimSpace(seg)
+				if eq := strings.IndexByte(p, '='); eq >= 0 {
+					p = strings.TrimSpace(p[:eq])
+				}
+				if colon := strings.IndexByte(p, ':'); colon >= 0 {
+					p = strings.TrimSpace(p[:colon])
+				}
+				p = strings.TrimLeft(p, "*")
+				p = strings.TrimSpace(p)
+				if _, tracked := ctorPrefixes[p]; tracked {
+					ctorPrefixes[p] = pythonRouterPrefix{dynamic: true}
+				}
 			}
 		}
 	}
