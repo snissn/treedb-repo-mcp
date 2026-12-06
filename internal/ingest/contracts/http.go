@@ -2267,10 +2267,25 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 						if q != '`' || !strings.Contains(val, "${") {
 							val = strings.TrimSpace(decodeRouteLiteralEscapes(val))
 							if val != "" && pyIdentRE.MatchString(val) {
-								resolvedMethod = val
-								hasExplicitMethod = true
-								sawDynamicMethod = false
-								matchedLiteral = true
+								// WHATWG Fetch only byte-uppercases DELETE, GET, HEAD, OPTIONS, POST,
+								// and PUT case-insensitively; other methods (notably 'patch' vs 'PATCH')
+								// are preserved case-sensitively on the wire. Conservatively reject
+								// non-uppercase tokens outside that set rather than fabricating uppercase.
+								upper := strings.ToUpper(val)
+								switch upper {
+								case "DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT":
+									resolvedMethod = upper
+									hasExplicitMethod = true
+									sawDynamicMethod = false
+									matchedLiteral = true
+								default:
+									if val == "PATCH" {
+										resolvedMethod = val
+										hasExplicitMethod = true
+										sawDynamicMethod = false
+										matchedLiteral = true
+									}
+								}
 							}
 						}
 					}

@@ -2585,4 +2585,16 @@ app.get('/health', handleHealth);
 	if len(jtrGot) != 2 || jtrGot[0].Path != "/files/{param}/details" || jtrGot[1].Path != "/files/{param}/info" {
 		t.Fatalf("expected /files/{param}/details and /files/{param}/info for regex literals in template exprs, got %+v", jtrGot)
 	}
+
+	// WHATWG Fetch normalizes DELETE/GET/HEAD/OPTIONS/POST/PUT case-insensitively,
+	// but preserves lowercase 'patch' case-sensitively (must not fabricate PATCH).
+	jsFetchPatch := []byte(`
+fetch('https://svc/orders', { method: 'patch' });
+fetch('https://svc/orders-ok', { method: 'PATCH' });
+fetch('https://svc/items', { method: 'post' });
+`)
+	jfpGot := ExtractHTTPFromSource("javascript", "fetch_patch.js", jsFetchPatch)
+	if len(jfpGot) != 2 || jfpGot[0].ContractID != "http::PATCH::/orders-ok" || jfpGot[1].ContractID != "http::POST::/items" {
+		t.Fatalf("expected fetch lowercase 'patch' to be rejected while 'PATCH' and 'post' succeed, got %+v", jfpGot)
+	}
 }
