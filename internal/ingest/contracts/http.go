@@ -618,6 +618,10 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	if (normLang == "typescript" || normLang == "javascript") && (strings.Contains(text, ".use") || strings.Contains(text, "Router")) {
 		expressRouterPrefixes = findExpressRouterPrefixes(text, inLiteral)
 	}
+	var fastifyScopes []fastifyRegisterScope
+	if (normLang == "typescript" || normLang == "javascript") && strings.Contains(text, ".register") {
+		fastifyScopes = findFastifyRegisterScopes(text, inLiteral)
+	}
 	var goGroupBindings []goRouterGroupBinding
 	if normLang == "go" && (strings.Contains(text, ".Group") || strings.Contains(text, ".Route")) {
 		goGroupBindings = findGoRouterGroupBindings(text, inLiteral)
@@ -726,6 +730,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					}
 				}
 			}
+			if pat.framework == "fastify" && len(fastifyScopes) > 0 {
+				if prefix, dynamic := enclosingFastifyPrefix(fastifyScopes, m[0]); dynamic {
+					continue
+				} else if prefix != "" {
+					rawPath = joinRoutePrefix(prefix, rawPath)
+				}
+			}
 			if normLang == "python" && pat.role == RoleProvider && len(pyRouterPrefixes) > 0 {
 				if recv := extractPythonDecoratorReceiver(text, matchStart); recv != "" {
 					if info, ok := pyRouterPrefixes[recv]; ok {
@@ -763,6 +774,22 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					}
 					subtree = true
 				} else if strings.HasSuffix(trimmedRaw, "/") {
+					subtree = true
+				}
+			} else if pat.framework == "gin/echo/chi" && pat.role == RoleProvider {
+				trimmedRaw := strings.TrimSpace(rawPath)
+				if cm := ginCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 3 {
+					prefixRaw := cm[1]
+					catchAllName := cm[2]
+					if prefixRaw == "" {
+						normPath = "/"
+						paramNames = nil
+					} else {
+						normPath, paramNames = NormalizeHTTPPath(prefixRaw)
+					}
+					if catchAllName != "" {
+						paramNames = append(paramNames, catchAllName)
+					}
 					subtree = true
 				}
 			}
@@ -2609,6 +2636,169 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 		return nil
 	}
 	return resolved
+}
+
+var (
+	ginCatchAllRE     = regexp.MustCompile(`^(.*)/\*([A-Za-z_][A-Za-z0-9_]*)?$`)
+	fastifyRegisterRE = regexp.MustCompile(`\.register\s*\(`)
+)
+
+type fastifyRegisterScope struct {
+	start   int
+	end     int
+	prefix  string
+	dynamic bool
+}
+
+// findFastifyRegisterScopes locates inline `fastify.register(async (f) => { ... }, { prefix: '/v1' })`
+// and `fastify.register(async function (f) { ... }, { prefix: '/v1' })` plugin
+// callback bodies and extracts their static or dynamic `prefix` option.
+func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterScope {
+	locs := fastifyRegisterRE.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var scopes []fastifyRegisterScope
+	for _, loc := range locs {
+		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+			continue
+		}
+		openParen := loc[1] - 1
+		closeParen := findMatchingCloseParen(text, inLiteral, openParen)
+		if closeParen < 0 {
+			continue
+		}
+		args := text[openParen+1 : closeParen]
+		segs := splitTopLevelComma(args)
+		if len(segs) < 2 {
+			continue
+		}
+		optsExpr := strings.TrimSpace(segs[1])
+		prefix, dynamic := extractFastifyRegisterPrefix(optsExpr)
+		if prefix == "" && !dynamic {
+			continue
+		}
+		// Locate the first top-level `{` of the inline plugin callback body inside segs[0].
+		arg0Start := openParen + 1
+		arg0End := arg0Start + len(segs[0])
+		bodyStart := -1
+		parenDepth := 0
+		bracketDepth := 0
+		for i := arg0Start; i < arg0End; i++ {
+			if i < len(inLiteral) && inLiteral[i] {
+				continue
+			}
+			switch text[i] {
+			case '(':
+				parenDepth++
+			case ')':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			case '[':
+				bracketDepth++
+			case ']':
+				if bracketDepth > 0 {
+					bracketDepth--
+				}
+			case '{':
+				if parenDepth == 0 && bracketDepth == 0 {
+					bodyStart = i
+				}
+			}
+			if bodyStart >= 0 {
+				break
+			}
+		}
+		if bodyStart < 0 {
+			continue
+		}
+		bodyEnd := findMatchingCloseBrace(text, inLiteral, bodyStart)
+		if bodyEnd < 0 || bodyEnd > arg0End {
+			continue
+		}
+		scopes = append(scopes, fastifyRegisterScope{
+			start:   bodyStart,
+			end:     bodyEnd,
+			prefix:  prefix,
+			dynamic: dynamic,
+		})
+	}
+	return scopes
+}
+
+func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
+	optsExpr = strings.TrimSpace(optsExpr)
+	if optsExpr == "" {
+		return "", false
+	}
+	if !strings.HasPrefix(optsExpr, "{") || !strings.HasSuffix(optsExpr, "}") {
+		// Dynamic options variable (e.g. `fastify.register(plugin, opts)`).
+		return "", true
+	}
+	inner := strings.TrimSpace(optsExpr[1 : len(optsExpr)-1])
+	if inner == "" {
+		return "", false
+	}
+	prefix := ""
+	hasPrefix := false
+	dynamic := false
+	for _, seg := range splitTopLevelComma(inner) {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		if strings.HasPrefix(seg, "...") {
+			dynamic = true
+			hasPrefix = false
+			prefix = ""
+			continue
+		}
+		colon := strings.IndexByte(seg, ':')
+		if colon < 0 {
+			if seg == "prefix" {
+				dynamic = true
+				hasPrefix = false
+				prefix = ""
+			}
+			continue
+		}
+		key := strings.TrimSpace(seg[:colon])
+		if key == "prefix" || key == "'prefix'" || key == `"prefix"` {
+			valExpr := strings.TrimSpace(seg[colon+1:])
+			if val, ok := parseStaticJSStringLiteral(valExpr); ok {
+				prefix = strings.TrimSpace(val)
+				hasPrefix = true
+				dynamic = false
+			} else {
+				dynamic = true
+				hasPrefix = false
+				prefix = ""
+			}
+		}
+	}
+	if dynamic {
+		return "", true
+	}
+	if hasPrefix {
+		return prefix, false
+	}
+	return "", false
+}
+
+func enclosingFastifyPrefix(scopes []fastifyRegisterScope, offset int) (string, bool) {
+	prefix := ""
+	for _, sc := range scopes {
+		if offset >= sc.start && offset <= sc.end {
+			if sc.dynamic {
+				return "", true
+			}
+			if sc.prefix != "" {
+				prefix = joinRoutePrefix(prefix, sc.prefix)
+			}
+		}
+	}
+	return prefix, false
 }
 
 // isLikelyExpressDynamicPathArg distinguishes a dynamic Express mount path

@@ -1320,3 +1320,55 @@ flask_app.register_blueprint(blueprint=bp, url_prefix='/api')
 		}
 	}
 }
+
+func TestExtractHTTP_GinCatchAllSubtreeAndFastifyPluginPrefix(t *testing.T) {
+	goSrc := []byte(`package api
+import "github.com/gin-gonic/gin"
+func mount(r *gin.Engine) {
+	r.GET("/assets/*filepath", serveAssets)
+	r.GET("/*any", serveFallback)
+}
+`)
+	goGot := ExtractHTTPFromSource("go", "routes.go", goSrc)
+	goByHandler := make(map[string]HTTPContract, len(goGot))
+	for _, c := range goGot {
+		goByHandler[c.HandlerName] = c
+	}
+	if c, ok := goByHandler["serveAssets"]; !ok || c.Path != "/assets" || !c.Subtree || !reflect.DeepEqual(c.ParamNames, []string{"filepath"}) {
+		t.Fatalf("expected Gin /assets/*filepath to normalize to Subtree=true Path='/assets' ParamNames=[filepath], got %+v", c)
+	}
+	if c, ok := goByHandler["serveFallback"]; !ok || c.Path != "/" || !c.Subtree || !reflect.DeepEqual(c.ParamNames, []string{"any"}) {
+		t.Fatalf("expected Gin /*any to normalize to Subtree=true Path='/' ParamNames=[any], got %+v", c)
+	}
+
+	jsSrc := []byte(`
+fastify.register(async function (fastify) {
+	fastify.get('/users', listUsers);
+	fastify.register(async (fastify) => {
+		fastify.post('/keys', createKey);
+	}, { prefix: '/admin' });
+}, { prefix: '/v1' });
+
+fastify.register(async function (fastify) {
+	fastify.get('/hidden', hiddenHandler);
+}, { prefix: dynPrefix });
+`)
+	jsGot := ExtractHTTPFromSource("javascript", "server.js", jsSrc)
+	jsByID := make(map[string]HTTPContract, len(jsGot))
+	for _, c := range jsGot {
+		jsByID[c.ContractID] = c
+	}
+	for _, want := range []string{
+		"http::GET::/v1/users",
+		"http::POST::/v1/admin/keys",
+	} {
+		if _, ok := jsByID[want]; !ok {
+			t.Fatalf("expected Fastify plugin-prefixed route %s in %+v", want, jsGot)
+		}
+	}
+	for _, bad := range []string{"http::GET::/users", "http::POST::/keys", "http::GET::/hidden"} {
+		if _, found := jsByID[bad]; found {
+			t.Fatalf("unexpected unprefixed/dynamic Fastify route %s in %+v", bad, jsGot)
+		}
+	}
+}
