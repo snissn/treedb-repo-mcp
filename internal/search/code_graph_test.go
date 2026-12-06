@@ -1731,6 +1731,120 @@ func NewHop2() { NewHop1() }
 	}
 }
 
+func TestCodeGraph_ReachIndexRebuildsAfterIncrementalSyncAndExistingStore(t *testing.T) {
+	repoDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("pkg/core.go", `package pkg
+
+func TargetFn() {}
+func CallerA() { TargetFn() }
+`)
+	write("pkg/extra.go", `package pkg
+
+func CallerB() { TargetFn() }
+`)
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if !st.HasNativeCodeGraph() || !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected native graph and reach index after initial SyncRepo")
+	}
+
+	// 1. Existing native store without reach index (e.g., upgraded store):
+	// clearing reach leaves HasNativeCodeGraph=true and HasCodeGraphReachIndex=false.
+	// A subsequent no-op SyncRepo must rebuild the reach index automatically.
+	if err := st.ClearCodeGraphReachIndex(); err != nil {
+		t.Fatalf("ClearCodeGraphReachIndex: %v", err)
+	}
+	if !st.HasNativeCodeGraph() || st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasNativeCodeGraph=true and HasCodeGraphReachIndex=false after ClearCodeGraphReachIndex")
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("upgrade SyncRepo: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected SyncRepo to rebuild reach index for existing native store")
+	}
+
+	// 2. Incremental file edit invalidates m\x1freach during edge mutation,
+	// and SyncRepo must rebuild it so the O(1) reach fast path reflects the new graph.
+	write("pkg/core.go", `package pkg
+
+func TargetFn() {}
+func CallerA() { TargetFn() }
+func CallerC() { CallerA() }
+`)
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("incremental SyncRepo: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true after incremental SyncRepo")
+	}
+	view, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	rec, found, err := view.GetCodeGraphReach("targetfn")
+	_ = view.Close()
+	if err != nil || !found {
+		t.Fatalf("GetCodeGraphReach(targetfn) after incremental edit: found=%v err=%v", found, err)
+	}
+	if len(rec.D1) != 2 || len(rec.D2) != 1 || rec.D2[0].CallerName != "CallerC" {
+		t.Fatalf("unexpected precomputed reach record after incremental edit: %+v", rec)
+	}
+
+	// 3. Delete-only SyncRepoPaths must also rebuild the reach index.
+	if err := os.Remove(filepath.Join(repoDir, "pkg/extra.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepoPaths(ctx, st, []string{"pkg/extra.go"}, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("delete-only SyncRepoPaths: %v", err)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true after delete-only SyncRepoPaths")
+	}
+	eng := search.NewEngine(st)
+	res, err := eng.CodeGraph(ctx, search.CodeGraphOptions{
+		Symbol:      "TargetFn",
+		Mode:        "blast_radius",
+		Depth:       3,
+		SummaryOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("CodeGraph summary_only after delete: %v", err)
+	}
+	if res.Impact == nil || res.Impact.Total != 2 || res.Impact.ByDepthCounts["1"] != 1 || res.Impact.ByDepthCounts["2"] != 1 {
+		t.Fatalf("expected updated reach counts d1=1 d2=1 total=2 after delete, got %+v", res.Impact)
+	}
+}
+
 func BenchmarkCodeGraphBlastRadius_PrecomputedVsBFS(b *testing.B) {
 	repoDir := b.TempDir()
 	dataDir := b.TempDir()

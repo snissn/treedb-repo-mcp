@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -521,5 +522,87 @@ func TestNativeCodeGraph_ReachIndexBuildTruncateInvalidateAndReopen(t *testing.T
 	}
 	if rw2.HasCodeGraphReachIndex() {
 		t.Fatalf("expected HasCodeGraphReachIndex=false immediately after edge mutation")
+	}
+}
+
+func TestNativeCodeGraph_ReachIndexStreamingMultiBatch(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg, err := config.DefaultConfig(t.TempDir())
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("open rw: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Create 180 distinct callees (> reachBuildBatchSize=128) including
+	// prefix-overlapping names ("sym_000" vs "sym_000_ext") and escaped tokens
+	// ("sym~000") to verify cursor advancement across multiple streaming batches.
+	pID := store.EncodeParentID("pkg/many.go")
+	edges := make([]store.NativeCodeGraphEdge, 0, 220)
+	addEdge := func(caller, callee string, line int) {
+		edges = append(edges, store.NativeCodeGraphEdge{
+			CallerName:          caller,
+			CallerLower:         strings.ToLower(caller),
+			CallerQualifiedName: caller,
+			CallerKind:          "func",
+			CallerStartLine:     line,
+			CallerEndLine:       line + 1,
+			CalleeName:          callee,
+			CalleeLower:         strings.ToLower(callee),
+			CalleeQualifiedName: callee,
+			Lang:                "go",
+			Path:                "pkg/many.go",
+			TopDir:              "pkg",
+			ParentID:            pID,
+			Line:                line,
+			Snippet:             callee + "()",
+		})
+	}
+	line := 1
+	for i := 0; i < 160; i++ {
+		callee := fmt.Sprintf("sym_%03d", i)
+		caller := fmt.Sprintf("caller_%03d", i)
+		addEdge(caller, callee, line)
+		line++
+		if i < 10 {
+			// Prefix-overlapping sibling callee to verify cursor boundary.
+			addEdge(caller+"_ext", callee+"_ext", line)
+			line++
+			// Escaped tilde callee to verify sanitizeKeyToken/unescapeKeyToken cursor handling.
+			addEdge(caller+"_t", fmt.Sprintf("sym~%03d", i), line)
+			line++
+		}
+	}
+	if err := st.ReplaceFileCodeGraphEdgesBatch(map[string][]store.NativeCodeGraphEdge{pID: edges}, nil, nil); err != nil {
+		t.Fatalf("ReplaceFileCodeGraphEdgesBatch: %v", err)
+	}
+	stats, err := st.RebuildCodeGraphReachIndex()
+	if err != nil {
+		t.Fatalf("RebuildCodeGraphReachIndex: %v", err)
+	}
+	wantSymbols := 160 + 20
+	if stats.SymbolsIndexed != wantSymbols {
+		t.Fatalf("expected %d indexed symbols across multiple batches, got %+v", wantSymbols, stats)
+	}
+	if !st.HasCodeGraphReachIndex() {
+		t.Fatalf("expected HasCodeGraphReachIndex=true")
+	}
+
+	view, err := st.AcquireNativeGraphSnapshot()
+	if err != nil {
+		t.Fatalf("AcquireNativeGraphSnapshot: %v", err)
+	}
+	defer func() { _ = view.Close() }()
+
+	for _, sym := range []string{"sym_000", "sym_000_ext", "sym~000", "sym_127", "sym_128", "sym_159"} {
+		rec, found, err := view.GetCodeGraphReach(sym)
+		if err != nil || !found || len(rec.D1) != 1 {
+			t.Fatalf("GetCodeGraphReach(%q): found=%v err=%v rec=%+v", sym, found, err, rec)
+		}
 	}
 }

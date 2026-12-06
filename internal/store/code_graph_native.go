@@ -33,6 +33,7 @@ const (
 	// time or storage.
 	DefaultCodeGraphReachCap = 512
 	defaultReachFrontierCap  = 40
+	reachBuildBatchSize      = 128
 )
 
 var (
@@ -1273,23 +1274,254 @@ func (s *Store) ClearCodeGraphReachIndex() error {
 }
 
 func (s *Store) deleteAllReachRecordsLocked() error {
-	var ids [][]byte
 	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err == nil && found {
-		ids = append(ids, append([]byte(nil), nativeCGReachMetaDocID...))
+		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			return fmt.Errorf("delete native reach readiness marker: %w", err)
+		}
 	}
+	const batchSize = 4096
 	prefix := []byte{'x', nativeCGSep}
 	afterID := []byte{'x', nativeCGSepPrev}
-	_, err := s.CodeGraphAdj.ScanDocumentsAfterFunc(afterID, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
-		if !bytes.HasPrefix(rec.ID, prefix) {
-			return false, nil
+	for {
+		ids := make([][]byte, 0, batchSize)
+		_, err := s.CodeGraphAdj.ScanDocumentsAfterFunc(afterID, batchSize, func(rec collections.DocumentRecord) (bool, error) {
+			if !bytes.HasPrefix(rec.ID, prefix) {
+				return false, nil
+			}
+			ids = append(ids, append([]byte(nil), rec.ID...))
+			return true, nil
+		})
+		if err != nil {
+			return fmt.Errorf("scan existing native reach records: %w", err)
 		}
-		ids = append(ids, append([]byte(nil), rec.ID...))
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("scan existing native reach records: %w", err)
+		if len(ids) == 0 {
+			return nil
+		}
+		deleted, err := s.CodeGraphAdj.DeleteBatch(ids)
+		if err != nil {
+			return fmt.Errorf("delete existing native reach records: %w", err)
+		}
+		if deleted == 0 {
+			return nil
+		}
 	}
-	return s.deleteNativeIDsSorted(ids)
+}
+
+// discoverNextCalleeBatchLocked scans up to limit distinct calleeLower keys
+// from the reverse adjacency prefix `r\x1f<calleeEsc>\x1f...` strictly after
+// cursor, returning the unescaped calleeLower names and the next cursor.
+// Caller must hold s.codeGraphMu (RLock or Lock).
+func (s *Store) discoverNextCalleeBatchLocked(cursor []byte, limit int) ([]string, []byte, error) {
+	revPrefix := []byte{'r', nativeCGSep}
+	seeds := make([]string, 0, limit)
+	cur := cursor
+	for len(seeds) < limit {
+		var nextCalleeEsc []byte
+		var found bool
+		var scanErr error
+		for attempt := 0; attempt < 4; attempt++ {
+			nextCalleeEsc = nil
+			found = false
+			_, scanErr = s.CodeGraphAdj.ScanDocumentsAfterFunc(cur, 1, func(rec collections.DocumentRecord) (bool, error) {
+				if !bytes.HasPrefix(rec.ID, revPrefix) {
+					return false, nil
+				}
+				rest := rec.ID[len(revPrefix):]
+				sepIdx := bytes.IndexByte(rest, nativeCGSep)
+				if sepIdx <= 0 {
+					cur = append([]byte(nil), rec.ID...)
+					found = true
+					return false, nil
+				}
+				nextCalleeEsc = append([]byte(nil), rest[:sepIdx]...)
+				found = true
+				return false, nil
+			})
+			if scanErr != nil && !found && isTransientNativeScanErr(scanErr) && attempt < 3 {
+				continue
+			}
+			break
+		}
+		if scanErr != nil {
+			return nil, cur, scanErr
+		}
+		if !found {
+			break
+		}
+		if len(nextCalleeEsc) == 0 {
+			continue
+		}
+		seeds = append(seeds, unescapeKeyToken(string(nextCalleeEsc)))
+		// Keys are `r\x1f<calleeEsc>\x1f<testByte>\x1f<parentEsc>`. Because
+		// sanitizeKeyToken escapes all bytes < 0x20, 0x1f is strictly less than
+		// any valid token byte, so `r\x1f<calleeEsc>\x1f\xff` lands strictly
+		// past all reverse records for nextCalleeEsc and strictly before any
+		// lexicographically greater calleeEsc.
+		nextCur := make([]byte, 0, len(revPrefix)+len(nextCalleeEsc)+2)
+		nextCur = append(nextCur, revPrefix...)
+		nextCur = append(nextCur, nextCalleeEsc...)
+		nextCur = append(nextCur, nativeCGSep, 0xff)
+		cur = nextCur
+	}
+	return seeds, cur, nil
+}
+
+// scanSortedCallersLocked scans incoming reverse adjacency edges for
+// calleeLower directly from TreeDB, deduplicates them, and sorts them in the
+// exact deterministic order expected by search.Engine.lookupCallers.
+// Caller must hold s.codeGraphMu (RLock or Lock).
+func (s *Store) scanSortedCallersLocked(
+	calleeLower string,
+	seedLower string,
+	seenCaller map[string]struct{},
+	remainingCap int,
+) ([]NativeCodeGraphEdge, error) {
+	if calleeLower == "" {
+		return nil, nil
+	}
+	view := &NativeGraphView{col: s.CodeGraphAdj}
+	type edgeDedupKey struct {
+		callerQual string
+		path       string
+		line       int
+	}
+	seen := make(map[edgeDedupKey]struct{}, 16)
+	var freshNonTest map[string]struct{}
+	if remainingCap > 0 {
+		freshNonTest = make(map[string]struct{}, 16)
+	}
+	var dedup []NativeCodeGraphEdge
+	collect := func(e NativeCodeGraphEdge) bool {
+		cq := e.CallerQualifiedName
+		if cq == "" {
+			cq = e.CallerName
+		}
+		dk := edgeDedupKey{callerQual: cq, path: e.Path, line: e.Line}
+		if _, ok := seen[dk]; ok {
+			return true
+		}
+		seen[dk] = struct{}{}
+		e.CallerQualifiedName = cq
+		dedup = append(dedup, e)
+		if freshNonTest != nil && !e.IsTest &&
+			!strings.EqualFold(cq, seedLower) && !strings.EqualFold(e.CallerName, seedLower) {
+			symKey := cq + "@" + e.Path
+			if _, already := seenCaller[symKey]; !already {
+				freshNonTest[symKey] = struct{}{}
+			}
+		}
+		return true
+	}
+	if _, err := view.scanCallerPartition(calleeLower, '0', nil, collect); err != nil {
+		return nil, err
+	}
+	// Non-test callers always sort strictly before test callers. If fresh
+	// non-test callers alone already exceed remainingCap, partition '1' can
+	// never contribute an entry before truncation triggers.
+	if remainingCap <= 0 || len(freshNonTest) <= remainingCap {
+		if _, err := view.scanCallerPartition(calleeLower, '1', nil, collect); err != nil {
+			return nil, err
+		}
+	}
+	sort.SliceStable(dedup, func(i, j int) bool {
+		if dedup[i].IsTest != dedup[j].IsTest {
+			return !dedup[i].IsTest
+		}
+		iExact := strings.EqualFold(dedup[i].CalleeQualifiedName, calleeLower)
+		jExact := strings.EqualFold(dedup[j].CalleeQualifiedName, calleeLower)
+		if iExact != jExact {
+			return iExact
+		}
+		if dedup[i].Path != dedup[j].Path {
+			return dedup[i].Path < dedup[j].Path
+		}
+		return dedup[i].Line < dedup[j].Line
+	})
+	return dedup, nil
+}
+
+// computeSeedReachLocked computes the bounded depth-1/2/3 incoming reachability
+// record for seedLower directly from TreeDB reverse adjacency prefix scans.
+// Caller must hold s.codeGraphMu (RLock or Lock).
+func (s *Store) computeSeedReachLocked(seedLower string, maxEntriesPerSymbol int) (NativeReachRecord, error) {
+	visitedSym := map[string]struct{}{seedLower: {}}
+	seenCaller := make(map[string]struct{}, 16)
+	frontier := []string{seedLower}
+	var rec NativeReachRecord
+	totalEntries := 0
+	capReached := false
+
+	for hop := 1; hop <= 3 && len(frontier) > 0; hop++ {
+		var nextFrontier []string
+		for _, cur := range frontier {
+			curBareLower := strings.ToLower(nativeBareSymbolName(cur))
+			edges, err := s.scanSortedCallersLocked(curBareLower, seedLower, seenCaller, maxEntriesPerSymbol-totalEntries)
+			if err != nil {
+				return rec, err
+			}
+			for _, ed := range edges {
+				callerQual := ed.CallerQualifiedName
+				if callerQual == "" {
+					callerQual = ed.CallerName
+				}
+				if strings.EqualFold(callerQual, seedLower) || strings.EqualFold(ed.CallerName, seedLower) {
+					continue
+				}
+				symKey := callerQual + "@" + ed.Path
+				if _, dup := seenCaller[symKey]; dup {
+					continue
+				}
+				if totalEntries >= maxEntriesPerSymbol {
+					rec.Truncated = true
+					capReached = true
+					break
+				}
+				seenCaller[symKey] = struct{}{}
+				totalEntries++
+				entry := NativeReachEntry{
+					CallerName:          ed.CallerName,
+					CallerQualifiedName: callerQual,
+					CallerKind:          ed.CallerKind,
+					CallerStartLine:     ed.CallerStartLine,
+					CallerEndLine:       ed.CallerEndLine,
+					CalleeName:          ed.CalleeName,
+					CalleeQualifiedName: ed.CalleeQualifiedName,
+					Lang:                ed.Lang,
+					Path:                ed.Path,
+					Line:                ed.Line,
+					Snippet:             ed.Snippet,
+					IsTest:              ed.IsTest,
+				}
+				switch hop {
+				case 1:
+					rec.D1 = append(rec.D1, entry)
+				case 2:
+					rec.D2 = append(rec.D2, entry)
+				case 3:
+					rec.D3 = append(rec.D3, entry)
+				}
+				if hop < 3 {
+					nextKey := strings.ToLower(callerQual)
+					if _, seen := visitedSym[nextKey]; !seen && ed.CallerKind != "file" && !ed.IsTest {
+						visitedSym[nextKey] = struct{}{}
+						if len(nextFrontier) < defaultReachFrontierCap {
+							nextFrontier = append(nextFrontier, callerQual)
+						} else {
+							rec.Truncated = true
+						}
+					}
+				}
+			}
+			if capReached {
+				break
+			}
+		}
+		if capReached {
+			break
+		}
+		frontier = nextFrontier
+	}
+	return rec, nil
 }
 
 // RebuildCodeGraphReachIndex builds and atomically publishes the precomputed
@@ -1302,6 +1534,10 @@ func (s *Store) RebuildCodeGraphReachIndex() (NativeReachStats, error) {
 // RebuildCodeGraphReachIndexWithCap builds and atomically publishes the
 // precomputed depth-1/2/3 incoming reachability index in `code_graph_adj`
 // with a per-symbol total entry cap to bound high-fan-in hubs.
+//
+// It streams callees in bounded batches directly from TreeDB reverse adjacency
+// prefix scans (`r\x1f...`) and flushes bounded output batches (`x\x1f...`) so
+// peak RAM stays O(batch_size * maxEntriesPerSymbol) regardless of repo size.
 func (s *Store) RebuildCodeGraphReachIndexWithCap(maxEntriesPerSymbol int) (NativeReachStats, error) {
 	var stats NativeReachStats
 	if s == nil || s.CodeGraphAdj == nil {
@@ -1314,226 +1550,132 @@ func (s *Store) RebuildCodeGraphReachIndexWithCap(maxEntriesPerSymbol int) (Nati
 		maxEntriesPerSymbol = DefaultCodeGraphReachCap
 	}
 
-	// Step 1: Snapshot all reverse adjacency edges under RLock.
-	rev := make(map[string][]NativeCodeGraphEdge, 256)
-	s.codeGraphMu.RLock()
+	s.reachBuildMu.Lock()
+	defer s.reachBuildMu.Unlock()
+
+	// Step 1: Hide and purge any stale reach records before streaming fresh
+	// batches so readers never observe partial or stale reach entries.
+	s.codeGraphMu.Lock()
 	startGen := nativeReachGen.Load()
-	revPrefix := []byte{'r', nativeCGSep}
-	revAfter := []byte{'r', nativeCGSepPrev}
-	_, scanErr := s.CodeGraphAdj.ScanDocumentsAfterFunc(revAfter, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
-		if !bytes.HasPrefix(rec.ID, revPrefix) {
-			return false, nil
-		}
-		rest := rec.ID[len(revPrefix):]
-		sepIdx := bytes.IndexByte(rest, nativeCGSep)
-		if sepIdx <= 0 {
-			return true, nil
-		}
-		calleeLower := unescapeKeyToken(string(rest[:sepIdx]))
-		parentPart := rest[sepIdx+1:]
-		if pSep := bytes.IndexByte(parentPart, nativeCGSep); pSep >= 0 {
-			parentPart = parentPart[pSep+1:]
-		}
-		parentID := unescapeKeyToken(string(parentPart))
-		payload, err := unwrapBSONBinary(rec.Document)
-		if err != nil {
-			return true, nil
-		}
-		_, _ = decodeNativeEdgeGroup(payload, parentID, func(e NativeCodeGraphEdge) bool {
-			rev[calleeLower] = append(rev[calleeLower], e)
-			return true
-		})
-		return true, nil
-	})
-	s.codeGraphMu.RUnlock()
-	if scanErr != nil {
-		return stats, fmt.Errorf("scan native code graph reverse edges: %w", scanErr)
+	if err := s.deleteAllReachRecordsLocked(); err != nil {
+		s.codeGraphMu.Unlock()
+		return stats, err
 	}
+	s.codeGraphMu.Unlock()
 
-	// Step 2: Deduplicate & deterministically sort each callee's incoming edges
-	// to match search.Engine.lookupCallers ordering.
-	type edgeDedupKey struct {
-		callerQual string
-		path       string
-		line       int
-	}
-	seeds := make([]string, 0, len(rev))
-	for calleeLower, edges := range rev {
-		seeds = append(seeds, calleeLower)
-		seen := make(map[edgeDedupKey]struct{}, len(edges))
-		dedup := edges[:0]
-		for _, e := range edges {
-			cq := e.CallerQualifiedName
-			if cq == "" {
-				cq = e.CallerName
-			}
-			dk := edgeDedupKey{callerQual: cq, path: e.Path, line: e.Line}
-			if _, ok := seen[dk]; ok {
-				continue
-			}
-			seen[dk] = struct{}{}
-			e.CallerQualifiedName = cq
-			dedup = append(dedup, e)
-		}
-		sort.SliceStable(dedup, func(i, j int) bool {
-			if dedup[i].IsTest != dedup[j].IsTest {
-				return !dedup[i].IsTest
-			}
-			iExact := strings.EqualFold(dedup[i].CalleeQualifiedName, calleeLower)
-			jExact := strings.EqualFold(dedup[j].CalleeQualifiedName, calleeLower)
-			if iExact != jExact {
-				return iExact
-			}
-			if dedup[i].Path != dedup[j].Path {
-				return dedup[i].Path < dedup[j].Path
-			}
-			return dedup[i].Line < dedup[j].Line
-		})
-		rev[calleeLower] = dedup
-	}
-	sort.Strings(seeds)
-
-	// Step 3: Compute bounded depth-1/2/3 incoming reachability tiers per seed.
 	type kvSpan struct {
 		idOff, idLen   int
 		docOff, docLen int
 	}
-	spans := make([]kvSpan, 0, len(seeds))
-	idSlab := make([]byte, 0, len(seeds)*24)
-	docSlab := make([]byte, 0, len(seeds)*256)
-	var payloadScratch []byte
-
-	for _, seedLower := range seeds {
-		visitedSym := map[string]struct{}{seedLower: {}}
-		seenCaller := make(map[string]struct{}, 16)
-		frontier := []string{seedLower}
-		var rec NativeReachRecord
-		totalEntries := 0
-		capReached := false
-
-		for hop := 1; hop <= 3 && len(frontier) > 0; hop++ {
-			var nextFrontier []string
-			for _, cur := range frontier {
-				curBareLower := strings.ToLower(nativeBareSymbolName(cur))
-				edges := rev[curBareLower]
-				for _, ed := range edges {
-					callerQual := ed.CallerQualifiedName
-					if callerQual == "" {
-						callerQual = ed.CallerName
-					}
-					if strings.EqualFold(callerQual, seedLower) || strings.EqualFold(ed.CallerName, seedLower) {
-						continue
-					}
-					symKey := callerQual + "@" + ed.Path
-					if _, dup := seenCaller[symKey]; dup {
-						continue
-					}
-					if totalEntries >= maxEntriesPerSymbol {
-						rec.Truncated = true
-						capReached = true
-						break
-					}
-					seenCaller[symKey] = struct{}{}
-					totalEntries++
-					entry := NativeReachEntry{
-						CallerName:          ed.CallerName,
-						CallerQualifiedName: callerQual,
-						CallerKind:          ed.CallerKind,
-						CallerStartLine:     ed.CallerStartLine,
-						CallerEndLine:       ed.CallerEndLine,
-						CalleeName:          ed.CalleeName,
-						CalleeQualifiedName: ed.CalleeQualifiedName,
-						Lang:                ed.Lang,
-						Path:                ed.Path,
-						Line:                ed.Line,
-						Snippet:             ed.Snippet,
-						IsTest:              ed.IsTest,
-					}
-					switch hop {
-					case 1:
-						rec.D1 = append(rec.D1, entry)
-					case 2:
-						rec.D2 = append(rec.D2, entry)
-					case 3:
-						rec.D3 = append(rec.D3, entry)
-					}
-					if hop < 3 {
-						nextKey := strings.ToLower(callerQual)
-						if _, seen := visitedSym[nextKey]; !seen && ed.CallerKind != "file" && !ed.IsTest {
-							visitedSym[nextKey] = struct{}{}
-							if len(nextFrontier) < defaultReachFrontierCap {
-								nextFrontier = append(nextFrontier, callerQual)
-							} else {
-								rec.Truncated = true
-							}
-						}
-					}
-				}
-				if capReached {
-					break
-				}
-			}
-			if capReached {
-				break
-			}
-			frontier = nextFrontier
-		}
-
-		if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
-			continue
-		}
-		stats.SymbolsIndexed++
-		stats.EntriesD1 += len(rec.D1)
-		stats.EntriesD2 += len(rec.D2)
-		stats.EntriesD3 += len(rec.D3)
-		if rec.Truncated {
-			stats.TruncatedSymbols++
-		}
-
-		idOff := len(idSlab)
-		idSlab = appendNativeReachID(idSlab, seedLower)
-		idLen := len(idSlab) - idOff
-		payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
-		docOff := len(docSlab)
-		docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
-		docLen := len(docSlab) - docOff
-		spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
-	}
-
 	type kvDoc struct {
 		id  []byte
 		doc []byte
 	}
-	items := make([]kvDoc, len(spans))
-	for i, sp := range spans {
-		items[i] = kvDoc{
-			id:  idSlab[sp.idOff : sp.idOff+sp.idLen : sp.idOff+sp.idLen],
-			doc: docSlab[sp.docOff : sp.docOff+sp.docLen : sp.docOff+sp.docLen],
+	spans := make([]kvSpan, 0, reachBuildBatchSize)
+	idSlab := make([]byte, 0, reachBuildBatchSize*24)
+	docSlab := make([]byte, 0, reachBuildBatchSize*256)
+	var payloadScratch []byte
+
+	cursor := []byte{'r', nativeCGSepPrev}
+	for {
+		// Step 2: Discover the next bounded batch of distinct callees and build
+		// their depth-1/2/3 reach records directly from TreeDB under RLock.
+		s.codeGraphMu.RLock()
+		if nativeReachGen.Load() != startGen {
+			s.codeGraphMu.RUnlock()
+			return NativeReachStats{}, nil
+		}
+		batchSeeds, nextCursor, discErr := s.discoverNextCalleeBatchLocked(cursor, reachBuildBatchSize)
+		if discErr != nil {
+			s.codeGraphMu.RUnlock()
+			return stats, fmt.Errorf("scan native code graph reverse edges: %w", discErr)
+		}
+		if len(batchSeeds) == 0 {
+			s.codeGraphMu.RUnlock()
+			break
+		}
+		cursor = nextCursor
+
+		spans = spans[:0]
+		idSlab = idSlab[:0]
+		docSlab = docSlab[:0]
+
+		var buildErr error
+		for _, seedLower := range batchSeeds {
+			rec, err := s.computeSeedReachLocked(seedLower, maxEntriesPerSymbol)
+			if err != nil {
+				buildErr = err
+				break
+			}
+			if len(rec.D1) == 0 && len(rec.D2) == 0 && len(rec.D3) == 0 && !rec.Truncated {
+				continue
+			}
+			stats.SymbolsIndexed++
+			stats.EntriesD1 += len(rec.D1)
+			stats.EntriesD2 += len(rec.D2)
+			stats.EntriesD3 += len(rec.D3)
+			if rec.Truncated {
+				stats.TruncatedSymbols++
+			}
+
+			idOff := len(idSlab)
+			idSlab = appendNativeReachID(idSlab, seedLower)
+			idLen := len(idSlab) - idOff
+			payloadScratch = encodeNativeReachRecord(payloadScratch, rec)
+			docOff := len(docSlab)
+			docSlab = appendWrappedBSONBinary(docSlab, payloadScratch)
+			docLen := len(docSlab) - docOff
+			spans = append(spans, kvSpan{idOff: idOff, idLen: idLen, docOff: docOff, docLen: docLen})
+		}
+		s.codeGraphMu.RUnlock()
+		if buildErr != nil {
+			return stats, fmt.Errorf("build native reach records: %w", buildErr)
+		}
+
+		// Step 3: Flush this bounded batch of reach records to TreeDB.
+		if len(spans) > 0 {
+			items := make([]kvDoc, len(spans))
+			for i, sp := range spans {
+				items[i] = kvDoc{
+					id:  idSlab[sp.idOff : sp.idOff+sp.idLen : sp.idOff+sp.idLen],
+					doc: docSlab[sp.docOff : sp.docOff+sp.docLen : sp.docOff+sp.docLen],
+				}
+			}
+			sort.Slice(items, func(i, j int) bool {
+				return bytes.Compare(items[i].id, items[j].id) < 0
+			})
+			ids := make([][]byte, len(items))
+			docs := make([][]byte, len(items))
+			for i, it := range items {
+				ids[i] = it.id
+				docs[i] = it.doc
+			}
+
+			s.codeGraphMu.Lock()
+			if nativeReachGen.Load() != startGen {
+				s.codeGraphMu.Unlock()
+				return NativeReachStats{}, nil
+			}
+			insErr := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs)
+			s.codeGraphMu.Unlock()
+			if insErr != nil {
+				return stats, fmt.Errorf("insert native reach records: %w", insErr)
+			}
+		}
+
+		if cap(docSlab) > 4*1024*1024 {
+			docSlab = make([]byte, 0, reachBuildBatchSize*256)
+		}
+		if cap(payloadScratch) > 1*1024*1024 {
+			payloadScratch = nil
 		}
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return bytes.Compare(items[i].id, items[j].id) < 0
-	})
 
-	// Step 4: Publish atomically under write lock; abort if edges mutated concurrently.
+	// Step 4: Publish readiness marker atomically; abort if edges mutated concurrently.
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
 	if nativeReachGen.Load() != startGen {
 		return NativeReachStats{}, nil
-	}
-	if err := s.deleteAllReachRecordsLocked(); err != nil {
-		return stats, err
-	}
-	if len(items) > 0 {
-		ids := make([][]byte, len(items))
-		docs := make([][]byte, len(items))
-		for i, it := range items {
-			ids[i] = it.id
-			docs[i] = it.doc
-		}
-		if err := s.CodeGraphAdj.InsertBatchValidatedBSONNoResultIDs(ids, docs); err != nil {
-			return stats, fmt.Errorf("insert native reach records: %w", err)
-		}
 	}
 	metaPayload := binary.AppendUvarint([]byte{nativeCGReachVersion}, uint64(maxEntriesPerSymbol))
 	metaDoc := wrapBSONBinary(metaPayload)
