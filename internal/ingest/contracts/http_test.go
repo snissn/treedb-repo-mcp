@@ -942,3 +942,154 @@ def dyn_secret():
 		}
 	}
 }
+
+func TestExtractHTTP_ExpressRouterMounts(t *testing.T) {
+	tsSrc := []byte(`
+import express, { Router } from 'express';
+
+const app = express();
+const router = express.Router();
+router.get('/users', listUsers);
+app.use('/v1', router);
+
+const mwRouter = Router();
+mwRouter.post('/orders', createOrder);
+app.use('/v2', authMiddleware, rateLimit, mwRouter);
+
+const parent = express.Router();
+const child = express.Router();
+parent.use('/api', child);
+app.use('/v1', parent);
+child.get('/items', listItems);
+
+const dynRouter = express.Router();
+app.use(dynPrefix, dynRouter);
+dynRouter.get('/secret', getSecret);
+
+const dynParent = express.Router();
+const dynChild = express.Router();
+dynParent.use('/sub', dynChild);
+app.use(dynPrefix, dynParent);
+dynChild.get('/nested', getNested);
+
+const dblRouter = express.Router();
+app.use('/alpha', dblRouter);
+app.use('/beta', dblRouter);
+dblRouter.get('/dup', getDup);
+
+const cycA = express.Router();
+const cycB = express.Router();
+cycA.use('/a', cycB);
+cycB.use('/b', cycA);
+cycA.get('/loop', getLoop);
+
+const cache = new Map();
+cache.get('/not-a-route');
+`)
+	got := ExtractHTTPFromSource("typescript", "routes.ts", tsSrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[string(c.Role)+"::"+c.ContractID] = c
+	}
+
+	for _, want := range []string{
+		"provider::http::GET::/v1/users",
+		"provider::http::POST::/v2/orders",
+		"provider::http::GET::/v1/api/items",
+	} {
+		if _, ok := byID[want]; !ok {
+			t.Fatalf("expected prefixed Express contract %s in %+v", want, got)
+		}
+	}
+	for _, bad := range []string{
+		"provider::http::GET::/users",
+		"provider::http::POST::/orders",
+		"provider::http::GET::/items",
+		"provider::http::GET::/api/items",
+		"provider::http::GET::/secret",
+		"provider::http::GET::/nested",
+		"provider::http::GET::/sub/nested",
+		"provider::http::GET::/dup",
+		"provider::http::GET::/alpha/dup",
+		"provider::http::GET::/beta/dup",
+		"provider::http::GET::/loop",
+		"provider::http::GET::/not-a-route",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected unprefixed/dynamic/ambiguous Express contract %s in %+v", bad, got)
+		}
+	}
+}
+
+func TestExtractHTTP_PythonNestedRouterMounts(t *testing.T) {
+	pySrc := []byte(`
+from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+
+child = APIRouter(prefix='/users')
+parent = APIRouter(prefix='/api')
+parent.include_router(child)
+app.include_router(parent, prefix='/v1')
+
+@child.get('/list')
+def list_users():
+    return []
+
+dchild = APIRouter(prefix='/users')
+dparent = APIRouter(prefix='/api')
+dparent.include_router(dchild)
+app.include_router(dparent, prefix=DYN_PREFIX)
+
+@dchild.get('/secret')
+def secret_users():
+    return []
+
+achild = APIRouter(prefix='/items')
+aparent = APIRouter(prefix='/api')
+aparent.include_router(achild)
+app.include_router(aparent, prefix='/v1')
+app.include_router(aparent, prefix='/v2')
+
+@achild.get('/all')
+def all_items():
+    return []
+
+ca = APIRouter(prefix='/a')
+cb = APIRouter(prefix='/b')
+ca.include_router(cb)
+cb.include_router(ca)
+
+@ca.get('/loop')
+def loop_route():
+    return []
+`)
+	got := ExtractHTTPFromSource("python", "nested.py", pySrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[string(c.Role)+"::"+c.ContractID] = c
+	}
+
+	if _, ok := byID["provider::http::GET::/v1/api/users/list"]; !ok {
+		t.Fatalf("expected transitive Python contract provider::http::GET::/v1/api/users/list in %+v", got)
+	}
+	for _, bad := range []string{
+		"provider::http::GET::/list",
+		"provider::http::GET::/users/list",
+		"provider::http::GET::/api/users/list",
+		"provider::http::GET::/secret",
+		"provider::http::GET::/users/secret",
+		"provider::http::GET::/api/users/secret",
+		"provider::http::GET::/all",
+		"provider::http::GET::/items/all",
+		"provider::http::GET::/api/items/all",
+		"provider::http::GET::/v1/api/items/all",
+		"provider::http::GET::/v2/api/items/all",
+		"provider::http::GET::/loop",
+		"provider::http::GET::/a/loop",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected unprefixed/dynamic/ambiguous Python contract %s in %+v", bad, got)
+		}
+	}
+}

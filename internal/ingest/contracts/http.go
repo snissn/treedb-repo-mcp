@@ -289,15 +289,16 @@ func normalizeLang(lang, filePath string) string {
 }
 
 type httpPattern struct {
-	re         *regexp.Regexp
-	role       Role
-	method     string // fixed method when methodGrp == 0
-	methodGrp  int
-	pathGrp    int
-	handlerGrp int
-	framework  string
-	confidence float64
-	languages  []string
+	re          *regexp.Regexp
+	role        Role
+	method      string // fixed method when methodGrp == 0
+	receiverGrp int
+	methodGrp   int
+	pathGrp     int
+	handlerGrp  int
+	framework   string
+	confidence  float64
+	languages   []string
 	// isFlaskRoute flags Flask @app.route(...) so balanced arg scanning extracts methods=.
 	isFlaskRoute bool
 	// isNetHTTP flags net/http providers so trailing slashes / catch-alls mark Subtree=true.
@@ -396,24 +397,26 @@ var httpPatterns = []httpPattern{
 		languages:  []string{"typescript", "javascript"},
 	},
 	{
-		re:         regexp.MustCompile(`\b(?:app|router|server|api|v\d+)\.(get|post|put|delete|patch|head|options|all)\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
-		role:       RoleProvider,
-		methodGrp:  1,
-		pathGrp:    2,
-		handlerGrp: 3,
-		framework:  "express",
-		confidence: 0.90,
-		languages:  []string{"typescript", "javascript"},
+		re:          regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.(get|post|put|delete|patch|head|options|all)\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
+		role:        RoleProvider,
+		receiverGrp: 1,
+		methodGrp:   2,
+		pathGrp:     3,
+		handlerGrp:  4,
+		framework:   "express",
+		confidence:  0.90,
+		languages:   []string{"typescript", "javascript"},
 	},
 	{
-		re:         regexp.MustCompile(`\b(?:router|app)\.del\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
-		role:       RoleProvider,
-		method:     "DELETE",
-		pathGrp:    1,
-		handlerGrp: 2,
-		framework:  "koa",
-		confidence: 0.85,
-		languages:  []string{"typescript", "javascript"},
+		re:          regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.del\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]\s*(?:,\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?))?`),
+		role:        RoleProvider,
+		method:      "DELETE",
+		receiverGrp: 1,
+		pathGrp:     2,
+		handlerGrp:  3,
+		framework:   "koa",
+		confidence:  0.85,
+		languages:   []string{"typescript", "javascript"},
 	},
 	{
 		re:         regexp.MustCompile(`@(Get|Post|Put|Delete|Patch|Head|Options|All)\(\s*(?:["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `])?\s*\)`),
@@ -510,16 +513,20 @@ var httpPatterns = []httpPattern{
 }
 
 var (
-	quotedVerbRE      = regexp.MustCompile(`["']([A-Za-z]+)["']`)
-	pyDefRE           = regexp.MustCompile(`^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(`)
-	pyIdentRE         = regexp.MustCompile(`^[A-Za-z_]\w*$`)
-	nestControllerRE  = regexp.MustCompile(`@Controller\s*\(`)
-	nestClassKwRE     = regexp.MustCompile(`\bclass\b`)
-	nestObjPathPropRE = regexp.MustCompile(`\bpath\s*:\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
-	nestDirectPathRE  = regexp.MustCompile(`^\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
-	goGroupOrRouteRE  = regexp.MustCompile(`\.(Group|Route)\s*\(`)
-	pyRouterAssignRE  = regexp.MustCompile(`(?m)^[ \t]*([A-Za-z_]\w*)(?:\s*:\s*[^=\n]+)?\s*=\s*(?:[A-Za-z_]\w*\.)*(APIRouter|Blueprint)\s*\(`)
-	pyRouterMountRE   = regexp.MustCompile(`\b([A-Za-z_]\w*)\.(include_router|register_blueprint)\s*\(`)
+	quotedVerbRE          = regexp.MustCompile(`["']([A-Za-z]+)["']`)
+	pyDefRE               = regexp.MustCompile(`^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(`)
+	pyIdentRE             = regexp.MustCompile(`^[A-Za-z_]\w*$`)
+	jsIdentRE             = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
+	nestControllerRE      = regexp.MustCompile(`@Controller\s*\(`)
+	nestClassKwRE         = regexp.MustCompile(`\bclass\b`)
+	nestObjPathPropRE     = regexp.MustCompile(`\bpath\s*:\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
+	nestDirectPathRE      = regexp.MustCompile(`^\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
+	goGroupOrRouteRE      = regexp.MustCompile(`\.(Group|Route)\s*\(`)
+	pyRouterAssignRE      = regexp.MustCompile(`(?m)^[ \t]*([A-Za-z_]\w*)(?:\s*:\s*[^=\n]+)?\s*=\s*(?:[A-Za-z_]\w*\.)*(APIRouter|Blueprint)\s*\(`)
+	pyRouterMountRE       = regexp.MustCompile(`\b([A-Za-z_]\w*)\.(include_router|register_blueprint)\s*\(`)
+	expressRouterAssignRE = regexp.MustCompile(`(?m)^[ \t]*(?:(?:export\s+)?(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:\s*[^=\n]+)?\s*=\s*(?:[A-Za-z_$][\w$]*\.)*Router\s*\(`)
+	expressUseRE          = regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.use\s*\(`)
+	expressRouteRecvRE    = regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\.(?:get|post|put|delete|patch|head|options|all|del)\(\s*["'` + "`" + `]`)
 )
 
 var prefilterMarkers = map[string][][]byte{
@@ -607,6 +614,10 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	if (normLang == "typescript" || normLang == "javascript") && strings.Contains(text, "@Controller") {
 		nestScopes = findNestControllerScopes(text, inLiteral)
 	}
+	var expressRouterPrefixes map[string]expressRouterPrefix
+	if (normLang == "typescript" || normLang == "javascript") && (strings.Contains(text, ".use") || strings.Contains(text, "Router")) {
+		expressRouterPrefixes = findExpressRouterPrefixes(text, inLiteral)
+	}
 	var goGroupBindings []goRouterGroupBinding
 	if normLang == "go" && (strings.Contains(text, ".Group") || strings.Contains(text, ".Route")) {
 		goGroupBindings = findGoRouterGroupBindings(text, inLiteral)
@@ -668,6 +679,26 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					}
 					if prefix != "" {
 						rawPath = joinRoutePrefix(prefix, rawPath)
+					}
+				}
+			}
+
+			if pat.framework == "express" || pat.framework == "koa" {
+				recv := extractSubmatch(text, m, pat.receiverGrp)
+				info, knownRouter := expressRouterPrefixes[recv]
+				if pat.framework == "express" {
+					if !knownRouter && !isDefaultExpressReceiver(recv) {
+						continue
+					}
+				} else if !knownRouter && recv != "router" && recv != "app" {
+					continue
+				}
+				if knownRouter {
+					if info.dynamic {
+						continue
+					}
+					if info.prefix != "" {
+						rawPath = joinRoutePrefix(info.prefix, rawPath)
 					}
 				}
 			}
@@ -1577,8 +1608,8 @@ func splitTopLevelComma(s string) []string {
 	parenDepth, bracketDepth, braceDepth := 0, 0, 0
 	for i := 0; i < len(s); {
 		c := s[i]
-		if c == '"' || c == '\'' {
-			if i+2 < len(s) && s[i+1] == c && s[i+2] == c {
+		if c == '"' || c == '\'' || c == '`' {
+			if (c == '"' || c == '\'') && i+2 < len(s) && s[i+1] == c && s[i+2] == c {
 				i += 3
 				for i < len(s) {
 					if s[i] == '\\' && i+1 < len(s) {
@@ -2258,6 +2289,164 @@ func parseStaticJSStringLiteral(s string) (string, bool) {
 	return val, true
 }
 
+type expressRouterPrefix struct {
+	prefix  string
+	dynamic bool
+}
+
+func isDefaultExpressReceiver(name string) bool {
+	switch name {
+	case "app", "router", "server", "api":
+		return true
+	}
+	if len(name) >= 2 && name[0] == 'v' {
+		for i := 1; i < len(name); i++ {
+			if name[i] < '0' || name[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// findExpressRouterPrefixes resolves same-file Express/JS/TS router mount
+// prefixes from `parent.use('/prefix', ..., child)` calls, including transitive
+// mounts (`parent.use('/api', child)` + `app.use('/v1', parent)`). Dynamic or
+// ambiguous mounts (e.g. `app.use(dynPrefix, router)` or mounting the same
+// router at two different prefixes) and mount cycles mark the router and its
+// descendants dynamic so routes on them are omitted rather than emitted without
+// their full prefix.
+func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]expressRouterPrefix {
+	definedRouters := make(map[string]bool)
+	for _, m := range expressRouterAssignRE.FindAllStringSubmatchIndex(text, -1) {
+		varStart := m[2]
+		if varStart < len(inLiteral) && inLiteral[varStart] {
+			continue
+		}
+		definedRouters[text[m[2]:m[3]]] = true
+	}
+
+	rawUseMatches := expressUseRE.FindAllStringSubmatchIndex(text, -1)
+	useMatches := make([][]int, 0, len(rawUseMatches))
+	useReceivers := make(map[string]bool)
+	for _, m := range rawUseMatches {
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
+			continue
+		}
+		useMatches = append(useMatches, m)
+		useReceivers[text[m[2]:m[3]]] = true
+	}
+
+	routeReceivers := make(map[string]bool)
+	for _, m := range expressRouteRecvRE.FindAllStringSubmatchIndex(text, -1) {
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
+			continue
+		}
+		routeReceivers[text[m[2]:m[3]]] = true
+	}
+
+	isRouterCandidate := func(ident string) bool {
+		return definedRouters[ident] || useReceivers[ident] || routeReceivers[ident] || isDefaultExpressReceiver(ident)
+	}
+
+	type mountEdge struct {
+		parent      string
+		mountPrefix string
+		dynamic     bool
+	}
+	mountsByTarget := make(map[string][]mountEdge)
+
+	for _, m := range useMatches {
+		parentName := text[m[2]:m[3]]
+		openParen := m[1] - 1
+		closeParen := findMatchingCloseParen(text, inLiteral, openParen)
+		if closeParen < 0 {
+			continue
+		}
+		args := text[openParen+1 : closeParen]
+		segs := splitTopLevelComma(args)
+		if len(segs) == 0 {
+			continue
+		}
+		first := strings.TrimSpace(segs[0])
+		if len(segs) == 1 {
+			if jsIdentRE.MatchString(first) && isRouterCandidate(first) {
+				mountsByTarget[first] = append(mountsByTarget[first], mountEdge{
+					parent: parentName,
+				})
+			}
+			continue
+		}
+		mountPrefix, staticPrefix := parseStaticJSStringLiteral(first)
+		for _, seg := range segs[1:] {
+			cand := strings.TrimSpace(seg)
+			if !jsIdentRE.MatchString(cand) || !isRouterCandidate(cand) {
+				continue
+			}
+			mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
+				parent:      parentName,
+				mountPrefix: mountPrefix,
+				dynamic:     !staticPrefix,
+			})
+		}
+	}
+
+	if len(definedRouters) == 0 && len(mountsByTarget) == 0 {
+		return nil
+	}
+
+	resolved := make(map[string]expressRouterPrefix)
+	visiting := make(map[string]bool)
+
+	var resolve func(name string) expressRouterPrefix
+	resolve = func(name string) expressRouterPrefix {
+		if res, ok := resolved[name]; ok {
+			return res
+		}
+		if visiting[name] {
+			return expressRouterPrefix{dynamic: true}
+		}
+		visiting[name] = true
+		defer delete(visiting, name)
+
+		edges := mountsByTarget[name]
+		if len(edges) == 0 {
+			res := expressRouterPrefix{}
+			resolved[name] = res
+			return res
+		}
+
+		var combined expressRouterPrefix
+		for i, e := range edges {
+			parentRes := resolve(e.parent)
+			isDyn := parentRes.dynamic || e.dynamic
+			effective := ""
+			if !isDyn {
+				effective = joinRoutePrefix(parentRes.prefix, e.mountPrefix)
+			}
+			if i == 0 {
+				combined = expressRouterPrefix{prefix: effective, dynamic: isDyn}
+			} else if combined.dynamic || isDyn || combined.prefix != effective {
+				combined = expressRouterPrefix{dynamic: true}
+			}
+		}
+		resolved[name] = combined
+		return combined
+	}
+
+	for name := range definedRouters {
+		resolve(name)
+	}
+	for name := range mountsByTarget {
+		resolve(name)
+	}
+	if len(resolved) == 0 {
+		return nil
+	}
+	return resolved
+}
+
 type pythonRouterPrefix struct {
 	prefix  string
 	dynamic bool
@@ -2265,11 +2454,12 @@ type pythonRouterPrefix struct {
 
 // findPythonRouterPrefixes resolves FastAPI `APIRouter(prefix=...)`, Flask
 // `Blueprint(..., url_prefix=...)`, and same-file `include_router` /
-// `register_blueprint` mount prefixes. Dynamic or ambiguous prefixes mark the
-// receiver as dynamic so routes on that receiver are omitted rather than
-// emitted without their prefix.
+// `register_blueprint` mount prefixes transitively across nested routers.
+// Dynamic or ambiguous prefixes, dynamic ancestor mounts, and mount cycles mark
+// the receiver (and its mounted descendants) as dynamic so routes on that
+// receiver are omitted rather than emitted without their full prefix.
 func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRouterPrefix {
-	prefixes := make(map[string]pythonRouterPrefix)
+	ctorPrefixes := make(map[string]pythonRouterPrefix)
 
 	for _, m := range pyRouterAssignRE.FindAllStringSubmatchIndex(text, -1) {
 		varStart := m[2]
@@ -2280,7 +2470,7 @@ func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRo
 		ctor := text[m[4]:m[5]]
 		args, ok := scanBalancedCallArgs(text, m[1])
 		if !ok {
-			prefixes[varName] = pythonRouterPrefix{dynamic: true}
+			ctorPrefixes[varName] = pythonRouterPrefix{dynamic: true}
 			continue
 		}
 		kwName := "prefix"
@@ -2288,20 +2478,22 @@ func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRo
 			kwName = "url_prefix"
 		}
 		p, _, dyn := extractPythonPrefixKeyword(args, kwName)
-		if prev, exists := prefixes[varName]; exists && (prev.dynamic || dyn || prev.prefix != p) {
-			prefixes[varName] = pythonRouterPrefix{dynamic: true}
+		if prev, exists := ctorPrefixes[varName]; exists && (prev.dynamic || dyn || prev.prefix != p) {
+			ctorPrefixes[varName] = pythonRouterPrefix{dynamic: true}
 			continue
 		}
-		prefixes[varName] = pythonRouterPrefix{prefix: p, dynamic: dyn}
+		ctorPrefixes[varName] = pythonRouterPrefix{prefix: p, dynamic: dyn}
 	}
 
-	// Track same-file mount prefixes applied via include_router / register_blueprint.
-	type mountState struct {
-		count  int
-		prefix string
-		dyn    bool
+	// Collect raw same-file mount edges via include_router / register_blueprint.
+	type mountEdge struct {
+		parent      string
+		mountMethod string
+		mountPrefix string
+		hasKw       bool
+		kwDyn       bool
 	}
-	mounts := make(map[string]mountState)
+	mountsByTarget := make(map[string][]mountEdge)
 	for _, m := range pyRouterMountRE.FindAllStringSubmatchIndex(text, -1) {
 		if m[0] < len(inLiteral) && inLiteral[m[0]] {
 			continue
@@ -2329,42 +2521,79 @@ func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRo
 			rest = strings.Join(segs[1:], ",")
 		}
 		mountPrefix, hasKw, kwDyn := extractPythonPrefixKeyword(rest, kwName)
-		parentInfo := prefixes[parentName]
-		targetInfo := prefixes[target]
-
-		var effective string
-		var isDyn bool
-		if parentInfo.dynamic || kwDyn || targetInfo.dynamic {
-			isDyn = true
-		} else if mountMethod == "register_blueprint" {
-			if hasKw {
-				effective = joinRoutePrefix(parentInfo.prefix, mountPrefix)
-			} else {
-				effective = joinRoutePrefix(parentInfo.prefix, targetInfo.prefix)
-			}
-		} else {
-			// FastAPI include_router prepends parent + mount prefix before router's own prefix.
-			effective = joinRoutePrefix(joinRoutePrefix(parentInfo.prefix, mountPrefix), targetInfo.prefix)
-		}
-
-		st := mounts[target]
-		if st.count == 0 {
-			mounts[target] = mountState{count: 1, prefix: effective, dyn: isDyn}
-		} else if st.dyn || isDyn || st.prefix != effective {
-			mounts[target] = mountState{count: st.count + 1, dyn: true}
-		} else {
-			st.count++
-			mounts[target] = st
-		}
-	}
-	for target, st := range mounts {
-		prefixes[target] = pythonRouterPrefix{prefix: st.prefix, dynamic: st.dyn}
+		mountsByTarget[target] = append(mountsByTarget[target], mountEdge{
+			parent:      parentName,
+			mountMethod: mountMethod,
+			mountPrefix: mountPrefix,
+			hasKw:       hasKw,
+			kwDyn:       kwDyn,
+		})
 	}
 
-	if len(prefixes) == 0 {
+	if len(ctorPrefixes) == 0 && len(mountsByTarget) == 0 {
 		return nil
 	}
-	return prefixes
+
+	resolved := make(map[string]pythonRouterPrefix)
+	visiting := make(map[string]bool)
+
+	var resolve func(name string) pythonRouterPrefix
+	resolve = func(name string) pythonRouterPrefix {
+		if res, ok := resolved[name]; ok {
+			return res
+		}
+		if visiting[name] {
+			return pythonRouterPrefix{dynamic: true}
+		}
+		visiting[name] = true
+		defer delete(visiting, name)
+
+		own := ctorPrefixes[name]
+		edges := mountsByTarget[name]
+		if len(edges) == 0 {
+			resolved[name] = own
+			return own
+		}
+
+		var combined pythonRouterPrefix
+		for i, e := range edges {
+			parentInfo := resolve(e.parent)
+			var effective string
+			var isDyn bool
+			if parentInfo.dynamic || e.kwDyn || own.dynamic {
+				isDyn = true
+			} else if e.mountMethod == "register_blueprint" {
+				if e.hasKw {
+					effective = joinRoutePrefix(parentInfo.prefix, e.mountPrefix)
+				} else {
+					effective = joinRoutePrefix(parentInfo.prefix, own.prefix)
+				}
+			} else {
+				// FastAPI include_router prepends parent + mount prefix before router's own prefix.
+				effective = joinRoutePrefix(joinRoutePrefix(parentInfo.prefix, e.mountPrefix), own.prefix)
+			}
+
+			if i == 0 {
+				combined = pythonRouterPrefix{prefix: effective, dynamic: isDyn}
+			} else if combined.dynamic || isDyn || combined.prefix != effective {
+				combined = pythonRouterPrefix{dynamic: true}
+			}
+		}
+		resolved[name] = combined
+		return combined
+	}
+
+	for name := range ctorPrefixes {
+		resolve(name)
+	}
+	for name := range mountsByTarget {
+		resolve(name)
+	}
+
+	if len(resolved) == 0 {
+		return nil
+	}
+	return resolved
 }
 
 func extractPythonPrefixKeyword(args, kwName string) (prefix string, found bool, dynamic bool) {
