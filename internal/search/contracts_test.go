@@ -297,3 +297,72 @@ func probe() {
 		t.Fatalf("expected LookupContract(GET /files/a/b) to find /files/{path...} provider, got %+v", catchAllLookup.Providers)
 	}
 }
+
+func TestCrossRepoContractBridges_ConcreteConsumerMatchesParameterizedProvider(t *testing.T) {
+	backendSt := openContractSearchStore(t)
+	frontendSt := openContractSearchStore(t)
+
+	// Provider registers parameterized routes `/users/{id}` and `/orgs/{org}/repos/{repo}`.
+	backendSrc := []byte(`package api
+import "github.com/gin-gonic/gin"
+func mount(r *gin.Engine) {
+	r.GET("/users/:id", getUser)
+	r.GET("/orgs/:org/repos/:repo", getRepo)
+}
+`)
+	if err := backendSt.ReplaceFileContracts("api.go", ingestcontracts.ExtractHTTPFromSource("go", "api.go", backendSrc)); err != nil {
+		t.Fatalf("store backend contracts: %v", err)
+	}
+
+	// Consumer calls concrete URLs `/users/42` and `/orgs/acme/repos/treedb`.
+	frontendSrc := []byte(`
+export async function load() {
+	await fetch('/users/42');
+	await fetch('/orgs/acme/repos/treedb');
+}
+`)
+	if err := frontendSt.ReplaceFileContracts("client.ts", ingestcontracts.ExtractHTTPFromSource("typescript", "client.ts", frontendSrc)); err != nil {
+		t.Fatalf("store frontend contracts: %v", err)
+	}
+
+	stores := []search.RepoContractStore{
+		{Repo: "acme/backend", Store: backendSt},
+		{Repo: "acme/frontend", Store: frontendSt},
+	}
+
+	report, err := search.CrossRepoContractBridges(stores, search.CrossRepoMatchOptions{})
+	if err != nil {
+		t.Fatalf("CrossRepoContractBridges: %v", err)
+	}
+	if len(report.UnmatchedConsumers) != 0 {
+		t.Fatalf("expected 0 unmatched consumers, got %+v", report.UnmatchedConsumers)
+	}
+	if len(report.UnmatchedProviders) != 0 {
+		t.Fatalf("expected 0 unmatched providers, got %+v", report.UnmatchedProviders)
+	}
+	foundUser := false
+	foundRepo := false
+	for _, b := range report.Bridges {
+		if b.Provider.HandlerName == "getUser" && b.Consumer.Path == "/users/42" && b.MatchKind == "param" {
+			foundUser = true
+		}
+		if b.Provider.HandlerName == "getRepo" && b.Consumer.Path == "/orgs/acme/repos/treedb" && b.MatchKind == "param" {
+			foundRepo = true
+		}
+	}
+	if !foundUser || !foundRepo {
+		t.Fatalf("expected param bridges for /users/42 and /orgs/acme/repos/treedb, got %+v", report.Bridges)
+	}
+
+	// LookupContract for a concrete URL must also retrieve the parameterized provider and bridge.
+	lookup, err := search.LookupContract(stores, "GET", "/users/42")
+	if err != nil {
+		t.Fatalf("LookupContract(GET /users/42): %v", err)
+	}
+	if len(lookup.Providers) != 1 || lookup.Providers[0].HandlerName != "getUser" {
+		t.Fatalf("expected getUser provider for GET /users/42, got %+v", lookup.Providers)
+	}
+	if len(lookup.Bridges) != 1 || lookup.Bridges[0].MatchKind != "param" {
+		t.Fatalf("expected 1 param bridge in LookupContract(GET /users/42), got %+v", lookup.Bridges)
+	}
+}

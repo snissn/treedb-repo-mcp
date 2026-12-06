@@ -136,6 +136,17 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 
 	var providers []ContractEndpoint
 	var consumers []ContractEndpoint
+	seenProviders := make(map[endpointIdentity]struct{})
+	addProvider := func(ep ContractEndpoint) {
+		id := makeEndpointIdentity(ep)
+		if _, dup := seenProviders[id]; dup {
+			return
+		}
+		seenProviders[id] = struct{}{}
+		providers = append(providers, ep)
+	}
+
+	paramCandidates := parameterizedPathCandidates(normPath)
 
 	for _, rs := range stores {
 		if rs.Store == nil {
@@ -151,9 +162,24 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 			ep := ContractEndpoint{Repo: rs.Repo, HTTPContract: r}
 			if r.Role == ingestcontracts.RoleProvider {
-				providers = append(providers, ep)
+				addProvider(ep)
 			} else {
 				consumers = append(consumers, ep)
+			}
+		}
+
+		// Also check parameterized provider paths (e.g. "/users/{param}" serving
+		// concrete query "/users/42") through the native TreeDB path index.
+		for _, cand := range paramCandidates {
+			paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+			if pErr != nil {
+				return res, pErr
+			}
+			for _, r := range paramRecs {
+				if !methodMatchesQuery(r, normMethod) {
+					continue
+				}
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 		}
 
@@ -168,7 +194,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if !r.Subtree || !methodMatchesQuery(r, normMethod) {
 					continue
 				}
-				providers = append(providers, ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 		}
 	}
@@ -271,6 +297,38 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 				}
 			}
 
+			// 1a-param. Parameterized provider lookup via native path index
+			// (e.g. concrete consumer "/users/42" matching provider "/users/{param}").
+			for _, cand := range parameterizedPathCandidates(c.Path) {
+				if normPrefix != "" && !pathMatchesPrefix(cand, normPrefix) {
+					continue
+				}
+				for _, prs := range stores {
+					if prs.Store == nil {
+						continue
+					}
+					provs, lErr := prs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					if lErr != nil {
+						return false, lErr
+					}
+					for _, p := range provs {
+						if !methodMatchesQuery(p, filterMethod) {
+							continue
+						}
+						_, factor, ok := exactMethodMatch(p, c)
+						if !ok {
+							continue
+						}
+						epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+						if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+							report.Bridges = append(report.Bridges, bridge)
+							matchedProvKeys[makeEndpointIdentity(epP)] = struct{}{}
+							consumerMatched = true
+						}
+					}
+				}
+			}
+
 			// 1b. Parent subtree provider lookup via native path index (including root "/").
 			for _, parent := range parentPaths(c.Path) {
 				if normPrefix != "" && !pathMatchesPrefix(parent, normPrefix) {
@@ -360,6 +418,16 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 				}
 				continue
 			}
+			if isParameterizedPathMatch(p.Path, c.Path) {
+				if _, factor, ok := exactMethodMatch(p.HTTPContract, c.HTTPContract); ok {
+					if bridge, linked := buildContractBridge(p, c, "param", factor*0.95, opts); linked {
+						report.Bridges = append(report.Bridges, bridge)
+						matchedProv[pi] = true
+						matchedCons[ci] = true
+					}
+				}
+				continue
+			}
 			if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p.HTTPContract, c.HTTPContract) {
 				if bridge, linked := buildContractBridge(p, c, "subtree", 0.85, opts); linked {
 					report.Bridges = append(report.Bridges, bridge)
@@ -410,6 +478,81 @@ func isSubtreeMatch(providerPath, consumerPath string) bool {
 		return consumerPath != "/" && strings.HasPrefix(consumerPath, "/")
 	}
 	return strings.HasPrefix(consumerPath, providerPath+"/")
+}
+
+// isParameterizedPathMatch reports whether providerPath matches consumerPath by
+// substituting one or more concrete consumer segments with `{param}` placeholders
+// in providerPath (same segment count, strictly different paths).
+func isParameterizedPathMatch(providerPath, consumerPath string) bool {
+	if providerPath == consumerPath || providerPath == "/" || consumerPath == "/" {
+		return false
+	}
+	pSegs := strings.Split(strings.TrimPrefix(providerPath, "/"), "/")
+	cSegs := strings.Split(strings.TrimPrefix(consumerPath, "/"), "/")
+	if len(pSegs) != len(cSegs) {
+		return false
+	}
+	matchedParam := false
+	for i := range pSegs {
+		if pSegs[i] == cSegs[i] {
+			continue
+		}
+		if pSegs[i] == "{param}" && cSegs[i] != "" {
+			matchedParam = true
+			continue
+		}
+		return false
+	}
+	return matchedParam
+}
+
+// parameterizedPathCandidates returns bounded `{param}`-substituted provider path
+// candidates for a normalized concrete path so lookups stay on TreeDB's native
+// path secondary index without scanning all providers.
+func parameterizedPathCandidates(normPath string) []string {
+	if normPath == "" || normPath == "/" {
+		return nil
+	}
+	segs := strings.Split(strings.TrimPrefix(normPath, "/"), "/")
+	var concreteIdxs []int
+	for i, s := range segs {
+		if s != "" && s != "{param}" {
+			concreteIdxs = append(concreteIdxs, i)
+		}
+	}
+	k := len(concreteIdxs)
+	if k == 0 {
+		return nil
+	}
+	buf := make([]string, len(segs))
+	var out []string
+	if k <= 6 {
+		limit := 1 << k
+		out = make([]string, 0, limit-1)
+		for mask := 1; mask < limit; mask++ {
+			copy(buf, segs)
+			for bit := 0; bit < k; bit++ {
+				if mask&(1<<bit) != 0 {
+					buf[concreteIdxs[bit]] = "{param}"
+				}
+			}
+			out = append(out, "/"+strings.Join(buf, "/"))
+		}
+		return out
+	}
+	// For very deep paths (>6 concrete segments), bound to 1- and 2-segment
+	// parameter substitutions to keep index probe counts O(k^2).
+	for i := 0; i < k; i++ {
+		copy(buf, segs)
+		buf[concreteIdxs[i]] = "{param}"
+		out = append(out, "/"+strings.Join(buf, "/"))
+		for j := i + 1; j < k; j++ {
+			buf[concreteIdxs[j]] = "{param}"
+			out = append(out, "/"+strings.Join(buf, "/"))
+			buf[concreteIdxs[j]] = segs[concreteIdxs[j]]
+		}
+	}
+	return out
 }
 
 func buildContractBridge(p, c ContractEndpoint, matchKind string, factor float64, opts CrossRepoMatchOptions) (ContractBridge, bool) {
