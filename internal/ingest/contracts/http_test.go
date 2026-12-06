@@ -2063,4 +2063,18 @@ func register(r *gin.Engine) {
 	if len(grrGot) != 1 || grrGot[0].ContractID != "http::GET::/v1/users" {
 		t.Fatalf("expected api.GET(\"users\", listUsers) on /v1 group -> /v1/users only, got %+v", grrGot)
 	}
+
+	// Express non-capturing constraint `((?:[0-9]+))` must not truncate at `?`.
+	expressNonCap := []byte(`app.get('/users/:id((?:[0-9]+))', getUser);`)
+	encGot := ExtractHTTPFromSource("javascript", "noncap.js", expressNonCap)
+	if len(encGot) != 1 || encGot[0].Path != "/users/{param}" {
+		t.Fatalf("expected Express :id((?:[0-9]+)) -> /users/{param}, got %+v", encGot)
+	}
+
+	// Go method-prefixed raw-string ServeMux pattern must not decode backslash escapes.
+	goRawMux := []byte("package main\nimport \"net/http\"\nfunc init() { http.HandleFunc(`GET /foo\\u0073`, h) }\n")
+	grmGot := ExtractHTTPFromSource("go", "raw_mux.go", goRawMux)
+	if len(grmGot) != 1 || grmGot[0].Path != `/foo\u0073` {
+		t.Fatalf("expected Go raw-string ServeMux literal to preserve /foo\\u0073, got %+v", grmGot)
+	}
 }

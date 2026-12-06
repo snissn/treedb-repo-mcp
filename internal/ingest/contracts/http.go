@@ -269,7 +269,8 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 }
 
 func indexTopLevelQueryOrFragment(p string) int {
-	depth := 0
+	braceDepth := 0
+	parenDepth := 0
 	for i := 0; i < len(p); i++ {
 		if p[i] == '\\' && i+1 < len(p) {
 			i++
@@ -277,13 +278,19 @@ func indexTopLevelQueryOrFragment(p string) int {
 		}
 		switch p[i] {
 		case '{':
-			depth++
+			braceDepth++
 		case '}':
-			if depth > 0 {
-				depth--
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
 			}
 		case '?', '#':
-			if depth == 0 {
+			if braceDepth == 0 && parenDepth == 0 {
 				return i
 			}
 		}
@@ -834,8 +841,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			lineNum := lineAtOffset(lineOffsets, matchStart)
 			rawPath := extractSubmatch(text, m, pat.pathGrp)
-			if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] > 0 && strings.ContainsRune(rawPath, '\\') {
+			if pat.pathGrp > 0 && pat.pathGrp*2+1 < len(m) && m[pat.pathGrp*2] > 0 && strings.ContainsRune(rawPath, '\\') {
 				q := text[m[pat.pathGrp*2]-1]
+				if endPos := m[pat.pathGrp*2+1]; endPos >= 0 && endPos < len(text) && (text[endPos] == '`' || text[endPos] == '"' || text[endPos] == '\'') {
+					q = text[endPos]
+				}
 				// Go raw string literals (`...`) do not process backslash escapes.
 				if !(normLang == "go" && q == '`') {
 					if normLang == "go" {
