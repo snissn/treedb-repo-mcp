@@ -964,4 +964,70 @@ fetch('/users');
 		t.Fatalf("expected LookupContract(GET /users/) to find 0 providers/bridges for strict Express router, err=%v p=%+v b=%+v",
 			err, essSlashLookup.Providers, essSlashLookup.Bridges)
 	}
+
+	// Express `{ strict: true }` (case-insensitive, strict trailing slash) matches
+	// `/USERS` but rejects `/USERS/` in both CrossRepoContractBridges and LookupContract.
+	expStrictOnly := openContractSearchStore(t)
+	if err := expStrictOnly.ReplaceFileContracts("strict_only.js", ingestcontracts.ExtractHTTPFromSource("javascript", "strict_only.js", []byte(`
+const router = express.Router({ strict: true });
+router.get('/users', listUsers);
+fetch('/USERS/');
+fetch('/USERS');
+`))); err != nil {
+		t.Fatalf("store express strict_only contracts: %v", err)
+	}
+	esoStores := []search.RepoContractStore{{Repo: "acme/eso", Store: expStrictOnly}}
+	esoReport, err := search.CrossRepoContractBridges(esoStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(esoReport.Bridges) != 1 || esoReport.Bridges[0].Consumer.Path != "/USERS" {
+		t.Fatalf("expected only /USERS (not /USERS/) to bridge for strict:true Express router, err=%v bridges=%+v", err, esoReport.Bridges)
+	}
+	esoSlashLookup, err := search.LookupContract(esoStores, "GET", "/USERS/")
+	if err != nil || len(esoSlashLookup.Providers) != 0 || len(esoSlashLookup.Bridges) != 0 {
+		t.Fatalf("expected LookupContract(GET /USERS/) to find 0 providers/bridges for strict:true Express router, err=%v p=%+v b=%+v",
+			err, esoSlashLookup.Providers, esoSlashLookup.Bridges)
+	}
+
+	// Default Express catch-all providers match case-insensitively (`app.get('/Files/*', h)` <-> `fetch('/files/a')`,
+	// and `app.get('/files/*', h)` <-> `fetch('/Files/a')`), while `caseSensitive: true` blocks cross-case matches.
+	expCatchCase := openContractSearchStore(t)
+	if err := expCatchCase.ReplaceFileContracts("catch_case.js", ingestcontracts.ExtractHTTPFromSource("javascript", "catch_case.js", []byte(`
+app.get('/Files/*', serveFiles);
+fetch('/files/a');
+`))); err != nil {
+		t.Fatalf("store express catch_case contracts: %v", err)
+	}
+	eccStores := []search.RepoContractStore{{Repo: "acme/ecc", Store: expCatchCase}}
+	eccReport, err := search.CrossRepoContractBridges(eccStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(eccReport.Bridges) != 1 || eccReport.Bridges[0].MatchKind != "subtree" {
+		t.Fatalf("expected 1 case-insensitive Express catch-all bridge (/Files/* <-> /files/a), err=%v bridges=%+v", err, eccReport.Bridges)
+	}
+	eccLookup, err := search.LookupContract(eccStores, "GET", "/files/a")
+	if err != nil || len(eccLookup.Providers) != 1 || len(eccLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /files/a) to find /Files/* provider+bridge, err=%v p=%+v b=%+v",
+			err, eccLookup.Providers, eccLookup.Bridges)
+	}
+	expCatchLower := openContractSearchStore(t)
+	if err := expCatchLower.ReplaceFileContracts("catch_lower.js", ingestcontracts.ExtractHTTPFromSource("javascript", "catch_lower.js", []byte(`
+app.get('/files/*', serveFiles);
+fetch('/Files/a');
+`))); err != nil {
+		t.Fatalf("store express catch_lower contracts: %v", err)
+	}
+	eclStores := []search.RepoContractStore{{Repo: "acme/ecl", Store: expCatchLower}}
+	eclReport, err := search.CrossRepoContractBridges(eclStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(eclReport.Bridges) != 1 || eclReport.Bridges[0].MatchKind != "subtree" {
+		t.Fatalf("expected 1 case-insensitive Express catch-all bridge (/files/* <-> /Files/a), err=%v bridges=%+v", err, eclReport.Bridges)
+	}
+	expCatchCS := openContractSearchStore(t)
+	if err := expCatchCS.ReplaceFileContracts("catch_cs.js", ingestcontracts.ExtractHTTPFromSource("javascript", "catch_cs.js", []byte(`
+const router = express.Router({ caseSensitive: true });
+router.get('/Files/*', serveFiles);
+fetch('/files/a');
+`))); err != nil {
+		t.Fatalf("store express catch_cs contracts: %v", err)
+	}
+	eccsReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/eccs", Store: expCatchCS}}, search.CrossRepoMatchOptions{})
+	if err != nil || len(eccsReport.Bridges) != 0 {
+		t.Fatalf("expected 0 bridges for caseSensitive Express catch-all /Files/* vs /files/a, err=%v bridges=%+v", err, eccsReport.Bridges)
+	}
 }

@@ -173,7 +173,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 
 	queryHasParam := strings.Contains(normPath, "{param}")
 	hasExactSubtreeProvider := false
+	hasCaseInsensitiveSubtreeProvider := false
 	hasImplicitHeadProvider := false
+	hasCaseInsensitiveProvider := false
 	hasTrailingSlashInsensitiveProvider := false
 	hasTrimmedSlashInsensitiveProvider := false
 	var deferredExactHeadConsumers []ContractEndpoint
@@ -207,9 +209,15 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				}
 				if r.Subtree {
 					hasExactSubtreeProvider = true
+					if providerIsCaseInsensitive(r) {
+						hasCaseInsensitiveSubtreeProvider = true
+					}
 				}
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
+				}
+				if !r.Subtree && providerIsCaseInsensitive(r) {
+					hasCaseInsensitiveProvider = true
 				}
 				if providerIgnoresTrailingSlash(r) {
 					hasTrailingSlashInsensitiveProvider = true
@@ -300,13 +308,16 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				return res, lErr
 			}
 			for _, r := range lRecs {
-				if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+				if r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
 					continue
 				}
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
 				}
-				hasTrailingSlashInsensitiveProvider = true
+				hasCaseInsensitiveProvider = true
+				if providerIgnoresTrailingSlash(r) {
+					hasTrailingSlashInsensitiveProvider = true
+				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 			for _, cand := range wholeSegmentParamCandidates(lowerNormPath) {
@@ -315,7 +326,23 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					return res, pErr
 				}
 				for _, r := range paramRecs {
-					if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+					if r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+						continue
+					}
+					if providerGetServesHead(r) {
+						hasImplicitHeadProvider = true
+					}
+					hasCaseInsensitiveProvider = true
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+			}
+			for _, parent := range wholeSegmentSubtreeAncestorCandidates(lowerNormPath) {
+				parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+				if pErr != nil {
+					return res, pErr
+				}
+				for _, r := range parentRecs {
+					if !r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
 						continue
 					}
 					if providerGetServesHead(r) {
@@ -331,12 +358,13 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				return res, ltErr
 			}
 			for _, r := range ltRecs {
-				if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+				if r.Subtree || !providerIsCaseInsensitive(r) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
 					continue
 				}
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
 				}
+				hasCaseInsensitiveProvider = true
 				hasTrimmedSlashInsensitiveProvider = true
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
@@ -346,12 +374,14 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					return res, pErr
 				}
 				for _, r := range paramRecs {
-					if !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+					if r.Subtree || !providerIsCaseInsensitive(r) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
 						continue
 					}
 					if providerGetServesHead(r) {
 						hasImplicitHeadProvider = true
 					}
+					hasCaseInsensitiveProvider = true
+					hasTrimmedSlashInsensitiveProvider = true
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 			}
@@ -363,15 +393,18 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			if !methodMatchesQuery(r, normMethod) {
 				return true, nil
 			}
-			foldMatch := providerIsCaseInsensitive(r) && (strings.EqualFold(r.Path, normPath) ||
-				(trimmedNormPath != "" && strings.EqualFold(r.Path, trimmedNormPath)) ||
+			foldMatch := !r.Subtree && providerIsCaseInsensitive(r) && (strings.EqualFold(r.Path, normPath) ||
+				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && strings.EqualFold(r.Path, trimmedNormPath)) ||
 				isParameterizedPathMatchFold(r.Path, normPath, true) ||
-				(trimmedNormPath != "" && isParameterizedPathMatchFold(r.Path, trimmedNormPath, true)))
-			if foldMatch || isParameterizedPathMatch(r.Path, normPath) ||
+				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatchFold(r.Path, trimmedNormPath, true)))
+			if foldMatch || (!r.Subtree && isParameterizedPathMatch(r.Path, normPath)) ||
 				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatch(r.Path, trimmedNormPath)) ||
-				(r.Subtree && isSubtreeMatch(r.Path, normPath)) {
+				(r.Subtree && isSubtreeMatchFold(r.Path, normPath, providerIsCaseInsensitive(r))) {
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
+				}
+				if !r.Subtree && providerIsCaseInsensitive(r) {
+					hasCaseInsensitiveProvider = true
 				}
 				if trimmedNormPath != "" && providerIgnoresTrailingSlash(r) {
 					hasTrimmedSlashInsensitiveProvider = true
@@ -428,11 +461,12 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 			}
 		}
 	}
-	if hasTrailingSlashInsensitiveProvider || hasTrimmedSlashInsensitiveProvider {
+	if hasCaseInsensitiveProvider {
 		target := normPath
-		if trimmedNormPath != "" {
+		if hasTrimmedSlashInsensitiveProvider && trimmedNormPath != "" {
 			target = trimmedNormPath
 		}
+		allowTrim := hasTrailingSlashInsensitiveProvider || hasTrimmedSlashInsensitiveProvider
 		for _, rs := range stores {
 			if rs.Store == nil {
 				continue
@@ -442,7 +476,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					return true, nil
 				}
 				consPath := r.Path
-				if len(consPath) > 1 && strings.HasSuffix(consPath, "/") {
+				if allowTrim && len(consPath) > 1 && strings.HasSuffix(consPath, "/") {
 					consPath = strings.TrimSuffix(consPath, "/")
 				}
 				if strings.EqualFold(consPath, target) || (queryHasParam && isParameterizedPathMatchFold(target, consPath, true)) {
@@ -462,6 +496,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	// bridges as CrossRepoContractBridges.
 	if queryHasParam || hasExactSubtreeProvider {
 		scanPrefix := staticSegmentPrefixBeforeParam(normPath)
+		if hasCaseInsensitiveSubtreeProvider {
+			scanPrefix = "/"
+		}
 		for _, rs := range stores {
 			if rs.Store == nil {
 				continue
@@ -473,7 +510,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				paramMatch := queryHasParam && (isParameterizedPathMatch(normPath, r.Path) ||
 					(hasTrailingSlashInsensitiveProvider && len(r.Path) > 1 && strings.HasSuffix(r.Path, "/") && isParameterizedPathMatch(normPath, strings.TrimSuffix(r.Path, "/"))))
 				if paramMatch ||
-					(hasExactSubtreeProvider && isSubtreeMatch(normPath, r.Path)) {
+					(hasExactSubtreeProvider && isSubtreeMatchFold(normPath, r.Path, hasCaseInsensitiveSubtreeProvider)) {
 					addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 				return true, nil
@@ -639,16 +676,22 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 				}
 				// Case-insensitive exact lookup for non-lowercase consumer paths against
 				// lowercase Express/Koa/NestJS providers.
-				for _, lowerCand := range []string{strings.ToLower(c.Path), strings.ToLower(trimmedCPath)} {
-					if lowerCand == "" || lowerCand == c.Path || lowerCand == trimmedCPath {
+				type lowerProbe struct {
+					path    string
+					trimmed bool
+				}
+				lowerC := strings.ToLower(c.Path)
+				lowerTrim := strings.ToLower(trimmedCPath)
+				for _, probe := range []lowerProbe{{path: lowerC, trimmed: false}, {path: lowerTrim, trimmed: true}} {
+					if probe.path == "" || probe.path == c.Path || probe.path == trimmedCPath || (probe.trimmed && probe.path == lowerC) {
 						continue
 					}
-					lProvs, lErr := prs.Store.LookupContractsByPath(lowerCand, ingestcontracts.RoleProvider)
+					lProvs, lErr := prs.Store.LookupContractsByPath(probe.path, ingestcontracts.RoleProvider)
 					if lErr != nil {
 						return false, lErr
 					}
 					for _, p := range lProvs {
-						if !providerIsCaseInsensitive(p) || !methodMatchesQuery(p, filterMethod) {
+						if p.Subtree || !providerIsCaseInsensitive(p) || (probe.trimmed && !providerIgnoresTrailingSlash(p)) || !methodMatchesQuery(p, filterMethod) {
 							continue
 						}
 						if normPrefix != "" && !pathMatchesPrefix(p.Path, normPrefix) {
@@ -747,11 +790,17 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 			// Case-insensitive parameterized lookup for non-lowercase consumer paths
 			// against lowercase Express/Koa/NestJS parameterized providers
 			// (e.g. `fetch('/Users/42')` -> `app.get('/users/:id', h)`).
-			for _, lowerBase := range []string{strings.ToLower(c.Path), strings.ToLower(trimmedCPath)} {
-				if lowerBase == "" || lowerBase == c.Path || lowerBase == trimmedCPath {
+			type lowerParamProbe struct {
+				base    string
+				trimmed bool
+			}
+			lowerParamC := strings.ToLower(c.Path)
+			lowerParamTrim := strings.ToLower(trimmedCPath)
+			for _, probe := range []lowerParamProbe{{base: lowerParamC, trimmed: false}, {base: lowerParamTrim, trimmed: true}} {
+				if probe.base == "" || probe.base == c.Path || probe.base == trimmedCPath || (probe.trimmed && probe.base == lowerParamC) {
 					continue
 				}
-				for _, cand := range wholeSegmentParamCandidates(lowerBase) {
+				for _, cand := range wholeSegmentParamCandidates(probe.base) {
 					if normPrefix != "" && !pathMatchesPrefix(cand, normPrefix) {
 						continue
 					}
@@ -764,7 +813,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							return false, lErr
 						}
 						for _, p := range provs {
-							if providerRequiresSlashBoundary(p) || !providerIsCaseInsensitive(p) || !methodMatchesQuery(p, filterMethod) {
+							if p.Subtree || !providerIsCaseInsensitive(p) || (probe.trimmed && !providerIgnoresTrailingSlash(p)) || !methodMatchesQuery(p, filterMethod) {
 								continue
 							}
 							_, factor, ok := exactMethodMatch(p, c)
@@ -823,6 +872,41 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 					}
 				}
 			}
+			if lowerSubC := strings.ToLower(c.Path); lowerSubC != c.Path {
+				for _, parent := range wholeSegmentSubtreeAncestorCandidates(lowerSubC) {
+					if normPrefix != "" && !pathMatchesPrefix(parent, normPrefix) {
+						continue
+					}
+					for _, prs := range stores {
+						if prs.Store == nil {
+							continue
+						}
+						provs, lErr := prs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+						if lErr != nil {
+							return false, lErr
+						}
+						for _, p := range provs {
+							if !p.Subtree || !providerIsCaseInsensitive(p) || !methodMatchesQuery(p, filterMethod) {
+								continue
+							}
+							if !subtreeMethodMatch(p, c) {
+								continue
+							}
+							epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenSubtreeProvs[id]; dup {
+								continue
+							}
+							seenSubtreeProvs[id] = struct{}{}
+							if bridge, linked := buildContractBridge(epP, epC, "subtree", 0.85, opts); linked {
+								report.Bridges = append(report.Bridges, bridge)
+								matchedProvKeys[id] = struct{}{}
+								consumerMatched = true
+							}
+						}
+					}
+				}
+			}
 
 			// 1c. Residual completeness pass: stream embedded-param and >6-segment
 			// parameterized/subtree providers directly from TreeDB's native `r\x1f`
@@ -839,7 +923,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						return true, nil
 					}
 					epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
-					if providerIsCaseInsensitive(p) && (strings.EqualFold(p.Path, c.Path) || (trimmedCPath != "" && strings.EqualFold(p.Path, trimmedCPath))) && p.Path != c.Path && p.Path != trimmedCPath {
+					if !p.Subtree && providerIsCaseInsensitive(p) && ((strings.EqualFold(p.Path, c.Path) && p.Path != c.Path) || (trimmedCPath != "" && providerIgnoresTrailingSlash(p) && strings.EqualFold(p.Path, trimmedCPath) && p.Path != trimmedCPath)) {
 						if matchKind, factor, ok := exactMethodMatch(p, c); ok {
 							id := makeEndpointIdentity(epP)
 							if _, dup := seenParamProvs[id]; !dup {
@@ -853,7 +937,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 						}
 					} else if !providerRequiresSlashBoundary(p) && (isParameterizedPathMatch(p.Path, c.Path) ||
 						(trimmedCPath != "" && providerIgnoresTrailingSlash(p) && isParameterizedPathMatch(p.Path, trimmedCPath)) ||
-						(providerIsCaseInsensitive(p) && (isParameterizedPathMatchFold(p.Path, c.Path, true) || (trimmedCPath != "" && isParameterizedPathMatchFold(p.Path, trimmedCPath, true))))) {
+						(!p.Subtree && providerIsCaseInsensitive(p) && (isParameterizedPathMatchFold(p.Path, c.Path, true) || (trimmedCPath != "" && providerIgnoresTrailingSlash(p) && isParameterizedPathMatchFold(p.Path, trimmedCPath, true))))) {
 						if _, factor, ok := exactMethodMatch(p, c); ok {
 							id := makeEndpointIdentity(epP)
 							if _, dup := seenParamProvs[id]; !dup {
@@ -865,7 +949,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 								}
 							}
 						}
-					} else if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p, c) {
+					} else if p.Subtree && isSubtreeMatchFold(p.Path, c.Path, providerIsCaseInsensitive(p)) && subtreeMethodMatch(p, c) {
 						id := makeEndpointIdentity(epP)
 						if _, dup := seenSubtreeProvs[id]; !dup {
 							seenSubtreeProvs[id] = struct{}{}
@@ -957,7 +1041,7 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 				}
 				continue
 			}
-			if p.Subtree && isSubtreeMatch(p.Path, c.Path) && subtreeMethodMatch(p.HTTPContract, c.HTTPContract) {
+			if p.Subtree && isSubtreeMatchFold(p.Path, c.Path, providerIsCaseInsensitive(p.HTTPContract)) && subtreeMethodMatch(p.HTTPContract, c.HTTPContract) {
 				if bridge, linked := buildContractBridge(p, c, "subtree", 0.85, opts); linked {
 					report.Bridges = append(report.Bridges, bridge)
 					matchedProv[pi] = true
@@ -993,11 +1077,12 @@ func providerRequiresSlashBoundary(p store.HTTPContract) bool {
 	return p.Role == ingestcontracts.RoleProvider && p.Subtree && p.Path != "/"
 }
 
-// providerIsCaseInsensitive reports whether a non-subtree provider framework
-// matches route paths case-insensitively by default (Express, Koa, NestJS),
-// honoring explicit `CaseSensitive` opt-ins (e.g. `express.Router({ caseSensitive: true })`).
+// providerIsCaseInsensitive reports whether a provider framework matches route
+// paths (including catch-all/subtree prefixes) case-insensitively by default
+// (Express, Koa, NestJS), honoring explicit `CaseSensitive` opt-ins
+// (e.g. `express.Router({ caseSensitive: true })`).
 func providerIsCaseInsensitive(p store.HTTPContract) bool {
-	if p.Role != ingestcontracts.RoleProvider || p.Subtree || p.CaseSensitive {
+	if p.Role != ingestcontracts.RoleProvider || p.CaseSensitive {
 		return false
 	}
 	switch p.Framework {
@@ -1051,6 +1136,10 @@ func subtreeMethodMatch(p, c store.HTTPContract) bool {
 }
 
 func isSubtreeMatch(providerPath, consumerPath string) bool {
+	return isSubtreeMatchFold(providerPath, consumerPath, false)
+}
+
+func isSubtreeMatchFold(providerPath, consumerPath string, fold bool) bool {
 	if providerPath == "/" {
 		return consumerPath != "/" && strings.HasPrefix(consumerPath, "/")
 	}
@@ -1063,7 +1152,7 @@ func isSubtreeMatch(providerPath, consumerPath string) bool {
 		return false
 	}
 	for i := range pSegs {
-		if !segmentMatchesParam(pSegs[i], cSegs[i]) {
+		if !segmentMatchesParamFold(pSegs[i], cSegs[i], fold) {
 			return false
 		}
 	}
