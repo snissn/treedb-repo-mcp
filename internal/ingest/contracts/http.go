@@ -596,13 +596,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		return nil
 	}
 
-	text := maskComments(src, normLang)
+	text, inLiteral := maskComments(src, normLang)
 	lines := strings.Split(text, "\n")
 	lineOffsets := buildLineOffsets(lines)
 
 	var nestScopes []nestControllerScope
 	if (normLang == "typescript" || normLang == "javascript") && strings.Contains(text, "@Controller") {
-		nestScopes = findNestControllerScopes(text)
+		nestScopes = findNestControllerScopes(text, inLiteral)
 	}
 
 	sortedSyms := make([]symbols.Symbol, len(fileSymbols))
@@ -627,7 +627,14 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		}
 		matches := pat.re.FindAllStringSubmatchIndex(text, -1)
 		for _, m := range matches {
-			lineNum := lineAtOffset(lineOffsets, m[0])
+			matchStart := m[0]
+			for matchStart < m[1] && (text[matchStart] == ' ' || text[matchStart] == '\t' || text[matchStart] == '\n' || text[matchStart] == '\r') {
+				matchStart++
+			}
+			if matchStart < len(inLiteral) && inLiteral[matchStart] {
+				continue
+			}
+			lineNum := lineAtOffset(lineOffsets, matchStart)
 			rawPath := extractSubmatch(text, m, pat.pathGrp)
 
 			if pat.framework == "nestjs" && len(nestScopes) > 0 {
@@ -636,7 +643,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 			if rawPath == "" {
-				continue
+				if pat.framework == "nestjs" {
+					rawPath = "/"
+				} else {
+					continue
+				}
 			}
 
 			if pat.role == RoleConsumer && !isLikelyHTTPConsumerTarget(rawPath) {
@@ -909,11 +920,14 @@ func lineAtOffset(lineOffsets []int, offset int) int {
 }
 
 // maskComments replaces language-specific comment bytes (preserving newlines
-// and exact byte offsets) with spaces while respecting string literals.
-func maskComments(src []byte, lang string) string {
+// and exact byte offsets) with spaces while respecting string literals. It also
+// returns inLiteral, marking byte offsets inside string/template literals
+// (excluding JS template `${...}` expression bodies).
+func maskComments(src []byte, lang string) (string, []bool) {
 	buf := make([]byte, len(src))
 	copy(buf, src)
 	n := len(buf)
+	inLiteral := make([]bool, n)
 
 	blank := func(start, end int) {
 		for k := start; k < end; k++ {
@@ -922,11 +936,17 @@ func maskComments(src []byte, lang string) string {
 			}
 		}
 	}
+	markLiteral := func(start, end int) {
+		for k := start; k < end && k < n; k++ {
+			inLiteral[k] = true
+		}
+	}
 
 	if lang == "python" {
 		for i := 0; i < n; {
 			c := buf[i]
 			if c == '"' || c == '\'' {
+				litStart := i
 				if i+2 < n && buf[i+1] == c && buf[i+2] == c {
 					i += 3
 					for i < n {
@@ -940,6 +960,7 @@ func maskComments(src []byte, lang string) string {
 						}
 						i++
 					}
+					markLiteral(litStart, i)
 					continue
 				}
 				i++
@@ -954,6 +975,7 @@ func maskComments(src []byte, lang string) string {
 					}
 					i++
 				}
+				markLiteral(litStart, i)
 				continue
 			}
 			if c == '#' {
@@ -966,7 +988,7 @@ func maskComments(src []byte, lang string) string {
 			}
 			i++
 		}
-		return string(buf)
+		return string(buf), inLiteral
 	}
 
 	// Go, TypeScript, JavaScript: // line comments and /* ... */ block comments.
@@ -977,26 +999,33 @@ func maskComments(src []byte, lang string) string {
 	for i := 0; i < n; {
 		if inTemplate {
 			if buf[i] == '\\' && i+1 < n {
+				inLiteral[i] = true
+				inLiteral[i+1] = true
 				i += 2
 				continue
 			}
 			if buf[i] == '`' {
+				inLiteral[i] = true
 				inTemplate = false
 				i++
 				continue
 			}
 			if buf[i] == '$' && i+1 < n && buf[i+1] == '{' {
+				inLiteral[i] = true
+				inLiteral[i+1] = true
 				tplBraceDepth = append(tplBraceDepth, 0)
 				inTemplate = false
 				i += 2
 				continue
 			}
+			inLiteral[i] = true
 			i++
 			continue
 		}
 
 		c := buf[i]
 		if c == '"' || c == '\'' {
+			litStart := i
 			i++
 			for i < n && buf[i] != '\n' {
 				if buf[i] == '\\' && i+1 < n {
@@ -1009,11 +1038,14 @@ func maskComments(src []byte, lang string) string {
 				}
 				i++
 			}
+			markLiteral(litStart, i)
 			continue
 		}
 		if c == '`' {
+			litStart := i
 			i++
 			if isJS {
+				inLiteral[litStart] = true
 				inTemplate = true
 				continue
 			}
@@ -1024,6 +1056,7 @@ func maskComments(src []byte, lang string) string {
 			if i < n {
 				i++
 			}
+			markLiteral(litStart, i)
 			continue
 		}
 		if isJS && len(tplBraceDepth) > 0 {
@@ -1034,6 +1067,7 @@ func maskComments(src []byte, lang string) string {
 			}
 			if c == '}' {
 				if tplBraceDepth[len(tplBraceDepth)-1] == 0 {
+					inLiteral[i] = true
 					tplBraceDepth = tplBraceDepth[:len(tplBraceDepth)-1]
 					inTemplate = true
 					i++
@@ -1068,7 +1102,7 @@ func maskComments(src []byte, lang string) string {
 		}
 		i++
 	}
-	return string(buf)
+	return string(buf), inLiteral
 }
 
 func skipJSString(text string, i int) int {
@@ -1149,8 +1183,26 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 	}
 
 	i = skipSpace(text, i)
-	if i >= n || text[i] != '{' {
+	if i >= n || text[i] == ')' {
 		return "GET", 0.70, true
+	}
+	if text[i] != '{' {
+		// Only default to GET when the options argument is explicitly absent
+		// (undefined/null). Any dynamic variable or call expression such as
+		// `fetch('/orders', options)` could specify POST/PUT/DELETE, so leave
+		// the method unresolved instead of fabricating a GET contract.
+		if isIdentStart(text[i]) {
+			start := i
+			for i < n && isIdentPart(text[i]) {
+				i++
+			}
+			ident := text[start:i]
+			after := skipSpace(text, i)
+			if (ident == "undefined" || ident == "null") && (after >= n || text[after] == ')' || text[after] == ',') {
+				return "GET", 0.70, true
+			}
+		}
+		return "", 0, false
 	}
 
 	// Scan top-level properties of the options object literal.
@@ -1171,6 +1223,10 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 		if text[i] == ',' {
 			i++
 			continue
+		}
+		// Spread properties (`{ ...opts }`) may supply a dynamic method.
+		if text[i] == '.' && i+2 < n && text[i+1] == '.' && text[i+2] == '.' {
+			sawDynamicMethod = true
 		}
 
 		// Parse property key at top level of options object.
@@ -1196,21 +1252,26 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 		}
 
 		i = skipSpace(text, i)
-		if isMethodKey && i < n && text[i] == ':' {
-			i = skipSpace(text, i+1)
-			if i < n && (text[i] == '\'' || text[i] == '"' || text[i] == '`') {
-				q := text[i]
-				end := skipJSString(text, i)
-				if end-i >= 2 && text[end-1] == q {
-					val := strings.TrimSpace(text[i+1 : end-1])
-					if q != '`' || !strings.Contains(val, "${") {
-						if val != "" && pyIdentRE.MatchString(val) {
-							return val, 0.90, true
+		if isMethodKey {
+			if i < n && text[i] == ':' {
+				i = skipSpace(text, i+1)
+				if i < n && (text[i] == '\'' || text[i] == '"' || text[i] == '`') {
+					q := text[i]
+					end := skipJSString(text, i)
+					if end-i >= 2 && text[end-1] == q {
+						val := strings.TrimSpace(text[i+1 : end-1])
+						if q != '`' || !strings.Contains(val, "${") {
+							if val != "" && pyIdentRE.MatchString(val) {
+								return val, 0.90, true
+							}
 						}
 					}
 				}
+				sawDynamicMethod = true
+			} else if i < n && (text[i] == ',' || text[i] == '}' || text[i] == '=') {
+				// Shorthand `{ method }` has a dynamic value.
+				sawDynamicMethod = true
 			}
-			sawDynamicMethod = true
 		}
 
 		// Advance to the next top-level ',' or '}' of the options object.
@@ -1420,13 +1481,16 @@ type nestControllerScope struct {
 	prefix string
 }
 
-func findNestControllerScopes(text string) []nestControllerScope {
+func findNestControllerScopes(text string, inLiteral []bool) []nestControllerScope {
 	locs := nestControllerRE.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {
 		return nil
 	}
 	var scopes []nestControllerScope
 	for _, loc := range locs {
+		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+			continue
+		}
 		args, ok := scanBalancedCallArgs(text, loc[1])
 		if !ok {
 			continue

@@ -471,3 +471,56 @@ func mount(mux *http.ServeMux) {
 		t.Fatalf("expected GET /single/{path} to be Subtree=false Path='/single/{param}', got %+v", c)
 	}
 }
+
+func TestExtractHTTP_DynamicFetchOptionsEmptyNestJSAndStringLiterals(t *testing.T) {
+	tsSrc := []byte(`
+const options = { method: 'POST' };
+fetch('/orders', options);
+fetch('/shorthand', { method });
+fetch('/spread', { ...options });
+fetch('/explicit-undefined', undefined);
+fetch('/explicit-post', { method: 'POST' });
+
+const example = "app.get('/removed', handler)";
+const tpl = ` + "`" + `router.post('/inside-template', handler)` + "`" + `;
+
+@Controller()
+class RootController {
+	@Get()
+	home() {}
+
+	@Post('')
+	submit() {}
+}
+`)
+	got := ExtractHTTPFromSource("typescript", "app.ts", tsSrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[string(c.Role)+"::"+c.ContractID] = c
+	}
+
+	// Dynamic fetch options must not fabricate GET contracts.
+	for _, bad := range []string{
+		"consumer::http::GET::/orders",
+		"consumer::http::GET::/shorthand",
+		"consumer::http::GET::/spread",
+		"provider::http::GET::/removed",
+		"provider::http::POST::/inside-template",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected fabricated/literal contract %s in %+v", bad, got)
+		}
+	}
+
+	// Explicit absent options / literal method / empty NestJS root routes must be retained.
+	for _, want := range []string{
+		"consumer::http::GET::/explicit-undefined",
+		"consumer::http::POST::/explicit-post",
+		"provider::http::GET::/",
+		"provider::http::POST::/",
+	} {
+		if _, found := byID[want]; !found {
+			t.Fatalf("expected contract %s in %+v", want, got)
+		}
+	}
+}
