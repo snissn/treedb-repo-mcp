@@ -630,9 +630,9 @@ var httpPatterns = []httpPattern{
 	},
 
 	// ---- Python providers ----
-	// FastAPI / Flask 2.x verb decorators: @app.get("/users/{id}")
+	// FastAPI / Flask 2.x verb decorators: @app.get("/users/{id}") or @router.get("")
 	{
-		re:         regexp.MustCompile(`@[A-Za-z_]\w*\.(get|post|put|delete|patch|head|options)\(\s*["']([^"']+)["']`),
+		re:         regexp.MustCompile(`@[A-Za-z_]\w*\.(get|post|put|delete|patch|head|options)\(\s*["']([^"']*)["']`),
 		role:       RoleProvider,
 		methodGrp:  1,
 		pathGrp:    2,
@@ -642,7 +642,7 @@ var httpPatterns = []httpPattern{
 	},
 	// Flask / Blueprint @app.route("/users/<int:id>", ..., methods=["GET", "POST"])
 	{
-		re:           regexp.MustCompile(`@[A-Za-z_]\w*\.route\(\s*["']([^"']+)["']`),
+		re:           regexp.MustCompile(`@[A-Za-z_]\w*\.route\(\s*["']([^"']*)["']`),
 		role:         RoleProvider,
 		method:       "GET",
 		pathGrp:      1,
@@ -3479,8 +3479,10 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 		return nil
 	}
 	type namedPluginReg struct {
-		prefix  string
-		dynamic bool
+		callPos    int
+		parentRecv string
+		prefix     string
+		dynamic    bool
 	}
 	namedPluginRegs := make(map[string][]namedPluginReg)
 	var scopes []fastifyRegisterScope
@@ -3539,8 +3541,10 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 		if bodyStart < 0 {
 			if arg0 := strings.TrimSpace(text[arg0Start:arg0End]); jsIdentRE.MatchString(arg0) {
 				namedPluginRegs[arg0] = append(namedPluginRegs[arg0], namedPluginReg{
-					prefix:  prefix,
-					dynamic: dynamic,
+					callPos:    loc[0],
+					parentRecv: extractIdentBeforeDot(text, loc[0]),
+					prefix:     prefix,
+					dynamic:    dynamic,
 				})
 			}
 			continue
@@ -3564,10 +3568,23 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 		if len(regs) == 0 {
 			continue
 		}
-		mergedPrefix := regs[0].prefix
-		mergedDynamic := regs[0].dynamic
+		effectiveReg := func(r namedPluginReg) (string, bool) {
+			effPrefix := r.prefix
+			effDyn := r.dynamic
+			if parentPrefix, matched, parentDyn := enclosingFastifyPrefixForReceiver(scopes, r.callPos, r.parentRecv); matched {
+				if parentDyn {
+					effDyn = true
+					effPrefix = ""
+				} else if !effDyn && parentPrefix != "" {
+					effPrefix = joinRoutePrefix(parentPrefix, effPrefix)
+				}
+			}
+			return effPrefix, effDyn
+		}
+		mergedPrefix, mergedDynamic := effectiveReg(regs[0])
 		for _, r := range regs[1:] {
-			if mergedDynamic || r.dynamic || r.prefix != mergedPrefix {
+			ep, ed := effectiveReg(r)
+			if mergedDynamic || ed || ep != mergedPrefix {
 				mergedDynamic = true
 				mergedPrefix = ""
 				break

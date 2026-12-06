@@ -2166,4 +2166,30 @@ func init() { http.HandleFunc("/files", exact); http.HandleFunc("/files/", desce
 	if !sawExact || !sawSubtree {
 		t.Fatalf("expected one exact and one subtree /files provider, got %+v", slmGot)
 	}
+
+	// Empty Python route literals on prefixed APIRouter / Blueprint preserve prefix.
+	pyEmptyRoute := []byte(`
+router = APIRouter(prefix='/users')
+@router.get('')
+def list_users():
+    return []
+`)
+	perGot := ExtractHTTPFromSource("python", "empty_py.py", pyEmptyRoute)
+	if len(perGot) != 1 || perGot[0].ContractID != "http::GET::/users" {
+		t.Fatalf("expected @router.get('') on /users APIRouter -> /users, got %+v", perGot)
+	}
+
+	// Named Fastify plugin registered inside a prefixed parent plugin composes both prefixes.
+	fastifyNestedNamed := []byte(`
+async function routes(f) {
+  f.get('/users', listUsers);
+}
+fastify.register(async function (parent) {
+  parent.register(routes, { prefix: '/inner' });
+}, { prefix: '/outer' });
+`)
+	fnnGot := ExtractHTTPFromSource("javascript", "nested_named.js", fastifyNestedNamed)
+	if len(fnnGot) != 1 || fnnGot[0].ContractID != "http::GET::/outer/inner/users" {
+		t.Fatalf("expected nested named Fastify plugin -> /outer/inner/users, got %+v", fnnGot)
+	}
 }
