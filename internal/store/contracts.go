@@ -112,9 +112,30 @@ func (s *Store) DeleteFileContracts(filePath string) error {
 	return s.ReplaceFileContracts(filePath, nil)
 }
 
+// contractBatchOps abstracts the collection batch mutations for
+// ReplaceFileContractsBatch so tests can inject phase failures and verify
+// compensating rollback consistency.
+type contractBatchOps struct {
+	insert func(ids, docs [][]byte) error
+	update func(items []collections.UpdateBatchItem) ([]collections.UpdateBatchResult, error)
+	del    func(ids [][]byte) (int, error)
+}
+
+func defaultContractBatchOps(col *collections.Collection) contractBatchOps {
+	return contractBatchOps{
+		insert: col.InsertBatchValidatedBSONNoResultIDs,
+		update: col.UpdateBatch,
+		del:    col.DeleteBatch,
+	}
+}
+
 // ReplaceFileContractsBatch replaces or evicts HTTP contracts for a batch of
 // files in one locked pass over TreeDB's `http_contracts` collection.
 func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) error {
+	return s.replaceFileContractsBatchWithOps(updates, nil)
+}
+
+func (s *Store) replaceFileContractsBatchWithOps(updates map[string][]HTTPContract, customOps *contractBatchOps) error {
 	if s == nil || len(updates) == 0 {
 		return nil
 	}
@@ -139,6 +160,19 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 		return err
 	}
 
+	ops := defaultContractBatchOps(col)
+	if customOps != nil {
+		if customOps.insert != nil {
+			ops.insert = customOps.insert
+		}
+		if customOps.update != nil {
+			ops.update = customOps.update
+		}
+		if customOps.del != nil {
+			ops.del = customOps.del
+		}
+	}
+
 	type kvItem struct {
 		id  []byte
 		doc []byte
@@ -161,16 +195,21 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 		fKey := contractFileKey(fp)
 
 		// Read previous manifest (if any) to collect stale secondary keys.
+		// Fail before mutating the collection if an existing manifest cannot be
+		// unwrapped or decoded, so we never orphan its secondary index entries.
 		if oldRaw, found, gErr := contractGetInto(col, fKey); gErr != nil {
 			return fmt.Errorf("store: read old contract manifest for %q: %w", fp, gErr)
 		} else if found {
-			if payload, uErr := contractUnwrapBSON(oldRaw); uErr == nil {
-				var oldManifest contractFileManifest
-				if jErr := decodeContractFileManifest(payload, &oldManifest); jErr == nil {
-					for _, sk := range oldManifest.SecondaryKeys {
-						staleSet[string(sk)] = sk
-					}
-				}
+			payload, uErr := contractUnwrapBSON(oldRaw)
+			if uErr != nil {
+				return fmt.Errorf("store: unwrap old contract manifest for %q: %w", fp, uErr)
+			}
+			var oldManifest contractFileManifest
+			if jErr := decodeContractFileManifest(payload, &oldManifest); jErr != nil {
+				return fmt.Errorf("store: decode old contract manifest for %q: %w", fp, jErr)
+			}
+			for _, sk := range oldManifest.SecondaryKeys {
+				staleSet[string(sk)] = sk
 			}
 			if len(recs) == 0 {
 				staleSet[string(fKey)] = fKey
@@ -244,42 +283,35 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 		upserts = append(upserts, kvItem{id: fKey, doc: contractWrapBSON(manifestJSON)})
 	}
 
-	// Upsert all new/updated keys in sorted key order.
+	// Snapshot prior state of all keys to be upserted or deleted so any mid-batch
+	// write error can compensate and restore exact manifest/index consistency.
+	var insertIDs, insertDocs [][]byte
+	var updateTargets []kvItem
+	var updatePrev []kvItem
+
 	if len(upserts) > 0 {
 		sort.Slice(upserts, func(i, j int) bool {
 			return bytes.Compare(upserts[i].id, upserts[j].id) < 0
 		})
-		updateItems := make([]collections.UpdateBatchItem, len(upserts))
-		for i := range upserts {
-			docCopy := upserts[i].doc
-			updateItems[i] = collections.UpdateBatchItem{
-				DocumentID: upserts[i].id,
-				Update: func([]byte) ([]byte, bool, error) {
-					return docCopy, true, nil
-				},
+		for _, item := range upserts {
+			oldRaw, found, gErr := contractGetInto(col, item.id)
+			if gErr != nil {
+				return fmt.Errorf("store: snapshot contract key before upsert: %w", gErr)
 			}
-		}
-		results, uErr := col.UpdateBatch(updateItems)
-		if uErr != nil {
-			return fmt.Errorf("store: update http_contracts batch: %w", uErr)
-		}
-		var insertIDs, insertDocs [][]byte
-		for i, res := range results {
-			if !res.Matched {
-				insertIDs = append(insertIDs, upserts[i].id)
-				insertDocs = append(insertDocs, upserts[i].doc)
-			}
-		}
-		if len(insertIDs) > 0 {
-			if iErr := col.InsertBatchValidatedBSONNoResultIDs(insertIDs, insertDocs); iErr != nil {
-				return fmt.Errorf("store: insert http_contracts batch: %w", iErr)
+			if found {
+				prevCopy := append([]byte(nil), oldRaw...)
+				updateTargets = append(updateTargets, item)
+				updatePrev = append(updatePrev, kvItem{id: item.id, doc: prevCopy})
+			} else {
+				insertIDs = append(insertIDs, item.id)
+				insertDocs = append(insertDocs, item.doc)
 			}
 		}
 	}
 
-	// Delete stale keys not present in the new set.
+	var toDelete [][]byte
+	var deletePrev []kvItem
 	if len(staleSet) > 0 {
-		var toDelete [][]byte
 		for kStr, kBytes := range staleSet {
 			if _, kept := newKeySet[kStr]; !kept {
 				toDelete = append(toDelete, kBytes)
@@ -289,9 +321,89 @@ func (s *Store) ReplaceFileContractsBatch(updates map[string][]HTTPContract) err
 			sort.Slice(toDelete, func(i, j int) bool {
 				return bytes.Compare(toDelete[i], toDelete[j]) < 0
 			})
-			if _, dErr := col.DeleteBatch(toDelete); dErr != nil {
-				return fmt.Errorf("store: delete stale http_contracts keys: %w", dErr)
+			for _, k := range toDelete {
+				oldRaw, found, gErr := contractGetInto(col, k)
+				if gErr != nil {
+					return fmt.Errorf("store: snapshot stale contract key before delete: %w", gErr)
+				}
+				if found {
+					deletePrev = append(deletePrev, kvItem{id: k, doc: append([]byte(nil), oldRaw...)})
+				}
 			}
+		}
+	}
+
+	restoreUpdates := func() {
+		if len(updatePrev) == 0 {
+			return
+		}
+		restoreItems := make([]collections.UpdateBatchItem, len(updatePrev))
+		for i := range updatePrev {
+			prevDoc := updatePrev[i].doc
+			restoreItems[i] = collections.UpdateBatchItem{
+				DocumentID: updatePrev[i].id,
+				Update: func([]byte) ([]byte, bool, error) {
+					return prevDoc, true, nil
+				},
+			}
+		}
+		_, _ = col.UpdateBatch(restoreItems)
+	}
+
+	restoreDeletes := func() {
+		if len(deletePrev) == 0 {
+			return
+		}
+		var reinsertIDs, reinsertDocs [][]byte
+		for _, item := range deletePrev {
+			if _, found, gErr := contractGetInto(col, item.id); gErr == nil && !found {
+				reinsertIDs = append(reinsertIDs, item.id)
+				reinsertDocs = append(reinsertDocs, item.doc)
+			}
+		}
+		if len(reinsertIDs) > 0 {
+			_ = col.InsertBatchValidatedBSONNoResultIDs(reinsertIDs, reinsertDocs)
+		}
+	}
+
+	// Step 1: Insert brand-new keys.
+	if len(insertIDs) > 0 {
+		if iErr := ops.insert(insertIDs, insertDocs); iErr != nil {
+			_, _ = col.DeleteBatch(insertIDs)
+			return fmt.Errorf("store: insert http_contracts batch: %w", iErr)
+		}
+	}
+
+	// Step 2: Update existing keys (including manifests).
+	if len(updateTargets) > 0 {
+		updateItems := make([]collections.UpdateBatchItem, len(updateTargets))
+		for i := range updateTargets {
+			docCopy := updateTargets[i].doc
+			updateItems[i] = collections.UpdateBatchItem{
+				DocumentID: updateTargets[i].id,
+				Update: func([]byte) ([]byte, bool, error) {
+					return docCopy, true, nil
+				},
+			}
+		}
+		if _, uErr := ops.update(updateItems); uErr != nil {
+			restoreUpdates()
+			if len(insertIDs) > 0 {
+				_, _ = col.DeleteBatch(insertIDs)
+			}
+			return fmt.Errorf("store: update http_contracts batch: %w", uErr)
+		}
+	}
+
+	// Step 3: Delete stale keys no longer referenced.
+	if len(toDelete) > 0 {
+		if _, dErr := ops.del(toDelete); dErr != nil {
+			restoreUpdates()
+			if len(insertIDs) > 0 {
+				_, _ = col.DeleteBatch(insertIDs)
+			}
+			restoreDeletes()
+			return fmt.Errorf("store: delete stale http_contracts keys: %w", dErr)
 		}
 	}
 
@@ -414,6 +526,191 @@ func (s *Store) ScanAllContracts(role ingestcontracts.Role, limit int) ([]HTTPCo
 		return nil, err
 	}
 	return s.scanAllContractsLocked(col, role, limit)
+}
+
+const contractStreamBatchDocs = 256
+
+// ScanContractsFunc streams stored HTTP contracts (optionally filtered by role)
+// in bounded document batches, invoking fn without holding the store lock so
+// callers may issue native secondary-index lookups (e.g. LookupContractsByPath)
+// on the same store without deadlocking or buffering the full corpus in RAM.
+func (s *Store) ScanContractsFunc(role ingestcontracts.Role, fn func(HTTPContract) (bool, error)) error {
+	if s == nil || fn == nil {
+		return nil
+	}
+	prefix := []byte{'f', contractKeySep}
+	cursor := []byte{'f', contractKeySepPrev}
+
+	for {
+		batch, nextCursor, done, err := s.readManifestBatch(prefix, cursor, role, contractStreamBatchDocs)
+		if err != nil {
+			return err
+		}
+		for _, c := range batch {
+			cont, cbErr := fn(c)
+			if cbErr != nil {
+				return cbErr
+			}
+			if !cont {
+				return nil
+			}
+		}
+		if done || len(nextCursor) == 0 {
+			return nil
+		}
+		cursor = nextCursor
+	}
+}
+
+// ScanContractsByPathPrefixFunc streams stored HTTP contracts whose normalized
+// path equals pathPrefix or sits beneath pathPrefix/ in bounded document
+// batches, invoking fn without holding the store lock.
+func (s *Store) ScanContractsByPathPrefixFunc(pathPrefix string, role ingestcontracts.Role, fn func(HTTPContract) (bool, error)) error {
+	if s == nil || fn == nil {
+		return nil
+	}
+	normPrefix, _ := ingestcontracts.NormalizeHTTPPath(pathPrefix)
+	if normPrefix == "/" {
+		return s.ScanContractsFunc(role, fn)
+	}
+	prefix := make([]byte, 0, 2+len(normPrefix))
+	prefix = append(prefix, 'p', contractKeySep)
+	prefix = append(prefix, contractEscapeToken(normPrefix)...)
+	cursor := prefixPredecessor(prefix)
+
+	for {
+		batch, nextCursor, done, err := s.readGroupBatch(prefix, cursor, contractStreamBatchDocs, func(c HTTPContract) bool {
+			if role != "" && c.Role != role {
+				return false
+			}
+			return c.Path == normPrefix || strings.HasPrefix(c.Path, normPrefix+"/")
+		})
+		if err != nil {
+			return err
+		}
+		for _, c := range batch {
+			cont, cbErr := fn(c)
+			if cbErr != nil {
+				return cbErr
+			}
+			if !cont {
+				return nil
+			}
+		}
+		if done || len(nextCursor) == 0 {
+			return nil
+		}
+		cursor = nextCursor
+	}
+}
+
+func (s *Store) readManifestBatch(prefix, afterID []byte, role ingestcontracts.Role, maxDocs int) ([]HTTPContract, []byte, bool, error) {
+	mu := s.contractsLock()
+	mu.RLock()
+	defer mu.RUnlock()
+
+	col, err := s.ensureContractsCollection(false)
+	if err != nil || col == nil {
+		return nil, nil, true, err
+	}
+
+	for attempt := 0; attempt < 4; attempt++ {
+		var out []HTTPContract
+		var lastID []byte
+		docsSeen := 0
+		hitPrefixEnd := false
+
+		_, scanErr := col.ScanDocumentsAfterFunc(afterID, maxDocs, func(rec collections.DocumentRecord) (bool, error) {
+			if !bytes.HasPrefix(rec.ID, prefix) {
+				hitPrefixEnd = true
+				return false, nil
+			}
+			docsSeen++
+			lastID = append(lastID[:0], rec.ID...)
+			payload, uErr := contractUnwrapBSON(rec.Document)
+			if uErr != nil {
+				return true, nil
+			}
+			var manifest contractFileManifest
+			if jErr := decodeContractFileManifest(payload, &manifest); jErr != nil {
+				return true, nil
+			}
+			for _, c := range manifest.Contracts {
+				if role != "" && c.Role != role {
+					continue
+				}
+				out = append(out, c)
+			}
+			return true, nil
+		})
+		if scanErr != nil && docsSeen == 0 && isContractTransientScanErr(scanErr) && attempt < 3 {
+			continue
+		}
+		if scanErr != nil {
+			return nil, nil, true, scanErr
+		}
+		done := hitPrefixEnd || docsSeen < maxDocs
+		return out, lastID, done, nil
+	}
+	return nil, nil, true, nil
+}
+
+func (s *Store) readGroupBatch(
+	prefix, afterID []byte,
+	maxDocs int,
+	filter func(HTTPContract) bool,
+) ([]HTTPContract, []byte, bool, error) {
+	mu := s.contractsLock()
+	mu.RLock()
+	defer mu.RUnlock()
+
+	col, err := s.ensureContractsCollection(false)
+	if err != nil || col == nil {
+		return nil, nil, true, err
+	}
+
+	for attempt := 0; attempt < 4; attempt++ {
+		var out []HTTPContract
+		var lastID []byte
+		docsSeen := 0
+		hitPrefixEnd := false
+
+		_, scanErr := col.ScanDocumentsAfterFunc(afterID, maxDocs, func(rec collections.DocumentRecord) (bool, error) {
+			docsSeen++
+			lastID = append(lastID[:0], rec.ID...)
+			if bytes.Compare(rec.ID, prefix) < 0 {
+				return true, nil
+			}
+			if !bytes.HasPrefix(rec.ID, prefix) {
+				hitPrefixEnd = true
+				return false, nil
+			}
+			payload, uErr := contractUnwrapBSON(rec.Document)
+			if uErr != nil {
+				return true, nil
+			}
+			var group []HTTPContract
+			if jErr := decodeHTTPContractSlice(payload, &group); jErr != nil {
+				return true, nil
+			}
+			for _, c := range group {
+				if filter != nil && !filter(c) {
+					continue
+				}
+				out = append(out, c)
+			}
+			return true, nil
+		})
+		if scanErr != nil && docsSeen == 0 && isContractTransientScanErr(scanErr) && attempt < 3 {
+			continue
+		}
+		if scanErr != nil {
+			return nil, nil, true, scanErr
+		}
+		done := hitPrefixEnd || docsSeen < maxDocs
+		return out, lastID, done, nil
+	}
+	return nil, nil, true, nil
 }
 
 func (s *Store) scanAllContractsLocked(col *collections.Collection, role ingestcontracts.Role, limit int) ([]HTTPContract, error) {

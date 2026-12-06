@@ -1,8 +1,11 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	ingestcontracts "github.com/snissn/treedb-repo-mcp/internal/ingest/contracts"
@@ -173,5 +176,183 @@ func TestHTTPContractsStore_CRUDIncrementalEvictionAndSecondaryIndexes(t *testin
 	persisted, err := ro.LookupContractsByID("http::POST::/api/users", ingestcontracts.RoleProvider)
 	if err != nil || len(persisted) != 1 || persisted[0].SymbolName != "CreateUser" {
 		t.Fatalf("RO LookupContractsByID = (%+v, %v), want persisted CreateUser", persisted, err)
+	}
+}
+
+func TestHTTPContractsStore_UnreadableManifestNotEvictedOrOverwritten(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	st := openTestContractsStore(t, dataDir, false)
+	defer st.Close()
+
+	initial := []HTTPContract{
+		{
+			ContractID: "http::GET::/api/items",
+			Method:     "GET",
+			Path:       "/api/items",
+			Role:       ingestcontracts.RoleProvider,
+			Framework:  "net/http",
+			Lang:       "go",
+			FilePath:   "server/items.go",
+			Line:       10,
+			Confidence: 0.95,
+		},
+	}
+	if err := st.ReplaceFileContracts("server/items.go", initial); err != nil {
+		t.Fatalf("initial ReplaceFileContracts: %v", err)
+	}
+
+	// Corrupt the primary manifest JSON while leaving secondary indexes intact.
+	col, err := st.ensureContractsCollection(false)
+	if err != nil || col == nil {
+		t.Fatalf("ensureContractsCollection: (%v, %v)", col, err)
+	}
+	corruptDoc := contractWrapBSON([]byte("{not-valid-json"))
+	if _, err := col.UpdateBatch([]collections.UpdateBatchItem{{
+		DocumentID: contractFileKey("server/items.go"),
+		Update: func([]byte) ([]byte, bool, error) {
+			return corruptDoc, true, nil
+		},
+	}}); err != nil {
+		t.Fatalf("corrupt manifest UpdateBatch: %v", err)
+	}
+
+	// Eviction must fail before deleting the manifest or leaving secondary keys orphaned.
+	if err := st.DeleteFileContracts("server/items.go"); err == nil {
+		t.Fatalf("expected DeleteFileContracts to fail on corrupt manifest")
+	}
+	// Manifest must still exist (not deleted).
+	if _, found, gErr := contractGetInto(col, contractFileKey("server/items.go")); gErr != nil || !found {
+		t.Fatalf("expected corrupt manifest to remain untouched, got found=%v err=%v", found, gErr)
+	}
+	// Replacement must also fail before overwriting the manifest.
+	if err := st.ReplaceFileContracts("server/items.go", []HTTPContract{{
+		Method:     "POST",
+		Path:       "/api/items",
+		Role:       ingestcontracts.RoleProvider,
+		Framework:  "net/http",
+		Lang:       "go",
+		FilePath:   "server/items.go",
+		Line:       20,
+		Confidence: 0.95,
+	}}); err == nil {
+		t.Fatalf("expected ReplaceFileContracts to fail on corrupt manifest")
+	}
+	// No new POST secondary entry should have been written.
+	if got, err := st.LookupContractsByID("http::POST::/api/items", ingestcontracts.RoleProvider); err != nil || len(got) != 0 {
+		t.Fatalf("expected no partial write on corrupt manifest replace, got (%+v, %v)", got, err)
+	}
+}
+
+func TestHTTPContractsStore_ReplaceRollbackOnBatchFailure(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	st := openTestContractsStore(t, dataDir, false)
+	defer st.Close()
+
+	v1 := []HTTPContract{
+		{
+			ContractID: "http::GET::/v1/old",
+			Method:     "GET",
+			Path:       "/v1/old",
+			Role:       ingestcontracts.RoleProvider,
+			Framework:  "net/http",
+			Lang:       "go",
+			FilePath:   "api/routes.go",
+			Line:       10,
+			Confidence: 0.95,
+		},
+	}
+	v2 := []HTTPContract{
+		{
+			ContractID: "http::POST::/v1/new",
+			Method:     "POST",
+			Path:       "/v1/new",
+			Role:       ingestcontracts.RoleProvider,
+			Framework:  "net/http",
+			Lang:       "go",
+			FilePath:   "api/routes.go",
+			Line:       20,
+			Confidence: 0.95,
+		},
+	}
+
+	if err := st.ReplaceFileContracts("api/routes.go", v1); err != nil {
+		t.Fatalf("seed v1: %v", err)
+	}
+
+	assertV1Intact := func(t *testing.T, phase string) {
+		t.Helper()
+		fileRecs, err := st.ListFileContracts("api/routes.go")
+		if err != nil || len(fileRecs) != 1 || fileRecs[0].ContractID != "http::GET::/v1/old" {
+			t.Fatalf("[%s] manifest out of sync: got (%+v, %v)", phase, fileRecs, err)
+		}
+		if oldByID, err := st.LookupContractsByID("http::GET::/v1/old", ingestcontracts.RoleProvider); err != nil || len(oldByID) != 1 {
+			t.Fatalf("[%s] old ID index out of sync: got (%+v, %v)", phase, oldByID, err)
+		}
+		if oldByPath, err := st.LookupContractsByPath("/v1/old", ingestcontracts.RoleProvider); err != nil || len(oldByPath) != 1 {
+			t.Fatalf("[%s] old path index out of sync: got (%+v, %v)", phase, oldByPath, err)
+		}
+		if newByID, err := st.LookupContractsByID("http::POST::/v1/new", ingestcontracts.RoleProvider); err != nil || len(newByID) != 0 {
+			t.Fatalf("[%s] leaked new ID index entry: got (%+v, %v)", phase, newByID, err)
+		}
+		if newByPath, err := st.LookupContractsByPath("/v1/new", ingestcontracts.RoleProvider); err != nil || len(newByPath) != 0 {
+			t.Fatalf("[%s] leaked new path index entry: got (%+v, %v)", phase, newByPath, err)
+		}
+	}
+
+	boom := errors.New("injected batch failure")
+
+	// Phase 1: Insert failure.
+	err := st.replaceFileContractsBatchWithOps(map[string][]HTTPContract{"api/routes.go": v2}, &contractBatchOps{
+		insert: func([][]byte, [][]byte) error { return boom },
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected insert boom error, got %v", err)
+	}
+	assertV1Intact(t, "insert-failure")
+
+	// Phase 2: Update failure after insert succeeded.
+	err = st.replaceFileContractsBatchWithOps(map[string][]HTTPContract{"api/routes.go": v2}, &contractBatchOps{
+		update: func([]collections.UpdateBatchItem) ([]collections.UpdateBatchResult, error) { return nil, boom },
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected update boom error, got %v", err)
+	}
+	assertV1Intact(t, "update-failure")
+
+	// Phase 3: Delete failure after insert + update succeeded.
+	err = st.replaceFileContractsBatchWithOps(map[string][]HTTPContract{"api/routes.go": v2}, &contractBatchOps{
+		del: func([][]byte) (int, error) { return 0, boom },
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected delete boom error, got %v", err)
+	}
+	assertV1Intact(t, "delete-failure")
+}
+
+func TestHTTPContractsStore_StreamingScanAllowsNestedLookup(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	st := openTestContractsStore(t, dataDir, false)
+	defer st.Close()
+
+	if err := st.ReplaceFileContracts("api/routes.go", []HTTPContract{
+		{Method: "GET", Path: "/v1/users/{param}", Role: ingestcontracts.RoleProvider, Framework: "net/http", Lang: "go", FilePath: "api/routes.go", Line: 1, Confidence: 0.95},
+		{Method: "GET", Path: "/v1/users/{param}", Role: ingestcontracts.RoleConsumer, Framework: "fetch", Lang: "typescript", FilePath: "api/routes.go", Line: 2, Confidence: 0.70},
+	}); err != nil {
+		t.Fatalf("ReplaceFileContracts: %v", err)
+	}
+
+	seen := 0
+	if err := st.ScanContractsFunc(ingestcontracts.RoleConsumer, func(c HTTPContract) (bool, error) {
+		seen++
+		provs, err := st.LookupContractsByPath(c.Path, ingestcontracts.RoleProvider)
+		if err != nil || len(provs) != 1 {
+			t.Fatalf("nested LookupContractsByPath(%q) = (%+v, %v)", c.Path, provs, err)
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ScanContractsFunc: %v", err)
+	}
+	if seen != 1 {
+		t.Fatalf("expected 1 streamed consumer, got %d", seen)
 	}
 }

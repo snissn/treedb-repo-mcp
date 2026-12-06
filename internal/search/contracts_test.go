@@ -184,3 +184,116 @@ def publish():
 		t.Fatalf("expected subtree provider + bridge, got %+v", subLookup)
 	}
 }
+
+func TestMatchContracts_RootSubtreeCatchAllAndServeMuxHead(t *testing.T) {
+	st := openContractSearchStore(t)
+
+	goProvSrc := []byte(`package server
+func mount(mux *http.ServeMux) {
+	mux.HandleFunc("/", rootHandler)
+	mux.HandleFunc("GET /health", healthHandler)
+	mux.HandleFunc("GET /docs/", docsHandler)
+	mux.HandleFunc("GET /files/{path...}", filesHandler)
+	mux.HandleFunc("GET /single/{id}", singleHandler)
+}
+`)
+	expressProvSrc := []byte(`
+app.get('/express-health', expressHealth);
+`)
+	goConsSrc := []byte(`package client
+func probe() {
+	_, _ = http.Get("https://svc/about")
+	_, _ = http.Head("https://svc/health")
+	_, _ = http.Head("https://svc/docs/intro")
+	_, _ = http.Get("https://svc/files/a/b")
+	_, _ = http.Get("https://svc/single/a/b")
+	_, _ = http.Head("https://svc/express-health")
+}
+`)
+
+	if err := st.ReplaceFileContracts("server/routes.go", ingestcontracts.ExtractHTTPFromSource("go", "server/routes.go", goProvSrc)); err != nil {
+		t.Fatalf("ReplaceFileContracts(goProv): %v", err)
+	}
+	if err := st.ReplaceFileContracts("server/express.ts", ingestcontracts.ExtractHTTPFromSource("typescript", "server/express.ts", expressProvSrc)); err != nil {
+		t.Fatalf("ReplaceFileContracts(express): %v", err)
+	}
+	if err := st.ReplaceFileContracts("client/probe.go", ingestcontracts.ExtractHTTPFromSource("go", "client/probe.go", goConsSrc)); err != nil {
+		t.Fatalf("ReplaceFileContracts(goCons): %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	report, err := eng.MatchContracts("acme/app")
+	if err != nil {
+		t.Fatalf("MatchContracts: %v", err)
+	}
+
+	hasBridge := func(provHandler, consPath, method, matchKind string) bool {
+		for _, b := range report.Bridges {
+			if b.Provider.HandlerName == provHandler && b.Consumer.Path == consPath && b.Method == method && b.MatchKind == matchKind {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Root provider "/" matches descendant "/about" as subtree.
+	if !hasBridge("rootHandler", "/about", "GET", "subtree") {
+		t.Fatalf("expected root '/' provider to bridge to /about; bridges=%+v", report.Bridges)
+	}
+	rootLookup, err := eng.LookupContract("acme/app", "GET", "/about")
+	if err != nil {
+		t.Fatalf("LookupContract(GET /about): %v", err)
+	}
+	if len(rootLookup.Providers) != 1 || rootLookup.Providers[0].Path != "/" || len(rootLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /about) to find root subtree provider, got %+v", rootLookup)
+	}
+
+	// 2. ServeMux GET /health matches HEAD /health with bridge method HEAD.
+	if !hasBridge("healthHandler", "/health", "HEAD", "exact") {
+		t.Fatalf("expected net/http GET /health to bridge to HEAD /health with method HEAD; bridges=%+v", report.Bridges)
+	}
+	headLookup, err := eng.LookupContract("acme/app", "HEAD", "/health")
+	if err != nil {
+		t.Fatalf("LookupContract(HEAD /health): %v", err)
+	}
+	foundHealthProv := false
+	for _, p := range headLookup.Providers {
+		if p.HandlerName == "healthHandler" {
+			foundHealthProv = true
+		}
+	}
+	if !foundHealthProv {
+		t.Fatalf("expected LookupContract(HEAD /health) to include net/http GET provider, got %+v", headLookup.Providers)
+	}
+
+	// 3. ServeMux GET /docs/ matches HEAD /docs/intro as subtree with bridge method HEAD.
+	if !hasBridge("docsHandler", "/docs/intro", "HEAD", "subtree") {
+		t.Fatalf("expected net/http GET /docs/ to bridge to HEAD /docs/intro with method HEAD; bridges=%+v", report.Bridges)
+	}
+
+	// 4. Express GET /express-health must NOT match HEAD /express-health.
+	if hasBridge("expressHealth", "/express-health", "HEAD", "exact") {
+		t.Fatalf("Express GET must not match HEAD consumer; bridges=%+v", report.Bridges)
+	}
+
+	// 5. Go 1.22 named catch-all /files/{path...} matches /files/a/b, while single-segment /single/{id} does NOT match /single/a/b.
+	if !hasBridge("filesHandler", "/files/a/b", "GET", "subtree") {
+		t.Fatalf("expected /files/{path...} catch-all to bridge to /files/a/b; bridges=%+v", report.Bridges)
+	}
+	if hasBridge("singleHandler", "/single/a/b", "GET", "subtree") || hasBridge("singleHandler", "/single/a/b", "GET", "exact") {
+		t.Fatalf("single-segment /single/{id} must not match /single/a/b; bridges=%+v", report.Bridges)
+	}
+	catchAllLookup, err := eng.LookupContract("acme/app", "GET", "/files/a/b")
+	if err != nil {
+		t.Fatalf("LookupContract(GET /files/a/b): %v", err)
+	}
+	foundFilesProv := false
+	for _, p := range catchAllLookup.Providers {
+		if p.HandlerName == "filesHandler" && p.Subtree {
+			foundFilesProv = true
+		}
+	}
+	if !foundFilesProv {
+		t.Fatalf("expected LookupContract(GET /files/a/b) to find /files/{path...} provider, got %+v", catchAllLookup.Providers)
+	}
+}

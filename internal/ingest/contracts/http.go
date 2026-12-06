@@ -2,7 +2,7 @@
 //
 // Portions of this file are adapted from zzet/gortex (internal/contracts/http.go
 // and internal/contracts/contract.go), licensed under the Apache License,
-// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+// Version 2.0 (see THIRD_PARTY_LICENSES/APACHE-2.0.txt).
 
 package contracts
 
@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
@@ -102,7 +101,36 @@ var (
 
 	// Multi-slash collapse.
 	multiSlashRE = regexp.MustCompile(`/+`)
+
+	// Go 1.22+ net/http ServeMux trailing catch-all wildcard: /files/{path...} or /{path...}.
+	netHTTPCatchAllRE = regexp.MustCompile(`^(.*)/\{[A-Za-z_]\w*\.\.\.\}$`)
+
+	// Go 1.22+ net/http ServeMux exact-end anchor: /{$} or /items/{$}.
+	netHTTPExactEndRE = regexp.MustCompile(`/\{\$\}$`)
 )
+
+// extractLeadingScheme parses an RFC 3986 URL scheme only when it appears at
+// the start of s (e.g. "https://example.com/v1"), ignoring any "://" inside a
+// path or query string (e.g. "/v1/search?next=https://example.com").
+func extractLeadingScheme(s string) (scheme, rest string, ok bool) {
+	idx := strings.Index(s, "://")
+	if idx <= 0 {
+		return "", "", false
+	}
+	for i := 0; i < idx; i++ {
+		c := s[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				return "", "", false
+			}
+		} else {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+				return "", "", false
+			}
+		}
+	}
+	return s[:idx], s[idx+3:], true
+}
 
 // NormalizeHTTPPath normalizes an HTTP route or URL path into a canonical
 // framework-agnostic form and returns the normalized path along with the
@@ -110,9 +138,9 @@ var (
 //
 // Transformations:
 //   - Strips surrounding whitespace and quotes.
-//   - Strips URL scheme + host (e.g. https://api.example.com/v1/users -> /v1/users).
-//   - Strips leading template base URL prefixes (e.g. ${API_URL}/users -> /users).
+//   - Strips leading URL scheme + host (e.g. https://api.example.com/v1/users -> /v1/users).
 //   - Strips query string (?...) and fragment (#...).
+//   - Strips leading template base URL prefixes (e.g. ${API_URL}/users -> /users).
 //   - Normalizes :param, {param}, <type:param>, <param>, and ${expr} segments to {param}.
 //   - Collapses duplicate slashes, ensures a leading '/', and trims trailing '/' (except root).
 func NormalizeHTTPPath(raw string) (string, []string) {
@@ -121,9 +149,13 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 		return "/", nil
 	}
 
-	// Strip scheme + authority (http://host/path, https://host/path).
-	if idx := strings.Index(p, "://"); idx >= 0 {
-		rest := p[idx+3:]
+	// Strip leading scheme + authority (http://host/path, https://host/path).
+	// Query/fragment are stripped before searching for the path slash so a
+	// query parameter containing "://" or "/" is never mistaken for the path.
+	if _, rest, ok := extractLeadingScheme(p); ok {
+		if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			rest = rest[:q]
+		}
 		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 			p = rest[slash:]
 		} else {
@@ -135,6 +167,11 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 	// interpolations like ?id=${id} do not become path parameters.
 	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
 		p = p[:idx]
+	}
+
+	// Strip Go 1.22+ ServeMux exact-end anchor /{$} before param normalization.
+	if netHTTPExactEndRE.MatchString(p) {
+		p = netHTTPExactEndRE.ReplaceAllString(p, "/")
 	}
 
 	// Strip leading base-URL template placeholder (e.g. ${API_URL}/users or {base_url}/users).
@@ -261,12 +298,12 @@ type httpPattern struct {
 	framework  string
 	confidence float64
 	languages  []string
-	// multiMethodGrp captures a Flask methods=[...] argument list when > 0.
-	multiMethodGrp int
-	// isNetHTTP flags net/http providers so trailing slashes mark Subtree=true.
+	// isFlaskRoute flags Flask @app.route(...) so balanced arg scanning extracts methods=.
+	isFlaskRoute bool
+	// isNetHTTP flags net/http providers so trailing slashes / catch-alls mark Subtree=true.
 	isNetHTTP bool
-	// isFetchFallback marks default-GET fetch(...) so explicit-method fetch wins.
-	isFetchFallback bool
+	// isFetchCall flags JS/TS fetch(...) so balanced top-level options scanning extracts method.
+	isFetchCall bool
 }
 
 var httpPatterns = []httpPattern{
@@ -379,7 +416,7 @@ var httpPatterns = []httpPattern{
 		languages:  []string{"typescript", "javascript"},
 	},
 	{
-		re:         regexp.MustCompile(`@(Get|Post|Put|Delete|Patch|Head|Options|All)\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
+		re:         regexp.MustCompile(`@(Get|Post|Put|Delete|Patch|Head|Options|All)\(\s*(?:["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `])?\s*\)`),
 		role:       RoleProvider,
 		methodGrp:  1,
 		pathGrp:    2,
@@ -389,25 +426,16 @@ var httpPatterns = []httpPattern{
 	},
 
 	// ---- TS/JS consumers ----
-	// fetch with explicit method: '<VERB>' tried before fallback GET fetch.
+	// fetch(url, opts?) uses balanced top-level options scanning for method.
 	{
-		re:         regexp.MustCompile(`\bfetch\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `][^)]*?method\s*:\s*["'](\w+)["']`),
-		role:       RoleConsumer,
-		methodGrp:  2,
-		pathGrp:    1,
-		framework:  "fetch",
-		confidence: 0.90,
-		languages:  []string{"typescript", "javascript"},
-	},
-	{
-		re:              regexp.MustCompile(`\bfetch\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
-		role:            RoleConsumer,
-		method:          "GET",
-		pathGrp:         1,
-		framework:       "fetch",
-		confidence:      0.70,
-		languages:       []string{"typescript", "javascript"},
-		isFetchFallback: true,
+		re:          regexp.MustCompile(`\bfetch\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
+		role:        RoleConsumer,
+		method:      "GET",
+		pathGrp:     1,
+		framework:   "fetch",
+		confidence:  0.70,
+		languages:   []string{"typescript", "javascript"},
+		isFetchCall: true,
 	},
 	{
 		re:         regexp.MustCompile(`\baxios\.(get|post|put|delete|patch|head|options)(?:<[^<>()]*>)?\(\s*["'` + "`" + `]([^"'` + "`" + `]+)["'` + "`" + `]`),
@@ -430,16 +458,16 @@ var httpPatterns = []httpPattern{
 		confidence: 0.90,
 		languages:  []string{"python"},
 	},
-	// Flask / Blueprint @app.route("/users/<int:id>", methods=["GET", "POST"])
+	// Flask / Blueprint @app.route("/users/<int:id>", ..., methods=["GET", "POST"])
 	{
-		re:             regexp.MustCompile(`@[A-Za-z_]\w*\.route\(\s*["']([^"']+)["']([^)]*)\)`),
-		role:           RoleProvider,
-		method:         "GET",
-		pathGrp:        1,
-		multiMethodGrp: 2,
-		framework:      "flask",
-		confidence:     0.90,
-		languages:      []string{"python"},
+		re:           regexp.MustCompile(`@[A-Za-z_]\w*\.route\(\s*["']([^"']+)["']`),
+		role:         RoleProvider,
+		method:       "GET",
+		pathGrp:      1,
+		isFlaskRoute: true,
+		framework:    "flask",
+		confidence:   0.90,
+		languages:    []string{"python"},
 	},
 
 	// ---- Python consumers ----
@@ -482,9 +510,13 @@ var httpPatterns = []httpPattern{
 }
 
 var (
-	flaskMethodsRE = regexp.MustCompile(`methods\s*=\s*[\[\(]([^\]\)]+)[\]\)]`)
-	quotedVerbRE   = regexp.MustCompile(`["']([A-Za-z]+)["']`)
-	pyDefRE        = regexp.MustCompile(`^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(`)
+	quotedVerbRE      = regexp.MustCompile(`["']([A-Za-z]+)["']`)
+	pyDefRE           = regexp.MustCompile(`^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(`)
+	pyIdentRE         = regexp.MustCompile(`^[A-Za-z_]\w*$`)
+	nestControllerRE  = regexp.MustCompile(`@Controller\s*\(`)
+	nestClassKwRE     = regexp.MustCompile(`\bclass\b`)
+	nestObjPathPropRE = regexp.MustCompile(`\bpath\s*:\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
+	nestDirectPathRE  = regexp.MustCompile(`^\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
 )
 
 var prefilterMarkers = map[string][][]byte{
@@ -523,11 +555,15 @@ var prefilterMarkers = map[string][][]byte{
 var tsJsMarkers = [][]byte{
 	[]byte("fetch("),
 	[]byte("axios."),
-	[]byte("app."),
-	[]byte("router."),
-	[]byte("fastify."),
-	[]byte("server."),
-	[]byte("api."),
+	[]byte(".get("),
+	[]byte(".post("),
+	[]byte(".put("),
+	[]byte(".delete("),
+	[]byte(".patch("),
+	[]byte(".head("),
+	[]byte(".options("),
+	[]byte(".all("),
+	[]byte(".del("),
 	[]byte("@Get("),
 	[]byte("@Post("),
 	[]byte("@Put("),
@@ -560,9 +596,14 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		return nil
 	}
 
-	text := string(src)
+	text := maskComments(src, normLang)
 	lines := strings.Split(text, "\n")
 	lineOffsets := buildLineOffsets(lines)
+
+	var nestScopes []nestControllerScope
+	if (normLang == "typescript" || normLang == "javascript") && strings.Contains(text, "@Controller") {
+		nestScopes = findNestControllerScopes(text)
+	}
 
 	sortedSyms := make([]symbols.Symbol, len(fileSymbols))
 	copy(sortedSyms, fileSymbols)
@@ -579,9 +620,6 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		line       int
 	}
 	bestByKey := make(map[dedupKey]HTTPContract)
-	// Track explicit-method fetch matches by (line, normPath) so the default-GET
-	// fetch fallback doesn't emit a duplicate GET on the same line.
-	explicitFetch := make(map[string]struct{})
 
 	for _, pat := range httpPatterns {
 		if !patternMatchesLang(pat.languages, normLang) {
@@ -591,6 +629,12 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		for _, m := range matches {
 			lineNum := lineAtOffset(lineOffsets, m[0])
 			rawPath := extractSubmatch(text, m, pat.pathGrp)
+
+			if pat.framework == "nestjs" && len(nestScopes) > 0 {
+				if prefix, ok := enclosingNestPrefix(nestScopes, m[0]); ok && prefix != "" {
+					rawPath = joinRoutePrefix(prefix, rawPath)
+				}
+			}
 			if rawPath == "" {
 				continue
 			}
@@ -600,16 +644,23 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 
 			normPath, paramNames := NormalizeHTTPPath(rawPath)
-			subtree := pat.isNetHTTP && pat.role == RoleProvider && len(rawPath) > 1 && strings.HasSuffix(strings.TrimSpace(rawPath), "/")
-
-			if pat.isFetchFallback {
-				fk := fetchKey(lineNum, normPath)
-				if _, exists := explicitFetch[fk]; exists {
-					continue
+			subtree := false
+			if pat.isNetHTTP && pat.role == RoleProvider {
+				trimmedRaw := strings.TrimSpace(rawPath)
+				if cm := netHTTPCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 2 {
+					prefixRaw := cm[1]
+					if prefixRaw == "" {
+						normPath = "/"
+					} else {
+						normPath, _ = NormalizeHTTPPath(prefixRaw)
+					}
+					subtree = true
+				} else if strings.HasSuffix(trimmedRaw, "/") {
+					subtree = true
 				}
 			}
 
-			methods := extractMethods(text, m, pat)
+			methods, confidence := extractMethods(text, m, pat)
 			if len(methods) == 0 {
 				continue
 			}
@@ -623,9 +674,6 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 
 			for _, method := range methods {
 				method = NormalizeHTTPMethod(method)
-				if pat.framework == "fetch" && !pat.isFetchFallback {
-					explicitFetch[fetchKey(lineNum, normPath)] = struct{}{}
-				}
 				cid := CanonicalContractID(method, normPath)
 				c := HTTPContract{
 					ContractID:  cid,
@@ -640,7 +688,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					Line:        lineNum,
 					SymbolName:  symName,
 					HandlerName: handlerName,
-					Confidence:  pat.confidence,
+					Confidence:  confidence,
 					Subtree:     subtree,
 				}
 				dk := dedupKey{role: c.Role, contractID: c.ContractID, line: c.Line}
@@ -673,36 +721,32 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	return out
 }
 
-func extractMethods(text string, m []int, pat httpPattern) []string {
-	if pat.multiMethodGrp > 0 {
-		args := extractSubmatch(text, m, pat.multiMethodGrp)
-		if mm := flaskMethodsRE.FindStringSubmatch(args); len(mm) >= 2 {
-			verbs := quotedVerbRE.FindAllStringSubmatch(mm[1], -1)
-			if len(verbs) > 0 {
-				out := make([]string, 0, len(verbs))
-				for _, v := range verbs {
-					out = append(out, v[1])
-				}
-				return out
-			}
+func extractMethods(text string, m []int, pat httpPattern) ([]string, float64) {
+	if pat.isFetchCall {
+		verb, conf, ok := extractFetchMethod(text, m[1])
+		if !ok {
+			return nil, 0
 		}
-		return []string{pat.method}
+		return []string{verb}, conf
+	}
+	if pat.isFlaskRoute {
+		return extractFlaskRouteMethods(text, m[1]), pat.confidence
 	}
 	if pat.methodGrp > 0 {
 		if v := extractSubmatch(text, m, pat.methodGrp); v != "" {
-			return []string{v}
+			return []string{v}, pat.confidence
 		}
 		// Fallback for Go http.NewRequest where group 2 holds http.MethodXxx.
 		if pat.methodGrp == 1 && pat.pathGrp == 3 {
 			if v := extractSubmatch(text, m, 2); v != "" {
-				return []string{v}
+				return []string{v}, pat.confidence
 			}
 		}
 	}
 	if pat.method != "" {
-		return []string{pat.method}
+		return []string{pat.method}, pat.confidence
 	}
-	return nil
+	return nil, 0
 }
 
 func extractSubmatch(text string, m []int, grp int) string {
@@ -800,13 +844,10 @@ func isLikelyHTTPConsumerTarget(raw string) bool {
 		return false
 	}
 	lower := strings.ToLower(s)
-	// Reject obvious non-HTTP schemes.
-	if idx := strings.Index(lower, "://"); idx > 0 {
-		scheme := lower[:idx]
-		if scheme != "http" && scheme != "https" {
-			return false
-		}
-		return true
+	// Reject obvious non-HTTP schemes only when the scheme appears at the start
+	// of the target, not inside a query parameter (e.g. ?next=https://...).
+	if scheme, _, ok := extractLeadingScheme(lower); ok {
+		return scheme == "http" || scheme == "https"
 	}
 	// Strip query/fragment for static asset and filesystem path checks.
 	pathPart := lower
@@ -867,6 +908,625 @@ func lineAtOffset(lineOffsets []int, offset int) int {
 	return idx
 }
 
-func fetchKey(line int, normPath string) string {
-	return strconv.Itoa(line) + "\x00" + normPath
+// maskComments replaces language-specific comment bytes (preserving newlines
+// and exact byte offsets) with spaces while respecting string literals.
+func maskComments(src []byte, lang string) string {
+	buf := make([]byte, len(src))
+	copy(buf, src)
+	n := len(buf)
+
+	blank := func(start, end int) {
+		for k := start; k < end; k++ {
+			if buf[k] != '\n' {
+				buf[k] = ' '
+			}
+		}
+	}
+
+	if lang == "python" {
+		for i := 0; i < n; {
+			c := buf[i]
+			if c == '"' || c == '\'' {
+				if i+2 < n && buf[i+1] == c && buf[i+2] == c {
+					i += 3
+					for i < n {
+						if buf[i] == '\\' && i+1 < n {
+							i += 2
+							continue
+						}
+						if i+2 < n && buf[i] == c && buf[i+1] == c && buf[i+2] == c {
+							i += 3
+							break
+						}
+						i++
+					}
+					continue
+				}
+				i++
+				for i < n && buf[i] != '\n' {
+					if buf[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if buf[i] == c {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if c == '#' {
+				start := i
+				for i < n && buf[i] != '\n' {
+					i++
+				}
+				blank(start, i)
+				continue
+			}
+			i++
+		}
+		return string(buf)
+	}
+
+	// Go, TypeScript, JavaScript: // line comments and /* ... */ block comments.
+	isJS := lang == "typescript" || lang == "javascript"
+	var tplBraceDepth []int
+	inTemplate := false
+
+	for i := 0; i < n; {
+		if inTemplate {
+			if buf[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if buf[i] == '`' {
+				inTemplate = false
+				i++
+				continue
+			}
+			if buf[i] == '$' && i+1 < n && buf[i+1] == '{' {
+				tplBraceDepth = append(tplBraceDepth, 0)
+				inTemplate = false
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+
+		c := buf[i]
+		if c == '"' || c == '\'' {
+			i++
+			for i < n && buf[i] != '\n' {
+				if buf[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if buf[i] == c {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '`' {
+			i++
+			if isJS {
+				inTemplate = true
+				continue
+			}
+			// Go raw string literal (no escapes).
+			for i < n && buf[i] != '`' {
+				i++
+			}
+			if i < n {
+				i++
+			}
+			continue
+		}
+		if isJS && len(tplBraceDepth) > 0 {
+			if c == '{' {
+				tplBraceDepth[len(tplBraceDepth)-1]++
+				i++
+				continue
+			}
+			if c == '}' {
+				if tplBraceDepth[len(tplBraceDepth)-1] == 0 {
+					tplBraceDepth = tplBraceDepth[:len(tplBraceDepth)-1]
+					inTemplate = true
+					i++
+					continue
+				}
+				tplBraceDepth[len(tplBraceDepth)-1]--
+				i++
+				continue
+			}
+		}
+		if c == '/' && i+1 < n && buf[i+1] == '/' {
+			start := i
+			for i < n && buf[i] != '\n' {
+				i++
+			}
+			blank(start, i)
+			continue
+		}
+		if c == '/' && i+1 < n && buf[i+1] == '*' {
+			start := i
+			i += 2
+			for i+1 < n && !(buf[i] == '*' && buf[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			blank(start, i)
+			continue
+		}
+		i++
+	}
+	return string(buf)
+}
+
+func skipJSString(text string, i int) int {
+	if i >= len(text) {
+		return i
+	}
+	q := text[i]
+	i++
+	for i < len(text) {
+		if text[i] == '\\' && i+1 < len(text) {
+			i += 2
+			continue
+		}
+		if text[i] == q {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+func skipSpace(text string, i int) int {
+	for i < len(text) && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
+		i++
+	}
+	return i
+}
+
+// extractFetchMethod inspects the second argument of a JS/TS fetch(url, opts?)
+// call using balanced delimiter scanning so nested calls/objects (such as
+// JSON.stringify(data) or headers: makeHeaders()) do not truncate scanning and
+// nested { method: ... } properties are ignored.
+func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
+	n := len(text)
+	i := afterURLPos
+	parenDepth := 1
+	braceDepth := 0
+	bracketDepth := 0
+
+	// Advance to top-level ',' separating URL from options, or ')' closing fetch(.
+	foundComma := false
+	for i < n && parenDepth > 0 {
+		c := text[i]
+		if c == '"' || c == '\'' || c == '`' {
+			i = skipJSString(text, i)
+			continue
+		}
+		switch c {
+		case '(':
+			parenDepth++
+		case ')':
+			parenDepth--
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ',':
+			if parenDepth == 1 && braceDepth == 0 && bracketDepth == 0 {
+				foundComma = true
+				i++
+			}
+		}
+		if foundComma {
+			break
+		}
+		i++
+	}
+	if !foundComma {
+		return "GET", 0.70, true
+	}
+
+	i = skipSpace(text, i)
+	if i >= n || text[i] != '{' {
+		return "GET", 0.70, true
+	}
+
+	// Scan top-level properties of the options object literal.
+	i++ // consume '{'
+	braceDepth = 1
+	parenDepth = 0
+	bracketDepth = 0
+	sawDynamicMethod := false
+
+	for i < n && braceDepth > 0 {
+		i = skipSpace(text, i)
+		if i >= n {
+			break
+		}
+		if text[i] == '}' {
+			break
+		}
+		if text[i] == ',' {
+			i++
+			continue
+		}
+
+		// Parse property key at top level of options object.
+		isMethodKey := false
+		if text[i] == '\'' || text[i] == '"' {
+			q := text[i]
+			end := skipJSString(text, i)
+			if end-i >= 2 && text[end-1] == q {
+				key := text[i+1 : end-1]
+				if key == "method" {
+					isMethodKey = true
+				}
+			}
+			i = end
+		} else if isIdentStart(text[i]) {
+			start := i
+			for i < n && isIdentPart(text[i]) {
+				i++
+			}
+			if text[start:i] == "method" {
+				isMethodKey = true
+			}
+		}
+
+		i = skipSpace(text, i)
+		if isMethodKey && i < n && text[i] == ':' {
+			i = skipSpace(text, i+1)
+			if i < n && (text[i] == '\'' || text[i] == '"' || text[i] == '`') {
+				q := text[i]
+				end := skipJSString(text, i)
+				if end-i >= 2 && text[end-1] == q {
+					val := strings.TrimSpace(text[i+1 : end-1])
+					if q != '`' || !strings.Contains(val, "${") {
+						if val != "" && pyIdentRE.MatchString(val) {
+							return val, 0.90, true
+						}
+					}
+				}
+			}
+			sawDynamicMethod = true
+		}
+
+		// Advance to the next top-level ',' or '}' of the options object.
+		for i < n && braceDepth > 0 {
+			c := text[i]
+			if c == '"' || c == '\'' || c == '`' {
+				i = skipJSString(text, i)
+				continue
+			}
+			switch c {
+			case '(':
+				parenDepth++
+			case ')':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			case '[':
+				bracketDepth++
+			case ']':
+				if bracketDepth > 0 {
+					bracketDepth--
+				}
+			case '{':
+				braceDepth++
+			case '}':
+				braceDepth--
+				if braceDepth == 0 {
+					break
+				}
+			case ',':
+				if braceDepth == 1 && parenDepth == 0 && bracketDepth == 0 {
+					i++
+					goto nextProp
+				}
+			}
+			i++
+		}
+	nextProp:
+	}
+
+	if sawDynamicMethod {
+		return "", 0, false
+	}
+	return "GET", 0.70, true
+}
+
+func isIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+func isIdentPart(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// extractFlaskRouteMethods scans the balanced argument list of a Flask
+// @app.route("/path", ...) decorator. It defaults to GET only when no `methods=`
+// keyword argument is present; when `methods=` is present with a variable name,
+// it attempts same-file constant resolution and leaves the method unresolved
+// (returning nil) if it cannot be statically determined.
+func extractFlaskRouteMethods(text string, afterURLPos int) []string {
+	args, ok := scanBalancedCallArgs(text, afterURLPos)
+	if !ok {
+		return nil
+	}
+	segments := splitTopLevelComma(args)
+	for _, seg := range segments {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		eq := strings.IndexByte(seg, '=')
+		if eq <= 0 {
+			continue
+		}
+		if strings.TrimSpace(seg[:eq]) != "methods" {
+			continue
+		}
+		val := strings.TrimSpace(seg[eq+1:])
+		if verbs := extractQuotedVerbs(val); len(verbs) > 0 {
+			return verbs
+		}
+		if pyIdentRE.MatchString(val) {
+			if verbs := resolvePythonConstVerbs(text, val); len(verbs) > 0 {
+				return verbs
+			}
+		}
+		// methods= was explicitly specified but could not be statically resolved.
+		return nil
+	}
+	return []string{"GET"}
+}
+
+func scanBalancedCallArgs(text string, startPos int) (string, bool) {
+	n := len(text)
+	i := startPos
+	parenDepth := 1
+	for i < n && parenDepth > 0 {
+		c := text[i]
+		if c == '"' || c == '\'' {
+			if i+2 < n && text[i+1] == c && text[i+2] == c {
+				i += 3
+				for i < n {
+					if text[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if i+2 < n && text[i] == c && text[i+1] == c && text[i+2] == c {
+						i += 3
+						break
+					}
+					i++
+				}
+				continue
+			}
+			i = skipJSString(text, i)
+			continue
+		}
+		switch c {
+		case '(':
+			parenDepth++
+		case ')':
+			parenDepth--
+			if parenDepth == 0 {
+				return text[startPos:i], true
+			}
+		}
+		i++
+	}
+	return "", false
+}
+
+func splitTopLevelComma(s string) []string {
+	var parts []string
+	start := 0
+	parenDepth, bracketDepth, braceDepth := 0, 0, 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == '"' || c == '\'' {
+			i = skipJSString(s, i)
+			continue
+		}
+		switch c {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case ',':
+			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+		i++
+	}
+	if start <= len(s) {
+		parts = append(parts, s[start:])
+	}
+	return parts
+}
+
+func extractQuotedVerbs(val string) []string {
+	val = strings.TrimSpace(val)
+	if len(val) < 2 {
+		return nil
+	}
+	open, closeCh := val[0], val[len(val)-1]
+	if !((open == '[' && closeCh == ']') || (open == '(' && closeCh == ')') || (open == '{' && closeCh == '}')) {
+		return nil
+	}
+	matches := quotedVerbRE.FindAllStringSubmatch(val[1:len(val)-1], -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+func resolvePythonConstVerbs(text, ident string) []string {
+	assignRE := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(ident) + `\s*=\s*([\[\(\{][^\]\)\}\n]*[\]\)\}])`)
+	m := assignRE.FindStringSubmatch(text)
+	if len(m) < 2 {
+		return nil
+	}
+	return extractQuotedVerbs(m[1])
+}
+
+type nestControllerScope struct {
+	start  int
+	end    int
+	prefix string
+}
+
+func findNestControllerScopes(text string) []nestControllerScope {
+	locs := nestControllerRE.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var scopes []nestControllerScope
+	for _, loc := range locs {
+		args, ok := scanBalancedCallArgs(text, loc[1])
+		if !ok {
+			continue
+		}
+		prefix := extractNestControllerPrefix(args)
+		if prefix == "" {
+			continue
+		}
+		afterDecorator := loc[1] + len(args) + 1
+		// Locate the class keyword following the @Controller decorator.
+		classLoc := nestClassKwRE.FindStringIndex(text[afterDecorator:])
+		if classLoc == nil {
+			continue
+		}
+		classPos := afterDecorator + classLoc[1]
+		// Find opening '{' of class body.
+		bodyStart := -1
+		for i := classPos; i < len(text); {
+			c := text[i]
+			if c == '"' || c == '\'' || c == '`' {
+				i = skipJSString(text, i)
+				continue
+			}
+			if c == '{' {
+				bodyStart = i
+				break
+			}
+			i++
+		}
+		if bodyStart < 0 {
+			continue
+		}
+		// Find matching closing '}' of class body.
+		depth := 1
+		bodyEnd := len(text)
+		for i := bodyStart + 1; i < len(text) && depth > 0; {
+			c := text[i]
+			if c == '"' || c == '\'' || c == '`' {
+				i = skipJSString(text, i)
+				continue
+			}
+			if c == '{' {
+				depth++
+			} else if c == '}' {
+				depth--
+				if depth == 0 {
+					bodyEnd = i
+					break
+				}
+			}
+			i++
+		}
+		scopes = append(scopes, nestControllerScope{
+			start:  bodyStart,
+			end:    bodyEnd,
+			prefix: prefix,
+		})
+	}
+	return scopes
+}
+
+func extractNestControllerPrefix(args string) string {
+	args = strings.TrimSpace(args)
+	if args == "" {
+		return ""
+	}
+	if m := nestDirectPathRE.FindStringSubmatch(args); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	if m := nestObjPathPropRE.FindStringSubmatch(args); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+func enclosingNestPrefix(scopes []nestControllerScope, offset int) (string, bool) {
+	for _, sc := range scopes {
+		if offset >= sc.start && offset <= sc.end {
+			return sc.prefix, true
+		}
+	}
+	return "", false
+}
+
+func joinRoutePrefix(prefix, sub string) string {
+	p := strings.TrimSpace(prefix)
+	s := strings.TrimSpace(sub)
+	if p == "" {
+		return s
+	}
+	if s == "" || s == "/" {
+		if strings.HasPrefix(p, "/") {
+			return p
+		}
+		return "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	s = strings.TrimLeft(s, "/")
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p + "/" + s
 }

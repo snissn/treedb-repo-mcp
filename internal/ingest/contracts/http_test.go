@@ -72,6 +72,21 @@ func TestNormalizeHTTPPath(t *testing.T) {
 			raw:      "//v1///health///",
 			wantPath: "/v1/health",
 		},
+		{
+			name:     "url inside query string preserved as relative path",
+			raw:      "/v1/search?next=https://example.test/v2/items",
+			wantPath: "/v1/search",
+		},
+		{
+			name:     "full url with nested url in query string",
+			raw:      "https://example.test/v2/items?next=https://other.test/v3/other",
+			wantPath: "/v2/items",
+		},
+		{
+			name:     "go 1.22 exact root anchor",
+			raw:      "/{$}",
+			wantPath: "/",
+		},
 	}
 
 	for _, tc := range tests {
@@ -269,5 +284,190 @@ def sync_billing(order_id):
 	}
 	if c, ok := byIDRole["consumer|http::GET::/users/{param}"]; !ok || c.Framework != "httpx" || c.SymbolName != "sync_billing" {
 		t.Fatalf("unexpected httpx consumer: %+v", c)
+	}
+}
+
+func TestExtractHTTP_CommentsExcludedAndLineNumbersPreserved(t *testing.T) {
+	goSrc := []byte(`package api
+func mount(mux *http.ServeMux) {
+	// mux.HandleFunc("GET /removed-line", removed)
+	/*
+	mux.HandleFunc("POST /removed-block", removedBlock)
+	*/
+	mux.HandleFunc("GET /kept", keptHandler)
+}
+`)
+	goContracts := ExtractHTTPFromSource("go", "routes.go", goSrc)
+	if len(goContracts) != 1 || goContracts[0].Path != "/kept" || goContracts[0].Line != 7 {
+		t.Fatalf("Go comment filtering failed: got %+v", goContracts)
+	}
+
+	tsSrc := []byte(`
+// app.get('/removed-ts', removed);
+/* app.post('/removed-ts-block', removed); */
+const url = "https://example.com/v1/not-a-comment";
+app.get('/kept-ts', kept);
+`)
+	tsContracts := ExtractHTTPFromSource("typescript", "routes.ts", tsSrc)
+	if len(tsContracts) != 1 || tsContracts[0].Path != "/kept-ts" || tsContracts[0].Line != 5 {
+		t.Fatalf("TS comment filtering failed: got %+v", tsContracts)
+	}
+
+	pySrc := []byte(`
+# @app.get("/removed-py")
+@app.get("/kept-py")
+def kept_py():
+    return "ok"
+`)
+	pyContracts := ExtractHTTPFromSource("python", "routes.py", pySrc)
+	if len(pyContracts) != 1 || pyContracts[0].Path != "/kept-py" || pyContracts[0].Line != 3 {
+		t.Fatalf("Python comment filtering failed: got %+v", pyContracts)
+	}
+}
+
+func TestExtractHTTP_FetchOptionsAndQueryURLAndPrefilter(t *testing.T) {
+	// File containing ONLY v1.get(...) must pass prefilter.
+	v1Only := []byte(`v1.get('/users', listUsers);`)
+	v1Got := ExtractHTTPFromSource("typescript", "v1.ts", v1Only)
+	if len(v1Got) != 1 || v1Got[0].ContractID != "http::GET::/users" {
+		t.Fatalf("expected v1.get('/users') to pass prefilter, got %+v", v1Got)
+	}
+
+	tsSrc := []byte(`
+async function calls(data: any) {
+  await fetch('/orders', { body: JSON.stringify(data), method: 'POST' });
+  await fetch('/users', { headers: makeHeaders(), method: 'PUT' });
+  await fetch('/nested', { nested: { method: 'DELETE' } });
+  await fetch('/v1/search?next=https://example.test/v2/items');
+  await fetch('ftp://files.example.test/pub/archive');
+}
+`)
+	got := ExtractHTTPFromSource("typescript", "client.ts", tsSrc)
+	byPath := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byPath[c.Path] = c
+	}
+
+	if c, ok := byPath["/orders"]; !ok || c.Method != "POST" || c.Confidence < 0.85 {
+		t.Fatalf("expected POST /orders after JSON.stringify, got %+v (all=%+v)", c, got)
+	}
+	if c, ok := byPath["/users"]; !ok || c.Method != "PUT" || c.Confidence < 0.85 {
+		t.Fatalf("expected PUT /users after makeHeaders(), got %+v (all=%+v)", c, got)
+	}
+	if c, ok := byPath["/nested"]; !ok || c.Method != "GET" {
+		t.Fatalf("expected nested { method } to fall back to GET, got %+v", c)
+	}
+	if c, ok := byPath["/v1/search"]; !ok || c.Method != "GET" {
+		t.Fatalf("expected query-URL consumer /v1/search to be kept, got %+v (all=%+v)", c, got)
+	}
+	if _, bad := byPath["/pub/archive"]; bad {
+		t.Fatalf("expected ftp:// consumer to be rejected, got %+v", got)
+	}
+}
+
+func TestExtractHTTP_NestJSControllerPrefix(t *testing.T) {
+	src := []byte(`
+@Controller('users')
+export class UsersController {
+  @Get(':id')
+  findOne() {}
+
+  @Post()
+  create() {}
+}
+
+@Controller({ path: '/api/v1/orders' })
+export class OrdersController {
+  @Delete(':orderId')
+  remove() {}
+}
+`)
+	got := ExtractHTTPFromSource("typescript", "users.controller.ts", src)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[c.ContractID] = c
+	}
+	if _, ok := byID["http::GET::/users/{param}"]; !ok {
+		t.Fatalf("missing NestJS GET /users/{param}; got %+v", got)
+	}
+	if _, ok := byID["http::POST::/users"]; !ok {
+		t.Fatalf("missing NestJS POST /users; got %+v", got)
+	}
+	if _, ok := byID["http::DELETE::/api/v1/orders/{param}"]; !ok {
+		t.Fatalf("missing NestJS DELETE /api/v1/orders/{param}; got %+v", got)
+	}
+}
+
+func TestExtractHTTP_FlaskNestedArgsAndDynamicMethods(t *testing.T) {
+	src := []byte(`
+VERBS = ["POST", "PATCH"]
+
+@app.route("/items", defaults=dict(active=True), methods=["POST"])
+def create_item():
+    return {}
+
+@app.route("/jobs", methods=VERBS)
+def handle_jobs():
+    return {}
+
+@app.route("/dynamic", methods=EXTERNAL_VERBS)
+def handle_dynamic():
+    return {}
+
+@app.route("/default")
+def handle_default():
+    return {}
+`)
+	got := ExtractHTTPFromSource("python", "app.py", src)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[c.ContractID] = c
+	}
+	if _, ok := byID["http::POST::/items"]; !ok {
+		t.Fatalf("expected POST /items after nested dict(), got %+v", got)
+	}
+	if _, bad := byID["http::GET::/items"]; bad {
+		t.Fatalf("unexpected GET /items when methods=['POST']: %+v", got)
+	}
+	if _, ok := byID["http::POST::/jobs"]; !ok {
+		t.Fatalf("expected resolved POST /jobs from VERBS, got %+v", got)
+	}
+	if _, ok := byID["http::PATCH::/jobs"]; !ok {
+		t.Fatalf("expected resolved PATCH /jobs from VERBS, got %+v", got)
+	}
+	if _, bad := byID["http::GET::/dynamic"]; bad {
+		t.Fatalf("unresolved methods=EXTERNAL_VERBS must not emit false GET: %+v", got)
+	}
+	if _, ok := byID["http::GET::/default"]; !ok {
+		t.Fatalf("expected default GET /default when methods is omitted, got %+v", got)
+	}
+}
+
+func TestExtractHTTP_NetHTTPRootAndCatchAllSubtree(t *testing.T) {
+	src := []byte(`package server
+func mount(mux *http.ServeMux) {
+	mux.HandleFunc("/", catchAllRoot)
+	mux.HandleFunc("GET /{$}", exactRoot)
+	mux.HandleFunc("GET /files/{path...}", serveFiles)
+	mux.HandleFunc("GET /single/{path}", serveSingle)
+}
+`)
+	got := ExtractHTTPFromSource("go", "server.go", src)
+	byKey := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byKey[c.HandlerName] = c
+	}
+
+	if c, ok := byKey["catchAllRoot"]; !ok || c.Path != "/" || !c.Subtree || c.Method != "ANY" {
+		t.Fatalf("expected root HandleFunc('/') to be Subtree=true, got %+v", c)
+	}
+	if c, ok := byKey["exactRoot"]; !ok || c.Path != "/" || c.Subtree || c.Method != "GET" {
+		t.Fatalf("expected GET /{$} to be Subtree=false Path='/', got %+v", c)
+	}
+	if c, ok := byKey["serveFiles"]; !ok || c.Path != "/files" || !c.Subtree || !reflect.DeepEqual(c.ParamNames, []string{"path"}) {
+		t.Fatalf("expected GET /files/{path...} to be Subtree=true Path='/files', got %+v", c)
+	}
+	if c, ok := byKey["serveSingle"]; !ok || c.Path != "/single/{param}" || c.Subtree {
+		t.Fatalf("expected GET /single/{path} to be Subtree=false Path='/single/{param}', got %+v", c)
 	}
 }
