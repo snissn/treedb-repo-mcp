@@ -1900,7 +1900,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						routeRecv = "fastify"
 					}
 				}
-				noImplicitHead = fastifyRouteDisablesHead(text, inLiteral, afterQuotePos, routeRecv)
+				noImplicitHead = fastifyRouteDisablesHead(text, inLiteral, afterQuotePos, routeRecv, matchStart)
 			}
 
 			for _, method := range methods {
@@ -6518,7 +6518,7 @@ func parseJSObjectBoolProp(optArg, targetKey string) (val bool, known bool) {
 // fastifyRouteDisablesHead reports whether a Fastify route registration opts
 // out of automatic sibling HEAD route generation via `{ exposeHeadRoute: false }`
 // or an instance-scoped `const <recv> = Fastify({ exposeHeadRoutes: false })`.
-func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, receiverName string) bool {
+func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, receiverName string, siteOffset int) bool {
 	if args, ok := scanBalancedCallArgs(text, afterQuotePos); ok {
 		segs := splitTopLevelComma(args)
 		if len(segs) >= 2 {
@@ -6528,20 +6528,61 @@ func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, 
 		}
 	}
 	if receiverName != "" {
+		scopeBoundsFor := func(pos int) (int, int) {
+			depth := 0
+			for i := pos - 1; i >= 0; i-- {
+				if i < len(inLiteral) && inLiteral[i] {
+					continue
+				}
+				if text[i] == '}' {
+					depth++
+				} else if text[i] == '{' {
+					if depth == 0 {
+						if closeB := findMatchingCloseBrace(text, inLiteral, i); closeB >= 0 {
+							return i, closeB
+						}
+						return i, len(text)
+					}
+					depth--
+				}
+			}
+			return 0, len(text)
+		}
 		quoted := regexp.QuoteMeta(receiverName)
 		instRE := regexp.MustCompile(`\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:Fastify|fastify)\s*\(`)
+		bestDeclPos := -1
+		bestDisables := false
+		foundPreceding := false
 		for _, loc := range instRE.FindAllStringIndex(text, -1) {
 			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
 				continue
 			}
+			sStart, sEnd := scopeBoundsFor(loc[0])
+			if siteOffset < sStart || siteOffset > sEnd {
+				continue
+			}
+			disables := false
 			if ctorArgs, ok := scanBalancedCallArgs(text, loc[1]); ok {
 				segs := splitTopLevelComma(ctorArgs)
 				if len(segs) >= 1 {
 					if val, known := parseJSObjectBoolProp(strings.TrimSpace(segs[0]), "exposeHeadRoutes"); known {
-						return !val
+						disables = !val
 					}
 				}
 			}
+			if loc[0] < siteOffset {
+				if !foundPreceding || loc[0] > bestDeclPos {
+					foundPreceding = true
+					bestDeclPos = loc[0]
+					bestDisables = disables
+				}
+			} else if !foundPreceding && sStart == 0 && sEnd == len(text) && bestDeclPos < 0 {
+				bestDeclPos = loc[0]
+				bestDisables = disables
+			}
+		}
+		if bestDeclPos >= 0 {
+			return bestDisables
 		}
 	}
 	return false

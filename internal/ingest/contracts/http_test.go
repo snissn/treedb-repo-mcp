@@ -3179,4 +3179,16 @@ app.get('/Users', listUsers);
 	if eds2Got := ExtractHTTPFromSource("javascript", "exp_disable_setting.js", expDisableSetting); len(eds2Got) != 1 || eds2Got[0].CaseSensitive || eds2Got[0].StrictTrailingSlash {
 		t.Fatalf("expected disable/set(false) to reset CaseSensitive and StrictTrailingSlash to false, got %+v", eds2Got)
 	}
+
+	// Fastify HEAD options resolve from the active lexical binding (nested same-name instance does not leak).
+	fastifyScopedHead := []byte(`
+const fastify = Fastify();
+fastify.get('/health', healthHandler);
+function other() {
+	const fastify = Fastify({ exposeHeadRoutes: false });
+}
+`)
+	if fshGot := ExtractHTTPFromSource("javascript", "fastify_scoped_head.js", fastifyScopedHead); len(fshGot) != 1 || fshGot[0].NoImplicitHead {
+		t.Fatalf("expected outer Fastify() instance to keep NoImplicitHead=false despite nested exposeHeadRoutes:false, got %+v", fshGot)
+	}
 }
