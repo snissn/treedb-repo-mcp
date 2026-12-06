@@ -3061,4 +3061,22 @@ api.get('/users', listUsers);
 	if tepGot := ExtractHTTPFromSource("javascript", "tpl_esc_pct.js", tplEscPct); len(tepGot) != 1 || tepGot[0].Path != "/ab" || tepGot[0].WirePath != "/a%62" {
 		t.Fatalf("expected fetch(`/a\\u002562`) to emit Path=/ab, WirePath=/a%%62, got %+v", tepGot)
 	}
+
+	// Assignments inside deferred function bodies do not reclassify outer calls.
+	deferredFnReassign := []byte(`
+let api = axios.create();
+function unused() { api = express.Router(); }
+api.get('/users', { timeout: 1000 });
+`)
+	if dfrGot := ExtractHTTPFromSource("javascript", "deferred_fn_reassign.js", deferredFnReassign); len(dfrGot) != 0 {
+		t.Fatalf("expected deferred function reassignment not to turn outer axios client into Express provider, got %+v", dfrGot)
+	}
+	deferredFnRouter := []byte(`
+let router = express.Router();
+function unused() { router = axios.create(); }
+router.get('/users', listUsers);
+`)
+	if dfrRGot := ExtractHTTPFromSource("javascript", "deferred_fn_router.js", deferredFnRouter); len(dfrRGot) != 1 || dfrRGot[0].Role != RoleProvider || dfrRGot[0].Path != "/users" {
+		t.Fatalf("expected deferred function axios assignment not to suppress outer Express router provider, got %+v", dfrRGot)
+	}
 }

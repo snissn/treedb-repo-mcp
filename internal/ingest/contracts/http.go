@@ -5984,6 +5984,11 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			isClient: false,
 		})
 	}
+	type fnBodySpan struct {
+		start int
+		end   int
+	}
+	var fnBodies []fnBodySpan
 	// Also record function/arrow parameters that shadow a client name within their
 	// function body scope (e.g. `function install(api) { api.get('/users', h); }`).
 	paramRE := regexp.MustCompile(`(?m)(?:\bfunction(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>)`)
@@ -6050,6 +6055,9 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 				}
 			}
 		}
+		if bodyOpen < len(text) && fnScopeEnd > bodyOpen {
+			fnBodies = append(fnBodies, fnBodySpan{start: bodyOpen, end: fnScopeEnd})
+		}
 		for _, seg := range splitTopLevelComma(params) {
 			p := strings.TrimSpace(seg)
 			if eq := strings.IndexByte(p, '='); eq >= 0 {
@@ -6086,6 +6094,13 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			if d.declPos > bestDeclPos {
 				bestDeclPos = d.declPos
 				bestScopeEnd = d.scopeEnd
+			}
+		}
+		// Do not let assignments inside a deferred function/arrow body escape
+		// past that function body to outer call sites.
+		for _, fb := range fnBodies {
+			if fb.start > bestDeclPos && fb.start <= pos && pos < fb.end && fb.end < bestScopeEnd {
+				bestScopeEnd = fb.end
 			}
 		}
 		return bestScopeEnd
