@@ -3680,38 +3680,62 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 		effectiveReg := func(r namedPluginReg) (string, bool) {
 			effPrefix := r.prefix
 			effDyn := r.dynamic
-			// Check enclosing inline scopes first, then enclosing named plugin bodies
-			// (innermost first) so named->named plugin chains resolve deterministically.
-			bestParentStart := -1
-			parentPrefix := ""
-			parentDyn := false
-			matchedParent := false
-			if ip, matched, idyn := enclosingFastifyPrefixForReceiver(scopes, r.callPos, r.parentRecv); matched {
-				matchedParent = true
-				parentPrefix = ip
-				parentDyn = idyn
-				for _, sc := range scopes {
-					if r.callPos >= sc.start && r.callPos <= sc.end && sc.paramName == r.parentRecv && sc.start > bestParentStart {
-						bestParentStart = sc.start
+			// Walk outward from (r.callPos, r.parentRecv) across arbitrary mixed
+			// inline scopes and named plugin bodies so chains like
+			// `named parent -> inline middle -> named child` compose all prefixes.
+			var ancestorPrefixes []string
+			curPos := r.callPos
+			curRecv := r.parentRecv
+			for depth := 0; depth < 16 && curRecv != ""; depth++ {
+				bestStart := -1
+				bestInline := -1
+				bestNamed := -1
+				for idx, sc := range scopes {
+					if curPos >= sc.start && curPos <= sc.end && sc.paramName == curRecv && sc.start > bestStart {
+						bestStart = sc.start
+						bestInline = idx
+						bestNamed = -1
 					}
 				}
-			}
-			for _, nb := range namedBodies {
-				if r.callPos >= nb.start && r.callPos <= nb.end && nb.paramName == r.parentRecv && nb.start > bestParentStart {
-					bestParentStart = nb.start
-					pr := resolveNamed(nb.pluginName)
-					matchedParent = true
-					parentPrefix = pr.prefix
-					parentDyn = pr.dynamic
+				for idx, nb := range namedBodies {
+					if curPos >= nb.start && curPos <= nb.end && nb.paramName == curRecv && nb.start > bestStart {
+						bestStart = nb.start
+						bestNamed = idx
+						bestInline = -1
+					}
 				}
-			}
-			if matchedParent {
-				if parentDyn {
-					effDyn = true
-					effPrefix = ""
-				} else if !effDyn && parentPrefix != "" {
-					effPrefix = joinRoutePrefix(parentPrefix, effPrefix)
+				if bestInline >= 0 {
+					sc := scopes[bestInline]
+					if sc.dynamic {
+						effDyn = true
+						effPrefix = ""
+						break
+					}
+					if sc.prefix != "" {
+						ancestorPrefixes = append(ancestorPrefixes, sc.prefix)
+					}
+					curRecv = sc.parentRecv
+					curPos = sc.start - 1
+					continue
 				}
+				if bestNamed >= 0 {
+					pr := resolveNamed(namedBodies[bestNamed].pluginName)
+					if pr.dynamic {
+						effDyn = true
+						effPrefix = ""
+					} else if pr.prefix != "" {
+						ancestorPrefixes = append(ancestorPrefixes, pr.prefix)
+					}
+					break
+				}
+				break
+			}
+			if !effDyn && len(ancestorPrefixes) > 0 {
+				composed := ""
+				for i := len(ancestorPrefixes) - 1; i >= 0; i-- {
+					composed = joinRoutePrefix(composed, ancestorPrefixes[i])
+				}
+				effPrefix = joinRoutePrefix(composed, effPrefix)
 			}
 			return effPrefix, effDyn
 		}

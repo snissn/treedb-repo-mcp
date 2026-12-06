@@ -2217,4 +2217,21 @@ fastify.register(parent, { prefix: '/outer' });
 			t.Fatalf("iter %d: expected named->named Fastify plugin -> /outer/inner/users, got %+v", iter, fncGot)
 		}
 	}
+
+	// Named Fastify parent -> intermediate inline plugin -> named child composes all three prefixes.
+	fastifyMixedChain := []byte(`
+async function child(f) {
+  f.get('/users', listUsers);
+}
+async function parent(p) {
+  p.register(async function middle(m) {
+    m.register(child, { prefix: '/inner' });
+  }, { prefix: '/middle' });
+}
+fastify.register(parent, { prefix: '/outer' });
+`)
+	fmcGot := ExtractHTTPFromSource("javascript", "mixed_chain.js", fastifyMixedChain)
+	if len(fmcGot) != 1 || fmcGot[0].ContractID != "http::GET::/outer/middle/inner/users" {
+		t.Fatalf("expected named->inline->named Fastify plugin -> /outer/middle/inner/users, got %+v", fmcGot)
+	}
 }
