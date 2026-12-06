@@ -2846,26 +2846,7 @@ function onGlobalScopeChange() {
   globalWindow = document.getElementById('globalWindow').value;
   applyGlobalRepoToPanelSelectors(globalRepo);
   syncURL();
-  function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll();
+  refreshAll();
 }
 
 function focusRepo(name) {
@@ -2873,26 +2854,7 @@ function focusRepo(name) {
   document.getElementById('globalRepo').value = globalRepo;
   applyGlobalRepoToPanelSelectors(globalRepo);
   syncURL();
-  function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll();
+  refreshAll();
 }
 
 function clearGlobalScope() {
@@ -2902,26 +2864,7 @@ function clearGlobalScope() {
   document.getElementById('globalWindow').value = '24h';
   applyGlobalRepoToPanelSelectors('');
   syncURL();
-  function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll();
+  refreshAll();
 }
 
 function copyScopeLink() {
@@ -2952,26 +2895,7 @@ async function handleAddRepo(ev) {
     if (!resp.ok) throw new Error(data.error || resp.statusText);
     document.getElementById('newRepoSlug').value = '';
     showRepoMsg(data.message || ('Added ' + slug), true);
-    await function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll();
+    await refreshAll();
   } catch (e) {
     showRepoMsg('Error: ' + e.message, false);
   } finally {
@@ -3009,26 +2933,7 @@ async function handleMountLocalDir(ev) {
     document.getElementById('mountLocalName').value = '';
     document.getElementById('mountLocalBox').classList.add('hidden');
     showRepoMsg(data.message || ('Mounted ' + (data.name || path)), true);
-    await function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll();
+    await refreshAll();
   } catch (e) {
     showRepoMsg('Error: ' + e.message, false);
   } finally {
@@ -3102,26 +3007,7 @@ async function removeRepo(name, pinned) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || resp.statusText);
     showRepoMsg('Removed ' + name, true);
-    await function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll();
+    await refreshAll();
   } catch (e) {
     showRepoMsg('Error: ' + e.message, false);
   }
@@ -5790,26 +5676,7 @@ document.addEventListener('keydown', ev => {
   }
   if (ev.key === 'r') {
     ev.preventDefault();
-    function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll();
+    refreshAll();
   }
 });
 
@@ -5929,26 +5796,7 @@ syncThemeControls();
 
 refreshAll();
 setInterval(updateLastUpdatedLabel, 1000);
-setInterval(() => { if (!paused) function syncThemeControls() {
-  const pref = document.documentElement.dataset.themePref || 'system';
-  document.querySelectorAll('#themeSwitcher .theme-opt').forEach(btn => {
-    btn.setAttribute('aria-pressed', btn.dataset.themeOpt === pref ? 'true' : 'false');
-  });
-}
-window.__syncThemeControls = syncThemeControls;
-
-function setThemePref(pref) {
-  const normalized = (pref === 'light' || pref === 'dark' || pref === 'system') ? pref : 'system';
-  try { localStorage.setItem('treedb-theme', normalized); } catch (_) {}
-  const mql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-  const eff = (normalized === 'light' || normalized === 'dark') ? normalized : ((mql && mql.matches) ? 'dark' : 'light');
-  document.documentElement.dataset.themePref = normalized;
-  document.documentElement.dataset.theme = eff;
-  syncThemeControls();
-}
-syncThemeControls();
-
-refreshAll(); }, 10000);
+setInterval(() => { if (!paused) refreshAll(); }, 10000);
 </script>
 </body>
 </html>
