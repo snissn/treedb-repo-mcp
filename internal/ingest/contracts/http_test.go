@@ -3032,4 +3032,27 @@ axios.get('/orders', { baseURL: 'https://svc/v1', get baseURL() { return 'https:
 	if epGot := ExtractHTTPFromSource("javascript", "exp_pct.js", expPct); len(epGot) != 1 || epGot[0].Path != "/a%62" {
 		t.Fatalf("expected Express /a%%62 preserved as /a%%62, got %+v", epGot)
 	}
+
+	// Plain assignments inside nested blocks update the owning lexical binding's
+	// classification beyond the block's closing brace (both client and router reassignments).
+	nestedClientAssign := []byte(`
+let api;
+{
+	api = axios.create();
+}
+api.get('/users', { timeout: 1 });
+`)
+	if ncaGot := ExtractHTTPFromSource("javascript", "nested_client_assign.js", nestedClientAssign); len(ncaGot) != 0 {
+		t.Fatalf("expected outer api assigned axios.create() inside block to emit 0 providers, got %+v", ncaGot)
+	}
+	nestedRouterReassign := []byte(`
+let api = axios.create();
+{
+	api = express.Router();
+}
+api.get('/users', listUsers);
+`)
+	if nrrGot := ExtractHTTPFromSource("javascript", "nested_router_reassign.js", nestedRouterReassign); len(nrrGot) != 1 || nrrGot[0].Role != RoleProvider || nrrGot[0].Path != "/users" {
+		t.Fatalf("expected outer api reassigned express.Router() inside block to emit Express /users provider, got %+v", nrrGot)
+	}
 }

@@ -1055,6 +1055,8 @@ func decodeHTTPContract(data []byte, out *HTTPContract) error {
 			out.Method, err = jsoncodec.String(val, dt, &scratch)
 		case "path":
 			out.Path, err = jsoncodec.String(val, dt, &scratch)
+		case "wire_path":
+			out.WirePath, err = jsoncodec.String(val, dt, &scratch)
 		case "raw_path":
 			out.RawPath, err = jsoncodec.String(val, dt, &scratch)
 		case "param_names":

@@ -1083,4 +1083,25 @@ fetch('/a%20b');
 	if err != nil || len(eeReport.Bridges) != 0 {
 		t.Fatalf("expected 0 bridges for Express raw-encoded path mismatches, err=%v bridges=%+v", err, eeReport.Bridges)
 	}
+
+	// Consumer wire path (`fetch('/a%62')`) bridges to `app.get('/a%62', h1)`
+	// and NOT `app.get('/ab', h2)` in both CrossRepoContractBridges and LookupContract.
+	expWireStore := openContractSearchStore(t)
+	if err := expWireStore.ReplaceFileContracts("exp_wire.js", ingestcontracts.ExtractHTTPFromSource("javascript", "exp_wire.js", []byte(`
+app.get('/a%62', h1);
+app.get('/ab', h2);
+fetch('/a%62');
+`))); err != nil {
+		t.Fatalf("store express wire contracts: %v", err)
+	}
+	ewStores := []search.RepoContractStore{{Repo: "acme/ew", Store: expWireStore}}
+	ewReport, err := search.CrossRepoContractBridges(ewStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(ewReport.Bridges) != 1 || ewReport.Bridges[0].Provider.HandlerName != "h1" {
+		t.Fatalf("expected fetch('/a%%62') to bridge only to h1 (/a%%62), err=%v bridges=%+v", err, ewReport.Bridges)
+	}
+	ewLookup, err := search.LookupContract(ewStores, "GET", "/a%62")
+	if err != nil || len(ewLookup.Providers) != 1 || ewLookup.Providers[0].HandlerName != "h1" || len(ewLookup.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /a%%62) to find only h1 + bridge, err=%v p=%+v b=%+v",
+			err, ewLookup.Providers, ewLookup.Bridges)
+	}
 }

@@ -40,6 +40,7 @@ type HTTPContract struct {
 	ContractID  string   `json:"contract_id"` // canonical "http::METHOD::/normalized/path"
 	Method      string   `json:"method"`      // GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, ANY
 	Path        string   `json:"path"`        // normalized path, e.g. "/users/{param}"
+	WirePath    string   `json:"wire_path,omitempty"`
 	RawPath     string   `json:"raw_path,omitempty"`
 	ParamNames  []string `json:"param_names,omitempty"`
 	Role        Role     `json:"role"`
@@ -195,6 +196,16 @@ func NormalizeHTTPLookupPath(raw string) (string, []string) {
 // while stripping scheme/authority/query.
 func NormalizeHTTPURL(raw string) (string, []string) {
 	return normalizeHTTPPath(raw, true, paramModeLiteral, true)
+}
+
+// NormalizeHTTPWireLookupPath normalizes a lookup query without percent-decoding
+// so raw-pathname frameworks (Express/NestJS) can be probed with wire escapes intact.
+func NormalizeHTTPWireLookupPath(raw string, concreteURL bool) (string, []string) {
+	pMode := paramModeAll
+	if concreteURL {
+		pMode = paramModeLiteral
+	}
+	return normalizeHTTPPathWithOpts(raw, true, pMode, true, true, false, false)
 }
 
 func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool) (string, []string) {
@@ -1729,6 +1740,16 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if pat.isFetchCall {
 				normPath = resolveFetchDotSegments(normPath)
 			}
+			wirePath := ""
+			if pat.role == RoleConsumer && strings.ContainsRune(normInput, '%') {
+				wp, _ := normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall)
+				if pat.isFetchCall {
+					wp = resolveFetchDotSegments(wp)
+				}
+				if wp != normPath {
+					wirePath = wp
+				}
+			}
 			subtree := false
 			if isServeMuxProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
@@ -1821,6 +1842,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					ContractID:     cid,
 					Method:         method,
 					Path:           normPath,
+					WirePath:       wirePath,
 					RawPath:        rawPath,
 					ParamNames:     paramNames,
 					Role:           pat.role,
@@ -1876,6 +1898,12 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				continue
 			}
 			normPath, paramNames := normalizeHTTPPath(rawURL, true, paramModeLiteral, true)
+			wirePath := ""
+			if strings.ContainsRune(rawURL, '%') {
+				if wp, _ := normalizeHTTPPathWithOpts(rawURL, true, paramModeLiteral, true, true, false, false); wp != normPath {
+					wirePath = wp
+				}
+			}
 			normMethod := NormalizeHTTPMethod(verb)
 			if normMethod == "" {
 				continue
@@ -1886,6 +1914,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				ContractID: CanonicalContractID(normMethod, normPath),
 				Method:     normMethod,
 				Path:       normPath,
+				WirePath:   wirePath,
 				RawPath:    rawURL,
 				ParamNames: paramNames,
 				Role:       RoleConsumer,
@@ -5809,10 +5838,19 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 		return len(text)
 	}
 	clientPos := make(map[int]bool)
+	type rawAssign struct {
+		name     string
+		pos      int
+		isDecl   bool
+		isClient bool
+	}
+	var rawAssigns []rawAssign
 	for _, m := range clientRE.FindAllStringSubmatchIndex(text, -1) {
 		nameStart, nameEnd := -1, -1
+		isDecl := false
 		if len(m) >= 4 && m[2] >= 0 {
 			nameStart, nameEnd = m[2], m[3]
+			isDecl = true
 		} else if len(m) >= 6 && m[4] >= 0 {
 			nameStart, nameEnd = m[4], m[5]
 		}
@@ -5822,15 +5860,39 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 		name := text[nameStart:nameEnd]
 		clientNames[name] = true
 		clientPos[nameStart] = true
-		out = append(out, jsClientBinding{
-			name:      name,
-			assignPos: nameStart,
-			scopeEnd:  scopeEndFor(nameStart),
-			isClient:  true,
+		rawAssigns = append(rawAssigns, rawAssign{
+			name:     name,
+			pos:      nameStart,
+			isDecl:   isDecl,
+			isClient: true,
 		})
 	}
 	if len(clientNames) == 0 {
 		return nil
+	}
+	// Collect all lexical variable declarations (including uninitialized `let api;`)
+	// for clientNames so plain assignments inside nested blocks inherit the owning
+	// binding's scope instead of expiring at the inner block's closing brace.
+	type lexicalDecl struct {
+		name     string
+		declPos  int
+		scopeEnd int
+	}
+	var decls []lexicalDecl
+	varDeclRE := regexp.MustCompile(`(?m)\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)`)
+	for _, m := range varDeclRE.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 || (m[2] < len(inLiteral) && inLiteral[m[2]]) {
+			continue
+		}
+		name := text[m[2]:m[3]]
+		if !clientNames[name] {
+			continue
+		}
+		decls = append(decls, lexicalDecl{
+			name:     name,
+			declPos:  m[2],
+			scopeEnd: scopeEndFor(m[2]),
+		})
 	}
 	// Record non-client declarations and plain reassignments of the same identifier
 	// names so an outer or inner Express router binding (or reassignment back to a
@@ -5838,8 +5900,10 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 	declRE := regexp.MustCompile(`(?m)(?:\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*=[^=>])`)
 	for _, m := range declRE.FindAllStringSubmatchIndex(text, -1) {
 		nameStart, nameEnd := -1, -1
+		isDecl := false
 		if len(m) >= 4 && m[2] >= 0 {
 			nameStart, nameEnd = m[2], m[3]
+			isDecl = true
 		} else if len(m) >= 6 && m[4] >= 0 {
 			nameStart, nameEnd = m[4], m[5]
 		}
@@ -5853,11 +5917,11 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 		if !clientNames[name] {
 			continue
 		}
-		out = append(out, jsClientBinding{
-			name:      name,
-			assignPos: nameStart,
-			scopeEnd:  scopeEndFor(nameStart),
-			isClient:  false,
+		rawAssigns = append(rawAssigns, rawAssign{
+			name:     name,
+			pos:      nameStart,
+			isDecl:   isDecl,
+			isClient: false,
 		})
 	}
 	// Also record function/arrow parameters that shadow a client name within their
@@ -5939,6 +6003,11 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			if !clientNames[p] {
 				continue
 			}
+			decls = append(decls, lexicalDecl{
+				name:     p,
+				declPos:  pm[0],
+				scopeEnd: fnScopeEnd,
+			})
 			out = append(out, jsClientBinding{
 				name:      p,
 				assignPos: pm[0],
@@ -5946,6 +6015,32 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 				isClient:  false,
 			})
 		}
+	}
+	owningScopeEnd := func(name string, pos int) int {
+		bestDeclPos := -1
+		bestScopeEnd := len(text)
+		for _, d := range decls {
+			if d.name != name || d.declPos > pos || pos >= d.scopeEnd {
+				continue
+			}
+			if d.declPos > bestDeclPos {
+				bestDeclPos = d.declPos
+				bestScopeEnd = d.scopeEnd
+			}
+		}
+		return bestScopeEnd
+	}
+	for _, a := range rawAssigns {
+		se := scopeEndFor(a.pos)
+		if !a.isDecl {
+			se = owningScopeEnd(a.name, a.pos)
+		}
+		out = append(out, jsClientBinding{
+			name:      a.name,
+			assignPos: a.pos,
+			scopeEnd:  se,
+			isClient:  a.isClient,
+		})
 	}
 	return out
 }
