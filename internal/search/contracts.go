@@ -994,15 +994,25 @@ func providerRequiresSlashBoundary(p store.HTTPContract) bool {
 }
 
 // providerIsCaseInsensitive reports whether a non-subtree provider framework
-// matches route paths case-insensitively by default (Express, Koa, NestJS).
+// matches route paths case-insensitively by default (Express, Koa, NestJS),
+// honoring explicit `CaseSensitive` opt-ins (e.g. `express.Router({ caseSensitive: true })`).
 func providerIsCaseInsensitive(p store.HTTPContract) bool {
-	return providerIgnoresTrailingSlash(p)
+	if p.Role != ingestcontracts.RoleProvider || p.Subtree || p.CaseSensitive {
+		return false
+	}
+	switch p.Framework {
+	case "express", "koa", "nestjs":
+		return true
+	default:
+		return false
+	}
 }
 
 // providerIgnoresTrailingSlash reports whether a non-subtree provider framework
-// accepts an optional trailing slash on non-root routes by default (Express, Koa, NestJS).
+// accepts an optional trailing slash on non-root routes by default (Express, Koa, NestJS),
+// honoring explicit `StrictTrailingSlash` opt-ins.
 func providerIgnoresTrailingSlash(p store.HTTPContract) bool {
-	if p.Role != ingestcontracts.RoleProvider || p.Subtree {
+	if p.Role != ingestcontracts.RoleProvider || p.Subtree || p.StrictTrailingSlash {
 		return false
 	}
 	switch p.Framework {
@@ -1017,7 +1027,7 @@ func providerGetServesHead(p store.HTTPContract) bool {
 	if p.NoImplicitHead || p.Method != "GET" {
 		return false
 	}
-	return p.Framework == "net/http" || p.Framework == "flask" || p.Framework == "express" || p.Framework == "fastify"
+	return p.Framework == "net/http" || p.Framework == "flask" || p.Framework == "express" || p.Framework == "fastify" || p.Framework == "nestjs"
 }
 
 func exactMethodMatch(p, c store.HTTPContract) (matchKind string, factor float64, ok bool) {

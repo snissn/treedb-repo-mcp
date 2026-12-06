@@ -48,10 +48,12 @@ type HTTPContract struct {
 	FilePath    string   `json:"file_path"`
 	Line        int      `json:"line"` // 1-based inclusive
 	SymbolName  string   `json:"symbol_name,omitempty"`
-	HandlerName string   `json:"handler_name,omitempty"`
-	Confidence     float64  `json:"confidence"` // 0.0 - 1.0
-	Subtree        bool     `json:"subtree,omitempty"`
-	NoImplicitHead bool     `json:"no_implicit_head,omitempty"`
+	HandlerName         string   `json:"handler_name,omitempty"`
+	Confidence          float64  `json:"confidence"` // 0.0 - 1.0
+	Subtree             bool     `json:"subtree,omitempty"`
+	NoImplicitHead      bool     `json:"no_implicit_head,omitempty"`
+	CaseSensitive       bool     `json:"case_sensitive,omitempty"`
+	StrictTrailingSlash bool     `json:"strict_trailing_slash,omitempty"`
 }
 
 // CanonicalContractID builds the canonical HTTP contract identifier
@@ -1699,7 +1701,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					}
 				}
 			}
-			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify"))
+			caseSensitive := false
+			strictTrailingSlash := false
+			if framework == "express" && pat.role == RoleProvider {
+				recv := extractSubmatch(text, m, pat.receiverGrp)
+				caseSensitive, strictTrailingSlash = expressReceiverRoutingFlags(text, inLiteral, recv)
+			}
+			preserveTrailing := pat.role == RoleConsumer || (pat.role == RoleProvider && !isServeMuxProvider && (normLang == "python" || framework == "gin/echo/chi" || framework == "fastify" || strictTrailingSlash))
 			normInput := rawPath
 			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
 				normInput = normalizeFetchURLBackslashes(normInput)
@@ -1809,9 +1817,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					Line:           lineNum,
 					SymbolName:     symName,
 					HandlerName:    handlerName,
-					Confidence:     confidence,
-					Subtree:        subtree,
-					NoImplicitHead: noImplicitHead,
+					Confidence:          confidence,
+					Subtree:             subtree,
+					NoImplicitHead:      noImplicitHead,
+					CaseSensitive:       caseSensitive,
+					StrictTrailingSlash: strictTrailingSlash,
 				}
 				sitePos := matchStart
 				if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] >= 0 {
@@ -5902,6 +5912,57 @@ func isActiveJSHTTPClientBinding(bindings []jsClientBinding, name string, siteOf
 		}
 	}
 	return bestPos >= 0 && bestIsClient
+}
+
+// expressReceiverRoutingFlags inspects same-file Express router/app options
+// (`Router({ caseSensitive: true, strict: true })`, `app.enable('case sensitive routing')`,
+// `app.set('case sensitive routing', true)`, and `strict routing`) for receiver `recv`.
+func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string) (caseSensitive bool, strictSlash bool) {
+	if recv == "" {
+		return false, false
+	}
+	if !strings.Contains(text, "caseSensitive") && !strings.Contains(text, "case sensitive routing") &&
+		!strings.Contains(text, "strict") {
+		return false, false
+	}
+	quoted := regexp.QuoteMeta(recv)
+	ctorRE := regexp.MustCompile(`\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:[A-Za-z_$][\w$]*\.)?Router\s*\(`)
+	for _, loc := range ctorRE.FindAllStringIndex(text, -1) {
+		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+			continue
+		}
+		if args, ok := scanBalancedCallArgs(text, loc[1]); ok {
+			segs := splitTopLevelComma(args)
+			if len(segs) >= 1 {
+				optArg := strings.TrimSpace(segs[0])
+				if val, known := parseJSObjectBoolProp(optArg, "caseSensitive"); known {
+					caseSensitive = val
+				}
+				if val, known := parseJSObjectBoolProp(optArg, "strict"); known {
+					strictSlash = val
+				}
+			}
+		}
+	}
+	if strings.Contains(text, "case sensitive routing") {
+		enableCSRE := regexp.MustCompile(`\b` + quoted + `\.(?:enable\(\s*['"]case sensitive routing['"]\s*\)|set\(\s*['"]case sensitive routing['"]\s*,\s*true\s*\))`)
+		for _, loc := range enableCSRE.FindAllStringIndex(text, -1) {
+			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+				continue
+			}
+			caseSensitive = true
+		}
+	}
+	if strings.Contains(text, "strict routing") {
+		enableSRRE := regexp.MustCompile(`\b` + quoted + `\.(?:enable\(\s*['"]strict routing['"]\s*\)|set\(\s*['"]strict routing['"]\s*,\s*true\s*\))`)
+		for _, loc := range enableSRRE.FindAllStringIndex(text, -1) {
+			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+				continue
+			}
+			strictSlash = true
+		}
+	}
+	return caseSensitive, strictSlash
 }
 
 // findFastifyInstanceNames collects variable names constructed via

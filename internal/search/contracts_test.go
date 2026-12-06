@@ -910,4 +910,35 @@ fetch('/USERS');
 		t.Fatalf("expected LookupContract(GET /users) to find mixed-case consumer /USERS + bridge, err=%v p=%+v c=%+v b=%+v",
 			err, ercLookup.Providers, ercLookup.Consumers, ercLookup.Bridges)
 	}
+
+	// Explicit Express `caseSensitive: true` prevents bridging `/Users` to `/users`.
+	expCaseSensStore := openContractSearchStore(t)
+	if err := expCaseSensStore.ReplaceFileContracts("cs.js", ingestcontracts.ExtractHTTPFromSource("javascript", "cs.js", []byte(`
+const router = express.Router({ caseSensitive: true });
+router.get('/Users', listUsers);
+fetch('/users');
+`))); err != nil {
+		t.Fatalf("store express caseSensitive contracts: %v", err)
+	}
+	ecsReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/ecs", Store: expCaseSensStore}}, search.CrossRepoMatchOptions{})
+	if err != nil || len(ecsReport.Bridges) != 0 {
+		t.Fatalf("expected 0 bridges for express.Router({ caseSensitive: true }) /Users vs /users, err=%v bridges=%+v", err, ecsReport.Bridges)
+	}
+
+	// NestJS GET providers implicitly serve HEAD requests (default Express adapter).
+	nestHeadStore := openContractSearchStore(t)
+	if err := nestHeadStore.ReplaceFileContracts("health.ts", ingestcontracts.ExtractHTTPFromSource("typescript", "health.ts", []byte(`
+@Controller('/health')
+class HealthController {
+	@Get()
+	status() {}
+}
+fetch('/health', { method: 'HEAD' });
+`))); err != nil {
+		t.Fatalf("store nestjs head contracts: %v", err)
+	}
+	nhReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/nest", Store: nestHeadStore}}, search.CrossRepoMatchOptions{Method: "HEAD"})
+	if err != nil || len(nhReport.Bridges) != 1 {
+		t.Fatalf("expected 1 NestJS GET->HEAD bridge, err=%v bridges=%+v", err, nhReport.Bridges)
+	}
 }
