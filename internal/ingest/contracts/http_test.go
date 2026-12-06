@@ -2004,4 +2004,27 @@ fastify.register(async function (f) {
 	if ftgGot := ExtractHTTPFromSource("javascript", "fastify_getter.js", fastifyTernaryGetter); len(ftgGot) != 0 {
 		t.Fatalf("Fastify getter prefix with ternary colon must not emit unprefixed /users, got %+v", ftgGot)
 	}
+
+	// Express 4 inline regex constraint `:id([0-9]+)` normalizes to `/users/{param}`.
+	expressParamConstraint := []byte(`app.get('/users/:id([0-9]+)', getUser);`)
+	epcParamGot := ExtractHTTPFromSource("javascript", "express_param_re.js", expressParamConstraint)
+	if len(epcParamGot) != 1 || epcParamGot[0].Path != "/users/{param}" {
+		t.Fatalf("expected Express :id([0-9]+) -> /users/{param}, got %+v", epcParamGot)
+	}
+
+	// Go plain router reassignment `api = other` propagates `other`'s group prefix.
+	goPlainAssign := []byte(`
+package main
+
+func register(r *gin.Engine) {
+	api := r.Group("/v1")
+	other := r.Group("/v2")
+	api = other
+	api.GET("/users", listUsers)
+}
+`)
+	gpaGot := ExtractHTTPFromSource("go", "plain_assign.go", goPlainAssign)
+	if len(gpaGot) != 1 || gpaGot[0].ContractID != "http::GET::/v2/users" {
+		t.Fatalf("expected api = other to propagate /v2 -> /v2/users, got %+v", gpaGot)
+	}
 }

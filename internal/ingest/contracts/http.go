@@ -219,9 +219,11 @@ func NormalizeHTTPPath(raw string) (string, []string) {
 	})
 
 	// Normalize balanced brace-delimited route parameters with regex quantifiers
-	// (e.g. Chi `/users/{id:[0-9]{1,6}}` -> `/users/{id}`) before pathParamRE so
-	// nested `{m,n}` quantifiers do not leave a stray trailing `}`.
+	// (e.g. Chi `/users/{id:[0-9]{1,6}}` -> `/users/{id}`) and Express 4 inline
+	// parenthesized parameter constraints (e.g. `/users/:id([0-9]+)` -> `/users/:id`)
+	// before pathParamRE so constraints do not remain as literal path suffixes.
 	p = stripBalancedBraceParamConstraints(p)
+	p = stripExpressColonParamConstraints(p)
 
 	var paramNames []string
 	p = pathParamRE.ReplaceAllStringFunc(p, func(m string) string {
@@ -332,6 +334,58 @@ func stripBalancedBraceParamConstraints(p string) string {
 				b.WriteByte('}')
 				i = closeIdx + 1
 				continue
+			}
+		}
+		b.WriteByte(p[i])
+		i++
+	}
+	return b.String()
+}
+
+// stripExpressColonParamConstraints strips Express 4 parenthesized regex
+// constraints immediately following `:paramName` (e.g. `/users/:id([0-9]+)` ->
+// `/users/:id`) in a single O(N) pass.
+func stripExpressColonParamConstraints(p string) string {
+	if !strings.Contains(p, ":") || !strings.Contains(p, "(") {
+		return p
+	}
+	n := len(p)
+	stack := make([]int, 0, 8)
+	matchClose := make(map[int]int)
+	for i := 0; i < n; {
+		if p[i] == '\\' && i+1 < n {
+			i += 2
+			continue
+		}
+		switch p[i] {
+		case '(':
+			stack = append(stack, i)
+		case ')':
+			if len(stack) > 0 {
+				openIdx := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				matchClose[openIdx] = i
+			}
+		}
+		i++
+	}
+	if len(matchClose) == 0 {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for i := 0; i < n; {
+		if p[i] == ':' && i+1 < n && isGoIdentStart(p[i+1]) {
+			j := i + 2
+			for j < n && isGoIdentPart(p[j]) {
+				j++
+			}
+			if j < n && p[j] == '(' {
+				if closeIdx, ok := matchClose[j]; ok {
+					b.WriteString(p[i:j])
+					i = closeIdx + 1
+					continue
+				}
 			}
 		}
 		b.WriteByte(p[i])
@@ -2350,6 +2404,7 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 		isFuncParam   bool
 		resetName     string
 		resetStart    int
+		resetRHSStart int
 		resetIsDecl   bool
 		resetScopeEnd int
 		match         []int
@@ -2411,11 +2466,12 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 				continue
 			}
 			events = append(events, groupEvent{
-				pos:         opStart,
-				isReset:     true,
-				resetName:   name,
-				resetStart:  nameStart,
-				resetIsDecl: text[opStart:opEnd] == ":=" || isGoVarDeclBefore(text, nameStart),
+				pos:           opStart,
+				isReset:       true,
+				resetName:     name,
+				resetStart:    nameStart,
+				resetRHSStart: rhsStart,
+				resetIsDecl:   text[opStart:opEnd] == ":=" || isGoVarDeclBefore(text, nameStart),
 			})
 		}
 
@@ -2469,6 +2525,7 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 				localScopeEnd = findEnclosingGoBlockEnd(text, inLiteral, ev.resetStart)
 			}
 			isDyn := false
+			resetPrefix := ""
 			if ev.isFuncParam {
 				hasActiveOuter := false
 				for i := len(bindings) - 1; i >= 0; i-- {
@@ -2482,9 +2539,33 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 					continue
 				}
 				isDyn = true
+			} else if ev.resetRHSStart > 0 && ev.resetRHSStart < len(text) {
+				// If RHS is a plain identifier referencing a tracked router
+				// variable (e.g. `api = other`), propagate its active prefix/dynamic
+				// state rather than falsely resetting to an empty prefix.
+				rhsEnd := ev.resetRHSStart
+				for rhsEnd < len(text) && (isGoIdentPart(text[rhsEnd]) || text[rhsEnd] == '.') {
+					rhsEnd++
+				}
+				afterRHS := rhsEnd
+				for afterRHS < len(text) && (text[afterRHS] == ' ' || text[afterRHS] == '\t') {
+					afterRHS++
+				}
+				if rhsEnd > ev.resetRHSStart && (afterRHS >= len(text) || text[afterRHS] == '\n' || text[afterRHS] == '\r' || text[afterRHS] == ';' || text[afterRHS] == '}') {
+					rhsName := text[ev.resetRHSStart:rhsEnd]
+					for i := len(bindings) - 1; i >= 0; i-- {
+						prev := bindings[i]
+						if prev.name == rhsName && prev.assignPos <= ev.pos && ev.pos <= prev.scopeEnd {
+							resetPrefix = prev.prefix
+							isDyn = prev.dynamic
+							break
+						}
+					}
+				}
 			}
 			b := goRouterGroupBinding{
 				name:      ev.resetName,
+				prefix:    resetPrefix,
 				assignPos: ev.pos,
 				scopeEnd:  localScopeEnd,
 				dynamic:   isDyn,
