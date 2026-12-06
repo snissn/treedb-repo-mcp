@@ -704,8 +704,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 
 			if pat.framework == "nestjs" && len(nestScopes) > 0 {
-				if prefix, ok := enclosingNestPrefix(nestScopes, m[0]); ok && prefix != "" {
-					rawPath = joinRoutePrefix(prefix, rawPath)
+				if sc, ok := enclosingNestPrefix(nestScopes, m[0]); ok {
+					if sc.dynamic {
+						continue
+					}
+					if sc.prefix != "" {
+						rawPath = joinRoutePrefix(sc.prefix, rawPath)
+					}
 				}
 			}
 			if normLang == "python" && pat.role == RoleProvider && len(pyRouterPrefixes) > 0 {
@@ -1691,9 +1696,10 @@ func resolvePythonConstVerbs(text, ident string) []string {
 }
 
 type nestControllerScope struct {
-	start  int
-	end    int
-	prefix string
+	start   int
+	end     int
+	prefix  string
+	dynamic bool
 }
 
 func findNestControllerScopes(text string, inLiteral []bool) []nestControllerScope {
@@ -1710,8 +1716,8 @@ func findNestControllerScopes(text string, inLiteral []bool) []nestControllerSco
 		if !ok {
 			continue
 		}
-		prefix := extractNestControllerPrefix(args)
-		if prefix == "" {
+		prefix, dynamic := extractNestControllerPrefix(args)
+		if prefix == "" && !dynamic {
 			continue
 		}
 		afterDecorator := loc[1] + len(args) + 1
@@ -1756,35 +1762,41 @@ func findNestControllerScopes(text string, inLiteral []bool) []nestControllerSco
 			bodyEnd = len(text)
 		}
 		scopes = append(scopes, nestControllerScope{
-			start:  bodyStart,
-			end:    bodyEnd,
-			prefix: prefix,
+			start:   bodyStart,
+			end:     bodyEnd,
+			prefix:  prefix,
+			dynamic: dynamic,
 		})
 	}
 	return scopes
 }
 
-func extractNestControllerPrefix(args string) string {
+func extractNestControllerPrefix(args string) (string, bool) {
 	args = strings.TrimSpace(args)
 	if args == "" {
-		return ""
+		return "", false
 	}
 	if m := nestDirectPathRE.FindStringSubmatch(args); len(m) >= 2 {
-		return strings.TrimSpace(m[1])
+		return strings.TrimSpace(m[1]), false
 	}
 	if m := nestObjPathPropRE.FindStringSubmatch(args); len(m) >= 2 {
-		return strings.TrimSpace(m[1])
+		return strings.TrimSpace(m[1]), false
 	}
-	return ""
+	// An options object without a `path` property (e.g. `@Controller({ host: 'api.example.com' })`)
+	// defines an empty prefix rather than an unresolved dynamic prefix.
+	if strings.HasPrefix(args, "{") && !strings.Contains(args, "path") {
+		return "", false
+	}
+	return "", true
 }
 
-func enclosingNestPrefix(scopes []nestControllerScope, offset int) (string, bool) {
+func enclosingNestPrefix(scopes []nestControllerScope, offset int) (nestControllerScope, bool) {
 	for _, sc := range scopes {
 		if offset >= sc.start && offset <= sc.end {
-			return sc.prefix, true
+			return sc, true
 		}
 	}
-	return "", false
+	return nestControllerScope{}, false
 }
 
 func joinRoutePrefix(prefix, sub string) string {
@@ -2380,15 +2392,41 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 			continue
 		}
 		mountPrefix, staticPrefix := parseStaticJSStringLiteral(first)
-		for _, seg := range segs[1:] {
+		if staticPrefix {
+			for _, seg := range segs[1:] {
+				cand := strings.TrimSpace(seg)
+				if !jsIdentRE.MatchString(cand) || !isRouterCandidate(cand) {
+					continue
+				}
+				mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
+					parent:      parentName,
+					mountPrefix: mountPrefix,
+				})
+			}
+			continue
+		}
+		if isLikelyExpressDynamicPathArg(first) {
+			for _, seg := range segs[1:] {
+				cand := strings.TrimSpace(seg)
+				if !jsIdentRE.MatchString(cand) || !isRouterCandidate(cand) {
+					continue
+				}
+				mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
+					parent:  parentName,
+					dynamic: true,
+				})
+			}
+			continue
+		}
+		// Pathless middleware + router mount (e.g. `app.use(auth, router)` or
+		// `app.use(cors(), routerA, routerB)`): mounts each router candidate at `/`.
+		for _, seg := range segs {
 			cand := strings.TrimSpace(seg)
 			if !jsIdentRE.MatchString(cand) || !isRouterCandidate(cand) {
 				continue
 			}
 			mountsByTarget[cand] = append(mountsByTarget[cand], mountEdge{
-				parent:      parentName,
-				mountPrefix: mountPrefix,
-				dynamic:     !staticPrefix,
+				parent: parentName,
 			})
 		}
 	}
@@ -2446,6 +2484,36 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 		return nil
 	}
 	return resolved
+}
+
+// isLikelyExpressDynamicPathArg distinguishes a dynamic Express mount path
+// argument (template literal, concatenation, regex, path array, or path/prefix
+// variable) from a pathless middleware argument such as `auth` or `cors()`.
+func isLikelyExpressDynamicPathArg(arg string) bool {
+	s := strings.TrimSpace(arg)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "[") {
+		return true
+	}
+	if strings.Contains(s, "`") || strings.Contains(s, "+") {
+		return true
+	}
+	// Bare identifier or member access (e.g. `API_PREFIX`, `cfg.basePath`):
+	// treat as a dynamic mount path if its name indicates a path/prefix/route
+	// rather than a middleware/router identifier.
+	if !strings.Contains(s, "(") && !strings.Contains(s, "=>") && !strings.HasPrefix(s, "function") {
+		lower := strings.ToLower(s)
+		if !strings.Contains(lower, "router") {
+			for _, kw := range []string{"prefix", "path", "base", "mount", "route", "url", "endpoint", "version"} {
+				if strings.Contains(lower, kw) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 type pythonRouterPrefix struct {

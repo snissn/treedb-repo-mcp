@@ -1118,3 +1118,68 @@ fetch('/valid', { method: 'POST', headers: {} });
 		}
 	}
 }
+
+func TestExtractHTTP_ExpressPathlessMiddlewareAndDynamicNestJSPrefix(t *testing.T) {
+	jsSrc := []byte(`
+const router = express.Router();
+router.get('/users', listUsers);
+app.use(auth, router);
+
+const mwRouter = express.Router();
+mwRouter.post('/items', createItem);
+app.use(cors(), rateLimit(), mwRouter);
+
+const dynRouter = express.Router();
+dynRouter.get('/hidden', hiddenHandler);
+app.use(API_PREFIX, dynRouter);
+`)
+	jsGot := ExtractHTTPFromSource("javascript", "app.js", jsSrc)
+	jsByID := make(map[string]HTTPContract, len(jsGot))
+	for _, c := range jsGot {
+		jsByID[c.ContractID] = c
+	}
+	if _, ok := jsByID["http::GET::/users"]; !ok {
+		t.Fatalf("expected pathless middleware-mounted GET /users, got %+v", jsGot)
+	}
+	if _, ok := jsByID["http::POST::/items"]; !ok {
+		t.Fatalf("expected pathless middleware-mounted POST /items, got %+v", jsGot)
+	}
+	if _, bad := jsByID["http::GET::/hidden"]; bad {
+		t.Fatalf("dynamic API_PREFIX mount must not emit unprefixed /hidden: %+v", jsGot)
+	}
+
+	tsSrc := []byte(`
+const API_PREFIX = 'v1';
+
+@Controller(API_PREFIX)
+class DynamicUsersController {
+	@Get('users')
+	list() {}
+}
+
+@Controller({ path: dynPath })
+class DynamicObjController {
+	@Post('orders')
+	create() {}
+}
+
+@Controller()
+class RootController {
+	@Get('health')
+	health() {}
+}
+`)
+	tsGot := ExtractHTTPFromSource("typescript", "users.controller.ts", tsSrc)
+	tsByID := make(map[string]HTTPContract, len(tsGot))
+	for _, c := range tsGot {
+		tsByID[c.ContractID] = c
+	}
+	if _, ok := tsByID["http::GET::/health"]; !ok {
+		t.Fatalf("expected empty @Controller() GET /health, got %+v", tsGot)
+	}
+	for _, bad := range []string{"http::GET::/users", "http::POST::/orders"} {
+		if _, found := tsByID[bad]; found {
+			t.Fatalf("dynamic @Controller prefix must not emit unprefixed %s: %+v", bad, tsGot)
+		}
+	}
+}
