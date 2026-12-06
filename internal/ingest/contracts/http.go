@@ -906,7 +906,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				} else if strings.HasSuffix(trimmedRaw, "/") {
 					subtree = true
 				}
-			} else if pat.framework == "gin/echo/chi" && pat.role == RoleProvider {
+			} else if (pat.framework == "gin/echo/chi" || framework == "fastify") && pat.role == RoleProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
 				if cm := ginCatchAllRE.FindStringSubmatch(trimmedRaw); len(cm) == 3 {
 					prefixRaw := cm[1]
@@ -2525,7 +2525,7 @@ func extractStaticGoStringArg(text string, startPos int) (string, bool) {
 				if !isCompleteCallArg(text, j+1) {
 					return "", false
 				}
-				return text[i+1 : j], true
+				return decodeRouteLiteralEscapes(text[i+1 : j]), true
 			}
 			j++
 		}
@@ -2536,7 +2536,7 @@ func extractStaticGoStringArg(text string, startPos int) (string, bool) {
 				if !isCompleteCallArg(text, j+1) {
 					return "", false
 				}
-				return text[i+1 : j], true
+				return decodeRouteLiteralEscapes(text[i+1 : j]), true
 			}
 			j++
 		}
@@ -3071,7 +3071,7 @@ func parseStaticGoStringLiteral(expr string) (string, bool) {
 				if i != len(s)-1 {
 					return "", false
 				}
-				return s[1:i], true
+				return decodeRouteLiteralEscapes(s[1:i]), true
 			}
 			i++
 		}
@@ -3802,7 +3802,9 @@ func parseStaticPythonStringLiteral(s string) (string, bool) {
 	if len(s) < 2 {
 		return "", false
 	}
+	isRaw := false
 	if s[0] == 'r' || s[0] == 'R' {
+		isRaw = true
 		s = s[1:]
 		if len(s) < 2 {
 			return "", false
@@ -3823,7 +3825,11 @@ func parseStaticPythonStringLiteral(s string) (string, bool) {
 				if i+3 != len(s) {
 					return "", false
 				}
-				return s[3:i], true
+				val := s[3:i]
+				if !isRaw {
+					val = decodeRouteLiteralEscapes(val)
+				}
+				return val, true
 			}
 			i++
 		}
@@ -3842,7 +3848,11 @@ func parseStaticPythonStringLiteral(s string) (string, bool) {
 			if i+1 != len(s) {
 				return "", false
 			}
-			return s[1:i], true
+			val := s[1:i]
+			if !isRaw {
+				val = decodeRouteLiteralEscapes(val)
+			}
+			return val, true
 		}
 		i++
 	}

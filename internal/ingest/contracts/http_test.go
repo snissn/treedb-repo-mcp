@@ -1788,4 +1788,32 @@ app.use(d, router3);
 	if _, bad := epcByID["http::GET::/hidden"]; bad {
 		t.Fatalf("dynamic const d = computeMount() must not emit unprefixed /hidden: %+v", epcGot)
 	}
+
+	pyEscPrefix := []byte(`
+router = APIRouter(prefix='/\u00761')
+@router.get('/users')
+def list_users():
+    return []
+`)
+	if pyEscGot := ExtractHTTPFromSource("python", "esc.py", pyEscPrefix); len(pyEscGot) != 1 || pyEscGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected decoded Python prefix /v1/users, got %+v", pyEscGot)
+	}
+
+	fastifyWild := []byte(`
+fastify.get('/files/*', serveFiles);
+fastify.register(async function (app) {
+	app.get('/docs/*', serveDocs);
+}, { prefix: '/v1' });
+`)
+	fwGot := ExtractHTTPFromSource("javascript", "fw.js", fastifyWild)
+	fwByPath := make(map[string]HTTPContract, len(fwGot))
+	for _, c := range fwGot {
+		fwByPath[c.Path] = c
+	}
+	if c, ok := fwByPath["/files"]; !ok || !c.Subtree {
+		t.Fatalf("expected Fastify /files/* -> Subtree=true Path='/files', got %+v", fwGot)
+	}
+	if c, ok := fwByPath["/v1/docs"]; !ok || !c.Subtree || c.Framework != "fastify" {
+		t.Fatalf("expected Fastify plugin /docs/* -> Subtree=true Path='/v1/docs', got %+v", fwGot)
+	}
 }
