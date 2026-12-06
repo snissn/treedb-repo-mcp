@@ -1669,4 +1669,17 @@ fastify.register(async function (fastify) {
 	if len(nofGot) != 1 || nofGot[0].Path != "/v1/users" || nofGot[0].Framework != "fastify" {
 		t.Fatalf("nested optionless Fastify plugin must inherit outer /v1 prefix, got %+v", nofGot)
 	}
+
+	fastifyGetterPrefix := []byte(`
+fastify.register(async function (fastify) {
+	fastify.get('/users', listUsers);
+}, { get prefix() { return '/v1'; } });
+fastify.register(async function (fastify) {
+	fastify.get('/items', listItems);
+}, { prefix: '/v1', get prefix() { return '/v2'; } });
+`)
+	fgGot := ExtractHTTPFromSource("javascript", "fastify_getter.js", fastifyGetterPrefix)
+	if len(fgGot) != 0 {
+		t.Fatalf("Fastify getter prefix accessor must leave prefix unresolved and omit routes, got %+v", fgGot)
+	}
 }

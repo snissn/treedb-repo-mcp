@@ -2152,7 +2152,7 @@ func extractNestControllerPrefix(args string) (string, bool) {
 			}
 			colon := strings.IndexByte(seg, ':')
 			if colon < 0 {
-				if seg == "path" {
+				if seg == "path" || isJSAccessorForKey(seg, "path") {
 					dynamic = true
 					hasPrefix = false
 					prefix = ""
@@ -3201,7 +3201,7 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 		}
 		colon := strings.IndexByte(seg, ':')
 		if colon < 0 {
-			if seg == "prefix" {
+			if seg == "prefix" || isJSAccessorForKey(seg, "prefix") {
 				dynamic = true
 				hasPrefix = false
 				prefix = ""
@@ -3251,6 +3251,43 @@ func extractFastifyRegisterPrefix(optsExpr string) (string, bool) {
 		return prefix, false
 	}
 	return "", false
+}
+
+func isJSAccessorForKey(seg, targetKey string) bool {
+	s := strings.TrimSpace(seg)
+	var rest string
+	switch {
+	case strings.HasPrefix(s, "get") && len(s) > 3 && (s[3] == ' ' || s[3] == '\t' || s[3] == '\n'):
+		rest = strings.TrimSpace(s[3:])
+	case strings.HasPrefix(s, "set") && len(s) > 3 && (s[3] == ' ' || s[3] == '\t' || s[3] == '\n'):
+		rest = strings.TrimSpace(s[3:])
+	case strings.HasPrefix(s, "async") && len(s) > 5 && (s[5] == ' ' || s[5] == '\t' || s[5] == '\n'):
+		rest = strings.TrimSpace(s[5:])
+	default:
+		return false
+	}
+	if rest == "" {
+		return false
+	}
+	if rest[0] == '[' {
+		closeIdx := strings.IndexByte(rest, ']')
+		if closeIdx < 0 {
+			return true
+		}
+		inner := strings.TrimSpace(rest[1:closeIdx])
+		key, ok := parseStaticJSStringLiteral(inner)
+		return !ok || key == targetKey
+	}
+	if rest[0] == '\'' || rest[0] == '"' {
+		q := rest[0]
+		end := skipJSString(rest, 0)
+		return end >= 2 && rest[end-1] == q && rest[1:end-1] == targetKey
+	}
+	end := 0
+	for end < len(rest) && isIdentPart(rest[end]) {
+		end++
+	}
+	return end > 0 && rest[:end] == targetKey
 }
 
 // enclosingFastifyPrefixForReceiver resolves the Fastify plugin prefix chain
