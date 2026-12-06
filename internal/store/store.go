@@ -121,6 +121,7 @@ type Store struct {
 	syncStatePersistedAt map[string]time.Time
 	codeGraphMu          sync.RWMutex
 	reachBuildMu         sync.Mutex
+	nativeReachGen       atomic.Uint64
 	maintainMu           sync.Mutex
 	leafPackUnsupported  atomic.Bool
 

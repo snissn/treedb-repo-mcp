@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
@@ -39,7 +38,6 @@ const (
 var (
 	nativeCGMetaDocID      = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'd', 'y'}
 	nativeCGReachMetaDocID = []byte{'m', nativeCGSep, 'r', 'e', 'a', 'c', 'h'}
-	nativeReachGen         atomic.Uint64
 )
 
 // NativeCodeGraphEdge is a compact, zero-JSON AST call-graph edge stored
@@ -674,7 +672,18 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
-	nativeReachGen.Add(1)
+	s.nativeReachGen.Add(1)
+
+	// Invalidate precomputed reach index readiness BEFORE mutating adjacency
+	// records so an interrupted or failed sync leaves readers on live-BFS
+	// fallback and ensures the next sync rebuilds the reach index.
+	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+		return fmt.Errorf("check native reach readiness marker: %w", err)
+	} else if found {
+		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			return fmt.Errorf("invalidate native reach readiness marker: %w", err)
+		}
+	}
 
 	oldIDs, err := s.collectNativeParentOwnedIDs(cleanupParents)
 	if err != nil {
@@ -788,11 +797,6 @@ func (s *Store) ReplaceFileCodeGraphEdgesBatch(updates map[string][]NativeCodeGr
 			return err
 		}
 	}
-	// Invalidate precomputed reach index marker so readers never observe stale
-	// reach entries after incremental edge mutations.
-	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err == nil && found {
-		_, _ = s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID})
-	}
 	return nil
 }
 
@@ -866,7 +870,7 @@ func (s *Store) ClearNativeCodeGraph() error {
 	if s == nil || s.CodeGraphAdj == nil || s.readOnly {
 		return nil
 	}
-	nativeReachGen.Add(1)
+	s.nativeReachGen.Add(1)
 	const batchSize = 4096
 	for {
 		ids := make([][]byte, 0, batchSize)
@@ -1269,7 +1273,18 @@ func (s *Store) ClearCodeGraphReachIndex() error {
 	}
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
-	nativeReachGen.Add(1)
+	s.nativeReachGen.Add(1)
+
+	// Invalidate precomputed reach index readiness BEFORE mutating adjacency
+	// records so an interrupted or failed sync leaves readers on live-BFS
+	// fallback and ensures the next sync rebuilds the reach index.
+	if _, found, err := getIntoWithRetry(s.CodeGraphAdj, nativeCGReachMetaDocID); err != nil {
+		return fmt.Errorf("check native reach readiness marker: %w", err)
+	} else if found {
+		if _, err := s.CodeGraphAdj.DeleteBatch([][]byte{nativeCGReachMetaDocID}); err != nil {
+			return fmt.Errorf("invalidate native reach readiness marker: %w", err)
+		}
+	}
 	return s.deleteAllReachRecordsLocked()
 }
 
@@ -1560,7 +1575,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCap(maxEntriesPerSymbol int) (Nati
 	// Step 1: Hide and purge any stale reach records before streaming fresh
 	// batches so readers never observe partial or stale reach entries.
 	s.codeGraphMu.Lock()
-	startGen := nativeReachGen.Load()
+	startGen := s.nativeReachGen.Load()
 	if err := s.deleteAllReachRecordsLocked(); err != nil {
 		s.codeGraphMu.Unlock()
 		return stats, err
@@ -1585,7 +1600,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCap(maxEntriesPerSymbol int) (Nati
 		// Step 2: Discover the next bounded batch of distinct callees and build
 		// their depth-1/2/3 reach records directly from TreeDB under RLock.
 		s.codeGraphMu.RLock()
-		if nativeReachGen.Load() != startGen {
+		if s.nativeReachGen.Load() != startGen {
 			s.codeGraphMu.RUnlock()
 			return NativeReachStats{}, nil
 		}
@@ -1656,7 +1671,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCap(maxEntriesPerSymbol int) (Nati
 			}
 
 			s.codeGraphMu.Lock()
-			if nativeReachGen.Load() != startGen {
+			if s.nativeReachGen.Load() != startGen {
 				s.codeGraphMu.Unlock()
 				return NativeReachStats{}, nil
 			}
@@ -1678,7 +1693,7 @@ func (s *Store) RebuildCodeGraphReachIndexWithCap(maxEntriesPerSymbol int) (Nati
 	// Step 4: Publish readiness marker atomically; abort if edges mutated concurrently.
 	s.codeGraphMu.Lock()
 	defer s.codeGraphMu.Unlock()
-	if nativeReachGen.Load() != startGen {
+	if s.nativeReachGen.Load() != startGen {
 		return NativeReachStats{}, nil
 	}
 	metaPayload := binary.AppendUvarint([]byte{nativeCGReachVersion}, uint64(maxEntriesPerSymbol))
