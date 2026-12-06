@@ -966,6 +966,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 
 			symName := resolveSymbolName(normLang, pat.role, lineNum, handlerName, lines, sortedSyms)
 
+			if normLang == "python" && pat.role == RoleProvider && framework == "fastapi/flask" {
+				recv := extractPythonDecoratorReceiver(text, matchStart)
+				if fw := inferPythonWebFramework(text, inLiteral, recv); fw != "" {
+					framework = fw
+				}
+			}
+
 			for _, method := range methods {
 				method = NormalizeHTTPMethod(method)
 				cid := CanonicalContractID(method, normPath)
@@ -3032,7 +3039,9 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 			}
 			continue
 		}
-		if isLikelyExpressDynamicPathArg(first) {
+		var firstTargets []string
+		collectExpressMountTargets(first, isRouterCandidate, &firstTargets, 0)
+		if len(firstTargets) == 0 && isLikelyExpressDynamicPathArg(first) {
 			for _, seg := range segs[1:] {
 				var targets []string
 				collectExpressMountTargets(seg, isRouterCandidate, &targets, 0)
@@ -4071,4 +4080,41 @@ func extractPythonDecoratorReceiver(text string, matchStart int) string {
 		return ""
 	}
 	return text[start:end]
+}
+
+// inferPythonWebFramework distinguishes Flask vs FastAPI for ambiguous verb
+// decorators (`@app.get(...)`, `@bp.get(...)`) so Flask's implicit GET->HEAD
+// semantics are preserved without granting FastAPI routes the same behavior.
+func inferPythonWebFramework(text string, inLiteral []bool, recv string) string {
+	if recv != "" {
+		quoted := regexp.QuoteMeta(recv)
+		ctorRE := regexp.MustCompile(`(?m)^[ \t]*` + quoted + `\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?(Flask|Blueprint|FastAPI|APIRouter)\s*\(`)
+		sawFlask, sawFastAPI := false, false
+		for _, m := range ctorRE.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) < 4 || (m[0] < len(inLiteral) && inLiteral[m[0]]) {
+				continue
+			}
+			switch text[m[2]:m[3]] {
+			case "Flask", "Blueprint":
+				sawFlask = true
+			case "FastAPI", "APIRouter":
+				sawFastAPI = true
+			}
+		}
+		if sawFlask && !sawFastAPI {
+			return "flask"
+		}
+		if sawFastAPI && !sawFlask {
+			return "fastapi"
+		}
+	}
+	hasFlaskImport := regexp.MustCompile(`(?m)^[ \t]*(?:from\s+flask\b|import\s+flask\b)`).MatchString(text)
+	hasFastAPIImport := regexp.MustCompile(`(?m)^[ \t]*(?:from\s+fastapi\b|import\s+fastapi\b)`).MatchString(text)
+	if hasFlaskImport && !hasFastAPIImport {
+		return "flask"
+	}
+	if hasFastAPIImport && !hasFlaskImport {
+		return "fastapi"
+	}
+	return ""
 }

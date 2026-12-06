@@ -1921,4 +1921,32 @@ app.get('/health', healthHandler);
 	if esGot := ExtractHTTPFromSource("javascript", "shadow.js", expressShadow); len(esGot) != 0 {
 		t.Fatalf("shadowed Express receiver must not fabricate /admin/health, got %+v", esGot)
 	}
+
+	// Express pathless middleware array as first of multiple arguments preserves parent prefix.
+	expressArrFirst := []byte(`
+const app = express.Router();
+const router = express.Router();
+server.use('/v1', app);
+app.use([router], auth);
+router.get('/users', listUsers);
+`)
+	eafGot := ExtractHTTPFromSource("javascript", "arr_first.js", expressArrFirst)
+	if len(eafGot) != 1 || eafGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected app.use([router], auth) to preserve /v1 prefix -> /v1/users, got %+v", eafGot)
+	}
+
+	// Flask verb decorator (@app.get) must be labeled "flask" (not "fastapi/flask")
+	// so implicit GET->HEAD matching applies to Flask without affecting FastAPI.
+	flaskVerb := []byte(`
+from flask import Flask
+app = Flask(__name__)
+
+@app.get('/health')
+def health():
+    return 'ok'
+`)
+	fvGot := ExtractHTTPFromSource("python", "flask_verb.py", flaskVerb)
+	if len(fvGot) != 1 || fvGot[0].Framework != "flask" {
+		t.Fatalf("expected Flask @app.get framework='flask', got %+v", fvGot)
+	}
 }
