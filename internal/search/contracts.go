@@ -126,7 +126,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	normPath := qPath
 	isConcreteURLQuery := false
 	if !isCanonicalID {
-		if strings.Contains(qPath, "://") || strings.HasPrefix(qPath, "//") {
+		if ingestcontracts.HasLeadingHTTPURLScheme(qPath) || strings.HasPrefix(qPath, "//") {
 			normPath, _ = ingestcontracts.NormalizeHTTPURL(qPath)
 			isConcreteURLQuery = true
 		} else {
@@ -175,6 +175,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	hasExactSubtreeProvider := false
 	hasImplicitHeadProvider := false
 	hasTrailingSlashInsensitiveProvider := false
+	hasTrimmedSlashInsensitiveProvider := false
 	var deferredExactHeadConsumers []ContractEndpoint
 	trimmedNormPath := ""
 	if len(normPath) > 1 && strings.HasSuffix(normPath, "/") {
@@ -233,6 +234,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
 				}
+				hasTrimmedSlashInsensitiveProvider = true
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 			for _, cand := range trimmedParamCandidates {
@@ -300,6 +302,9 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				if providerGetServesHead(r) {
 					hasImplicitHeadProvider = true
 				}
+				if trimmedNormPath != "" && providerIgnoresTrailingSlash(r) {
+					hasTrimmedSlashInsensitiveProvider = true
+				}
 				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 			}
 			return true, nil
@@ -316,7 +321,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 
 	// Reverse trailing-slash consumer lookup: when querying a non-root route
 	// served by a trailing-slash-insensitive provider (e.g. Express `/users`),
-	// include consumers calling `/users/`.
+	// include consumers calling `/users/`, and vice versa when querying `/users/`.
 	if hasTrailingSlashInsensitiveProvider && normPath != "/" && !strings.HasSuffix(normPath, "/") {
 		slashPath := normPath + "/"
 		for _, rs := range stores {
@@ -324,6 +329,23 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				continue
 			}
 			cRecs, cErr := rs.Store.LookupContractsByPath(slashPath, ingestcontracts.RoleConsumer)
+			if cErr != nil {
+				return res, cErr
+			}
+			for _, r := range cRecs {
+				if !methodMatchesQuery(r, normMethod) && !(normMethod == "GET" && hasImplicitHeadProvider && r.Method == "HEAD") {
+					continue
+				}
+				addConsumer(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+			}
+		}
+	}
+	if hasTrimmedSlashInsensitiveProvider && trimmedNormPath != "" {
+		for _, rs := range stores {
+			if rs.Store == nil {
+				continue
+			}
+			cRecs, cErr := rs.Store.LookupContractsByPath(trimmedNormPath, ingestcontracts.RoleConsumer)
 			if cErr != nil {
 				return res, cErr
 			}

@@ -823,4 +823,27 @@ func call() {
 	if err != nil || len(muxCatchReport.Bridges) != 1 || muxCatchReport.Bridges[0].Consumer.Path != "/files/" {
 		t.Fatalf("expected only POST /files/ (not unslashed POST /files) to bridge to POST /files/{path...}, err=%v bridges=%+v", err, muxCatchReport.Bridges)
 	}
+
+	// LookupContract detects URL schemes only at the start (query `next=https://...` stays a route pattern),
+	// and slash-ending Express lookup `/users/` also retrieves non-slash consumers `fetch('/users')`.
+	expQueryStore := openContractSearchStore(t)
+	if err := expQueryStore.ReplaceFileContracts("app.js", ingestcontracts.ExtractHTTPFromSource("javascript", "app.js", []byte(`
+app.get('/users/:id', getUser);
+app.get('/users', listUsers);
+fetch('/users/42');
+fetch('/users');
+`))); err != nil {
+		t.Fatalf("store express query contracts: %v", err)
+	}
+	eqStores := []search.RepoContractStore{{Repo: "acme/exp", Store: expQueryStore}}
+	qSchemeLookup, err := search.LookupContract(eqStores, "GET", "/users/:id?next=https://svc/home")
+	if err != nil || len(qSchemeLookup.Providers) != 1 || len(qSchemeLookup.Consumers) != 1 || len(qSchemeLookup.Bridges) != 1 {
+		t.Fatalf("expected /users/:id?next=https://svc/home to normalize as route pattern /users/{param}, err=%v p=%+v c=%+v b=%+v",
+			err, qSchemeLookup.Providers, qSchemeLookup.Consumers, qSchemeLookup.Bridges)
+	}
+	slashToNoSlash, err := search.LookupContract(eqStores, "GET", "/users/")
+	if err != nil || len(slashToNoSlash.Providers) != 1 || len(slashToNoSlash.Consumers) != 1 || len(slashToNoSlash.Bridges) != 1 {
+		t.Fatalf("expected LookupContract(GET /users/) to retrieve non-slash consumer fetch('/users') for Express, err=%v p=%+v c=%+v b=%+v",
+			err, slashToNoSlash.Providers, slashToNoSlash.Consumers, slashToNoSlash.Bridges)
+	}
 }

@@ -121,6 +121,13 @@ var (
 	netHTTPExactEndRE = regexp.MustCompile(`/\{\$\}$`)
 )
 
+// HasLeadingHTTPURLScheme reports whether raw begins with an RFC 3986 URL
+// scheme (e.g. "https://..."), ignoring any "://" inside query/fragment text.
+func HasLeadingHTTPURLScheme(raw string) bool {
+	_, _, ok := extractLeadingScheme(strings.TrimSpace(raw))
+	return ok
+}
+
 // extractLeadingScheme parses an RFC 3986 URL scheme only when it appears at
 // the start of s (e.g. "https://example.com/v1"), ignoring any "://" inside a
 // path or query string (e.g. "/v1/search?next=https://example.com").
@@ -761,6 +768,7 @@ func canStartJSRegexLiteral(s string, exprStart, pos int) bool {
 // replacement expressions so slashes inside an interpolated authority
 // (e.g. `https://${getHost('/api')}/users`) do not terminate the authority early.
 func indexTopLevelSlash(s string, paramMode pathParamMode) int {
+	unclosedBrace := false
 	switch paramMode {
 	case paramModeJSTemplate:
 		for i := 0; i < len(s); i++ {
@@ -768,11 +776,12 @@ func indexTopLevelSlash(s string, paramMode pathParamMode) int {
 				i++
 				continue
 			}
-			if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+			if !unclosedBrace && s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
 				if closeIdx := findMatchingExprBrace(s, i+1, true); closeIdx > i+1 {
 					i = closeIdx
 					continue
 				}
+				unclosedBrace = true
 			}
 			if s[i] == '/' {
 				return i
@@ -786,9 +795,12 @@ func indexTopLevelSlash(s string, paramMode pathParamMode) int {
 					i++
 					continue
 				}
-				if closeIdx := findMatchingExprBrace(s, i, false); closeIdx > i {
-					i = closeIdx
-					continue
+				if !unclosedBrace {
+					if closeIdx := findMatchingExprBrace(s, i, false); closeIdx > i {
+						i = closeIdx
+						continue
+					}
+					unclosedBrace = true
 				}
 			}
 			if s[i] == '/' {
@@ -815,7 +827,10 @@ func indexTopLevelQueryOrFragment(p string, jsSyntax bool) int {
 				i = closeIdx
 				continue
 			}
-			braceDepth++
+			// An unclosed '{' means braceDepth never returns to 0 for the rest of p,
+			// so no top-level '?' or '#' can appear afterward. Returning immediately
+			// keeps the scan strictly O(N) on adversarial runs of unmatched '{'.
+			return -1
 		case '}':
 			if braceDepth > 0 {
 				braceDepth--
@@ -4104,6 +4119,26 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 	for changed := true; changed; {
 		changed = false
 		for _, ap := range aliasPairs {
+			// If an alias (e.g. `const api = router`) is itself mounted via `app.use('/v1', api)`,
+			// propagate those mount edges back to the underlying router when unambiguous.
+			if definedRouters[ap.rhs] && len(mountsByTarget[ap.lhs]) > 0 {
+				for _, e := range mountsByTarget[ap.lhs] {
+					if e.parent == ap.rhs {
+						continue
+					}
+					alreadyBack := false
+					for _, re := range mountsByTarget[ap.rhs] {
+						if re == e {
+							alreadyBack = true
+							break
+						}
+					}
+					if !alreadyBack {
+						mountsByTarget[ap.rhs] = append(mountsByTarget[ap.rhs], e)
+						changed = true
+					}
+				}
+			}
 			if !definedRouters[ap.rhs] && len(mountsByTarget[ap.rhs]) == 0 {
 				continue
 			}
@@ -4472,8 +4507,9 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 	}
 
 	type resolvedNamed struct {
-		prefix  string
-		dynamic bool
+		prefix   string
+		rootRecv string
+		dynamic  bool
 	}
 	resolvedNamedMap := make(map[string]resolvedNamed, len(namedPluginNames))
 	visitingNamed := make(map[string]bool)
@@ -4495,7 +4531,7 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 			resolvedNamedMap[pluginName] = res
 			return res
 		}
-		effectiveReg := func(r namedPluginReg) (string, bool) {
+		effectiveReg := func(r namedPluginReg) (string, string, bool) {
 			effPrefix := r.prefix
 			effDyn := r.dynamic
 			// Walk outward from (r.callPos, r.parentRecv) across arbitrary mixed
@@ -4549,6 +4585,9 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 					} else if pr.prefix != "" {
 						ancestorPrefixes = append(ancestorPrefixes, pr.prefix)
 					}
+					if pr.rootRecv != "" {
+						curRecv = pr.rootRecv
+					}
 					break
 				}
 				break
@@ -4564,18 +4603,21 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 				}
 				effPrefix = joinRoutePrefix(composed, effPrefix)
 			}
-			return effPrefix, effDyn
+			return effPrefix, curRecv, effDyn
 		}
-		mergedPrefix, mergedDynamic := effectiveReg(regs[0])
+		mergedPrefix, mergedRoot, mergedDynamic := effectiveReg(regs[0])
 		for _, r := range regs[1:] {
-			ep, ed := effectiveReg(r)
+			ep, er, ed := effectiveReg(r)
+			if er != mergedRoot {
+				mergedRoot = ""
+			}
 			if mergedDynamic || ed || ep != mergedPrefix {
 				mergedDynamic = true
 				mergedPrefix = ""
 				break
 			}
 		}
-		res := resolvedNamed{prefix: mergedPrefix, dynamic: mergedDynamic}
+		res := resolvedNamed{prefix: mergedPrefix, rootRecv: mergedRoot, dynamic: mergedDynamic}
 		resolvedNamedMap[pluginName] = res
 		return res
 	}
@@ -4583,11 +4625,12 @@ func findFastifyRegisterScopes(text string, inLiteral []bool) []fastifyRegisterS
 	for _, nb := range namedBodies {
 		res := resolveNamed(nb.pluginName)
 		scopes = append(scopes, fastifyRegisterScope{
-			start:     nb.start,
-			end:       nb.end,
-			paramName: nb.paramName,
-			prefix:    res.prefix,
-			dynamic:   res.dynamic,
+			start:      nb.start,
+			end:        nb.end,
+			parentRecv: res.rootRecv,
+			paramName:  nb.paramName,
+			prefix:     res.prefix,
+			dynamic:    res.dynamic,
 		})
 	}
 	return scopes
@@ -5586,6 +5629,51 @@ func findJSHTTPClientBindings(text string, inLiteral []bool) []jsClientBinding {
 			scopeEnd:  scopeEndFor(m[0]),
 			isClient:  false,
 		})
+	}
+	// Also record function/arrow parameters that shadow a client name within their
+	// function body scope (e.g. `function install(api) { api.get('/users', h); }`).
+	paramRE := regexp.MustCompile(`(?m)(?:\bfunction(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=>)`)
+	for _, pm := range paramRE.FindAllStringSubmatchIndex(text, -1) {
+		if pm[0] < len(inLiteral) && inLiteral[pm[0]] {
+			continue
+		}
+		params := ""
+		if len(pm) >= 4 && pm[2] >= 0 {
+			params = text[pm[2]:pm[3]]
+		} else if len(pm) >= 6 && pm[4] >= 0 {
+			params = text[pm[4]:pm[5]]
+		} else if len(pm) >= 8 && pm[6] >= 0 {
+			params = text[pm[6]:pm[7]]
+		}
+		bodyOpen := skipSpace(text, pm[1])
+		fnScopeEnd := len(text)
+		if bodyOpen < len(text) && text[bodyOpen] == '{' {
+			if closeB := findMatchingCloseBrace(text, inLiteral, bodyOpen); closeB >= 0 {
+				fnScopeEnd = closeB
+			}
+		} else {
+			fnScopeEnd = scopeEndFor(pm[0])
+		}
+		for _, seg := range splitTopLevelComma(params) {
+			p := strings.TrimSpace(seg)
+			if eq := strings.IndexByte(p, '='); eq >= 0 {
+				p = strings.TrimSpace(p[:eq])
+			}
+			if colon := strings.IndexByte(p, ':'); colon >= 0 {
+				p = strings.TrimSpace(p[:colon])
+			}
+			p = strings.TrimPrefix(p, "...")
+			p = strings.TrimSpace(p)
+			if !clientNames[p] {
+				continue
+			}
+			out = append(out, jsClientBinding{
+				name:      p,
+				assignPos: pm[0],
+				scopeEnd:  fnScopeEnd,
+				isClient:  false,
+			})
+		}
 	}
 	return out
 }

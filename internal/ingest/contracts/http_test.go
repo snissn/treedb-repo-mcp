@@ -2859,4 +2859,42 @@ function makeClient() {
 	if len(scarGot) != 1 || scarGot[0].ContractID != "http::GET::/users" {
 		t.Fatalf("expected Express router api.get('/users') to survive nested axios.create() binding, got %+v", scarGot)
 	}
+
+	// Function parameter shadowing an outer axios.create() binding must not suppress Express providers.
+	paramShadowClient := []byte(`
+const api = axios.create();
+function install(api) {
+	api.get('/users', listUsers);
+}
+install(express.Router());
+`)
+	pscGot := ExtractHTTPFromSource("javascript", "param_shadow_client.js", paramShadowClient)
+	if len(pscGot) != 1 || pscGot[0].ContractID != "http::GET::/users" {
+		t.Fatalf("expected function parameter api to shadow outer axios.create(), got %+v", pscGot)
+	}
+
+	// Named Fastify plugin registered on a server with `exposeHeadRoutes: false` inherits NoImplicitHead.
+	namedFastifyHead := []byte(`
+const srv = Fastify({ exposeHeadRoutes: false });
+async function routes(f) {
+	f.get('/health', handleHealth);
+}
+srv.register(routes);
+`)
+	nfhGot := ExtractHTTPFromSource("javascript", "named_fastify_head.js", namedFastifyHead)
+	if len(nfhGot) != 1 || !nfhGot[0].NoImplicitHead {
+		t.Fatalf("expected named Fastify plugin to inherit exposeHeadRoutes: false from srv, got %+v", nfhGot)
+	}
+
+	// Express alias mounted via `app.use('/v1', api)` also propagates prefix to original `router`.
+	expressAliasMounted := []byte(`
+const router = Router();
+const api = router;
+app.use('/v1', api);
+router.get('/users', listUsers);
+`)
+	eamGot := ExtractHTTPFromSource("javascript", "express_alias_mounted.js", expressAliasMounted)
+	if len(eamGot) != 1 || eamGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected mounting alias api to propagate /v1 to original router, got %+v", eamGot)
+	}
 }
