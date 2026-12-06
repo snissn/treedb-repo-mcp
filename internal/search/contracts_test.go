@@ -881,4 +881,18 @@ fetch('/users');
 		t.Fatalf("expected LookupContract(GET /users) to find Express /Users provider+bridge, err=%v p=%+v c=%+v b=%+v",
 			err, ecLookup.Providers, ecLookup.Consumers, ecLookup.Bridges)
 	}
+
+	// Lowercase Express parameterized provider (`app.get('/users/:id', h)`) matches
+	// mixed-case consumer (`fetch('/Users/42')`) in CrossRepoContractBridges.
+	expParamCaseStore := openContractSearchStore(t)
+	if err := expParamCaseStore.ReplaceFileContracts("pcase.js", ingestcontracts.ExtractHTTPFromSource("javascript", "pcase.js", []byte(`
+app.get('/users/:id', getUser);
+fetch('/Users/42');
+`))); err != nil {
+		t.Fatalf("store express param case contracts: %v", err)
+	}
+	epcReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/epc", Store: expParamCaseStore}}, search.CrossRepoMatchOptions{})
+	if err != nil || len(epcReport.Bridges) != 1 {
+		t.Fatalf("expected 1 case-insensitive Express param bridge (/users/:id <-> /Users/42), err=%v bridges=%+v", err, epcReport.Bridges)
+	}
 }

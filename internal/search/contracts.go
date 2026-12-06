@@ -718,7 +718,49 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							return false, lErr
 						}
 						for _, p := range provs {
-							if !providerIgnoresTrailingSlash(p) || !methodMatchesQuery(p, filterMethod) {
+							if providerRequiresSlashBoundary(p) || !providerIgnoresTrailingSlash(p) || !methodMatchesQuery(p, filterMethod) {
+								continue
+							}
+							_, factor, ok := exactMethodMatch(p, c)
+							if !ok {
+								continue
+							}
+							epP := ContractEndpoint{Repo: prs.Repo, HTTPContract: p}
+							id := makeEndpointIdentity(epP)
+							if _, dup := seenParamProvs[id]; dup {
+								continue
+							}
+							seenParamProvs[id] = struct{}{}
+							if bridge, linked := buildContractBridge(epP, epC, "param", factor*0.95, opts); linked {
+								report.Bridges = append(report.Bridges, bridge)
+								matchedProvKeys[id] = struct{}{}
+								consumerMatched = true
+							}
+						}
+					}
+				}
+			}
+			// Case-insensitive parameterized lookup for non-lowercase consumer paths
+			// against lowercase Express/Koa/NestJS parameterized providers
+			// (e.g. `fetch('/Users/42')` -> `app.get('/users/:id', h)`).
+			for _, lowerBase := range []string{strings.ToLower(c.Path), strings.ToLower(trimmedCPath)} {
+				if lowerBase == "" || lowerBase == c.Path || lowerBase == trimmedCPath {
+					continue
+				}
+				for _, cand := range wholeSegmentParamCandidates(lowerBase) {
+					if normPrefix != "" && !pathMatchesPrefix(cand, normPrefix) {
+						continue
+					}
+					for _, prs := range stores {
+						if prs.Store == nil {
+							continue
+						}
+						provs, lErr := prs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+						if lErr != nil {
+							return false, lErr
+						}
+						for _, p := range provs {
+							if providerRequiresSlashBoundary(p) || !providerIsCaseInsensitive(p) || !methodMatchesQuery(p, filterMethod) {
 								continue
 							}
 							_, factor, ok := exactMethodMatch(p, c)
