@@ -518,6 +518,8 @@ var (
 	nestObjPathPropRE = regexp.MustCompile(`\bpath\s*:\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
 	nestDirectPathRE  = regexp.MustCompile(`^\s*["'` + "`" + `]([^"'` + "`" + `]*)["'` + "`" + `]`)
 	goGroupOrRouteRE  = regexp.MustCompile(`\.(Group|Route)\s*\(`)
+	pyRouterAssignRE  = regexp.MustCompile(`(?m)^[ \t]*([A-Za-z_]\w*)(?:\s*:\s*[^=\n]+)?\s*=\s*(?:[A-Za-z_]\w*\.)*(APIRouter|Blueprint)\s*\(`)
+	pyRouterMountRE   = regexp.MustCompile(`\b([A-Za-z_]\w*)\.(include_router|register_blueprint)\s*\(`)
 )
 
 var prefilterMarkers = map[string][][]byte{
@@ -609,6 +611,10 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	if normLang == "go" && (strings.Contains(text, ".Group") || strings.Contains(text, ".Route")) {
 		goGroupBindings = findGoRouterGroupBindings(text, inLiteral)
 	}
+	var pyRouterPrefixes map[string]pythonRouterPrefix
+	if normLang == "python" && (strings.Contains(text, "APIRouter") || strings.Contains(text, "Blueprint") || strings.Contains(text, "include_router") || strings.Contains(text, "register_blueprint")) {
+		pyRouterPrefixes = findPythonRouterPrefixes(text, inLiteral)
+	}
 
 	sortedSyms := make([]symbols.Symbol, len(fileSymbols))
 	copy(sortedSyms, fileSymbols)
@@ -671,6 +677,18 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					rawPath = joinRoutePrefix(prefix, rawPath)
 				}
 			}
+			if normLang == "python" && pat.role == RoleProvider && len(pyRouterPrefixes) > 0 {
+				if recv := extractPythonDecoratorReceiver(text, matchStart); recv != "" {
+					if info, ok := pyRouterPrefixes[recv]; ok {
+						if info.dynamic {
+							continue
+						}
+						if info.prefix != "" {
+							rawPath = joinRoutePrefix(info.prefix, rawPath)
+						}
+					}
+				}
+			}
 			if rawPath == "" {
 				if pat.framework == "nestjs" {
 					rawPath = "/"
@@ -700,7 +718,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				}
 			}
 
-			methods, confidence := extractMethods(text, m, pat)
+			methods, confidence := extractMethods(text, inLiteral, m, pat)
 			if len(methods) == 0 {
 				continue
 			}
@@ -761,9 +779,9 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 	return out
 }
 
-func extractMethods(text string, m []int, pat httpPattern) ([]string, float64) {
+func extractMethods(text string, inLiteral []bool, m []int, pat httpPattern) ([]string, float64) {
 	if pat.isFetchCall {
-		verb, conf, ok := extractFetchMethod(text, m[1])
+		verb, conf, ok := extractFetchMethod(text, inLiteral, m[1])
 		if !ok {
 			return nil, 0
 		}
@@ -1236,7 +1254,7 @@ func skipSpace(text string, i int) int {
 // call using balanced delimiter scanning so nested calls/objects (such as
 // JSON.stringify(data) or headers: makeHeaders()) do not truncate scanning and
 // nested { method: ... } properties are ignored.
-func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
+func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string, float64, bool) {
 	n := len(text)
 	i := afterURLPos
 	parenDepth := 1
@@ -1246,6 +1264,10 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 	// Advance to top-level ',' separating URL from options, or ')' closing fetch(.
 	foundComma := false
 	for i < n && parenDepth > 0 {
+		if i < len(inLiteral) && inLiteral[i] {
+			i++
+			continue
+		}
 		c := text[i]
 		if c == '"' || c == '\'' || c == '`' {
 			i = skipJSString(text, i)
@@ -1348,6 +1370,27 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 				}
 			}
 			i = end
+		} else if text[i] == '[' {
+			closeBracket := findMatchingCloseBracket(text, inLiteral, i)
+			if closeBracket < 0 {
+				sawDynamicMethod = true
+				hasExplicitMethod = false
+				resolvedMethod = ""
+				break
+			}
+			inner := strings.TrimSpace(text[i+1 : closeBracket])
+			if key, ok := parseStaticJSStringLiteral(inner); ok {
+				if key == "method" {
+					isMethodKey = true
+				}
+			} else {
+				// Dynamic computed property key (e.g. [key], [getKey()], [`meth${x}`])
+				// may resolve to "method" and override any earlier method.
+				sawDynamicMethod = true
+				hasExplicitMethod = false
+				resolvedMethod = ""
+			}
+			i = closeBracket + 1
 		} else if isIdentStart(text[i]) {
 			start := i
 			for i < n && isIdentPart(text[i]) {
@@ -1394,6 +1437,10 @@ func extractFetchMethod(text string, afterURLPos int) (string, float64, bool) {
 
 		// Advance to the next top-level ',' or '}' of the options object.
 		for i < n && braceDepth > 0 {
+			if i < len(inLiteral) && inLiteral[i] {
+				i++
+				continue
+			}
 			c := text[i]
 			if c == '"' || c == '\'' || c == '`' {
 				i = skipJSString(text, i)
@@ -1531,6 +1578,21 @@ func splitTopLevelComma(s string) []string {
 	for i := 0; i < len(s); {
 		c := s[i]
 		if c == '"' || c == '\'' {
+			if i+2 < len(s) && s[i+1] == c && s[i+2] == c {
+				i += 3
+				for i < len(s) {
+					if s[i] == '\\' && i+1 < len(s) {
+						i += 2
+						continue
+					}
+					if i+2 < len(s) && s[i] == c && s[i+1] == c && s[i+2] == c {
+						i += 3
+						break
+					}
+					i++
+				}
+				continue
+			}
 			i = skipJSString(s, i)
 			continue
 		}
@@ -1622,14 +1684,25 @@ func findNestControllerScopes(text string, inLiteral []bool) []nestControllerSco
 		}
 		afterDecorator := loc[1] + len(args) + 1
 		// Locate the class keyword following the @Controller decorator.
-		classLoc := nestClassKwRE.FindStringIndex(text[afterDecorator:])
-		if classLoc == nil {
+		classPos := -1
+		for _, cl := range nestClassKwRE.FindAllStringIndex(text[afterDecorator:], -1) {
+			pos := afterDecorator + cl[0]
+			if pos < len(inLiteral) && inLiteral[pos] {
+				continue
+			}
+			classPos = afterDecorator + cl[1]
+			break
+		}
+		if classPos < 0 {
 			continue
 		}
-		classPos := afterDecorator + classLoc[1]
-		// Find opening '{' of class body.
+		// Find opening '{' of class body, skipping string/template/regex literals.
 		bodyStart := -1
 		for i := classPos; i < len(text); {
+			if i < len(inLiteral) && inLiteral[i] {
+				i++
+				continue
+			}
 			c := text[i]
 			if c == '"' || c == '\'' || c == '`' {
 				i = skipJSString(text, i)
@@ -1644,25 +1717,11 @@ func findNestControllerScopes(text string, inLiteral []bool) []nestControllerSco
 		if bodyStart < 0 {
 			continue
 		}
-		// Find matching closing '}' of class body.
-		depth := 1
-		bodyEnd := len(text)
-		for i := bodyStart + 1; i < len(text) && depth > 0; {
-			c := text[i]
-			if c == '"' || c == '\'' || c == '`' {
-				i = skipJSString(text, i)
-				continue
-			}
-			if c == '{' {
-				depth++
-			} else if c == '}' {
-				depth--
-				if depth == 0 {
-					bodyEnd = i
-					break
-				}
-			}
-			i++
+		// Find matching closing '}' of class body, ignoring braces in literals
+		// (including JS regex literals such as `/}/`).
+		bodyEnd := findMatchingCloseBrace(text, inLiteral, bodyStart)
+		if bodyEnd < 0 {
+			bodyEnd = len(text)
 		}
 		scopes = append(scopes, nestControllerScope{
 			start:  bodyStart,
@@ -2155,4 +2214,255 @@ func findEnclosingGoBlockEnd(text string, inLiteral []bool, pos int) int {
 		}
 	}
 	return len(text)
+}
+
+func findMatchingCloseBracket(text string, inLiteral []bool, openBracket int) int {
+	if openBracket < 0 || openBracket >= len(text) || text[openBracket] != '[' {
+		return -1
+	}
+	depth := 1
+	for i := openBracket + 1; i < len(text); i++ {
+		if i < len(inLiteral) && inLiteral[i] {
+			continue
+		}
+		if text[i] == '[' {
+			depth++
+		} else if text[i] == ']' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// parseStaticJSStringLiteral returns the unquoted contents when s is a single
+// static JS/TS string or non-interpolated template literal spanning all of s.
+func parseStaticJSStringLiteral(s string) (string, bool) {
+	if len(s) < 2 {
+		return "", false
+	}
+	q := s[0]
+	if q != '\'' && q != '"' && q != '`' {
+		return "", false
+	}
+	end := skipJSString(s, 0)
+	if end != len(s) || s[end-1] != q {
+		return "", false
+	}
+	val := s[1 : end-1]
+	if q == '`' && strings.Contains(val, "${") {
+		return "", false
+	}
+	return val, true
+}
+
+type pythonRouterPrefix struct {
+	prefix  string
+	dynamic bool
+}
+
+// findPythonRouterPrefixes resolves FastAPI `APIRouter(prefix=...)`, Flask
+// `Blueprint(..., url_prefix=...)`, and same-file `include_router` /
+// `register_blueprint` mount prefixes. Dynamic or ambiguous prefixes mark the
+// receiver as dynamic so routes on that receiver are omitted rather than
+// emitted without their prefix.
+func findPythonRouterPrefixes(text string, inLiteral []bool) map[string]pythonRouterPrefix {
+	prefixes := make(map[string]pythonRouterPrefix)
+
+	for _, m := range pyRouterAssignRE.FindAllStringSubmatchIndex(text, -1) {
+		varStart := m[2]
+		if varStart < len(inLiteral) && inLiteral[varStart] {
+			continue
+		}
+		varName := text[m[2]:m[3]]
+		ctor := text[m[4]:m[5]]
+		args, ok := scanBalancedCallArgs(text, m[1])
+		if !ok {
+			prefixes[varName] = pythonRouterPrefix{dynamic: true}
+			continue
+		}
+		kwName := "prefix"
+		if ctor == "Blueprint" {
+			kwName = "url_prefix"
+		}
+		p, _, dyn := extractPythonPrefixKeyword(args, kwName)
+		if prev, exists := prefixes[varName]; exists && (prev.dynamic || dyn || prev.prefix != p) {
+			prefixes[varName] = pythonRouterPrefix{dynamic: true}
+			continue
+		}
+		prefixes[varName] = pythonRouterPrefix{prefix: p, dynamic: dyn}
+	}
+
+	// Track same-file mount prefixes applied via include_router / register_blueprint.
+	type mountState struct {
+		count  int
+		prefix string
+		dyn    bool
+	}
+	mounts := make(map[string]mountState)
+	for _, m := range pyRouterMountRE.FindAllStringSubmatchIndex(text, -1) {
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
+			continue
+		}
+		parentName := text[m[2]:m[3]]
+		mountMethod := text[m[4]:m[5]]
+		args, ok := scanBalancedCallArgs(text, m[1])
+		if !ok {
+			continue
+		}
+		segs := splitTopLevelComma(args)
+		if len(segs) == 0 {
+			continue
+		}
+		target := strings.TrimSpace(segs[0])
+		if !pyIdentRE.MatchString(target) {
+			continue
+		}
+		kwName := "prefix"
+		if mountMethod == "register_blueprint" {
+			kwName = "url_prefix"
+		}
+		rest := ""
+		if len(segs) > 1 {
+			rest = strings.Join(segs[1:], ",")
+		}
+		mountPrefix, hasKw, kwDyn := extractPythonPrefixKeyword(rest, kwName)
+		parentInfo := prefixes[parentName]
+		targetInfo := prefixes[target]
+
+		var effective string
+		var isDyn bool
+		if parentInfo.dynamic || kwDyn || targetInfo.dynamic {
+			isDyn = true
+		} else if mountMethod == "register_blueprint" {
+			if hasKw {
+				effective = joinRoutePrefix(parentInfo.prefix, mountPrefix)
+			} else {
+				effective = joinRoutePrefix(parentInfo.prefix, targetInfo.prefix)
+			}
+		} else {
+			// FastAPI include_router prepends parent + mount prefix before router's own prefix.
+			effective = joinRoutePrefix(joinRoutePrefix(parentInfo.prefix, mountPrefix), targetInfo.prefix)
+		}
+
+		st := mounts[target]
+		if st.count == 0 {
+			mounts[target] = mountState{count: 1, prefix: effective, dyn: isDyn}
+		} else if st.dyn || isDyn || st.prefix != effective {
+			mounts[target] = mountState{count: st.count + 1, dyn: true}
+		} else {
+			st.count++
+			mounts[target] = st
+		}
+	}
+	for target, st := range mounts {
+		prefixes[target] = pythonRouterPrefix{prefix: st.prefix, dynamic: st.dyn}
+	}
+
+	if len(prefixes) == 0 {
+		return nil
+	}
+	return prefixes
+}
+
+func extractPythonPrefixKeyword(args, kwName string) (prefix string, found bool, dynamic bool) {
+	sawKwargsUnpack := false
+	for _, seg := range splitTopLevelComma(args) {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		if strings.HasPrefix(seg, "**") {
+			sawKwargsUnpack = true
+			continue
+		}
+		eq := strings.IndexByte(seg, '=')
+		if eq <= 0 || (eq+1 < len(seg) && seg[eq+1] == '=') {
+			continue
+		}
+		if strings.TrimSpace(seg[:eq]) != kwName {
+			continue
+		}
+		val := strings.TrimSpace(seg[eq+1:])
+		if val == "None" {
+			return "", true, false
+		}
+		if p, ok := parseStaticPythonStringLiteral(val); ok {
+			return p, true, false
+		}
+		return "", true, true
+	}
+	if sawKwargsUnpack {
+		return "", false, true
+	}
+	return "", false, false
+}
+
+func parseStaticPythonStringLiteral(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 {
+		return "", false
+	}
+	if s[0] == 'r' || s[0] == 'R' {
+		s = s[1:]
+		if len(s) < 2 {
+			return "", false
+		}
+	}
+	q := s[0]
+	if q != '\'' && q != '"' {
+		return "", false
+	}
+	if len(s) >= 6 && s[1] == q && s[2] == q {
+		i := 3
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if i+2 < len(s) && s[i] == q && s[i+1] == q && s[i+2] == q {
+				if i+3 != len(s) {
+					return "", false
+				}
+				return s[3:i], true
+			}
+			i++
+		}
+		return "", false
+	}
+	i := 1
+	for i < len(s) {
+		if s[i] == '\n' {
+			return "", false
+		}
+		if s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == q {
+			if i+1 != len(s) {
+				return "", false
+			}
+			return s[1:i], true
+		}
+		i++
+	}
+	return "", false
+}
+
+func extractPythonDecoratorReceiver(text string, matchStart int) string {
+	if matchStart < 0 || matchStart >= len(text) || text[matchStart] != '@' {
+		return ""
+	}
+	start := matchStart + 1
+	end := start
+	for end < len(text) && isGoIdentPart(text[end]) {
+		end++
+	}
+	if end == start || end >= len(text) || text[end] != '.' {
+		return ""
+	}
+	return text[start:end]
 }

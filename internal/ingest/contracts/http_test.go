@@ -775,3 +775,170 @@ fetch('/overridden-by-dyn', { method: 'GET', method: dynVar });
 		}
 	}
 }
+
+func TestExtractHTTP_NestJSRegexBraceInMethodBody(t *testing.T) {
+	tsSrc := []byte(`
+@Controller('orders')
+export class OrdersController {
+  @Get()
+  list() {
+    return /}/.test('x');
+  }
+
+  @Post()
+  add() {
+    return { ok: true };
+  }
+
+  @Get(':id')
+  getOne() {
+    return null;
+  }
+}
+`)
+	got := ExtractHTTPFromSource("typescript", "orders.controller.ts", tsSrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[string(c.Role)+"::"+c.ContractID] = c
+	}
+
+	for _, want := range []string{
+		"provider::http::GET::/orders",
+		"provider::http::POST::/orders",
+		"provider::http::GET::/orders/{param}",
+	} {
+		if _, ok := byID[want]; !ok {
+			t.Fatalf("expected prefixed NestJS contract %s in %+v", want, got)
+		}
+	}
+	for _, bad := range []string{
+		"provider::http::POST::/",
+		"provider::http::GET::/{param}",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected unprefixed NestJS contract %s in %+v", bad, got)
+		}
+	}
+}
+
+func TestExtractHTTP_FetchComputedPropertyKeys(t *testing.T) {
+	tsSrc := []byte(`
+function run(key: string, x: string) {
+  fetch('/a', { ['method']: 'POST' });
+  fetch('/a2', { ["method"]: 'PUT' });
+  fetch('/a3', { [` + "`method`" + `]: 'PATCH' });
+  fetch('/a4', { ['headers']: { 'X-Test': '1' } });
+  fetch('/b', { method: 'GET', [key]: 'POST' });
+  fetch('/b2', { method: 'GET', [getKey()]: 'POST' });
+  fetch('/b3', { method: 'GET', [` + "`meth${x}`" + `]: 'POST' });
+  fetch('/c', { [key]: 'GET', method: 'DELETE' });
+  fetch('/d', { pattern: /}/, method: 'POST' });
+}
+`)
+	got := ExtractHTTPFromSource("typescript", "fetch_computed.ts", tsSrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[string(c.Role)+"::"+c.ContractID] = c
+	}
+
+	for _, want := range []string{
+		"consumer::http::POST::/a",
+		"consumer::http::PUT::/a2",
+		"consumer::http::PATCH::/a3",
+		"consumer::http::GET::/a4",
+		"consumer::http::DELETE::/c",
+		"consumer::http::POST::/d",
+	} {
+		if _, ok := byID[want]; !ok {
+			t.Fatalf("expected fetch contract %s in %+v", want, got)
+		}
+	}
+	for _, bad := range []string{
+		"consumer::http::GET::/a",
+		"consumer::http::GET::/b",
+		"consumer::http::POST::/b",
+		"consumer::http::GET::/b2",
+		"consumer::http::GET::/b3",
+		"consumer::http::GET::/c",
+		"consumer::http::GET::/d",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected fetch contract %s in %+v", bad, got)
+		}
+	}
+}
+
+func TestExtractHTTP_PythonRouterAndBlueprintPrefixes(t *testing.T) {
+	pySrc := []byte(`
+from fastapi import APIRouter, FastAPI
+from flask import Blueprint
+
+app = FastAPI()
+
+router = APIRouter(prefix='/v1')
+
+@router.get('/users')
+def list_users():
+    return []
+
+sub = APIRouter(prefix='/v2')
+
+@sub.post('/orders')
+def create_order():
+    return {}
+
+app.include_router(sub, prefix='/api')
+
+bp = Blueprint('u', __name__, url_prefix='/api')
+
+@bp.route('/items')
+def list_items():
+    return []
+
+tri = APIRouter(prefix="""/tri""")
+
+@tri.get('/ping')
+def ping():
+    return "pong"
+
+dyn = APIRouter(prefix=PREFIX)
+
+@dyn.get('/users')
+def dyn_users():
+    return []
+
+dyn_bp = Blueprint('d', __name__, url_prefix=PREFIX)
+
+@dyn_bp.route('/secret')
+def dyn_secret():
+    return []
+`)
+	got := ExtractHTTPFromSource("python", "routes.py", pySrc)
+	byID := make(map[string]HTTPContract, len(got))
+	for _, c := range got {
+		byID[string(c.Role)+"::"+c.ContractID] = c
+	}
+
+	for _, want := range []string{
+		"provider::http::GET::/v1/users",
+		"provider::http::POST::/api/v2/orders",
+		"provider::http::GET::/api/items",
+		"provider::http::GET::/tri/ping",
+	} {
+		if _, ok := byID[want]; !ok {
+			t.Fatalf("expected prefixed Python contract %s in %+v", want, got)
+		}
+	}
+	for _, bad := range []string{
+		"provider::http::GET::/users",
+		"provider::http::POST::/orders",
+		"provider::http::POST::/v2/orders",
+		"provider::http::GET::/items",
+		"provider::http::GET::/ping",
+		"provider::http::GET::/secret",
+	} {
+		if _, found := byID[bad]; found {
+			t.Fatalf("unexpected unprefixed/dynamic Python contract %s in %+v", bad, got)
+		}
+	}
+}
