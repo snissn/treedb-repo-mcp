@@ -1908,4 +1908,17 @@ def list_users():
 	if pslGot := ExtractHTTPFromSource("python", "scope.py", pyScopeLeak); len(pslGot) != 0 {
 		t.Fatalf("ambiguous Python router binding across scopes must not fabricate /private/users, got %+v", pslGot)
 	}
+
+	// Express helper-local shadowed router must not leak mount prefix onto outer app.
+	expressShadow := []byte(`
+const app = express();
+function buildAdmin(server) {
+  const app = Router();
+  server.use('/admin', app);
+}
+app.get('/health', healthHandler);
+`)
+	if esGot := ExtractHTTPFromSource("javascript", "shadow.js", expressShadow); len(esGot) != 0 {
+		t.Fatalf("shadowed Express receiver must not fabricate /admin/health, got %+v", esGot)
+	}
 }

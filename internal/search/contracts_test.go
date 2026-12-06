@@ -271,9 +271,22 @@ func probe() {
 		t.Fatalf("expected net/http GET /docs/ to bridge to HEAD /docs/intro with method HEAD; bridges=%+v", report.Bridges)
 	}
 
-	// 4. Express GET /express-health must NOT match HEAD /express-health.
-	if hasBridge("expressHealth", "/express-health", "HEAD", "exact") {
-		t.Fatalf("Express GET must not match HEAD consumer; bridges=%+v", report.Bridges)
+	// 4. Express GET /express-health also implicitly serves HEAD /express-health.
+	if !hasBridge("expressHealth", "/express-health", "HEAD", "exact") {
+		t.Fatalf("expected Express GET /express-health to bridge to HEAD /express-health; bridges=%+v", report.Bridges)
+	}
+	expHeadLookup, err := eng.LookupContract("acme/app", "HEAD", "/express-health")
+	if err != nil {
+		t.Fatalf("LookupContract(HEAD /express-health): %v", err)
+	}
+	foundExpressProv := false
+	for _, p := range expHeadLookup.Providers {
+		if p.HandlerName == "expressHealth" {
+			foundExpressProv = true
+		}
+	}
+	if !foundExpressProv {
+		t.Fatalf("expected LookupContract(HEAD /express-health) to include Express GET provider, got %+v", expHeadLookup.Providers)
 	}
 
 	// 5. Go 1.22 named catch-all /files/{path...} matches /files/a/b, while single-segment /single/{id} does NOT match /single/a/b.

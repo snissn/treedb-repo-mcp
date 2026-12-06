@@ -3056,6 +3056,40 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 		return nil
 	}
 
+	// Guard against shadowed router variable names across lexical scopes (e.g.
+	// module-level `const app = express()` alongside helper-local
+	// `const app = Router(); server.use('/admin', app)`). If a mounted receiver
+	// identifier has multiple declarations/assignments in the file, mark its
+	// mount prefix ambiguous/dynamic so it cannot leak onto unrelated bindings.
+	if len(mountsByTarget) > 0 {
+		jsBindingRE := regexp.MustCompile(`(?m)(?:\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|(?:^|[^.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*=[^=>])`)
+		bindingPos := make(map[string]map[int]struct{})
+		for _, bm := range jsBindingRE.FindAllStringSubmatchIndex(text, -1) {
+			nameStart, nameEnd := -1, -1
+			if len(bm) >= 4 && bm[2] >= 0 {
+				nameStart, nameEnd = bm[2], bm[3]
+			} else if len(bm) >= 6 && bm[4] >= 0 {
+				nameStart, nameEnd = bm[4], bm[5]
+			}
+			if nameStart < 0 || (nameStart < len(inLiteral) && inLiteral[nameStart]) {
+				continue
+			}
+			name := text[nameStart:nameEnd]
+			if _, mounted := mountsByTarget[name]; !mounted {
+				continue
+			}
+			if bindingPos[name] == nil {
+				bindingPos[name] = make(map[int]struct{})
+			}
+			bindingPos[name][nameStart] = struct{}{}
+		}
+		for name, positions := range bindingPos {
+			if len(positions) > 1 {
+				mountsByTarget[name] = []mountEdge{{dynamic: true}}
+			}
+		}
+	}
+
 	resolved := make(map[string]expressRouterPrefix)
 	visiting := make(map[string]bool)
 
