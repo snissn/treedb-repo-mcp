@@ -2523,4 +2523,33 @@ fastify.register(async function(app) {
 	if pfbGot[1].Path != "/users/{param}/files/%7Bliteral%7D" || len(pfbGot[1].ParamNames) != 1 || pfbGot[1].ParamNames[0] != "user_id" {
 		t.Fatalf("expected /users/{param}/files/%%7Bliteral%%7D with ParamNames=[user_id], got %+v", pfbGot[1])
 	}
+
+	// Mounted Express router prefixes propagate through identifier aliases (e.g. `const api = router`).
+	expressAlias := []byte(`
+const router = Router();
+app.use('/v1', router);
+const api = router;
+api.get('/users', listUsers);
+`)
+	eraGot := ExtractHTTPFromSource("javascript", "express_alias.js", expressAlias)
+	if len(eraGot) != 1 || eraGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected Express router alias const api = router to inherit /v1 prefix, got %+v", eraGot)
+	}
+
+	// JS template literal consumer URLs identify real ${...} substitutions BEFORE
+	// decoding literal escapes, so \u0024{id} and \${id} remain literal $%7Bid%7D.
+	jsTplEscapes := []byte("fetch(`https://svc/files/\\u0024{id}`);\nfetch(`https://svc/files/\\${id}`);\nfetch(`https://svc/users/${userId}/files/\\u0024{lit}`);\n")
+	jteGot := ExtractHTTPFromSource("javascript", "tpl_escapes.js", jsTplEscapes)
+	if len(jteGot) != 3 {
+		t.Fatalf("expected 3 JS template escape consumers, got %+v", jteGot)
+	}
+	if jteGot[0].Path != "/files/$%7Bid%7D" {
+		t.Fatalf("expected /files/$%%7Bid%%7D for \\u0024{id}, got %+v", jteGot[0])
+	}
+	if jteGot[1].Path != "/files/$%7Bid%7D" {
+		t.Fatalf("expected /files/$%%7Bid%%7D for \\${id}, got %+v", jteGot[1])
+	}
+	if jteGot[2].Path != "/users/{param}/files/$%7Blit%7D" || len(jteGot[2].ParamNames) != 1 || jteGot[2].ParamNames[0] != "userId" {
+		t.Fatalf("expected /users/{param}/files/$%%7Blit%%7D with ParamNames=[userId], got %+v", jteGot[2])
+	}
 }

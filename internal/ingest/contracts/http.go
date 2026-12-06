@@ -261,36 +261,62 @@ func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (st
 		p = strings.ReplaceAll(p, "{", "%7B")
 		p = strings.ReplaceAll(p, "}", "%7D")
 	case paramModeJSTemplate:
-		// JS/TS template literal consumer URL: only `${...}` substitutions are
-		// dynamic parameters; ordinary `{` and `}` are literal path characters
-		// encoded as %7B / %7D on the wire.
-		matches := tplExprRE.FindAllStringSubmatchIndex(p, -1)
-		if len(matches) == 0 {
-			p = strings.ReplaceAll(p, "{", "%7B")
-			p = strings.ReplaceAll(p, "}", "%7D")
-		} else {
-			var b strings.Builder
-			b.Grow(len(p))
-			last := 0
-			for _, m := range matches {
-				lit := p[last:m[0]]
-				lit = strings.ReplaceAll(lit, "{", "%7B")
-				lit = strings.ReplaceAll(lit, "}", "%7D")
-				b.WriteString(lit)
-				expr := strings.TrimSpace(p[m[2]:m[3]])
-				name := cleanParamExpr(expr)
-				if name != "" {
-					paramNames = append(paramNames, name)
-				}
-				b.WriteString("{param}")
-				last = m[1]
+		// JS/TS template literal consumer URL: identify real unescaped `${...}`
+		// substitutions BEFORE decoding backslash escapes (so `\u0024{id}` and
+		// `\${id}` decode to literal `$%7Bid%7D` instead of becoming `{param}`).
+		flushLit := func(b *strings.Builder, seg string) {
+			if seg == "" {
+				return
 			}
-			tail := p[last:]
-			tail = strings.ReplaceAll(tail, "{", "%7B")
-			tail = strings.ReplaceAll(tail, "}", "%7D")
-			b.WriteString(tail)
-			p = b.String()
+			if strings.ContainsRune(seg, '\\') {
+				seg = decodeRouteLiteralEscapes(seg)
+			}
+			seg = strings.ReplaceAll(seg, "{", "%7B")
+			seg = strings.ReplaceAll(seg, "}", "%7D")
+			b.WriteString(seg)
 		}
+		var b strings.Builder
+		b.Grow(len(p))
+		litStart := 0
+		for i := 0; i < len(p); {
+			if p[i] == '\\' && i+1 < len(p) {
+				i += 2
+				continue
+			}
+			if p[i] == '$' && i+1 < len(p) && p[i+1] == '{' {
+				depth := 1
+				j := i + 2
+				for j < len(p) && depth > 0 {
+					if p[j] == '\\' && j+1 < len(p) {
+						j += 2
+						continue
+					}
+					if p[j] == '{' {
+						depth++
+					} else if p[j] == '}' {
+						depth--
+					}
+					if depth > 0 {
+						j++
+					}
+				}
+				if depth == 0 {
+					flushLit(&b, p[litStart:i])
+					expr := strings.TrimSpace(p[i+2 : j])
+					name := cleanParamExpr(expr)
+					if name != "" {
+						paramNames = append(paramNames, name)
+					}
+					b.WriteString("{param}")
+					i = j + 1
+					litStart = i
+					continue
+				}
+			}
+			i++
+		}
+		flushLit(&b, p[litStart:])
+		p = b.String()
 	case paramModePythonFString:
 		// Python f-string consumer URL: doubled `{{` / `}}` evaluate to literal
 		// `{` / `}` (encoded as %7B / %7D on the wire), while single `{expr}`
@@ -1077,7 +1103,10 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						q = text[pathEnd]
 					}
 					// Go raw string literals (`...`) do not process backslash escapes.
-					if !(normLang == "go" && q == '`') {
+					// JS/TS template literal consumer URLs defer escape decoding until
+					// paramModeJSTemplate identifies real unescaped `${...}` substitutions.
+					deferJSTplDecode := pat.role == RoleConsumer && (normLang == "javascript" || normLang == "typescript") && q == '`'
+					if !(normLang == "go" && q == '`') && !deferJSTplDecode {
 						if normLang == "go" {
 							rawPath = decodeGoRouteLiteralEscapes(rawPath)
 						} else {
@@ -3671,6 +3700,49 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 		return nil
 	}
 
+	// Propagate Express router identifier aliases (e.g. `const api = router;`
+	// or `api = router;`) so mounted prefixes carry through to alias receivers.
+	// Any multi-binding or parameter shadowing on the alias is caught by the
+	// ambiguity checks immediately below.
+	jsRouterAliasRE := regexp.MustCompile(`(?m)(?:\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[;\r\n,}]|//|/\*|$)|(?:^|[^.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[;\r\n,}]|//|/\*|$))`)
+	type routerAliasPair struct{ lhs, rhs string }
+	var aliasPairs []routerAliasPair
+	for _, am := range jsRouterAliasRE.FindAllStringSubmatchIndex(text, -1) {
+		lhsStart, lhsEnd, rhsStart, rhsEnd := -1, -1, -1, -1
+		if len(am) >= 6 && am[2] >= 0 {
+			lhsStart, lhsEnd, rhsStart, rhsEnd = am[2], am[3], am[4], am[5]
+		} else if len(am) >= 10 && am[6] >= 0 {
+			lhsStart, lhsEnd, rhsStart, rhsEnd = am[6], am[7], am[8], am[9]
+		}
+		if lhsStart < 0 || (lhsStart < len(inLiteral) && inLiteral[lhsStart]) {
+			continue
+		}
+		lhs, rhs := text[lhsStart:lhsEnd], text[rhsStart:rhsEnd]
+		if lhs != rhs {
+			aliasPairs = append(aliasPairs, routerAliasPair{lhs: lhs, rhs: rhs})
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, ap := range aliasPairs {
+			if !definedRouters[ap.rhs] && len(mountsByTarget[ap.rhs]) == 0 {
+				continue
+			}
+			already := false
+			for _, e := range mountsByTarget[ap.lhs] {
+				if e.parent == ap.rhs && e.mountPrefix == "" && !e.dynamic {
+					already = true
+					break
+				}
+			}
+			if !already {
+				mountsByTarget[ap.lhs] = append(mountsByTarget[ap.lhs], mountEdge{parent: ap.rhs})
+				definedRouters[ap.lhs] = true
+				changed = true
+			}
+		}
+	}
+
 	// Guard against shadowed router variable names across lexical scopes (e.g.
 	// module-level `const app = express()` alongside helper-local
 	// `const app = Router(); server.use('/admin', app)`). If a mounted receiver
@@ -4357,6 +4429,15 @@ func decodeRouteLiteralEscapesMode(raw string, hexAsRawByte bool) string {
 		case '/', '\\', '\'', '"', '`':
 			b.WriteByte(next)
 			i += 2
+		case '$':
+			if !hexAsRawByte {
+				b.WriteByte('$')
+				i += 2
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(next)
+				i += 2
+			}
 		case 'x':
 			if i+4 <= n {
 				if r, ok := parseHex(raw[i+2 : i+4]); ok {
