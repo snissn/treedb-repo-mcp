@@ -1789,16 +1789,48 @@ func extractNestControllerPrefix(args string) (string, bool) {
 	if args == "" {
 		return "", false
 	}
-	if m := nestDirectPathRE.FindStringSubmatch(args); len(m) >= 2 {
-		return strings.TrimSpace(m[1]), false
+	// Direct string/template literal form: `@Controller('users')` or `@Controller('')`.
+	// Require the entire argument to be a single static literal so compound
+	// expressions like `@Controller('v1' + '/users')` are marked dynamic.
+	if val, ok := parseStaticJSStringLiteral(args); ok {
+		return strings.TrimSpace(val), false
 	}
-	if m := nestObjPathPropRE.FindStringSubmatch(args); len(m) >= 2 {
-		return strings.TrimSpace(m[1]), false
-	}
-	// An options object without a `path` property (e.g. `@Controller({ host: 'api.example.com' })`)
-	// defines an empty prefix rather than an unresolved dynamic prefix.
-	if strings.HasPrefix(args, "{") && !strings.Contains(args, "path") {
-		return "", false
+	// Object options form: `@Controller({ path: 'users', ... })`.
+	if strings.HasPrefix(args, "{") && strings.HasSuffix(args, "}") {
+		inner := strings.TrimSpace(args[1 : len(args)-1])
+		if inner == "" {
+			return "", false
+		}
+		foundPath := false
+		for _, seg := range splitTopLevelComma(inner) {
+			seg = strings.TrimSpace(seg)
+			if seg == "" {
+				continue
+			}
+			if strings.HasPrefix(seg, "...") {
+				return "", true
+			}
+			colon := strings.IndexByte(seg, ':')
+			if colon < 0 {
+				if seg == "path" {
+					return "", true
+				}
+				continue
+			}
+			key := strings.TrimSpace(seg[:colon])
+			if key == "path" || key == "'path'" || key == `"path"` {
+				foundPath = true
+				valExpr := strings.TrimSpace(seg[colon+1:])
+				if val, ok := parseStaticJSStringLiteral(valExpr); ok {
+					return strings.TrimSpace(val), false
+				}
+				return "", true
+			}
+		}
+		if !foundPath {
+			return "", false
+		}
+		return "", true
 	}
 	return "", true
 }
@@ -1857,18 +1889,33 @@ func isGoIdentPart(c byte) bool {
 	return isGoIdentStart(c) || (c >= '0' && c <= '9')
 }
 
+var goAssignResetRE = regexp.MustCompile(`(?:^|[\n;{])\s*(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*(:?=)`)
+
 // findGoRouterGroupBindings scans Go source (with comments masked and string
 // literals marked in inLiteral) for Gin/Echo/Fiber `.Group(...)` variable
 // bindings and Chi `.Route(prefix, func(r chi.Router) { ... })` scoped
 // bindings. Static prefixes are resolved and chained in source order; dynamic
 // prefixes mark the receiver as dynamic so routes registered on it are omitted
-// rather than emitted without their prefix.
+// rather than emitted without their prefix. Intervening declarations or
+// assignments to a tracked variable (e.g. `api := gin.Default()`) shadow/reset
+// the outer prefix within their enclosing block scope.
 func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBinding {
 	matches := goGroupOrRouteRE.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
 	}
-	var bindings []goRouterGroupBinding
+
+	type groupEvent struct {
+		pos        int
+		isReset    bool
+		resetName  string
+		resetStart int
+		match      []int
+	}
+	groupAssignStarts := make(map[int]bool)
+	trackedNames := make(map[string]bool)
+	events := make([]groupEvent, 0, len(matches))
+
 	for _, m := range matches {
 		dotPos := m[0]
 		if dotPos < len(inLiteral) && inLiteral[dotPos] {
@@ -1880,17 +1927,82 @@ func findGoRouterGroupBindings(text string, inLiteral []bool) []goRouterGroupBin
 		if closeParen < 0 {
 			continue
 		}
+		if methodName == "Group" {
+			afterClose := skipSpace(text, closeParen+1)
+			if afterClose < len(text) && text[afterClose] == '.' {
+				continue
+			}
+			chainStart := findGoReceiverStart(text, inLiteral, dotPos)
+			if lhs, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart); ok {
+				trackedNames[lhs] = true
+				// Record the assignment operator area so we don't emit a reset
+				// for this same `.Group(...)` assignment.
+				groupAssignStarts[chainStart] = true
+			}
+		} else if methodName == "Route" {
+			if paramName, _, _, ok := parseChiRouteCallback(text, inLiteral, openParen, closeParen); ok {
+				trackedNames[paramName] = true
+			}
+		}
+		events = append(events, groupEvent{pos: dotPos, match: m})
+	}
+
+	if len(trackedNames) > 0 {
+		for _, am := range goAssignResetRE.FindAllStringSubmatchIndex(text, -1) {
+			nameStart, nameEnd := am[2], am[3]
+			opStart, opEnd := am[4], am[5]
+			if nameStart < len(inLiteral) && inLiteral[nameStart] {
+				continue
+			}
+			// Reject `==` comparisons.
+			if opEnd < len(text) && text[opEnd] == '=' {
+				continue
+			}
+			name := text[nameStart:nameEnd]
+			if !trackedNames[name] {
+				continue
+			}
+			rhsStart := skipSpace(text, opEnd)
+			if groupAssignStarts[rhsStart] {
+				continue
+			}
+			events = append(events, groupEvent{
+				pos:        opStart,
+				isReset:    true,
+				resetName:  name,
+				resetStart: nameStart,
+			})
+		}
+	}
+
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].pos < events[j].pos
+	})
+
+	var bindings []goRouterGroupBinding
+	for _, ev := range events {
+		if ev.isReset {
+			scopeEnd := findEnclosingGoBlockEnd(text, inLiteral, ev.resetStart)
+			bindings = append(bindings, goRouterGroupBinding{
+				name:      ev.resetName,
+				assignPos: ev.pos,
+				scopeEnd:  scopeEnd,
+			})
+			continue
+		}
+		m := ev.match
+		dotPos := m[0]
+		methodName := text[m[2]:m[3]]
+		openParen := m[1] - 1
+		closeParen := findMatchingCloseParen(text, inLiteral, openParen)
+		if closeParen < 0 {
+			continue
+		}
 
 		parentPrefix, parentDyn := resolveGoReceiverPrefix(text, inLiteral, dotPos, bindings, 0)
 		argPrefix, argStatic := extractStaticGoStringArg(text, openParen+1)
 
 		if methodName == "Group" {
-			// Skip intermediate calls in a chain such as r.Group("/v1").Group("/v2");
-			// the terminal .Group(...) call resolves the full chain via resolveGoReceiverPrefix.
-			afterClose := skipSpace(text, closeParen+1)
-			if afterClose < len(text) && text[afterClose] == '.' {
-				continue
-			}
 			chainStart := findGoReceiverStart(text, inLiteral, dotPos)
 			lhs, ok := parseGoGroupAssignLHS(text, inLiteral, chainStart)
 			if !ok {

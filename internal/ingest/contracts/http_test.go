@@ -1212,3 +1212,68 @@ fetch('/env');
 		}
 	}
 }
+
+func TestExtractHTTP_GoGroupShadowingAndNestJSCompoundPrefix(t *testing.T) {
+	goSrc := []byte(`package api
+import "github.com/gin-gonic/gin"
+func mount(r *gin.Engine) {
+	api := r.Group("/v1")
+	api.GET("/users", listUsers)
+	{
+		api := gin.Default()
+		api.GET("/health", healthCheck)
+	}
+	api.GET("/orders", listOrders)
+}
+`)
+	goGot := ExtractHTTPFromSource("go", "routes.go", goSrc)
+	goByID := make(map[string]HTTPContract, len(goGot))
+	for _, c := range goGot {
+		goByID[c.ContractID] = c
+	}
+	for _, want := range []string{
+		"http::GET::/v1/users",
+		"http::GET::/health",
+		"http::GET::/v1/orders",
+	} {
+		if _, ok := goByID[want]; !ok {
+			t.Fatalf("expected Go route %s in %+v", want, goGot)
+		}
+	}
+	if _, bad := goByID["http::GET::/v1/health"]; bad {
+		t.Fatalf("shadowed inner api := gin.Default() must not inherit /v1 prefix: %+v", goGot)
+	}
+
+	tsSrc := []byte(`
+@Controller('v1' + '/users')
+class CompoundUsersController {
+	@Get('list')
+	list() {}
+}
+
+@Controller({ path: 'v1' + '/orders' })
+class CompoundObjController {
+	@Get('items')
+	items() {}
+}
+
+@Controller('v2')
+class StaticController {
+	@Get('ping')
+	ping() {}
+}
+`)
+	tsGot := ExtractHTTPFromSource("typescript", "ctrl.ts", tsSrc)
+	tsByID := make(map[string]HTTPContract, len(tsGot))
+	for _, c := range tsGot {
+		tsByID[c.ContractID] = c
+	}
+	if _, ok := tsByID["http::GET::/v2/ping"]; !ok {
+		t.Fatalf("expected static /v2/ping, got %+v", tsGot)
+	}
+	for _, bad := range []string{"http::GET::/v1/list", "http::GET::/list", "http::GET::/v1/items", "http::GET::/items"} {
+		if _, found := tsByID[bad]; found {
+			t.Fatalf("compound @Controller prefix must not emit partial contract %s: %+v", bad, tsGot)
+		}
+	}
+}
