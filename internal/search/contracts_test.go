@@ -1104,4 +1104,29 @@ fetch('/a%62');
 		t.Fatalf("expected LookupContract(GET /a%%62) to find only h1 + bridge, err=%v p=%+v b=%+v",
 			err, ewLookup.Providers, ewLookup.Bridges)
 	}
+
+	// Fetch literal Unicode/space paths percent-encode WirePath so `fetch('/café')` and
+	// `fetch('/a b')` bridge to Express `/caf%C3%A9` and `/a%20b` providers; parameterized
+	// wire lookup `LookupContract(GET https://svc/a%62/42)` returns `/a%62/:id` (not `/ab/:id`).
+	expWireEnc := openContractSearchStore(t)
+	if err := expWireEnc.ReplaceFileContracts("exp_wire_enc.js", ingestcontracts.ExtractHTTPFromSource("javascript", "exp_wire_enc.js", []byte(`
+app.get('/caf%C3%A9', serveCafe);
+app.get('/a%20b', serveSpace);
+app.get('/a%62/:id', serveEncodedParam);
+app.get('/ab/:id', servePlainParam);
+fetch('/café');
+fetch('/a b');
+`))); err != nil {
+		t.Fatalf("store express wire_enc contracts: %v", err)
+	}
+	eweStores := []search.RepoContractStore{{Repo: "acme/ewe", Store: expWireEnc}}
+	eweReport, err := search.CrossRepoContractBridges(eweStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(eweReport.Bridges) != 2 {
+		t.Fatalf("expected 2 bridges (fetch('/café')->/caf%%C3%%A9 and fetch('/a b')->/a%%20b), err=%v bridges=%+v", err, eweReport.Bridges)
+	}
+	eweParamLookup, err := search.LookupContract(eweStores, "GET", "https://svc/a%62/42")
+	if err != nil || len(eweParamLookup.Providers) != 1 || eweParamLookup.Providers[0].HandlerName != "serveEncodedParam" {
+		t.Fatalf("expected LookupContract(GET https://svc/a%%62/42) to return only serveEncodedParam (/a%%62/:id), err=%v p=%+v",
+			err, eweParamLookup.Providers)
+	}
 }

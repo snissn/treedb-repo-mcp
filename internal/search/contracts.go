@@ -133,10 +133,8 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 		} else {
 			normPath, _ = ingestcontracts.NormalizeHTTPLookupPath(qPath)
 		}
-		if strings.ContainsRune(qPath, '%') {
-			if wp, _ := ingestcontracts.NormalizeHTTPWireLookupPath(qPath, isConcreteURLQuery); wp != normPath {
-				wireNormPath = wp
-			}
+		if wp, _ := ingestcontracts.NormalizeHTTPWireLookupPath(qPath, isConcreteURLQuery); wp != normPath {
+			wireNormPath = wp
 		}
 	}
 	normMethod := ""
@@ -189,9 +187,20 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 	if len(normPath) > 1 && strings.HasSuffix(normPath, "/") {
 		trimmedNormPath = strings.TrimSuffix(normPath, "/")
 	}
-	paramCandidates := wholeSegmentParamCandidates(normPath)
-	trimmedParamCandidates := wholeSegmentParamCandidates(trimmedNormPath)
-	subtreeCandidates := wholeSegmentSubtreeAncestorCandidates(normPath)
+	type lookupPathPass struct {
+		path      string
+		usingWire bool
+	}
+	lookupPasses := []lookupPathPass{{path: normPath, usingWire: false}}
+	if wireNormPath != "" && wireNormPath != normPath {
+		lookupPasses = append(lookupPasses, lookupPathPass{path: wireNormPath, usingWire: true})
+	}
+	lookupProviderAcceptsPass := func(r store.HTTPContract, usingWire bool) bool {
+		if usingWire {
+			return providerMatchesRawEncodedPath(r)
+		}
+		return !providerMatchesRawEncodedPath(r) || wireNormPath == ""
+	}
 
 	for _, rs := range stores {
 		if rs.Store == nil {
@@ -210,7 +219,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				continue
 			}
 			if r.Role == ingestcontracts.RoleProvider {
-				if wireNormPath != "" && providerMatchesRawEncodedPath(r) {
+				if !lookupProviderAcceptsPass(r, false) {
 					continue
 				}
 				if isConcreteURLQuery && providerRequiresSlashBoundary(r) {
@@ -236,66 +245,58 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 				addConsumer(ep)
 			}
 		}
-		if wireNormPath != "" {
-			wireTrimmed := ""
-			if len(wireNormPath) > 1 && strings.HasSuffix(wireNormPath, "/") {
-				wireTrimmed = strings.TrimSuffix(wireNormPath, "/")
+
+		for _, pass := range lookupPasses {
+			qP := pass.path
+			usingWire := pass.usingWire
+			qTrimmed := ""
+			if len(qP) > 1 && strings.HasSuffix(qP, "/") {
+				qTrimmed = strings.TrimSuffix(qP, "/")
 			}
-			for _, wp := range []string{wireNormPath, strings.ToLower(wireNormPath), wireTrimmed, strings.ToLower(wireTrimmed)} {
-				if wp == "" {
-					continue
-				}
-				wRecs, wErr := rs.Store.LookupContractsByPath(wp, ingestcontracts.RoleProvider)
+			qParamCandidates := wholeSegmentParamCandidates(qP)
+			qTrimmedParamCandidates := wholeSegmentParamCandidates(qTrimmed)
+			qSubtreeCandidates := wholeSegmentSubtreeAncestorCandidates(qP)
+
+			if usingWire {
+				wRecs, wErr := rs.Store.LookupContractsByPath(qP, ingestcontracts.RoleProvider)
 				if wErr != nil {
 					return res, wErr
 				}
-				isTrim := wp == wireTrimmed || (wireTrimmed != "" && wp == strings.ToLower(wireTrimmed) && wp != wireNormPath && wp != strings.ToLower(wireNormPath))
-				isLower := wp != wireNormPath && wp != wireTrimmed
 				for _, r := range wRecs {
-					if !providerMatchesRawEncodedPath(r) || !methodMatchesQuery(r, normMethod) {
+					if !lookupProviderAcceptsPass(r, true) || !methodMatchesQuery(r, normMethod) {
 						continue
 					}
 					if isConcreteURLQuery && providerRequiresSlashBoundary(r) {
 						continue
 					}
-					if isTrim && !providerIgnoresTrailingSlash(r) {
-						continue
-					}
-					if isLower && !providerIsCaseInsensitive(r) {
-						continue
+					if r.Subtree {
+						hasExactSubtreeProvider = true
+						if providerIsCaseInsensitive(r) {
+							hasCaseInsensitiveSubtreeProvider = true
+						}
 					}
 					if providerGetServesHead(r) {
 						hasImplicitHeadProvider = true
 					}
+					if !r.Subtree && providerIsCaseInsensitive(r) {
+						hasCaseInsensitiveProvider = true
+					}
+					if providerIgnoresTrailingSlash(r) {
+						hasTrailingSlashInsensitiveProvider = true
+					}
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 			}
-		}
 
-		// Trailing-slash-insensitive providers (e.g. Express `app.get('/users', h)`)
-		// also serve requests with a trailing slash (`/users/`).
-		if trimmedNormPath != "" {
-			trimRecs, tErr := rs.Store.LookupContractsByPath(trimmedNormPath, ingestcontracts.RoleProvider)
-			if tErr != nil {
-				return res, tErr
-			}
-			for _, r := range trimRecs {
-				if !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
-					continue
+			// Trailing-slash-insensitive providers (e.g. Express `app.get('/users', h)`)
+			// also serve requests with a trailing slash (`/users/`).
+			if qTrimmed != "" {
+				trimRecs, tErr := rs.Store.LookupContractsByPath(qTrimmed, ingestcontracts.RoleProvider)
+				if tErr != nil {
+					return res, tErr
 				}
-				if providerGetServesHead(r) {
-					hasImplicitHeadProvider = true
-				}
-				hasTrimmedSlashInsensitiveProvider = true
-				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
-			}
-			for _, cand := range trimmedParamCandidates {
-				paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
-				if pErr != nil {
-					return res, pErr
-				}
-				for _, r := range paramRecs {
-					if !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
+				for _, r := range trimRecs {
+					if !lookupProviderAcceptsPass(r, usingWire) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
 						continue
 					}
 					if providerGetServesHead(r) {
@@ -307,96 +308,60 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					hasTrimmedSlashInsensitiveProvider = true
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
+				for _, cand := range qTrimmedParamCandidates {
+					paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					if pErr != nil {
+						return res, pErr
+					}
+					for _, r := range paramRecs {
+						if !lookupProviderAcceptsPass(r, usingWire) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
+							continue
+						}
+						if providerGetServesHead(r) {
+							hasImplicitHeadProvider = true
+						}
+						if !r.Subtree && providerIsCaseInsensitive(r) {
+							hasCaseInsensitiveProvider = true
+						}
+						hasTrimmedSlashInsensitiveProvider = true
+						addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+					}
+				}
 			}
-		}
 
-		// Check whole-segment parameterized provider paths (<=6 segments, exhaustive)
-		// through the native TreeDB path index.
-		for _, cand := range paramCandidates {
-			paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
-			if pErr != nil {
-				return res, pErr
-			}
-			for _, r := range paramRecs {
-				if providerRequiresSlashBoundary(r) || !methodMatchesQuery(r, normMethod) {
-					continue
-				}
-				if providerGetServesHead(r) {
-					hasImplicitHeadProvider = true
-				}
-				if !r.Subtree && providerIsCaseInsensitive(r) {
-					hasCaseInsensitiveProvider = true
-				}
-				if providerIgnoresTrailingSlash(r) {
-					hasTrailingSlashInsensitiveProvider = true
-				}
-				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
-			}
-		}
-
-		// Check parent prefixes (including root "/" and <=6-segment whole-segment
-		// parameterized ancestors) for Subtree providers via native path index.
-		for _, parent := range subtreeCandidates {
-			parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
-			if pErr != nil {
-				return res, pErr
-			}
-			for _, r := range parentRecs {
-				if !r.Subtree || !methodMatchesQuery(r, normMethod) {
-					continue
-				}
-				if providerGetServesHead(r) {
-					hasImplicitHeadProvider = true
-				}
-				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
-			}
-		}
-
-		// Case-insensitive provider lookup for non-lowercase queries against
-		// lowercase Express/Koa/NestJS providers (e.g. `GET /Users` -> `app.get('/users', h)`).
-		lowerNormPath := strings.ToLower(normPath)
-		lowerTrimmedPath := strings.ToLower(trimmedNormPath)
-		if lowerNormPath != normPath {
-			lRecs, lErr := rs.Store.LookupContractsByPath(lowerNormPath, ingestcontracts.RoleProvider)
-			if lErr != nil {
-				return res, lErr
-			}
-			for _, r := range lRecs {
-				if r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
-					continue
-				}
-				if providerGetServesHead(r) {
-					hasImplicitHeadProvider = true
-				}
-				hasCaseInsensitiveProvider = true
-				if providerIgnoresTrailingSlash(r) {
-					hasTrailingSlashInsensitiveProvider = true
-				}
-				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
-			}
-			for _, cand := range wholeSegmentParamCandidates(lowerNormPath) {
+			// Check whole-segment parameterized provider paths (<=6 segments, exhaustive)
+			// through the native TreeDB path index.
+			for _, cand := range qParamCandidates {
 				paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
 				if pErr != nil {
 					return res, pErr
 				}
 				for _, r := range paramRecs {
-					if r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+					if !lookupProviderAcceptsPass(r, usingWire) || providerRequiresSlashBoundary(r) || !methodMatchesQuery(r, normMethod) {
 						continue
 					}
 					if providerGetServesHead(r) {
 						hasImplicitHeadProvider = true
 					}
-					hasCaseInsensitiveProvider = true
+					if !r.Subtree && providerIsCaseInsensitive(r) {
+						hasCaseInsensitiveProvider = true
+					}
+					if providerIgnoresTrailingSlash(r) {
+						hasTrailingSlashInsensitiveProvider = true
+					}
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 			}
-			for _, parent := range wholeSegmentSubtreeAncestorCandidates(lowerNormPath) {
+
+			// Check parent prefixes (including root "/" and <=6-segment whole-segment
+			// parameterized ancestors) for Subtree providers via native path index.
+			for _, parent := range qSubtreeCandidates {
 				parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
 				if pErr != nil {
 					return res, pErr
 				}
 				for _, r := range parentRecs {
-					if !r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+					if !lookupProviderAcceptsPass(r, usingWire) || !r.Subtree || !methodMatchesQuery(r, normMethod) {
 						continue
 					}
 					if providerGetServesHead(r) {
@@ -405,69 +370,124 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
 			}
-		}
-		if lowerTrimmedPath != "" && lowerTrimmedPath != trimmedNormPath {
-			ltRecs, ltErr := rs.Store.LookupContractsByPath(lowerTrimmedPath, ingestcontracts.RoleProvider)
-			if ltErr != nil {
-				return res, ltErr
-			}
-			for _, r := range ltRecs {
-				if r.Subtree || !providerIsCaseInsensitive(r) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
-					continue
-				}
-				if providerGetServesHead(r) {
-					hasImplicitHeadProvider = true
-				}
-				hasCaseInsensitiveProvider = true
-				hasTrimmedSlashInsensitiveProvider = true
-				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
-			}
-			for _, cand := range wholeSegmentParamCandidates(lowerTrimmedPath) {
-				paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
-				if pErr != nil {
-					return res, pErr
-				}
-				for _, r := range paramRecs {
-					if r.Subtree || !providerIsCaseInsensitive(r) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
-						continue
-					}
-					if providerGetServesHead(r) {
-						hasImplicitHeadProvider = true
-					}
-					hasCaseInsensitiveProvider = true
-					hasTrimmedSlashInsensitiveProvider = true
-					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
-				}
-			}
-		}
 
-		// Residual completeness pass: stream directly from TreeDB's native
-		// residual-provider secondary index (`r\x1f`) in bounded batches.
-		if scanErr := rs.Store.ScanResidualProvidersFunc(func(r store.HTTPContract) (bool, error) {
-			if !methodMatchesQuery(r, normMethod) {
-				return true, nil
-			}
-			foldMatch := !r.Subtree && providerIsCaseInsensitive(r) && (strings.EqualFold(r.Path, normPath) ||
-				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && strings.EqualFold(r.Path, trimmedNormPath)) ||
-				isParameterizedPathMatchFold(r.Path, normPath, true) ||
-				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatchFold(r.Path, trimmedNormPath, true)))
-			if foldMatch || (!r.Subtree && isParameterizedPathMatch(r.Path, normPath)) ||
-				(trimmedNormPath != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatch(r.Path, trimmedNormPath)) ||
-				(r.Subtree && isSubtreeMatchFold(r.Path, normPath, providerIsCaseInsensitive(r))) {
-				if providerGetServesHead(r) {
-					hasImplicitHeadProvider = true
+			// Case-insensitive provider lookup for non-lowercase queries against
+			// lowercase Express/Koa/NestJS providers (e.g. `GET /Users` -> `app.get('/users', h)`).
+			lowerQP := strings.ToLower(qP)
+			lowerQTrimmed := strings.ToLower(qTrimmed)
+			if lowerQP != qP {
+				lRecs, lErr := rs.Store.LookupContractsByPath(lowerQP, ingestcontracts.RoleProvider)
+				if lErr != nil {
+					return res, lErr
 				}
-				if !r.Subtree && providerIsCaseInsensitive(r) {
+				for _, r := range lRecs {
+					if !lookupProviderAcceptsPass(r, usingWire) || r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+						continue
+					}
+					if providerGetServesHead(r) {
+						hasImplicitHeadProvider = true
+					}
 					hasCaseInsensitiveProvider = true
+					if providerIgnoresTrailingSlash(r) {
+						hasTrailingSlashInsensitiveProvider = true
+					}
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
 				}
-				if trimmedNormPath != "" && providerIgnoresTrailingSlash(r) {
-					hasTrimmedSlashInsensitiveProvider = true
+				for _, cand := range wholeSegmentParamCandidates(lowerQP) {
+					paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					if pErr != nil {
+						return res, pErr
+					}
+					for _, r := range paramRecs {
+						if !lookupProviderAcceptsPass(r, usingWire) || r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+							continue
+						}
+						if providerGetServesHead(r) {
+							hasImplicitHeadProvider = true
+						}
+						hasCaseInsensitiveProvider = true
+						addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+					}
 				}
-				addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				for _, parent := range wholeSegmentSubtreeAncestorCandidates(lowerQP) {
+					parentRecs, pErr := rs.Store.LookupContractsByPath(parent, ingestcontracts.RoleProvider)
+					if pErr != nil {
+						return res, pErr
+					}
+					for _, r := range parentRecs {
+						if !lookupProviderAcceptsPass(r, usingWire) || !r.Subtree || !providerIsCaseInsensitive(r) || !methodMatchesQuery(r, normMethod) {
+							continue
+						}
+						if providerGetServesHead(r) {
+							hasImplicitHeadProvider = true
+						}
+						addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+					}
+				}
 			}
-			return true, nil
-		}); scanErr != nil {
-			return res, scanErr
+			if lowerQTrimmed != "" && lowerQTrimmed != qTrimmed {
+				ltRecs, ltErr := rs.Store.LookupContractsByPath(lowerQTrimmed, ingestcontracts.RoleProvider)
+				if ltErr != nil {
+					return res, ltErr
+				}
+				for _, r := range ltRecs {
+					if !lookupProviderAcceptsPass(r, usingWire) || r.Subtree || !providerIsCaseInsensitive(r) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
+						continue
+					}
+					if providerGetServesHead(r) {
+						hasImplicitHeadProvider = true
+					}
+					hasCaseInsensitiveProvider = true
+					hasTrimmedSlashInsensitiveProvider = true
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+				for _, cand := range wholeSegmentParamCandidates(lowerQTrimmed) {
+					paramRecs, pErr := rs.Store.LookupContractsByPath(cand, ingestcontracts.RoleProvider)
+					if pErr != nil {
+						return res, pErr
+					}
+					for _, r := range paramRecs {
+						if !lookupProviderAcceptsPass(r, usingWire) || r.Subtree || !providerIsCaseInsensitive(r) || !providerIgnoresTrailingSlash(r) || !methodMatchesQuery(r, normMethod) {
+							continue
+						}
+						if providerGetServesHead(r) {
+							hasImplicitHeadProvider = true
+						}
+						hasCaseInsensitiveProvider = true
+						hasTrimmedSlashInsensitiveProvider = true
+						addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+					}
+				}
+			}
+
+			// Residual completeness pass: stream directly from TreeDB's native
+			// residual-provider secondary index (`r\x1f`) in bounded batches.
+			if scanErr := rs.Store.ScanResidualProvidersFunc(func(r store.HTTPContract) (bool, error) {
+				if !lookupProviderAcceptsPass(r, usingWire) || !methodMatchesQuery(r, normMethod) {
+					return true, nil
+				}
+				foldMatch := !r.Subtree && providerIsCaseInsensitive(r) && (strings.EqualFold(r.Path, qP) ||
+					(qTrimmed != "" && providerIgnoresTrailingSlash(r) && strings.EqualFold(r.Path, qTrimmed)) ||
+					isParameterizedPathMatchFold(r.Path, qP, true) ||
+					(qTrimmed != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatchFold(r.Path, qTrimmed, true)))
+				if foldMatch || (!r.Subtree && isParameterizedPathMatch(r.Path, qP)) ||
+					(qTrimmed != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatch(r.Path, qTrimmed)) ||
+					(r.Subtree && isSubtreeMatchFold(r.Path, qP, providerIsCaseInsensitive(r))) {
+					if providerGetServesHead(r) {
+						hasImplicitHeadProvider = true
+					}
+					if !r.Subtree && providerIsCaseInsensitive(r) {
+						hasCaseInsensitiveProvider = true
+					}
+					if qTrimmed != "" && providerIgnoresTrailingSlash(r) {
+						hasTrimmedSlashInsensitiveProvider = true
+					}
+					addProvider(ContractEndpoint{Repo: rs.Repo, HTTPContract: r})
+				}
+				return true, nil
+			}); scanErr != nil {
+				return res, scanErr
+			}
 		}
 	}
 

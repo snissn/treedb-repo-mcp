@@ -199,13 +199,66 @@ func NormalizeHTTPURL(raw string) (string, []string) {
 }
 
 // NormalizeHTTPWireLookupPath normalizes a lookup query without percent-decoding
-// so raw-pathname frameworks (Express/NestJS) can be probed with wire escapes intact.
+// and percent-encodes non-wire path characters (spaces, non-ASCII, etc.) so
+// raw-pathname frameworks (Express/NestJS) can be probed with wire escapes intact.
 func NormalizeHTTPWireLookupPath(raw string, concreteURL bool) (string, []string) {
 	pMode := paramModeAll
 	if concreteURL {
 		pMode = paramModeLiteral
 	}
-	return normalizeHTTPPathWithOpts(raw, true, pMode, true, true, false, false)
+	wp, params := normalizeHTTPPathWithOpts(raw, true, pMode, true, true, false, false)
+	return percentEncodeWirePath(wp), params
+}
+
+// percentEncodeWirePath percent-encodes characters in the WHATWG URL path
+// percent-encode set (spaces, controls, non-ASCII bytes, `"`, `#`, `<`, `>`,
+// `?`, `` ` ``, `{`, `}`) while preserving `{param}` placeholders and existing
+// `%XX` sequences.
+func percentEncodeWirePath(p string) string {
+	const hexDigits = "0123456789ABCDEF"
+	needsEncode := func(b byte) bool {
+		if b <= 0x20 || b >= 0x7f {
+			return true
+		}
+		switch b {
+		case '"', '#', '<', '>', '?', '`', '{', '}':
+			return true
+		}
+		return false
+	}
+	hasAny := false
+	for i := 0; i < len(p); i++ {
+		if strings.HasPrefix(p[i:], "{param}") {
+			i += len("{param}") - 1
+			continue
+		}
+		if needsEncode(p[i]) {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p) + 12)
+	for i := 0; i < len(p); {
+		if strings.HasPrefix(p[i:], "{param}") {
+			b.WriteString("{param}")
+			i += len("{param}")
+			continue
+		}
+		c := p[i]
+		if needsEncode(c) {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		} else {
+			b.WriteByte(c)
+		}
+		i++
+	}
+	return b.String()
 }
 
 func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode, preserveTrailingSlash bool) (string, []string) {
@@ -1741,11 +1794,15 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 				normPath = resolveFetchDotSegments(normPath)
 			}
 			wirePath := ""
-			if pat.role == RoleConsumer && strings.ContainsRune(normInput, '%') {
-				wp, _ := normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall)
-				if pat.isFetchCall {
-					wp = resolveFetchDotSegments(wp)
+			if pat.role == RoleConsumer {
+				wp := normPath
+				if strings.ContainsRune(normInput, '%') {
+					wp, _ = normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall)
+					if pat.isFetchCall {
+						wp = resolveFetchDotSegments(wp)
+					}
 				}
+				wp = percentEncodeWirePath(wp)
 				if wp != normPath {
 					wirePath = wp
 				}
@@ -1899,10 +1956,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 			normPath, paramNames := normalizeHTTPPath(rawURL, true, paramModeLiteral, true)
 			wirePath := ""
+			wp := normPath
 			if strings.ContainsRune(rawURL, '%') {
-				if wp, _ := normalizeHTTPPathWithOpts(rawURL, true, paramModeLiteral, true, true, false, false); wp != normPath {
-					wirePath = wp
-				}
+				wp, _ = normalizeHTTPPathWithOpts(rawURL, true, paramModeLiteral, true, true, false, false)
+			}
+			wp = percentEncodeWirePath(wp)
+			if wp != normPath {
+				wirePath = wp
 			}
 			normMethod := NormalizeHTTPMethod(verb)
 			if normMethod == "" {
