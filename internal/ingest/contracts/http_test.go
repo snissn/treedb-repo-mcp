@@ -2566,4 +2566,23 @@ api.get('/users', listUsers);
 	if jtcGot[1].Path != "/users/{param}" {
 		t.Fatalf("expected /users/{param} for template expression with quoted brace, got %+v", jtcGot[1])
 	}
+
+	// Directly constructed Fastify instance with non-`fastify` receiver name (e.g. `app`)
+	// must be classified as Fastify and respect `exposeHeadRoutes: false`.
+	fastifyAppInst := []byte(`
+const app = Fastify({ exposeHeadRoutes: false });
+app.get('/health', handleHealth);
+`)
+	faiGot := ExtractHTTPFromSource("javascript", "fastify_app.js", fastifyAppInst)
+	if len(faiGot) != 1 || faiGot[0].Framework != "fastify" || !faiGot[0].NoImplicitHead {
+		t.Fatalf("expected const app = Fastify({ exposeHeadRoutes: false }) to emit fastify with NoImplicitHead=true, got %+v", faiGot)
+	}
+
+	// JS template substitution containing a regex literal with `}` (e.g. /}/g or /[}\/]/g)
+	// must not prematurely terminate the substitution.
+	jsTplRegex := []byte("fetch(`/files/${id.replace(/}/g, '')}/details`);\nfetch(`/files/${id.replace(/[}\\/]/g, '')}/info`);\n")
+	jtrGot := ExtractHTTPFromSource("javascript", "tpl_regex.js", jsTplRegex)
+	if len(jtrGot) != 2 || jtrGot[0].Path != "/files/{param}/details" || jtrGot[1].Path != "/files/{param}/info" {
+		t.Fatalf("expected /files/{param}/details and /files/{param}/info for regex literals in template exprs, got %+v", jtrGot)
+	}
 }

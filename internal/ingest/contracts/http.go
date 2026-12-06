@@ -505,6 +505,51 @@ func findMatchingExprBrace(s string, openBrace int) int {
 					break
 				}
 			}
+		case '/':
+			// Skip line comments, block comments, and JS regex literals (with character classes).
+			if i+1 < len(s) && s[i+1] == '/' {
+				for i += 2; i < len(s) && s[i] != '\n'; i++ {
+				}
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == '*' {
+				for i += 2; i+1 < len(s); i++ {
+					if s[i] == '*' && s[i+1] == '/' {
+						i++
+						break
+					}
+				}
+				continue
+			}
+			if canStartJSRegexLiteral(s, openBrace+1, i) {
+				inClass := false
+				closed := false
+				j := i + 1
+				for ; j < len(s); j++ {
+					if s[j] == '\\' {
+						j++
+						continue
+					}
+					if s[j] == '\n' || s[j] == '\r' {
+						break
+					}
+					if s[j] == '[' {
+						inClass = true
+						continue
+					}
+					if s[j] == ']' {
+						inClass = false
+						continue
+					}
+					if s[j] == '/' && !inClass {
+						closed = true
+						break
+					}
+				}
+				if closed {
+					i = j
+				}
+			}
 		case '{':
 			depth++
 		case '}':
@@ -515,6 +560,39 @@ func findMatchingExprBrace(s string, openBrace int) int {
 		}
 	}
 	return -1
+}
+
+// canStartJSRegexLiteral reports whether a '/' at pos inside s[exprStart:] can
+// begin a JavaScript regex literal (as opposed to a division operator).
+func canStartJSRegexLiteral(s string, exprStart, pos int) bool {
+	j := pos - 1
+	for j >= exprStart && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+		j--
+	}
+	if j < exprStart {
+		return true
+	}
+	c := s[j]
+	switch c {
+	case ')', ']', '}', '\'', '"', '`':
+		return false
+	}
+	isIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+	}
+	if !isIdent(c) {
+		return true
+	}
+	k := j
+	for k >= exprStart && isIdent(s[k]) {
+		k--
+	}
+	word := s[k+1 : j+1]
+	switch word {
+	case "return", "case", "throw", "in", "of", "typeof", "void", "delete", "await", "yield", "new", "else", "do":
+		return true
+	}
+	return false
 }
 
 func indexTopLevelQueryOrFragment(p string) int {
@@ -1051,8 +1129,14 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 		expressRouterPrefixes = findExpressRouterPrefixes(text, inLiteral)
 	}
 	var fastifyScopes []fastifyRegisterScope
-	if (normLang == "typescript" || normLang == "javascript") && strings.Contains(text, ".register") {
-		fastifyScopes = findFastifyRegisterScopes(text, inLiteral)
+	var fastifyInstances map[string]bool
+	if normLang == "typescript" || normLang == "javascript" {
+		if strings.Contains(text, ".register") {
+			fastifyScopes = findFastifyRegisterScopes(text, inLiteral)
+		}
+		if strings.Contains(text, "Fastify") || strings.Contains(text, "fastify") {
+			fastifyInstances = findFastifyInstanceNames(text, inLiteral)
+		}
 	}
 	var goGroupBindings []goRouterGroupBinding
 	if normLang == "go" && (strings.Contains(text, ".Group") || strings.Contains(text, ".Route")) {
@@ -1206,6 +1290,11 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						}
 						goto afterExpressCheck
 					}
+				}
+				if pat.framework == "express" && fastifyInstances[recv] {
+					framework = "fastify"
+					fastifyRootRecv = recv
+					goto afterExpressCheck
 				}
 				info, knownRouter := expressRouterPrefixes[recv]
 				if pat.framework == "express" {
@@ -5156,6 +5245,23 @@ func inferPythonWebFramework(text string, inLiteral []bool, recv string) string 
 		return "fastapi"
 	}
 	return ""
+}
+
+// findFastifyInstanceNames collects variable names constructed via
+// `const/let/var <name> = [pkg.]Fastify(...)` or `fastify(...)`.
+func findFastifyInstanceNames(text string, inLiteral []bool) map[string]bool {
+	re := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:Fastify|fastify)\s*\(`)
+	var out map[string]bool
+	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+		if len(m) < 4 || m[2] < 0 || (m[0] < len(inLiteral) && inLiteral[m[0]]) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[text[m[2]:m[3]]] = true
+	}
+	return out
 }
 
 // fastifyRouteDisablesHead reports whether a Fastify route registration opts
