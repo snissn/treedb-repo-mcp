@@ -1228,7 +1228,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if !ok || !isLikelyHTTPConsumerTarget(rawURL) {
 				continue
 			}
-			normPath, paramNames := NormalizeHTTPPath(rawURL)
+			normPath, paramNames := normalizeHTTPPath(rawURL, true, true)
 			normMethod := NormalizeHTTPMethod(verb)
 			if normMethod == "" {
 				continue

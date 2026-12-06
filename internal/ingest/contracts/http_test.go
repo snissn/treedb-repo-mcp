@@ -177,7 +177,7 @@ func createOrder() {}
 		"consumer|http::GET::/v1/items",
 		"consumer|http::POST::/v1/charges",
 		"consumer|http::PATCH::/v1/users/profile",
-		"consumer|http::DELETE::/v1/orders/{param}",
+		"consumer|http::DELETE::/v1/orders/:id",
 	} {
 		c, ok := byIDRole[want]
 		if !ok {
@@ -2391,11 +2391,14 @@ func init() {
 	// Consumer URL paths also preserve literal colons (matching ServeMux /urn:uuid).
 	goConsumerColon := []byte(`package main
 import "net/http"
-func call() { http.Get("https://svc/urn:uuid") }
+func call(ctx context.Context) {
+	http.Get("https://svc/urn:uuid")
+	http.NewRequestWithContext(ctx, "GET", "https://svc/urn:uuid", nil)
+}
 `)
 	gccGot := ExtractHTTPFromSource("go", "cons_colon.go", goConsumerColon)
-	if len(gccGot) != 1 || gccGot[0].Path != "/urn:uuid" {
-		t.Fatalf("expected consumer URL /urn:uuid preserved literally, got %+v", gccGot)
+	if len(gccGot) != 2 || gccGot[0].Path != "/urn:uuid" || gccGot[1].Path != "/urn:uuid" {
+		t.Fatalf("expected both http.Get and NewRequestWithContext /urn:uuid preserved literally, got %+v", gccGot)
 	}
 
 	// JS destructuring declaration shadowing a mounted Express router must not leak outer prefix.
