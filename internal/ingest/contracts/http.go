@@ -1755,7 +1755,7 @@ func extractFetchMethod(text string, inLiteral []bool, afterURLPos int) (string,
 			q := text[i]
 			end := skipJSString(text, i)
 			if end-i >= 2 && text[end-1] == q {
-				key := text[i+1 : end-1]
+				key := decodeRouteLiteralEscapes(text[i+1 : end-1])
 				if key == "method" {
 					isMethodKey = true
 				}
@@ -2149,25 +2149,31 @@ func extractQuotedVerbs(val string) []string {
 }
 
 func resolvePythonConstVerbs(text string, inLiteral []bool, ident string) []string {
-	// Only match module-level (unindented, column-0) assignments so function- or
-	// class-local variables with the same name never shadow imported constants.
-	assignRE := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n]+)$`)
+	// Match all non-literal assignments to `ident` across all indentation levels.
+	// Only resolve when there is a single unambiguous module-level (column-0)
+	// assignment and no local/indented shadowing assignments in the file.
+	assignRE := regexp.MustCompile(`(?m)^([ \t]*)` + regexp.QuoteMeta(ident) + `\s*=\s*([^\n]+)$`)
 	locs := assignRE.FindAllStringSubmatchIndex(text, -1)
 	var rhs string
 	found := 0
 	for _, m := range locs {
-		if len(m) < 4 {
+		if len(m) < 6 {
 			continue
 		}
 		// Skip assignments inside string literals / docstrings.
 		if m[0] < len(inLiteral) && inLiteral[m[0]] {
 			continue
 		}
+		// Reject any indented (function/class-local) binding: it either shadows
+		// a module-level constant or belongs only to a local scope.
+		if m[3] > m[2] {
+			return nil
+		}
 		found++
 		if found > 1 {
 			return nil
 		}
-		rhs = strings.TrimSpace(text[m[2]:m[3]])
+		rhs = strings.TrimSpace(text[m[4]:m[5]])
 	}
 	if found != 1 {
 		return nil
@@ -4034,7 +4040,25 @@ func isLikelyExpressDynamicPathArg(arg string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "[") {
+	if strings.HasPrefix(s, "/") {
+		return true
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		for _, elem := range splitTopLevelComma(s[1 : len(s)-1]) {
+			e := strings.TrimSpace(elem)
+			if e == "" {
+				continue
+			}
+			if _, ok := parseStaticJSStringLiteral(e); ok {
+				return true
+			}
+			if isLikelyExpressDynamicPathArg(e) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(s, "[") {
 		return true
 	}
 	if strings.Contains(s, "`") || strings.Contains(s, "+") {

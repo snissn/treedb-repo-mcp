@@ -2095,4 +2095,37 @@ fastify.register(routes, { prefix: '/v1' });
 	if eopGot := ExtractHTTPFromSource("javascript", "opt_param.js", expressOptParam); len(eopGot) != 0 {
 		t.Fatalf("Express optional parameter route must not fabricate truncated /users/{param}, got %+v", eopGot)
 	}
+
+	// Python local METHODS binding shadowing module-level METHODS must stay unresolved.
+	pyShadowMethods := []byte(`
+METHODS = ['GET']
+def create_app():
+    METHODS = ['POST']
+    @app.route('/orders', methods=METHODS)
+    def create_order():
+        return {}
+`)
+	if psmGot := ExtractHTTPFromSource("python", "shadow_methods.py", pyShadowMethods); len(psmGot) != 0 {
+		t.Fatalf("shadowed Python METHODS constant must not fabricate GET, got %+v", psmGot)
+	}
+
+	// Fetch quoted option key with unicode escape '\u006dethod' overrides earlier method.
+	fetchEscKey := []byte(`fetch('/orders', { method: 'GET', '\u006dethod': 'POST' });`)
+	fekGot := ExtractHTTPFromSource("javascript", "fetch_esc_key.js", fetchEscKey)
+	if len(fekGot) != 1 || fekGot[0].Method != "POST" {
+		t.Fatalf("expected decoded '\\u006dethod' override -> POST, got %+v", fekGot)
+	}
+
+	// Express middleware-only array `[auth]` as first mount arg preserves parent prefix.
+	expressMwArr := []byte(`
+const app = express.Router();
+const router = express.Router();
+server.use('/v1', app);
+app.use([auth], router);
+router.get('/users', listUsers);
+`)
+	emaGot := ExtractHTTPFromSource("javascript", "mw_arr.js", expressMwArr)
+	if len(emaGot) != 1 || emaGot[0].ContractID != "http::GET::/v1/users" {
+		t.Fatalf("expected app.use([auth], router) to preserve /v1 prefix -> /v1/users, got %+v", emaGot)
+	}
 }
