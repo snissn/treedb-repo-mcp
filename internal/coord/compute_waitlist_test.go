@@ -472,4 +472,25 @@ func TestComputeWaitlistDirectAcquireRemovesMatchingWaiter(t *testing.T) {
 	if snap.WaitlistCount != 0 {
 		t.Fatalf("expected expired offer deleted on direct acquire (not requeued by sweep), got waitlist=%+v", snap.Waitlist)
 	}
+
+	// Also verify blocked retry after an expired offer reconciles the expired offer
+	// so the sweeper does NOT create a duplicate waiter.
+	_, _ = svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: direct2.Lease.LeaseID, AgentID: "agy-a"})
+	h3, _ := svc.AcquireComputeLease(ctx, ComputeAcquireInput{AutoPick: true, AgentID: "agy-h3", Workload: "go-test-race"})
+	_, _ = svc.AcquireComputeLease(ctx, ComputeAcquireInput{AutoPick: true, AgentID: "agy-a", Workload: "go-test-race", WaitIfBusy: true})
+	_, _ = svc.ReleaseComputeLease(ctx, ComputeReleaseInput{LeaseID: h3.Lease.LeaseID, AgentID: "agy-h3"})
+	now = now.Add(65 * time.Second)
+	// Another agent grabs host111 before sweep, so agy-a's retry is blocked and enqueues.
+	_, _ = svc.AcquireComputeLease(ctx, ComputeAcquireInput{AutoPick: true, AgentID: "agy-h4", Workload: "go-test-race"})
+	qBlocked, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{AutoPick: true, AgentID: "agy-a", Workload: "go-test-race", WaitIfBusy: true})
+	if err != nil || !qBlocked.Queued {
+		t.Fatalf("expected blocked retry to enqueue, got err=%v res=%+v", err, qBlocked)
+	}
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = svc.ComputePoolSnapshot(ctx)
+	if snap.WaitlistCount != 1 {
+		t.Fatalf("expected exactly 1 waiter (no duplicate requeued from expired offer), got waitlist=%+v", snap.Waitlist)
+	}
 }

@@ -254,6 +254,34 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 	return nil
 }
 
+// removeExpiredMatchingOffersLocked deletes any expired pending_ack offers for
+// (agentID, workload) whose host constraint matches explicitHost or chosenHostID,
+// so the sweeper cannot later requeue a request that was already retried/fulfilled.
+// Caller must hold s.mu.Lock().
+func (s *Service) removeExpiredMatchingOffersLocked(agentID, workload, explicitHost, chosenHostID string, now time.Time) {
+	if s.computeLeaseCol == nil {
+		return
+	}
+	nowUnix := now.Unix()
+	leases := s.loadComputeLeasesLocked(now)
+	for _, l := range leases {
+		if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
+			continue
+		}
+		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+			continue
+		}
+		wh := ""
+		if l.WaiterMeta != nil {
+			wh = normalizeHostID(l.WaiterMeta.HostID)
+		}
+		if wh != "" && wh != explicitHost && (chosenHostID == "" || (wh != chosenHostID && l.HostID != chosenHostID)) {
+			continue
+		}
+		_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
+	}
+}
+
 // removeMatchingWaitersLocked deletes any queued waiters AND any matching expired
 // pending_ack offers for (agentID, workload) whose host constraint is satisfied by
 // a direct acquisition on chosenHostID, so the sweeper cannot later requeue a
@@ -272,26 +300,7 @@ func (s *Service) removeMatchingWaitersLocked(agentID, workload, explicitHost, c
 			_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
 		}
 	}
-	if s.computeLeaseCol != nil {
-		nowUnix := now.Unix()
-		leases := s.loadComputeLeasesLocked(now)
-		for _, l := range leases {
-			if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
-				continue
-			}
-			if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
-				continue
-			}
-			wh := ""
-			if l.WaiterMeta != nil {
-				wh = normalizeHostID(l.WaiterMeta.HostID)
-			}
-			if wh != "" && wh != explicitHost && wh != chosenHostID && l.HostID != chosenHostID {
-				continue
-			}
-			_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
-		}
-	}
+	s.removeExpiredMatchingOffersLocked(agentID, workload, explicitHost, chosenHostID, now)
 }
 
 // enqueueComputeWaiterLocked deduplicates or inserts a FIFO waiter record.
@@ -308,6 +317,10 @@ func (s *Service) enqueueComputeWaiterLocked(in ComputeAcquireInput, wd workload
 	nowISO := now.Format(time.RFC3339)
 	expUnix := nowUnix + waitTTL
 	expISO := time.Unix(expUnix, 0).UTC().Format(time.RFC3339)
+
+	// Reconcile any matching expired pending_ack offers so a subsequent sweep
+	// cannot requeue the old WaiterMeta alongside this newly queued waiter.
+	s.removeExpiredMatchingOffersLocked(agentID, wd.Name, explicitHost, "", now)
 
 	existing := s.loadComputeWaitersLocked(now)
 	var rec ComputeWaiterRecord
