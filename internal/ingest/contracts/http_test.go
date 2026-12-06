@@ -2441,4 +2441,28 @@ def create_order():
 	if pipGot := ExtractHTTPFromSource("python", "inplace_mut.py", pyInPlaceMut); len(pipGot) != 0 {
 		t.Fatalf("mutated Python METHODS constant must not fabricate GET, got %+v", pipGot)
 	}
+
+	// Non-interpolated Go consumer URL preserves literal braces as %7B/%7D matching ServeMux %7Bparam%7D.
+	goLitBraces := []byte(`package main
+import "net/http"
+func init() {
+	http.HandleFunc("GET /files/%7Bparam%7D", handleBraces)
+	http.Get("https://svc/files/{param}")
+}
+`)
+	glbGot := ExtractHTTPFromSource("go", "lit_braces.go", goLitBraces)
+	if len(glbGot) != 2 || glbGot[0].Path != "/files/%7Bparam%7D" || glbGot[1].Path != "/files/%7Bparam%7D" {
+		t.Fatalf("expected non-interpolated Go consumer {param} -> /files/%%7Bparam%%7D matching provider, got %+v", glbGot)
+	}
+
+	// Fastify instance-scoped exposeHeadRoutes: false must not disable implicit HEAD on unrelated instance.
+	fastifyMultiInst := []byte(`
+const admin = Fastify({ exposeHeadRoutes: false });
+const fastify = Fastify();
+fastify.get('/health', handleHealth);
+`)
+	fmiGot := ExtractHTTPFromSource("javascript", "multi_inst.js", fastifyMultiInst)
+	if len(fmiGot) != 1 || fmiGot[0].NoImplicitHead {
+		t.Fatalf("unrelated admin exposeHeadRoutes: false must not set NoImplicitHead on fastify.get('/health'), got %+v", fmiGot)
+	}
 }

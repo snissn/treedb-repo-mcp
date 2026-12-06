@@ -149,18 +149,26 @@ func extractLeadingScheme(s string) (scheme, rest string, ok bool) {
 //   - Strips leading template base URL prefixes (e.g. ${API_URL}/users -> /users).
 //   - Normalizes :param, {param}, <type:param>, <param>, and ${expr} segments to {param}.
 //   - Collapses duplicate slashes, ensures a leading '/', and trims trailing '/' (except root).
+type pathParamMode int
+
+const (
+	paramModeAll pathParamMode = iota
+	paramModeBraceOnly
+	paramModeLiteral
+)
+
 func NormalizeHTTPPath(raw string) (string, []string) {
-	return normalizeHTTPPath(raw, true, false)
+	return normalizeHTTPPath(raw, true, paramModeAll)
 }
 
 // NormalizeHTTPURL normalizes a concrete consumer URL (e.g.
 // "https://svc/urn:uuid"), preserving literal colons and angle brackets while
 // still stripping scheme/authority/query and normalizing brace interpolations.
 func NormalizeHTTPURL(raw string) (string, []string) {
-	return normalizeHTTPPath(raw, true, true)
+	return normalizeHTTPPath(raw, true, paramModeBraceOnly)
 }
 
-func normalizeHTTPPath(raw string, stripQuery, braceOnlyParams bool) (string, []string) {
+func normalizeHTTPPath(raw string, stripQuery bool, paramMode pathParamMode) (string, []string) {
 	p := strings.TrimSpace(raw)
 	if len(p) >= 2 && ((p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') || (p[0] == '`' && p[len(p)-1] == '`')) {
 		p = strings.TrimSpace(p[1 : len(p)-1])
@@ -215,69 +223,78 @@ func normalizeHTTPPath(raw string, stripQuery, braceOnlyParams bool) (string, []
 	}
 
 	// Strip Go 1.22+ ServeMux exact-end anchor /{$} before param normalization.
-	if netHTTPExactEndRE.MatchString(p) {
+	if paramMode != paramModeLiteral && netHTTPExactEndRE.MatchString(p) {
 		p = netHTTPExactEndRE.ReplaceAllString(p, "/")
 	}
 
 	// Strip leading base-URL template placeholder (e.g. ${API_URL}/users or {base_url}/users).
 	// Only strip when it is followed by '/' or end-of-string, and never strip a
 	// rooted provider route like "/{id}".
-	if loc := tplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
-		if !strings.HasPrefix(p, "/{") {
-			p = p[loc[1]:]
+	if paramMode != paramModeLiteral {
+		if loc := tplBasePrefixRE.FindStringIndex(p); loc != nil && (loc[1] == len(p) || p[loc[1]] == '/') {
+			if !strings.HasPrefix(p, "/{") {
+				p = p[loc[1]:]
+			}
 		}
 	}
 
-	// Convert inline JS/TS template expressions ${expr} -> {expr} so the unified
-	// pathParamRE pass below normalizes them to {param} while preserving param names.
-	p = tplExprRE.ReplaceAllStringFunc(p, func(m string) string {
-		sub := tplExprRE.FindStringSubmatch(m)
-		if len(sub) < 2 {
-			return "{param}"
-		}
-		expr := strings.TrimSpace(sub[1])
-		return "{" + cleanParamExpr(expr) + "}"
-	})
-
-	// Normalize balanced brace-delimited route parameters with regex quantifiers
-	// (e.g. Chi `/users/{id:[0-9]{1,6}}` -> `/users/{id}`) and Express 4 inline
-	// parenthesized parameter constraints (e.g. `/users/:id([0-9]+)` -> `/users/:id`)
-	// before pathParamRE so constraints do not remain as literal path suffixes.
-	p = stripBalancedBraceParamConstraints(p)
-	if !braceOnlyParams {
-		p = stripExpressColonParamConstraints(p)
-	}
-
-	paramRE := pathParamRE
-	if braceOnlyParams {
-		paramRE = braceParamRE
-	}
 	var paramNames []string
-	p = paramRE.ReplaceAllStringFunc(p, func(m string) string {
-		sub := paramRE.FindStringSubmatch(m)
-		var name string
-		for i := 1; i < len(sub); i++ {
-			if sub[i] != "" {
-				name = sub[i]
-				break
+	if paramMode == paramModeLiteral {
+		// Non-interpolated consumer URL: literal `{` and `}` are path characters
+		// (encoded as %7B / %7D on the wire), not parameter placeholders.
+		p = strings.ReplaceAll(p, "{", "%7B")
+		p = strings.ReplaceAll(p, "}", "%7D")
+	} else {
+		// Convert inline JS/TS template expressions ${expr} -> {expr} so the unified
+		// pathParamRE pass below normalizes them to {param} while preserving param names.
+		p = tplExprRE.ReplaceAllStringFunc(p, func(m string) string {
+			sub := tplExprRE.FindStringSubmatch(m)
+			if len(sub) < 2 {
+				return "{param}"
 			}
+			expr := strings.TrimSpace(sub[1])
+			return "{" + cleanParamExpr(expr) + "}"
+		})
+
+		// Normalize balanced brace-delimited route parameters with regex quantifiers
+		// (e.g. Chi `/users/{id:[0-9]{1,6}}` -> `/users/{id}`) and Express 4 inline
+		// parenthesized parameter constraints (e.g. `/users/:id([0-9]+)` -> `/users/:id`)
+		// before pathParamRE so constraints do not remain as literal path suffixes.
+		p = stripBalancedBraceParamConstraints(p)
+		if paramMode == paramModeAll {
+			p = stripExpressColonParamConstraints(p)
 		}
-		// Strip Flask/Django converter prefix (<int:id> -> id).
-		if idx := strings.IndexByte(name, ':'); idx >= 0 {
-			// Distinguish <int:id> (converter before colon) from {id:[0-9]+} (regex after colon).
-			if strings.HasPrefix(m, "<") {
-				name = name[idx+1:]
-			} else {
-				name = name[:idx]
+
+		paramRE := pathParamRE
+		if paramMode == paramModeBraceOnly {
+			paramRE = braceParamRE
+		}
+		p = paramRE.ReplaceAllStringFunc(p, func(m string) string {
+			sub := paramRE.FindStringSubmatch(m)
+			var name string
+			for i := 1; i < len(sub); i++ {
+				if sub[i] != "" {
+					name = sub[i]
+					break
+				}
 			}
-		}
-		name = strings.TrimSuffix(name, "...")
-		name = strings.TrimSpace(name)
-		if name != "" {
-			paramNames = append(paramNames, name)
-		}
-		return "{param}"
-	})
+			// Strip Flask/Django converter prefix (<int:id> -> id).
+			if idx := strings.IndexByte(name, ':'); idx >= 0 {
+				// Distinguish <int:id> (converter before colon) from {id:[0-9]+} (regex after colon).
+				if strings.HasPrefix(m, "<") {
+					name = name[idx+1:]
+				} else {
+					name = name[:idx]
+				}
+			}
+			name = strings.TrimSuffix(name, "...")
+			name = strings.TrimSpace(name)
+			if name != "" {
+				paramNames = append(paramNames, name)
+			}
+			return "{param}"
+		})
+	}
 
 	// Canonicalize URL percent-escapes (e.g. `/caf%C3%A9` -> `/café`) while
 	// preserving encoded slash segment boundaries (`%2F`).
@@ -1106,8 +1123,21 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			}
 
 			isServeMuxProvider := pat.isNetHTTP && pat.role == RoleProvider
-			braceOnly := isServeMuxProvider || pat.role == RoleConsumer
-			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, braceOnly)
+			pMode := paramModeAll
+			if isServeMuxProvider {
+				pMode = paramModeBraceOnly
+			} else if pat.role == RoleConsumer {
+				pMode = paramModeLiteral
+				if pat.pathGrp > 0 && pat.pathGrp*2 < len(m) && m[pat.pathGrp*2] > 0 {
+					openPos := m[pat.pathGrp*2] - 1
+					if (normLang == "javascript" || normLang == "typescript") && text[openPos] == '`' {
+						pMode = paramModeBraceOnly
+					} else if normLang == "python" && openPos > 0 && (text[openPos-1] == 'f' || text[openPos-1] == 'F') {
+						pMode = paramModeBraceOnly
+					}
+				}
+			}
+			normPath, paramNames := normalizeHTTPPath(rawPath, !isServeMuxProvider, pMode)
 			subtree := false
 			if isServeMuxProvider {
 				trimmedRaw := strings.TrimSpace(rawPath)
@@ -1116,7 +1146,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 					if prefixRaw == "" {
 						normPath = "/"
 					} else {
-						normPath, _ = normalizeHTTPPath(prefixRaw, false, true)
+						normPath, _ = normalizeHTTPPath(prefixRaw, false, paramModeBraceOnly)
 					}
 					subtree = true
 				} else if strings.HasSuffix(trimmedRaw, "/") {
@@ -1180,7 +1210,13 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 
 			noImplicitHead := false
 			if framework == "fastify" && pat.role == RoleProvider && afterQuotePos >= 0 {
-				noImplicitHead = fastifyRouteDisablesHead(text, inLiteral, afterQuotePos)
+				routeRecv := ""
+				if pat.receiverGrp > 0 {
+					routeRecv = extractSubmatch(text, m, pat.receiverGrp)
+				} else {
+					routeRecv = "fastify"
+				}
+				noImplicitHead = fastifyRouteDisablesHead(text, inLiteral, afterQuotePos, routeRecv)
 			}
 
 			for _, method := range methods {
@@ -1242,7 +1278,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			if !ok || !isLikelyHTTPConsumerTarget(rawURL) {
 				continue
 			}
-			normPath, paramNames := normalizeHTTPPath(rawURL, true, true)
+			normPath, paramNames := normalizeHTTPPath(rawURL, true, paramModeLiteral)
 			normMethod := NormalizeHTTPMethod(verb)
 			if normMethod == "" {
 				continue
@@ -4880,8 +4916,8 @@ func inferPythonWebFramework(text string, inLiteral []bool, recv string) string 
 
 // fastifyRouteDisablesHead reports whether a Fastify route registration opts
 // out of automatic sibling HEAD route generation via `{ exposeHeadRoute: false }`
-// (or server-wide `exposeHeadRoutes: false` when not overridden to `true`).
-func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int) bool {
+// or an instance-scoped `const <recv> = Fastify({ exposeHeadRoutes: false })`.
+func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int, receiverName string) bool {
 	if args, ok := scanBalancedCallArgs(text, afterQuotePos); ok {
 		segs := splitTopLevelComma(args)
 		if len(segs) >= 2 {
@@ -4908,12 +4944,19 @@ func fastifyRouteDisablesHead(text string, inLiteral []bool, afterQuotePos int) 
 			}
 		}
 	}
-	serverOptOutRE := regexp.MustCompile(`\bexposeHeadRoutes\s*:\s*false\b`)
-	for _, loc := range serverOptOutRE.FindAllStringIndex(text, -1) {
-		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
-			continue
+	if receiverName != "" {
+		quoted := regexp.QuoteMeta(receiverName)
+		instRE := regexp.MustCompile(`\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:[A-Za-z_$][\w$]*\.)?(?:Fastify|fastify)\s*\(`)
+		for _, loc := range instRE.FindAllStringIndex(text, -1) {
+			if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+				continue
+			}
+			if ctorArgs, ok := scanBalancedCallArgs(text, loc[1]); ok {
+				if strings.Contains(ctorArgs, "exposeHeadRoutes") && regexp.MustCompile(`\bexposeHeadRoutes\s*:\s*false\b`).MatchString(ctorArgs) {
+					return true
+				}
+			}
 		}
-		return true
 	}
 	return false
 }
