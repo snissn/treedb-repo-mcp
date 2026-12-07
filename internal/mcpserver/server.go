@@ -986,6 +986,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			CurrentWork:  input.CurrentWork,
 			WorkSummary:  input.WorkSummary,
 			NextSteps:    input.NextSteps,
+			NextStepsSet: input.NextStepsSet,
 			ToolsUsed:    input.ToolsUsed,
 			FilesTouched: input.FilesTouched,
 			NextAction:   input.NextAction,

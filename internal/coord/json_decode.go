@@ -447,6 +447,7 @@ func DecodeTouchPresenceInput(data []byte, out *TouchPresenceInput) error {
 		case "work_summary":
 			out.WorkSummary, err = jsoncodec.String(val, dt, &scratch)
 		case "next_steps":
+			out.NextStepsSet = true
 			out.NextSteps, err = decodeNextSteps(val, dt, &scratch)
 		case "last_tool":
 			out.LastTool, err = jsoncodec.String(val, dt, &scratch)

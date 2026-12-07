@@ -77,6 +77,7 @@ func DecodeTurnInput(data []byte, out *TurnInput) error {
 		case "work_summary":
 			out.WorkSummary, err = jsoncodec.String(val, dt, &scratch)
 		case "next_steps":
+			out.NextStepsSet = true
 			out.NextSteps, err = decodeNextSteps(val, dt, &scratch)
 		case "tools_used":
 			out.ToolsUsed, err = jsoncodec.StringSlice(val, dt, &scratch)

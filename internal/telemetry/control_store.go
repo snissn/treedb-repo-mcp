@@ -47,6 +47,7 @@ type TurnInput struct {
 	CurrentWork  string   `json:"current_work,omitempty"`
 	WorkSummary  string   `json:"work_summary,omitempty"`
 	NextSteps    []string `json:"next_steps,omitempty"`
+	NextStepsSet bool     `json:"-"`
 	ToolsUsed    []string `json:"tools_used,omitempty"`
 	FilesTouched []string `json:"files_touched,omitempty"`
 	NextAction   string   `json:"next_action,omitempty"`
@@ -1197,9 +1198,10 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 			Summary:     rec.Summary,
 			Lane:        rec.Lane,
 			CurrentWork: rec.CurrentWork,
-			WorkSummary: rec.WorkSummary,
-			NextSteps:   rec.NextSteps,
-			LastTool:    "register_turn",
+			WorkSummary:  rec.WorkSummary,
+			NextSteps:    rec.NextSteps,
+			NextStepsSet: in.NextStepsSet || (in.NextSteps != nil),
+			LastTool:     "register_turn",
 			IncTurns:    true,
 		})
 	}

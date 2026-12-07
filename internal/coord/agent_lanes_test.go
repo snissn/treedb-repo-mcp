@@ -102,6 +102,39 @@ func TestAgentLaneStickyAndCurrentWorkClearOnDone(t *testing.T) {
 	if sum.DoneCount != 1 || sum.FollowUpsCount != 1 {
 		t.Fatalf("unexpected AgentListSummary after done: %+v", sum)
 	}
+
+	// Turn 3: explicitly clear completed follow-ups via empty next_steps slice.
+	if _, err := svc.RecordTurn(ctx, TurnInput{
+		AgentID:      "agy-compaction",
+		SessionID:    "sess-compaction-0001",
+		Repo:         "snissn/gomap",
+		Status:       "done",
+		WorkSummary:  "All follow-ups completed",
+		NextSteps:    []string{},
+		NextStepsSet: true,
+	}); err != nil {
+		t.Fatalf("RecordTurn(clear next_steps): %v", err)
+	}
+	agents, sum = svc.ListActiveAgents(ctx, ActiveAgentsOptions{Repo: "snissn/gomap"})
+	if len(agents) != 1 || agents[0].HasFollowUps || len(agents[0].NextSteps) != 0 || sum.FollowUpsCount != 0 {
+		t.Fatalf("expected next_steps cleared, got agent=%+v sum=%+v", agents, sum)
+	}
+
+	// TouchPresence must reject secrets in structured fields (lane/current_work/work_summary/next_steps).
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:     "agy-secret-test",
+		Status:      "working",
+		CurrentWork: "Using token ghp_1234567890abcdefghijklmnopqrstuvwxyz1234",
+	}); err == nil {
+		t.Fatalf("expected TouchPresence to reject secret in current_work")
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "agy-secret-test",
+		Status:    "done",
+		NextSteps: []string{"Rotate ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"},
+	}); err == nil {
+		t.Fatalf("expected TouchPresence to reject secret in next_steps")
+	}
 }
 
 func TestDecodeTouchPresenceInputNextStepsCoercion(t *testing.T) {

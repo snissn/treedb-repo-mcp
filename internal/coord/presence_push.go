@@ -56,6 +56,7 @@ type AgentPresenceRecord struct {
 	CurrentWork         string         `json:"current_work,omitempty"`
 	WorkSummary         string         `json:"work_summary,omitempty"`
 	NextSteps           []string       `json:"next_steps,omitempty"`
+	NextStepsSet        bool           `json:"-"`
 	LastTool            string         `json:"last_tool,omitempty"`
 	Capabilities        []string       `json:"capabilities,omitempty"`
 	FirstSeenAt         int64          `json:"first_seen_at"`
@@ -99,6 +100,7 @@ type TouchPresenceInput struct {
 	CurrentWork         string         `json:"current_work,omitempty"`
 	WorkSummary         string         `json:"work_summary,omitempty"`
 	NextSteps           []string       `json:"next_steps,omitempty"`
+	NextStepsSet        bool           `json:"-"`
 	LastTool            string         `json:"last_tool,omitempty"`
 	Capabilities        []string       `json:"capabilities,omitempty"`
 	TokenInputTotal     int64          `json:"token_input_total,omitempty"`
@@ -1662,7 +1664,7 @@ func (s *Service) TouchPresence(_ context.Context, in TouchPresenceInput) (Agent
 	if aid == "" {
 		return AgentPresenceRecord{}, errors.New("agent_id is required")
 	}
-	if err := memory.ScanSecrets(in.Summary, in.TaskRef, in.Branch); err != nil {
+	if err := memory.ScanSecrets(in.Summary, in.Lane, in.CurrentWork, in.WorkSummary, strings.Join(in.NextSteps, " "), in.TaskRef, in.Branch); err != nil {
 		return AgentPresenceRecord{}, err
 	}
 	rec, err := s.upsertPresence(in, true, true)
@@ -1775,19 +1777,40 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if v := trimRunes(in.Summary, 400); v != "" {
 		rec.Summary = v
 	}
-	if v := trimRunes(in.Lane, 180); v != "" {
-		rec.Lane = v
+	if strings.TrimSpace(in.Lane) != "" {
+		cleaned, _ := memory.RedactSecrets(in.Lane)
+		if v := trimRunes(cleaned, 180); v != "" {
+			rec.Lane = v
+		}
 	}
-	if v := trimRunes(in.CurrentWork, 300); v != "" {
-		rec.CurrentWork = v
+	if strings.TrimSpace(in.CurrentWork) != "" {
+		cleaned, _ := memory.RedactSecrets(in.CurrentWork)
+		if v := trimRunes(cleaned, 300); v != "" {
+			rec.CurrentWork = v
+		}
 	} else if strings.TrimSpace(in.Status) != "" && (rec.Status == "done" || rec.Status == "idle" || rec.Status == "offline") {
 		rec.CurrentWork = ""
 	}
-	if v := trimRunes(in.WorkSummary, 600); v != "" {
-		rec.WorkSummary = v
+	if strings.TrimSpace(in.WorkSummary) != "" {
+		cleaned, _ := memory.RedactSecrets(in.WorkSummary)
+		if v := trimRunes(cleaned, 600); v != "" {
+			rec.WorkSummary = v
+		}
 	}
 	if len(in.NextSteps) > 0 {
-		rec.NextSteps = capStringSlice(in.NextSteps, 12, 240)
+		redacted := make([]string, 0, len(in.NextSteps))
+		for _, step := range in.NextSteps {
+			if strings.TrimSpace(step) == "" {
+				continue
+			}
+			cleaned, _ := memory.RedactSecrets(step)
+			if v := strings.TrimSpace(cleaned); v != "" {
+				redacted = append(redacted, v)
+			}
+		}
+		rec.NextSteps = capStringSlice(redacted, 12, 240)
+	} else if in.NextStepsSet {
+		rec.NextSteps = nil
 	}
 	if v := trimRunes(in.LastTool, 80); v != "" {
 		rec.LastTool = v
@@ -2720,6 +2743,8 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 			}
 			if len(rec.NextSteps) > 0 {
 				a.NextSteps = append([]string(nil), rec.NextSteps...)
+			} else {
+				a.NextSteps = nil
 			}
 			if rec.LastTool != "" {
 				a.LastTool = rec.LastTool
