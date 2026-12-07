@@ -3256,4 +3256,15 @@ func register() {
 	if len(gaeGot) != 2 || gaeGot[0].SymbolName != "handle" || gaeGot[1].HandlerName != "" || gaeGot[1].SymbolName != "register" {
 		t.Fatalf("expected exact SymbolName=handle and anonymous func fallback SymbolName=register, got %+v", gaeGot)
 	}
+
+	// Koa router constructor `{ prefix: '/api' }` and `.prefix(...)` propagate to routes (dynamic prefixes omit).
+	koaPrefixSrc := []byte(`
+const router = new Router({ prefix: '/api' });
+router.del('/users', deleteUsers);
+const dynRouter = new Router({ prefix: envPrefix });
+dynRouter.del('/orders', deleteOrders);
+`)
+	if kpGot := ExtractHTTPFromSource("javascript", "koa_prefix.js", koaPrefixSrc); len(kpGot) != 1 || kpGot[0].Method != "DELETE" || kpGot[0].Path != "/api/users" {
+		t.Fatalf("expected Koa new Router({ prefix: '/api' }) -> DELETE /api/users (and dynamic omitted), got %+v", kpGot)
+	}
 }

@@ -4255,6 +4255,56 @@ func findExpressRouterPrefixes(text string, inLiteral []bool) map[string]express
 	}
 	mountsByTarget := make(map[string][]mountEdge)
 
+	// Recognize Koa router constructors (`const r = new Router({ prefix: '/api' })`)
+	// and `.prefix('/api')` calls so Koa route registrations inherit their prefix
+	// (or are conservatively omitted if the prefix is dynamic).
+	koaRouterCtorRE := regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:new\s+)?(?:[A-Za-z_$][A-Za-z0-9_$]*\.)?Router\s*\(`)
+	for _, m := range koaRouterCtorRE.FindAllStringSubmatchIndex(text, -1) {
+		varStart := m[2]
+		if varStart < len(inLiteral) && inLiteral[varStart] {
+			continue
+		}
+		name := text[m[2]:m[3]]
+		definedRouters[name] = true
+		if args, ok := scanBalancedCallArgs(text, m[1]); ok {
+			segs := splitTopLevelComma(args)
+			if len(segs) >= 1 {
+				optArg := strings.TrimSpace(segs[0])
+				if optArg != "" && optArg != "undefined" && optArg != "null" {
+					if !isSingleBalancedJSObjectLiteral(optArg) {
+						mountsByTarget[name] = append(mountsByTarget[name], mountEdge{dynamic: true})
+					} else if pfx, hasPfx, dynPfx := parseJSObjectStringProp(optArg, "prefix"); dynPfx {
+						mountsByTarget[name] = append(mountsByTarget[name], mountEdge{dynamic: true})
+					} else if hasPfx && pfx != "" {
+						mountsByTarget[name] = append(mountsByTarget[name], mountEdge{mountPrefix: pfx})
+					}
+				}
+			}
+		}
+	}
+	if strings.Contains(text, ".prefix(") {
+		koaPrefixRE := regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)\.prefix\s*\(`)
+		for _, m := range koaPrefixRE.FindAllStringSubmatchIndex(text, -1) {
+			if m[0] < len(inLiteral) && inLiteral[m[0]] {
+				continue
+			}
+			name := text[m[2]:m[3]]
+			if !isRouterCandidate(name) {
+				continue
+			}
+			if args, ok := scanBalancedCallArgs(text, m[1]); ok {
+				segs := splitTopLevelComma(args)
+				if len(segs) >= 1 {
+					if lit, ok := parseStaticJSStringLiteral(strings.TrimSpace(segs[0])); ok {
+						mountsByTarget[name] = append(mountsByTarget[name], mountEdge{mountPrefix: lit})
+					} else {
+						mountsByTarget[name] = append(mountsByTarget[name], mountEdge{dynamic: true})
+					}
+				}
+			}
+		}
+	}
+
 	for _, m := range useMatches {
 		parentName := text[m[2]:m[3]]
 		openParen := m[1] - 1
@@ -6035,7 +6085,15 @@ func resolveAxiosRequestBaseURL(text string, afterQuotePos int, verb string) (ba
 	return resolveAxiosBaseURLFromObject(cfgArg, 0)
 }
 
+func parseJSObjectStringProp(cfgArg, targetKey string) (val string, hasVal bool, dynamic bool) {
+	return parseJSObjectStringPropDepth(cfgArg, targetKey, 0)
+}
+
 func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, hasBase bool, dynamic bool) {
+	return parseJSObjectStringPropDepth(cfgArg, "baseURL", depth)
+}
+
+func parseJSObjectStringPropDepth(cfgArg, targetKey string, depth int) (baseURL string, hasBase bool, dynamic bool) {
 	if depth > 4 || !isSingleBalancedJSObjectLiteral(cfgArg) {
 		return "", false, false
 	}
@@ -6048,7 +6106,7 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 		if strings.HasPrefix(prop, "...") {
 			spreadExpr := strings.TrimSpace(prop[3:])
 			if isSingleBalancedJSObjectLiteral(spreadExpr) {
-				sb, sHas, sDyn := resolveAxiosBaseURLFromObject(spreadExpr, depth+1)
+				sb, sHas, sDyn := parseJSObjectStringPropDepth(spreadExpr, targetKey, depth+1)
 				if sDyn {
 					hasBase = true
 					dynamic = true
@@ -6059,7 +6117,7 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 					baseURL = sb
 				}
 			} else {
-				// An unresolved spread (`...opts`) may supply `baseURL` unless
+				// An unresolved spread (`...opts`) may supply `targetKey` unless
 				// overridden by a later explicit property.
 				hasBase = true
 				dynamic = true
@@ -6067,7 +6125,7 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 			}
 			continue
 		}
-		if isJSAccessorForKey(prop, "baseURL") {
+		if isJSAccessorForKey(prop, targetKey) {
 			hasBase = true
 			dynamic = true
 			baseURL = ""
@@ -6075,7 +6133,7 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 		}
 		colon := strings.IndexByte(prop, ':')
 		if colon < 0 {
-			if jsObjectKeyMatches(prop, "baseURL") {
+			if jsObjectKeyMatches(prop, targetKey) {
 				hasBase = true
 				dynamic = true
 				baseURL = ""
@@ -6086,7 +6144,7 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 		if len(key) >= 2 && key[0] == '[' && key[len(key)-1] == ']' {
 			innerExpr := strings.TrimSpace(key[1 : len(key)-1])
 			if litKey, ok := parseStaticJSStringLiteral(innerExpr); ok {
-				if litKey == "baseURL" {
+				if litKey == targetKey {
 					rawVal := strings.TrimSpace(prop[colon+1:])
 					hasBase = true
 					if lit, ok := parseStaticJSStringLiteral(rawVal); ok {
@@ -6098,14 +6156,14 @@ func resolveAxiosBaseURLFromObject(cfgArg string, depth int) (baseURL string, ha
 					}
 				}
 			} else {
-				// Dynamic computed property (`[key]: ...`) may supply/override `baseURL`.
+				// Dynamic computed property (`[key]: ...`) may supply/override `targetKey`.
 				hasBase = true
 				dynamic = true
 				baseURL = ""
 			}
 			continue
 		}
-		if jsObjectKeyMatches(key, "baseURL") {
+		if jsObjectKeyMatches(key, targetKey) {
 			rawVal := strings.TrimSpace(prop[colon+1:])
 			hasBase = true
 			if lit, ok := parseStaticJSStringLiteral(rawVal); ok {
