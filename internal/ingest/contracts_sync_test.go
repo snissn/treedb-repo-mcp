@@ -163,4 +163,21 @@ func registerRoutes(r Router) {
 	if all, err := st.ScanAllContracts("", 0); err != nil || len(all) != 0 {
 		t.Fatalf("expected 0 total contracts remaining, got %+v (err=%v)", all, err)
 	}
+
+	// 6. Simulate interrupted sync: persisted contract exists while metadata records ContractCount=0.
+	// Reprocessing an edited zero-route file must still evict the stale contract.
+	if err := st.ReplaceFileContracts("server.go", []store.HTTPContract{
+		{Method: "GET", Path: "/api/stale", Role: contracts.RoleProvider, Framework: "net/http", Lang: "go", FilePath: "server.go", Line: 1, Confidence: 0.95},
+	}); err != nil {
+		t.Fatalf("seed stale contract: %v", err)
+	}
+	if err := os.WriteFile(serverPath, []byte("package api\n\nfunc noop2() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo after stale seed: %v", err)
+	}
+	if got, err := st.ListFileContracts("server.go"); err != nil || len(got) != 0 {
+		t.Fatalf("expected stale contract evicted despite prev ContractCount=0, got %+v (err=%v)", got, err)
+	}
 }

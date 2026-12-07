@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -117,5 +118,15 @@ func register(r Router) {
 	}
 	if len(bridgeResp.Contracts.UnmatchedProviders) != 1 || bridgeResp.Contracts.UnmatchedProviders[0].Path != "/api/v1/orders" {
 		t.Fatalf("expected 1 unmatched provider (/api/v1/orders), got %+v", bridgeResp.Contracts.UnmatchedProviders)
+	}
+
+	// 3. Reject non-empty ref in mode="contracts" rather than silently returning HEAD contracts.
+	errTxt, isErr := callMCPToolRaw(t, multiSrv, "code_graph", map[string]any{
+		"mode":  "contracts",
+		"repos": []string{"org/backend", "org/frontend"},
+		"ref":   "HEAD~1",
+	})
+	if !isErr || !strings.Contains(errTxt, "does not support ref") {
+		t.Fatalf("expected error rejecting ref in mode=contracts, got isErr=%v txt=%s", isErr, errTxt)
 	}
 }

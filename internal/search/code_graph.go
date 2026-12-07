@@ -324,6 +324,9 @@ func CodeGraphContracts(ctx context.Context, stores []RepoContractStore, opts Co
 	if err := ctx.Err(); err != nil {
 		return CodeGraphResponse{}, err
 	}
+	if ref := strings.TrimSpace(opts.Ref); ref != "" {
+		return CodeGraphResponse{}, fmt.Errorf("code_graph mode=contracts does not support ref %q yet; omit ref to query indexed contracts", ref)
+	}
 	sym := strings.TrimSpace(opts.Symbol)
 	if sym == "" {
 		sym = strings.TrimSpace(opts.Name)

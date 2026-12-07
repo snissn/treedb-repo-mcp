@@ -1939,7 +1939,7 @@ func syncFileList(
 			if wantEdg && (prev.EdgeCount > 0 || prev.EdgesVersion != "") {
 				edgeReplace = []byte(parentID)
 			}
-			replaceContracts := wantCtr && (len(fileContracts) > 0 || prev.ContractCount > 0)
+			replaceContracts := wantCtr
 			var fileDocEdges []pendingDocEdge
 			var textOutline *pendingOutline
 			updatedMeta := prev
@@ -2047,7 +2047,7 @@ func syncFileList(
 		if symErr != nil {
 			return processedRepoFile{norm: norm, err: symErr}
 		}
-		replaceContracts := len(fileContracts) > 0 || (hadPrev && prev.ContractCount > 0)
+		replaceContracts := true
 		title := sanitizeUTF8(extractDocumentTitle(norm, lang, text))
 		lineStarts := buildLineByteOffsets(text)
 		ascii := isASCII(text)
@@ -2414,19 +2414,9 @@ func deleteRepoFiles(st *store.Store, paths []string, existingMeta map[string]Re
 		if err := st.ReplaceFileCodeGraphEdgesBatch(nil, nil, parentStrs); err != nil {
 			return deleted, err
 		}
-		var contractDeletes map[string][]store.HTTPContract
+		contractDeletes := make(map[string][]store.HTTPContract, end-start)
 		for _, p := range paths[start:end] {
-			if existingMeta == nil {
-				if contractDeletes == nil {
-					contractDeletes = make(map[string][]store.HTTPContract, end-start)
-				}
-				contractDeletes[p] = nil
-			} else if m, ok := existingMeta[p]; !ok || m.ContractCount > 0 {
-				if contractDeletes == nil {
-					contractDeletes = make(map[string][]store.HTTPContract)
-				}
-				contractDeletes[p] = nil
-			}
+			contractDeletes[p] = nil
 		}
 		if len(contractDeletes) > 0 {
 			if err := st.ReplaceFileContractsBatch(contractDeletes); err != nil {

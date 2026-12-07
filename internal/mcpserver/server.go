@@ -1665,10 +1665,16 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 				return errToolResult(err.Error())
 			}
 			stores := make([]search.RepoContractStore, 0, len(targets))
+			var unavailable []string
 			for _, t := range targets {
 				if t.Engine != nil && t.Engine.Store() != nil {
 					stores = append(stores, search.RepoContractStore{Repo: t.Name, Store: t.Engine.Store()})
+				} else {
+					unavailable = append(unavailable, t.Name)
 				}
+			}
+			if len(unavailable) > 0 {
+				return errToolResult(fmt.Sprintf("repository search engine is temporarily unavailable (reopen pending) for: %s", strings.Join(unavailable, ", ")))
 			}
 			if len(stores) == 0 {
 				return errToolResult("repository search engine is temporarily unavailable (reopen pending)")
