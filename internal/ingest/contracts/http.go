@@ -6489,7 +6489,7 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string, sit
 			if ownerPos != bestDeclPos {
 				continue
 			}
-			if m[0] >= bestScopeStart && m[0] <= bestScopeEnd {
+			if m[0] >= bestScopeStart && m[0] < siteOffset && m[0] <= bestScopeEnd {
 				_, callScopeEnd := scopeBoundsFor(m[0])
 				if siteOffset <= callScopeEnd {
 					verb := text[m[2]:m[3]]

@@ -3228,4 +3228,10 @@ function child() {
 	if cadGot := ExtractHTTPFromSource("javascript", "concise_arrow_def.js", conciseArrowDef); len(cadGot) != 1 || cadGot[0].Path != "/users" {
 		t.Fatalf("expected concise arrow axios.defaults.baseURL not to affect outer axios.get('/users'), got %+v", cadGot)
 	}
+
+	// Express enable('case sensitive routing') after route registration does not retroactively affect earlier routes.
+	expLateSetting := []byte("const app = express();\napp.get('/Users', listUsers);\napp.enable('case sensitive routing');\n")
+	if elsGot := ExtractHTTPFromSource("javascript", "exp_late_setting.js", expLateSetting); len(elsGot) != 1 || elsGot[0].CaseSensitive {
+		t.Fatalf("expected later app.enable('case sensitive routing') not to retroactively set CaseSensitive on earlier route, got %+v", elsGot)
+	}
 }
