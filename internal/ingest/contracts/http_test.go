@@ -3191,4 +3191,22 @@ function other() {
 	if fshGot := ExtractHTTPFromSource("javascript", "fastify_scoped_head.js", fastifyScopedHead); len(fshGot) != 1 || fshGot[0].NoImplicitHead {
 		t.Fatalf("expected outer Fastify() instance to keep NoImplicitHead=false despite nested exposeHeadRoutes:false, got %+v", fshGot)
 	}
+
+	// Fastify framework classification resolves from the active lexical binding (nested Fastify() does not reclassify outer Express app).
+	scopedFastifyCls := []byte(`
+const app = express();
+app.get('/Users', listUsers);
+function other() {
+	const app = Fastify();
+}
+`)
+	if sfcGot := ExtractHTTPFromSource("javascript", "scoped_fastify_cls.js", scopedFastifyCls); len(sfcGot) != 1 || sfcGot[0].Framework != "express" {
+		t.Fatalf("expected outer const app = express() to stay Framework=express despite nested Fastify(), got %+v", sfcGot)
+	}
+
+	// Axios consumer URLs normalize backslashes before extracting Path and WirePath.
+	axiosBackslash := []byte("axios.get('https://svc/api\\\\users');\n")
+	if abGot := ExtractHTTPFromSource("javascript", "axios_backslash.js", axiosBackslash); len(abGot) != 1 || abGot[0].Path != "/api/users" || abGot[0].WirePath != "" {
+		t.Fatalf("expected axios.get('https://svc/api\\\\users') -> /api/users, got %+v", abGot)
+	}
 }

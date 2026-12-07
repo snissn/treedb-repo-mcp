@@ -1658,7 +1658,7 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 						goto afterExpressCheck
 					}
 				}
-				if pat.framework == "express" && fastifyInstances[recv] {
+				if pat.framework == "express" && fastifyInstances[recv] && isFastifyReceiverAt(text, inLiteral, recv, matchStart) {
 					framework = "fastify"
 					fastifyRootRecv = recv
 					goto afterExpressCheck
@@ -1799,20 +1799,20 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			preserveInternalSlashes := preserveTrailing || (pat.role == RoleProvider && !isServeMuxProvider)
 			decodePercent := !(pat.role == RoleProvider && (framework == "express" || framework == "nestjs"))
 			normInput := rawPath
-			if pat.isFetchCall && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
+			isWHATWGURL := pat.isFetchCall || (pat.framework == "axios" && pat.role == RoleConsumer)
+			if isWHATWGURL && pMode == paramModeLiteral && strings.ContainsRune(normInput, '\\') {
 				normInput = normalizeFetchURLBackslashes(normInput)
 			}
-			resolveDotSegs := pat.isFetchCall || (pat.framework == "axios" && pat.role == RoleConsumer)
-			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, pat.isFetchCall, pat.role == RoleProvider)
-			if resolveDotSegs {
+			normPath, paramNames := normalizeHTTPPathWithOpts(normInput, !isServeMuxProvider, pMode, preserveTrailing, preserveInternalSlashes, decodePercent, isWHATWGURL, pat.role == RoleProvider)
+			if isWHATWGURL {
 				normPath = resolveFetchDotSegments(normPath)
 			}
 			wirePath := ""
 			if pat.role == RoleConsumer {
 				wp := normPath
 				if strings.ContainsAny(normInput, "%\\") || pMode == paramModeJSTemplate || pMode == paramModePythonFString {
-					wp, _ = normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, pat.isFetchCall, false)
-					if resolveDotSegs {
+					wp, _ = normalizeHTTPPathWithOpts(normInput, true, pMode, preserveTrailing, preserveInternalSlashes, false, isWHATWGURL, false)
+					if isWHATWGURL {
 						wp = resolveFetchDotSegments(wp)
 					}
 				}
@@ -6446,6 +6446,52 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string, sit
 	caseSensitive = applySetting("case sensitive routing", caseSensitive)
 	strictSlash = applySetting("strict routing", strictSlash)
 	return caseSensitive, strictSlash
+}
+
+// isFastifyReceiverAt reports whether the active lexical declaration of recv at
+// siteOffset is a Fastify constructor (`Fastify(...)` / `fastify(...)`) rather
+// than an Express or other non-Fastify binding.
+func isFastifyReceiverAt(text string, inLiteral []bool, recv string, siteOffset int) bool {
+	if recv == "" {
+		return false
+	}
+	scopeBoundsFor := func(pos int) (int, int) {
+		depth := 0
+		for i := pos - 1; i >= 0; i-- {
+			if i < len(inLiteral) && inLiteral[i] {
+				continue
+			}
+			if text[i] == '}' {
+				depth++
+			} else if text[i] == '{' {
+				if depth == 0 {
+					if closeB := findMatchingCloseBrace(text, inLiteral, i); closeB >= 0 {
+						return i, closeB
+					}
+					return i, len(text)
+				}
+				depth--
+			}
+		}
+		return 0, len(text)
+	}
+	quoted := regexp.QuoteMeta(recv)
+	declRE := regexp.MustCompile(`\b(?:const|let|var)\s+` + quoted + `\s*=\s*([^\n;]+)`)
+	fastifyRHSRE := regexp.MustCompile(`^(?:[A-Za-z_$][\w$]*\.)?(?:Fastify|fastify)\s*\(`)
+	bestPos := -1
+	bestIsFastify := false
+	for _, m := range declRE.FindAllStringSubmatchIndex(text, -1) {
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
+			continue
+		}
+		sStart, sEnd := scopeBoundsFor(m[0])
+		if m[0] < siteOffset && siteOffset >= sStart && siteOffset <= sEnd && m[0] > bestPos {
+			bestPos = m[0]
+			rhs := strings.TrimSpace(text[m[2]:m[3]])
+			bestIsFastify = fastifyRHSRE.MatchString(rhs)
+		}
+	}
+	return bestIsFastify
 }
 
 // findFastifyInstanceNames collects variable names constructed via
