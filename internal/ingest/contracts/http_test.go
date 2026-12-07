@@ -3209,4 +3209,17 @@ function other() {
 	if abGot := ExtractHTTPFromSource("javascript", "axios_backslash.js", axiosBackslash); len(abGot) != 1 || abGot[0].Path != "/api/users" || abGot[0].WirePath != "" {
 		t.Fatalf("expected axios.get('https://svc/api\\\\users') -> /api/users, got %+v", abGot)
 	}
+
+	// Nested Express app shadowing outer app does not inherit outer app's enable('case sensitive routing').
+	nestedExpApp := []byte(`
+const app = express();
+app.enable('case sensitive routing');
+function child() {
+	const app = express();
+	app.get('/Users', listUsers);
+}
+`)
+	if neaGot := ExtractHTTPFromSource("javascript", "nested_exp_app.js", nestedExpApp); len(neaGot) != 1 || neaGot[0].CaseSensitive {
+		t.Fatalf("expected nested const app = express() to keep CaseSensitive=false despite outer app.enable, got %+v", neaGot)
+	}
 }

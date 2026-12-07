@@ -6386,30 +6386,39 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string, sit
 		return 0, len(text)
 	}
 	quoted := regexp.QuoteMeta(recv)
-	ctorRE := regexp.MustCompile(`\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:[A-Za-z_$][\w$]*\.)?Router\s*\(`)
+	declRE := regexp.MustCompile(`\b(?:const|let|var)\s+` + quoted + `\s*=\s*(?:(?:[A-Za-z_$][\w$]*\.)?(Router)\s*\()?`)
+	type declSpan struct {
+		declPos int
+		sStart  int
+		sEnd    int
+	}
+	var allDecls []declSpan
 	bestDeclPos := -1
 	bestScopeStart := 0
 	bestScopeEnd := len(text)
-	for _, loc := range ctorRE.FindAllStringIndex(text, -1) {
-		if loc[0] < len(inLiteral) && inLiteral[loc[0]] {
+	for _, m := range declRE.FindAllStringSubmatchIndex(text, -1) {
+		if m[0] < len(inLiteral) && inLiteral[m[0]] {
 			continue
 		}
-		sStart, sEnd := scopeBoundsFor(loc[0])
-		if loc[0] < siteOffset && siteOffset <= sEnd && loc[0] > bestDeclPos {
-			bestDeclPos = loc[0]
+		sStart, sEnd := scopeBoundsFor(m[0])
+		allDecls = append(allDecls, declSpan{declPos: m[0], sStart: sStart, sEnd: sEnd})
+		if m[0] < siteOffset && siteOffset >= sStart && siteOffset <= sEnd && m[0] > bestDeclPos {
+			bestDeclPos = m[0]
 			bestScopeStart = sStart
 			bestScopeEnd = sEnd
 			caseSensitive = false
 			strictSlash = false
-			if args, ok := scanBalancedCallArgs(text, loc[1]); ok {
-				segs := splitTopLevelComma(args)
-				if len(segs) >= 1 {
-					optArg := strings.TrimSpace(segs[0])
-					if val, known := parseJSObjectBoolProp(optArg, "caseSensitive"); known {
-						caseSensitive = val
-					}
-					if val, known := parseJSObjectBoolProp(optArg, "strict"); known {
-						strictSlash = val
+			if len(m) >= 4 && m[2] >= 0 {
+				if args, ok := scanBalancedCallArgs(text, m[1]); ok {
+					segs := splitTopLevelComma(args)
+					if len(segs) >= 1 {
+						optArg := strings.TrimSpace(segs[0])
+						if val, known := parseJSObjectBoolProp(optArg, "caseSensitive"); known {
+							caseSensitive = val
+						}
+						if val, known := parseJSObjectBoolProp(optArg, "strict"); known {
+							strictSlash = val
+						}
 					}
 				}
 			}
@@ -6422,6 +6431,16 @@ func expressReceiverRoutingFlags(text string, inLiteral []bool, recv string, sit
 		settingRE := regexp.MustCompile(`\b` + quoted + `\.(enable|disable|set)\(\s*['"]` + regexp.QuoteMeta(settingName) + `['"]\s*(?:,\s*(true|false)\s*)?\)`)
 		for _, m := range settingRE.FindAllStringSubmatchIndex(text, -1) {
 			if m[0] < len(inLiteral) && inLiteral[m[0]] {
+				continue
+			}
+			// Verify this setting call belongs to the same active declaration as siteOffset.
+			ownerPos := -1
+			for _, d := range allDecls {
+				if d.declPos < m[0] && m[0] >= d.sStart && m[0] <= d.sEnd && d.declPos > ownerPos {
+					ownerPos = d.declPos
+				}
+			}
+			if ownerPos != bestDeclPos {
 				continue
 			}
 			if m[0] >= bestScopeStart && m[0] <= bestScopeEnd {
