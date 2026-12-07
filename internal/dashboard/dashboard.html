@@ -3405,32 +3405,6 @@ function renderAgentCard(a, kids, showRepoLabel) {
   ].filter(Boolean).join(' ');
   const parsedSummary = parseStructuredAgentSummary(a.summary);
 
-  const tags = [];
-  if (a.active_repo && a.active_repo !== a.repo) tags.push(`<span class="mono" data-badge="active-repo" title="Active repo (distinct from workspace CWD)">active: ${esc(a.active_repo)}</span>`);
-  if (a.task_ref) tags.push(`<span class="mono" style="color:var(--accent);font-weight:600">${esc(a.task_ref)}</span>`);
-  if (a.branch) tags.push(`<span class="ac-branch" title="${esc(a.branch)}">${esc(a.branch)}</span>`);
-  if (a.push_connected) tags.push(`<span><span class="sdot ok"></span>live</span>`);
-  if (parsedSummary && parsedSummary.hasNonOverlap) {
-    tags.push(`<span data-badge="peer-sync" title="Structured plan with explicit Non-Overlap boundary"><span class="sdot ok"></span>peer sync: scoped</span>`);
-  } else if (parsedSummary && parsedSummary.structured) {
-    tags.push(`<span data-badge="structured-plan" title="Structured Goal / Owned Paths plan reported">structured plan</span>`);
-  }
-  if (a.last_tool === 'agent_message' || a.last_tool === 'agent_activity') {
-    tags.push(`<span data-badge="handshake-active" title="Recent peer coordination via ${esc(a.last_tool)}"><span class="sdot ok"></span>handshake active</span>`);
-  }
-  if (a.active_lease_count > 0) tags.push(`<span class="mono">${a.active_lease_count} lease${a.active_lease_count === 1 ? '' : 's'}</span>`);
-  if (a.stale_lease_count > 0) tags.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
-  if (a.urgent_unread_count > 0) {
-    tags.push(`<span class="muted" data-badge="handshake-pending" title="Urgent peer message awaiting response">· handshake pending</span>`);
-  }
-  if (a.unread_count > 0) {
-    if (a.urgent_unread_count > 0) {
-      tags.push(`<span class="badge b-red" data-badge="peer-unread">${a.unread_count} unread</span>`);
-    } else {
-      tags.push(`<span class="mono muted" data-badge="peer-unread">${a.unread_count} unread</span>`);
-    }
-  }
-
   const hasTok = Number(a.token_total || 0) > 0 || Number(a.token_input_total || 0) > 0;
   const tokTotal = a.token_total || (Number(a.token_input_total || 0) + Number(a.token_output_total || 0));
   const pct = Number(a.token_cache_hit_pct || 0);
@@ -3493,7 +3467,7 @@ function renderAgentCard(a, kids, showRepoLabel) {
   }
 
   const cleanTagText = s => String(s || '').replace(/<\/?USER_REQUEST>/gi, '').replace(/\s+/g, ' ').trim();
-  const metaTitle = [a.host, a.client, a.model, (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
+  const metaTitle = [a.host, a.client, a.model, cleanTagText(a.display_name), cleanTagText(a.latest_prompt_preview), (a.alias_ids && a.alias_ids.length) ? 'aka ' + a.alias_ids.join(', ') : '', a.session_id].filter(Boolean).join(' · ');
   const laneText = cleanTagText(a.lane);
   const repoShort = (a.repo || '').trim().replace(/^snissn\//i, '');
   const repoPillHTML = repoShort
@@ -3506,13 +3480,23 @@ function renderAgentCard(a, kids, showRepoLabel) {
     ? `<div class="ac-lane" data-field="lane" title="${esc(metaTitle)}">${esc(laneText)}</div>`
     : `<div class="ac-lane is-empty" data-field="lane" title="${esc(metaTitle)}">${esc(a.agent_id)} <span class="muted" style="font-size:12px;font-weight:500;font-family:var(--sans)">(No lane declared)</span></div>`;
 
-  // Row 3: Clean 1-line metadata subtitle
+  // Row 3: Clean 1-line metadata subtitle (includes task_ref, active_repo, leases, unread, peer sync)
   const metaBits = [esc(a.agent_id)];
   if (a.repo) metaBits.push(esc(a.repo));
+  if (a.active_repo && a.active_repo !== a.repo) metaBits.push(`<span class="mono" data-badge="active-repo" title="Active repo (distinct from workspace CWD)">active: ${esc(a.active_repo)}</span>`);
+  if (a.task_ref) metaBits.push(`<span class="mono" style="color:var(--accent);font-weight:600">${esc(a.task_ref)}</span>`);
   if (a.branch) metaBits.push(`<span class="mono">${esc(a.branch)}</span>`);
   if (a.model) metaBits.push(esc(shortModel(a.model)));
   if (hasTok) metaBits.push(`${fmtTokens(tokTotal)} tokens`);
-  if (a.unread_count > 0) metaBits.push(`${a.unread_count} unread`);
+  if (a.active_lease_count > 0) metaBits.push(`<span class="mono">${a.active_lease_count} lease${a.active_lease_count === 1 ? '' : 's'}</span>`);
+  if (a.stale_lease_count > 0) metaBits.push(`<span class="badge b-amber">${a.stale_lease_count} stale</span>`);
+  if (a.unread_count > 0) {
+    if (a.urgent_unread_count > 0) {
+      metaBits.push(`<span class="badge b-red" data-badge="peer-unread">${a.unread_count} unread</span>`);
+    } else {
+      metaBits.push(`<span data-badge="peer-unread">${a.unread_count} unread</span>`);
+    }
+  }
   if (a.push_connected) metaBits.push(`<span><span class="sdot ok"></span>live</span>`);
   if (parsedSummary && parsedSummary.hasNonOverlap) {
     metaBits.push(`<span data-badge="peer-sync"><span class="sdot ok"></span>peer sync: scoped</span>`);
@@ -3624,15 +3608,23 @@ function renderAgentsTable(agents) {
   const liveCount = all.filter(a => !!a.is_active && !!a.push_connected).length;
   const stFilter = (document.getElementById('agentFilterState').value || '').trim();
 
-  // Compute quick-filter pill counts across top-level agents.
+  // Helper: check whether a top-level group (agent or any of its children) matches a predicate.
+  const groupMatches = (it, pred) => pred(it.agent) || (it.children || []).some(pred);
+  const isWorking = a => agentActivityState(a) === 'working';
+  const isBlocked = a => agentActivityState(a) === 'blocked';
+  const isHasFU = a => !!(a && (a.has_follow_ups || (Array.isArray(a.next_steps) && a.next_steps.length > 0)));
+  const isDoneOrInactive = a => {
+    const act = agentActivityState(a);
+    return act === 'done' || act === 'idle' || act === 'inactive';
+  };
+
+  // Compute quick-filter pill counts across top-level groups (including matching subagent children).
   let cWorking = 0, cFollowups = 0, cBlocked = 0, cDoneInactive = 0;
   allTopGroups.forEach(it => {
-    const act = agentActivityState(it.agent);
-    const hasFU = !!(it.agent.has_follow_ups || (Array.isArray(it.agent.next_steps) && it.agent.next_steps.length > 0));
-    if (act === 'working') cWorking++;
-    if (act === 'blocked') cBlocked++;
-    if (act === 'done' || act === 'idle' || act === 'inactive') cDoneInactive++;
-    if (hasFU) cFollowups++;
+    if (groupMatches(it, isWorking)) cWorking++;
+    if (groupMatches(it, isBlocked)) cBlocked++;
+    if (isDoneOrInactive(it.agent)) cDoneInactive++;
+    if (groupMatches(it, isHasFU)) cFollowups++;
   });
   const setCnt = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = `(${n})`; };
   setCnt('qfCountAll', allTopGroups.length);
@@ -3648,26 +3640,23 @@ function renderAgentsTable(agents) {
   let hideInactive = (stFilter === 'active_only' || stFilter === 'push_ready');
 
   if (agentQuickFilter === 'working') {
-    activeGroups = allTopGroups.filter(it => agentActivityState(it.agent) === 'working');
+    activeGroups = allTopGroups.filter(it => groupMatches(it, isWorking));
     inactiveGroups = [];
     hideActive = false;
     hideInactive = true;
   } else if (agentQuickFilter === 'blocked') {
-    activeGroups = allTopGroups.filter(it => agentActivityState(it.agent) === 'blocked');
+    activeGroups = allTopGroups.filter(it => groupMatches(it, isBlocked));
     inactiveGroups = [];
     hideActive = false;
     hideInactive = true;
   } else if (agentQuickFilter === 'follow_ups') {
-    activeGroups = allTopGroups.filter(it => !!(it.agent.has_follow_ups || (Array.isArray(it.agent.next_steps) && it.agent.next_steps.length > 0)));
+    activeGroups = allTopGroups.filter(it => groupMatches(it, isHasFU));
     inactiveGroups = [];
     hideActive = false;
     hideInactive = true;
   } else if (agentQuickFilter === 'done_inactive') {
     activeGroups = [];
-    inactiveGroups = allTopGroups.filter(it => {
-      const act = agentActivityState(it.agent);
-      return act === 'done' || act === 'idle' || act === 'inactive';
-    });
+    inactiveGroups = allTopGroups.filter(it => isDoneOrInactive(it.agent));
     hideActive = true;
     hideInactive = false;
     forceOpenInactive = true;
