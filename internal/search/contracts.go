@@ -1213,7 +1213,10 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 // `/files/*`, Gin `/files/*p`, FastAPI `/files/{rest:path}`, Flask `/files/<path:rest>`)
 // requires a trailing slash boundary and therefore does not directly serve unslashed `/files`.
 func providerRequiresSlashBoundary(p store.HTTPContract) bool {
-	return p.Role == ingestcontracts.RoleProvider && p.Subtree && p.Path != "/"
+	if p.Role != ingestcontracts.RoleProvider || !p.Subtree {
+		return false
+	}
+	return p.Path != "/" || providerSubtreeRequiresNonEmptyRemainder(p)
 }
 
 // providerIsCaseInsensitive reports whether a provider framework matches route

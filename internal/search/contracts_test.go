@@ -1191,4 +1191,26 @@ fetch('/files/a');
 		t.Fatalf("expected LookupContract(GET /files/) to return 0 Flask catch-all providers/bridges, err=%v p=%+v b=%+v",
 			err, flcLookup.Providers, flcLookup.Bridges)
 	}
+
+	// Root Flask catch-all `@app.route('/<path:rest>')` requires a non-empty remainder and does not match `/`.
+	flaskRootCatch := openContractSearchStore(t)
+	if err := flaskRootCatch.ReplaceFileContracts("app.py", ingestcontracts.ExtractHTTPFromSource("python", "app.py", []byte(`
+from flask import Flask
+app = Flask(__name__)
+@app.route('/<path:rest>')
+def serve_all(rest):
+    return rest
+`))); err != nil {
+		t.Fatalf("store flask root catch-all: %v", err)
+	}
+	if err := flaskRootCatch.ReplaceFileContracts("client.js", ingestcontracts.ExtractHTTPFromSource("javascript", "client.js", []byte(`
+fetch('/');
+fetch('/a');
+`))); err != nil {
+		t.Fatalf("store flask root consumers: %v", err)
+	}
+	frcReport, err := search.CrossRepoContractBridges([]search.RepoContractStore{{Repo: "acme/frc", Store: flaskRootCatch}}, search.CrossRepoMatchOptions{})
+	if err != nil || len(frcReport.Bridges) != 1 || frcReport.Bridges[0].Consumer.Path != "/a" {
+		t.Fatalf("expected Flask /<path:rest> to bridge only /a (not /), err=%v bridges=%+v", err, frcReport.Bridges)
+	}
 }
