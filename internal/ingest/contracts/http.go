@@ -5886,6 +5886,52 @@ func resolveAxiosDefaultBaseURL(text string, inLiteral []bool, siteOffset int) (
 			if closeB := findMatchingCloseBrace(text, inLiteral, bodyOpen); closeB > bodyOpen {
 				fnBodies = append(fnBodies, jsFnBodySpan{start: bodyOpen, end: closeB})
 			}
+		} else if bodyOpen < len(text) {
+			// Concise expression-bodied arrow: scan to end of expression.
+			pDepth, bDepth, cDepth := 0, 0, 0
+			fnEnd := len(text)
+			for i := bodyOpen; i < len(text); i++ {
+				if i < len(inLiteral) && inLiteral[i] {
+					continue
+				}
+				switch text[i] {
+				case '(':
+					pDepth++
+				case ')':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnEnd = i
+						i = len(text)
+					} else if pDepth > 0 {
+						pDepth--
+					}
+				case '[':
+					bDepth++
+				case ']':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnEnd = i
+						i = len(text)
+					} else if bDepth > 0 {
+						bDepth--
+					}
+				case '{':
+					cDepth++
+				case '}':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnEnd = i
+						i = len(text)
+					} else if cDepth > 0 {
+						cDepth--
+					}
+				case ';', ',', '\n':
+					if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+						fnEnd = i
+						i = len(text)
+					}
+				}
+			}
+			if fnEnd > bodyOpen {
+				fnBodies = append(fnBodies, jsFnBodySpan{start: bodyOpen, end: fnEnd})
+			}
 		}
 	}
 	fnBodies = appendJSMethodBodySpans(text, inLiteral, fnBodies)

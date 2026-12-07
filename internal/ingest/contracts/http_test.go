@@ -3222,4 +3222,10 @@ function child() {
 	if neaGot := ExtractHTTPFromSource("javascript", "nested_exp_app.js", nestedExpApp); len(neaGot) != 1 || neaGot[0].CaseSensitive {
 		t.Fatalf("expected nested const app = express() to keep CaseSensitive=false despite outer app.enable, got %+v", neaGot)
 	}
+
+	// Concise arrow body assigning `axios.defaults.baseURL` does not affect outer calls.
+	conciseArrowDef := []byte("const unused = () => axios.defaults.baseURL = 'https://svc/api';\naxios.get('/users');\n")
+	if cadGot := ExtractHTTPFromSource("javascript", "concise_arrow_def.js", conciseArrowDef); len(cadGot) != 1 || cadGot[0].Path != "/users" {
+		t.Fatalf("expected concise arrow axios.defaults.baseURL not to affect outer axios.get('/users'), got %+v", cadGot)
+	}
 }
