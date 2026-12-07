@@ -40,6 +40,15 @@ now_ms() {
   python3 -c 'import time; print(int(time.perf_counter() * 1000))'
 }
 
+run_quiet() {
+  local log_file="${WORKDIR}/cmd.log"
+  if ! "$@" >"${log_file}" 2>&1; then
+    echo "[error] command failed: $*" >&2
+    cat "${log_file}" >&2
+    return 1
+  fi
+}
+
 dir_bytes() {
   local target="$1"
   if [[ ! -e "${target}" ]]; then
@@ -115,14 +124,14 @@ for key in ${REPOS}; do
   tdb_data="${WORKDIR}/treedb_${key}"
   mkdir -p "${tdb_data}"
   t0="$(now_ms)"
-  "${TREEDB_BIN}" sync --repo-dir "${clone_dir}" --data-dir "${tdb_data}" --disable-github --skip-embeddings >/dev/null 2>&1
+  run_quiet "${TREEDB_BIN}" sync --repo "${clone_dir}" --data-dir "${tdb_data}" --no-github --embed-preset lexical
   t1="$(now_ms)"
   tdb_cold_ms=$((t1 - t0))
   tdb_bytes="$(dir_bytes "${tdb_data}")"
 
   printf '\n// bench incremental touch treedb\n' >> "${edit_abs}"
   t2="$(now_ms)"
-  "${TREEDB_BIN}" sync --repo-dir "${clone_dir}" --data-dir "${tdb_data}" --disable-github --skip-embeddings >/dev/null 2>&1
+  run_quiet "${TREEDB_BIN}" sync --repo "${clone_dir}" --data-dir "${tdb_data}" --no-github --embed-preset lexical
   t3="$(now_ms)"
   tdb_inc_ms=$((t3 - t2))
   git -C "${clone_dir}" checkout -- "${edit_rel}"
