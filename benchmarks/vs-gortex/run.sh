@@ -14,14 +14,21 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 TREEDB_BIN="${TREEDB_BIN:-}"
 GORTEX_BIN="${GORTEX_BIN:-$(command -v gortex 2>/dev/null || true)}"
 REPOS="${REPOS:-gin nest}"
-WORKDIR="${WORKDIR:-$(mktemp -d /tmp/bench_vs_gortex_XXXXXX)}"
+WORKDIR_BASE="${WORKDIR:-}"
+if [[ -n "${WORKDIR_BASE}" ]]; then
+  mkdir -p "${WORKDIR_BASE}"
+  OWNED_WORKDIR="$(mktemp -d "${WORKDIR_BASE}/bench_vs_gortex_XXXXXX")"
+else
+  OWNED_WORKDIR="$(mktemp -d /tmp/bench_vs_gortex_XXXXXX)"
+fi
+WORKDIR="${OWNED_WORKDIR}"
 KEEP_WORKDIR="${KEEP_WORKDIR:-0}"
 
 cleanup() {
   if [[ "${KEEP_WORKDIR}" != "1" ]]; then
-    rm -rf "${WORKDIR}"
+    rm -rf "${OWNED_WORKDIR}"
   else
-    echo "Keeping workdir: ${WORKDIR}" >&2
+    echo "Keeping workdir: ${OWNED_WORKDIR}" >&2
   fi
 }
 trap cleanup EXIT
@@ -47,6 +54,25 @@ run_quiet() {
     cat "${log_file}" >&2
     return 1
   fi
+}
+
+run_gortex_index() {
+  local clone_dir="$1"
+  local gx_db="$2"
+  local primary_log="${WORKDIR}/gortex_primary.log"
+  local fallback_log="${WORKDIR}/gortex_fallback.log"
+  if "${GORTEX_BIN}" index --repo "${clone_dir}" --db "${gx_db}" >"${primary_log}" 2>&1; then
+    return 0
+  fi
+  if (cd "${clone_dir}" && "${GORTEX_BIN}" index >"${fallback_log}" 2>&1); then
+    return 0
+  fi
+  echo "[error] gortex index failed for ${clone_dir}" >&2
+  echo "--- primary attempt: ${GORTEX_BIN} index --repo ${clone_dir} --db ${gx_db} ---" >&2
+  cat "${primary_log}" >&2
+  echo "--- fallback attempt: (cd ${clone_dir} && ${GORTEX_BIN} index) ---" >&2
+  cat "${fallback_log}" >&2
+  return 1
 }
 
 dir_bytes() {
@@ -143,8 +169,7 @@ for key in ${REPOS}; do
     gx_data="${WORKDIR}/gortex_${key}"
     mkdir -p "${gx_data}"
     g0="$(now_ms)"
-    "${GORTEX_BIN}" index --repo "${clone_dir}" --db "${gx_data}/gortex.db" >/dev/null 2>&1 || \
-      (cd "${clone_dir}" && "${GORTEX_BIN}" index >/dev/null 2>&1)
+    run_gortex_index "${clone_dir}" "${gx_data}/gortex.db"
     g1="$(now_ms)"
     gx_cold_ms=$((g1 - g0))
     if [[ -d "${clone_dir}/.gortex" ]]; then
@@ -155,8 +180,7 @@ for key in ${REPOS}; do
 
     printf '\n// bench incremental touch gortex\n' >> "${edit_abs}"
     g2="$(now_ms)"
-    "${GORTEX_BIN}" index --repo "${clone_dir}" --db "${gx_data}/gortex.db" >/dev/null 2>&1 || \
-      (cd "${clone_dir}" && "${GORTEX_BIN}" index >/dev/null 2>&1)
+    run_gortex_index "${clone_dir}" "${gx_data}/gortex.db"
     g3="$(now_ms)"
     gx_inc_ms=$((g3 - g2))
     git -C "${clone_dir}" checkout -- "${edit_rel}"

@@ -327,15 +327,21 @@ func CodeGraphContracts(ctx context.Context, stores []RepoContractStore, opts Co
 	if ref := strings.TrimSpace(opts.Ref); ref != "" {
 		return CodeGraphResponse{}, fmt.Errorf("code_graph mode=contracts does not support ref %q yet; omit ref to query indexed contracts", ref)
 	}
-	sym := strings.TrimSpace(opts.Symbol)
+	normalizeContractInput := func(s string) string {
+		if strings.HasPrefix(s, "http::") {
+			return s
+		}
+		return strings.TrimSpace(s)
+	}
+	sym := normalizeContractInput(opts.Symbol)
 	if sym == "" {
-		sym = strings.TrimSpace(opts.Name)
+		sym = normalizeContractInput(opts.Name)
 	}
 	if sym == "" {
-		sym = strings.TrimSpace(opts.Query)
+		sym = normalizeContractInput(opts.Query)
 	}
 	method := strings.TrimSpace(opts.Method)
-	rawPath := strings.TrimSpace(opts.Path)
+	rawPath := normalizeContractInput(opts.Path)
 	pathPrefix := strings.TrimSpace(opts.PathPrefix)
 	if rawPath == "" && sym != "" {
 		if strings.HasPrefix(sym, "http::") || strings.HasPrefix(sym, "/") {

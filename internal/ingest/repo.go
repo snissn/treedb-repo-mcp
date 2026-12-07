@@ -519,6 +519,9 @@ func buildPendingSymbolAndEdgeDocs(parentID, normPath, topDir, lang string, raw 
 	if !wantSymbols && !wantEdges && !wantContracts {
 		return nil, nil, nil, nil
 	}
+	if !wantSymbols && !wantEdges && !contracts.SupportedLang(lang, normPath) {
+		return nil, nil, nil, nil
+	}
 	extractedSyms, extractedEdges, _ := symbols.ExtractWithEdges(lang, normPath, raw)
 	var extractedContracts []store.HTTPContract
 	if wantContracts {
