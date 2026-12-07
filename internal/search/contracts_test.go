@@ -1162,4 +1162,33 @@ fetch('/users/42/');
 		t.Fatalf("expected LookupContract(GET /USERS/42) to find /users/:id provider + /users/42/ consumer + bridge, err=%v p=%+v c=%+v b=%+v",
 			err, efsLookup.Providers, efsLookup.Consumers, efsLookup.Bridges)
 	}
+
+	// Flask catch-all `@app.route('/files/<path:rest>')` requires a non-empty remainder,
+	// so `fetch('/files/')` must NOT bridge while `fetch('/files/a')` DOES bridge.
+	flaskCatchStore := openContractSearchStore(t)
+	if err := flaskCatchStore.ReplaceFileContracts("app.py", ingestcontracts.ExtractHTTPFromSource("python", "app.py", []byte(`
+from flask import Flask
+app = Flask(__name__)
+@app.route('/files/<path:rest>')
+def serve_files(rest):
+    return rest
+`))); err != nil {
+		t.Fatalf("store flask catch-all provider: %v", err)
+	}
+	if err := flaskCatchStore.ReplaceFileContracts("client.js", ingestcontracts.ExtractHTTPFromSource("javascript", "client.js", []byte(`
+fetch('/files/');
+fetch('/files/a');
+`))); err != nil {
+		t.Fatalf("store flask catch-all consumers: %v", err)
+	}
+	fcStores := []search.RepoContractStore{{Repo: "acme/flaskcatch", Store: flaskCatchStore}}
+	flcReport, err := search.CrossRepoContractBridges(fcStores, search.CrossRepoMatchOptions{})
+	if err != nil || len(flcReport.Bridges) != 1 || flcReport.Bridges[0].Consumer.Path != "/files/a" {
+		t.Fatalf("expected Flask /files/<path:rest> to bridge only /files/a (not /files/), err=%v bridges=%+v", err, flcReport.Bridges)
+	}
+	flcLookup, err := search.LookupContract(fcStores, "GET", "/files/")
+	if err != nil || len(flcLookup.Providers) != 0 || len(flcLookup.Bridges) != 0 {
+		t.Fatalf("expected LookupContract(GET /files/) to return 0 Flask catch-all providers/bridges, err=%v p=%+v b=%+v",
+			err, flcLookup.Providers, flcLookup.Bridges)
+	}
 }

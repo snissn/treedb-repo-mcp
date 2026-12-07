@@ -365,7 +365,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					return res, pErr
 				}
 				for _, r := range parentRecs {
-					if !lookupProviderAcceptsPass(r, usingWire) || !r.Subtree || !methodMatchesQuery(r, normMethod) {
+					if !lookupProviderAcceptsPass(r, usingWire) || !r.Subtree || !isSubtreeMatchForProvider(r, qP) || !methodMatchesQuery(r, normMethod) {
 						continue
 					}
 					if providerGetServesHead(r) {
@@ -479,7 +479,7 @@ func LookupContract(stores []RepoContractStore, method, rawPath string) (Contrac
 					(qTrimmed != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatchFold(r.Path, qTrimmed, true)))
 				if foldMatch || (!r.Subtree && isParameterizedPathMatch(r.Path, qP)) ||
 					(qTrimmed != "" && providerIgnoresTrailingSlash(r) && isParameterizedPathMatch(r.Path, qTrimmed)) ||
-					(r.Subtree && isSubtreeMatchFold(r.Path, qP, providerIsCaseInsensitive(r))) {
+					(r.Subtree && isSubtreeMatchForProvider(r, qP)) {
 					if providerGetServesHead(r) {
 						hasImplicitHeadProvider = true
 					}
@@ -989,7 +989,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 							return false, lErr
 						}
 						for _, p := range provs {
-							if !providerAcceptsPass(p, usingWire) || !p.Subtree || !methodMatchesQuery(p, filterMethod) {
+							if !providerAcceptsPass(p, usingWire) || !p.Subtree || !isSubtreeMatchForProvider(p, cPath) || !methodMatchesQuery(p, filterMethod) {
 								continue
 							}
 							if !subtreeMethodMatch(p, c) {
@@ -1086,7 +1086,7 @@ func CrossRepoContractBridges(stores []RepoContractStore, opts CrossRepoMatchOpt
 									}
 								}
 							}
-						} else if p.Subtree && isSubtreeMatchFold(p.Path, cPath, providerIsCaseInsensitive(p)) && subtreeMethodMatch(p, c) {
+						} else if p.Subtree && isSubtreeMatchForProvider(p, cPath) && subtreeMethodMatch(p, c) {
 							id := makeEndpointIdentity(epP)
 							if _, dup := seenSubtreeProvs[id]; !dup {
 								seenSubtreeProvs[id] = struct{}{}
@@ -1180,7 +1180,7 @@ func matchEndpoints(providers, consumers []ContractEndpoint, opts CrossRepoMatch
 				}
 				continue
 			}
-			if p.Subtree && isSubtreeMatchFold(p.Path, rawConsPath, providerIsCaseInsensitive(p.HTTPContract)) && subtreeMethodMatch(p.HTTPContract, c.HTTPContract) {
+			if p.Subtree && isSubtreeMatchForProvider(p.HTTPContract, rawConsPath) && subtreeMethodMatch(p.HTTPContract, c.HTTPContract) {
 				if bridge, linked := buildContractBridge(p, c, "subtree", 0.85, opts); linked {
 					report.Bridges = append(report.Bridges, bridge)
 					matchedProv[pi] = true
@@ -1272,6 +1272,27 @@ func subtreeMethodMatch(p, c store.HTTPContract) bool {
 		return true
 	}
 	return providerGetServesHead(p) && c.Method == "HEAD"
+}
+
+func providerSubtreeRequiresNonEmptyRemainder(p store.HTTPContract) bool {
+	return p.Role == ingestcontracts.RoleProvider && p.Subtree && (p.Framework == "flask" || p.Framework == "django")
+}
+
+func isSubtreeMatchForProvider(p store.HTTPContract, consumerPath string) bool {
+	if !isSubtreeMatchFold(p.Path, consumerPath, providerIsCaseInsensitive(p)) {
+		return false
+	}
+	if providerSubtreeRequiresNonEmptyRemainder(p) {
+		if p.Path == "/" {
+			return len(consumerPath) > 1
+		}
+		pSegs := strings.Split(strings.TrimPrefix(p.Path, "/"), "/")
+		cSegs := strings.Split(strings.TrimPrefix(consumerPath, "/"), "/")
+		if len(cSegs) == len(pSegs)+1 && cSegs[len(pSegs)] == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func isSubtreeMatch(providerPath, consumerPath string) bool {
