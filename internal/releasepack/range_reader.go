@@ -98,8 +98,12 @@ func diskBlockKey(segHash string, blockIdx int64) objstore.BlockKey {
 	}
 }
 
+func isLegacyDiskBlockFileName(name string) bool {
+	return !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".blk")
+}
+
 func isDiskBlockFileName(name string) bool {
-	return strings.HasPrefix(name, "blk-") && strings.HasSuffix(name, ".bin")
+	return (strings.HasPrefix(name, "blk-") && strings.HasSuffix(name, ".bin")) || isLegacyDiskBlockFileName(name)
 }
 
 // DiskRangeBlockCache is a thread-safe, cross-instance and cross-process
@@ -276,8 +280,20 @@ func (c *DiskRangeBlockCache) scanBytesLocked() int64 {
 	return total
 }
 
+func (c *DiskRangeBlockCache) pruneEmptyParentsLocked(filePath string) {
+	root := filepath.Clean(c.dir)
+	dir := filepath.Clean(filepath.Dir(filePath))
+	for dir != root && dir != "." && dir != string(filepath.Separator) && strings.HasPrefix(dir, root+string(filepath.Separator)) {
+		if err := os.Remove(dir); err != nil {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
 func (c *DiskRangeBlockCache) evictLocked(keepPath string) {
 	var files []diskBlockFile
+	var legacyPaths []string
 	var total int64
 	_ = filepath.WalkDir(c.dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !isDiskBlockFileName(d.Name()) {
@@ -285,6 +301,10 @@ func (c *DiskRangeBlockCache) evictLocked(keepPath string) {
 		}
 		fi, infoErr := d.Info()
 		if infoErr != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		if isLegacyDiskBlockFileName(d.Name()) {
+			legacyPaths = append(legacyPaths, p)
 			return nil
 		}
 		sz := fi.Size()
@@ -296,6 +316,11 @@ func (c *DiskRangeBlockCache) evictLocked(keepPath string) {
 		})
 		return nil
 	})
+	for _, p := range legacyPaths {
+		if err := os.Remove(p); err == nil || errors.Is(err, os.ErrNotExist) {
+			c.pruneEmptyParentsLocked(p)
+		}
+	}
 	if total <= c.maxBytes {
 		return
 	}
@@ -314,6 +339,7 @@ func (c *DiskRangeBlockCache) evictLocked(keepPath string) {
 		}
 		if err := os.Remove(f.path); err == nil || errors.Is(err, os.ErrNotExist) {
 			total -= f.size
+			c.pruneEmptyParentsLocked(f.path)
 		}
 	}
 }

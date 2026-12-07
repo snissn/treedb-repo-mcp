@@ -665,6 +665,70 @@ func TestDiskRangeBlockCache_ReopenWithSmallerBudgetEnforcesCap(t *testing.T) {
 	}
 }
 
+func TestDiskRangeBlockCache_UpgradeReclaimsLegacyBlkFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
+	legacySegDir := filepath.Join(dir, "0123456789abcdef01234567")
+	if err := os.MkdirAll(legacySegDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy seg dir: %v", err)
+	}
+	const blockSize = 4 << 10
+	legacyPayload := bytes.Repeat([]byte("L"), blockSize+4)
+	legacy0 := filepath.Join(legacySegDir, "0.blk")
+	legacy1 := filepath.Join(legacySegDir, "1.blk")
+	if err := os.WriteFile(legacy0, legacyPayload, 0o644); err != nil {
+		t.Fatalf("write legacy 0.blk: %v", err)
+	}
+	if err := os.WriteFile(legacy1, legacyPayload, 0o644); err != nil {
+		t.Fatalf("write legacy 1.blk: %v", err)
+	}
+
+	// Reopening an existing cache directory with a smaller budget must immediately
+	// reclaim legacy .blk files and prune the empty legacy subdirectory.
+	const capBytes = blockSize + diskBlockHeaderBytes
+	dc := NewDiskRangeBlockCache(dir, capBytes)
+	if dc == nil {
+		t.Fatal("expected non-nil DiskRangeBlockCache")
+	}
+	if got := dc.Bytes(); got != 0 {
+		t.Fatalf("expected legacy .blk files to be reclaimed on open, got %d bytes", got)
+	}
+	if _, err := os.Stat(legacy0); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy 0.blk to be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(legacySegDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty legacy seg dir to be pruned, stat err=%v", err)
+	}
+
+	// If a legacy .blk file appears later, Bytes() accounts for it and Put() reclaims it
+	// so total on-disk bytes strictly stay within capBytes.
+	if err := os.MkdirAll(legacySegDir, 0o755); err != nil {
+		t.Fatalf("re-mkdir legacy seg dir: %v", err)
+	}
+	if err := os.WriteFile(legacy0, legacyPayload, 0o644); err != nil {
+		t.Fatalf("re-write legacy 0.blk: %v", err)
+	}
+	if got := dc.Bytes(); got != int64(len(legacyPayload)) {
+		t.Fatalf("expected Bytes() to account for legacy .blk (%d), got %d", len(legacyPayload), got)
+	}
+	segHash := diskCacheSegHash("seg-upgrade", 2*blockSize, blockSize)
+	if err := dc.Put(segHash, 0, bytes.Repeat([]byte("N"), blockSize)); err != nil {
+		t.Fatalf("Put after legacy .blk: %v", err)
+	}
+	if got := dc.Bytes(); got != capBytes {
+		t.Fatalf("expected disk bytes == %d after Put reclaimed legacy .blk, got %d", capBytes, got)
+	}
+	if _, err := os.Stat(legacy0); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy 0.blk to be removed during Put eviction, stat err=%v", err)
+	}
+	if _, err := os.Stat(legacySegDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty legacy seg dir to be pruned during Put eviction, stat err=%v", err)
+	}
+	got, ok := dc.Get(segHash, 0, blockSize)
+	if !ok || len(got) != blockSize || got[0] != 'N' {
+		t.Fatalf("expected newly cached .bin block to remain readable, ok=%v len=%d", ok, len(got))
+	}
+}
+
 func TestDiskRangeBlockCache_LockAcquisitionRespectsContextCancellation(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), rangeDiskBlocksDirName)
 	dc := NewDiskRangeBlockCache(dir, 1<<20)
