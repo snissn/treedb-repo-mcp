@@ -102,6 +102,13 @@ func runRepoAdd(args []string) error {
 	if len(pos) != 1 {
 		return errors.New("usage: treedb-repo-mcp repo add <path> [--name owner/repo] [--config path]")
 	}
+	if !*noHTTP {
+		if addr := strings.TrimSpace(*httpBind); addr != "" {
+			if err := validateDashboardBindAddr(addr); err != nil {
+				return err
+			}
+		}
+	}
 	resolvedCfgPath := config.ExpandHomePath(*cfgPath)
 	_, statErr := os.Stat(resolvedCfgPath)
 	isNewRegistry := os.IsNotExist(statErr)
@@ -141,9 +148,6 @@ func runRepoAdd(args []string) error {
 			needSave = true
 		}
 	} else if addr := strings.TrimSpace(*httpBind); addr != "" {
-		if err := validateDashboardBindAddr(addr); err != nil {
-			return err
-		}
 		reg.HTTPAddr = addr
 		enabledDashboardAddr = addr
 		needSave = true

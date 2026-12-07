@@ -281,6 +281,15 @@ func TestRepoAdd_PreservesChunkSizeRunesWhenEnablingHTTP(t *testing.T) {
 	if reg3.Repos[0].ChunkSizeRunes != 2000 || reg3.Repos[0].GitPollInterval != "0s" {
 		t.Fatalf("existing settings lost on --no-github=false: %+v", reg3.Repos[0])
 	}
+
+	// 4. Invalid --http fails before creating or modifying the registry.
+	freshCfg := filepath.Join(tmp, "fresh-invalid-http.toml")
+	if err := runRepoAdd([]string{repoDir, "--config", freshCfg, "--no-github", "--http", "localhost"}); err == nil {
+		t.Fatalf("expected invalid --http to fail")
+	}
+	if _, statErr := os.Stat(freshCfg); !os.IsNotExist(statErr) {
+		t.Fatalf("expected invalid --http not to create registry %s, statErr=%v", freshCfg, statErr)
+	}
 }
 
 func TestDashboardCommandOnOffStatus(t *testing.T) {
