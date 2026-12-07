@@ -466,6 +466,7 @@ func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheO
 		log.Printf(format, a...)
 	}
 	var repoErrs []error
+	failedByName := make(map[string]error)
 	for _, item := range resolved {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -475,16 +476,30 @@ func runMultiSyncWithFormat(ctx context.Context, registryPath string, fromCacheO
 				return err
 			}
 			logf("[sync:%s] ERROR: %v", item.Name, err)
+			failedByName[item.Name] = err
 			repoErrs = append(repoErrs, err)
 		}
 	}
 	rep := buildOfflineMultiStatus(resolved, sockPath, httpAddr)
+	if len(failedByName) > 0 {
+		rep.OverallHealth = "error"
+		for i := range rep.Summaries {
+			if syncErr, failed := failedByName[rep.Summaries[i].Name]; failed {
+				rep.Summaries[i].Health = "error"
+				rep.Summaries[i].HealthReason = syncErr.Error()
+			}
+		}
+	}
 	if asJSON {
 		b, _ := jsoncodec.MarshalIndent(rep, "", "  ")
 		fmt.Println(string(b))
 	} else {
 		for _, s := range rep.Summaries {
-			fmt.Printf("Synced %-24s health=%-6s files=%d syms=%d disk=%.1fMiB\n", s.Name, s.Health, s.FilesIndexed, s.SymbolCount, s.DiskMiB)
+			verb := "Synced"
+			if failedByName[s.Name] != nil {
+				verb = "Failed"
+			}
+			fmt.Printf("%s %-24s health=%-6s files=%d syms=%d disk=%.1fMiB\n", verb, s.Name, s.Health, s.FilesIndexed, s.SymbolCount, s.DiskMiB)
 		}
 	}
 	if len(repoErrs) > 0 {
