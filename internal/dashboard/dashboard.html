@@ -3373,7 +3373,7 @@ function agentStatusBadgeHTML(actState) {
 
 function formatOutcomeChips(rawText) {
   const escaped = esc(rawText || '');
-  return escaped.replace(/(PR\s*#\d+|#\d{2,6}|snissn\/[A-Za-z0-9_.-]+)/g, '<span class="ac-inline-chip">$1</span>');
+  return escaped.replace(/(^|[^&\w])(PR\s*#\d+|#\d{2,6}|snissn\/[A-Za-z0-9_.-]+)/g, '$1<span class="ac-inline-chip">$2</span>');
 }
 
 function agentExecutiveRank(a) {

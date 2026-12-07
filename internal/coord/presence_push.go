@@ -3077,12 +3077,15 @@ func (s *Service) ListActiveAgents(ctx context.Context, opts ActiveAgentsOptions
 				a.DeliveryChannel = "inbox_only"
 			}
 		}
-		a.HasFollowUps = len(a.NextSteps) > 0
-		a.ActivityState = computeActivityState(a)
 	}
 
 	// Resolve parent <-> child subagent links (and keep parents with active children active).
 	resolveSubagentLinks(coalesced, opts.IncludeSubagentChildren)
+
+	for _, a := range coalesced {
+		a.HasFollowUps = len(a.NextSteps) > 0
+		a.ActivityState = computeActivityState(a)
+	}
 
 	var summary AgentListSummary
 	var out []AgentSummary
