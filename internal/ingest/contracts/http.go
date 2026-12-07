@@ -1886,6 +1886,10 @@ func ExtractHTTP(lang, filePath string, src []byte, fileSymbols []symbols.Symbol
 			handlerName := ""
 			if pat.handlerGrp > 0 && pat.role == RoleProvider {
 				handlerName = strings.TrimSpace(extractSubmatch(text, m, pat.handlerGrp))
+				switch handlerName {
+				case "func", "function", "async", "lambda":
+					handlerName = ""
+				}
 			}
 
 			symName := resolveSymbolName(normLang, pat.role, lineNum, handlerName, lines, sortedSyms)
@@ -2113,7 +2117,18 @@ func findSymbolByName(sortedSyms []symbols.Symbol, ident string) string {
 		if s.Kind != "func" && s.Kind != "method" {
 			continue
 		}
-		if s.QualifiedName == ident || s.Name == short {
+		if s.QualifiedName == ident || (s.QualifiedName == "" && s.Name == ident) {
+			if s.QualifiedName != "" {
+				return s.QualifiedName
+			}
+			return s.Name
+		}
+	}
+	for _, s := range sortedSyms {
+		if s.Kind != "func" && s.Kind != "method" {
+			continue
+		}
+		if s.Name == short {
 			if s.QualifiedName != "" {
 				return s.QualifiedName
 			}

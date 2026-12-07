@@ -3234,4 +3234,26 @@ function child() {
 	if elsGot := ExtractHTTPFromSource("javascript", "exp_late_setting.js", expLateSetting); len(elsGot) != 1 || elsGot[0].CaseSensitive {
 		t.Fatalf("expected later app.enable('case sensitive routing') not to retroactively set CaseSensitive on earlier route, got %+v", elsGot)
 	}
+
+	// Anonymous-function keywords (`func`, `function`, `async`) are excluded from HandlerName
+	// so SymbolName falls back to the enclosing symbol; exact qualified symbol matches take precedence over short-name matches.
+	goAnonAndExact := []byte(`
+package main
+type Server struct{}
+func (s *Server) handle(w http.ResponseWriter, r *http.Request) {}
+func handle(w http.ResponseWriter, r *http.Request) {}
+func register() {
+	http.HandleFunc("/users", handle)
+	http.HandleFunc("/inline", func(w http.ResponseWriter, r *http.Request) {})
+}
+`)
+	syms := []symbols.Symbol{
+		{Name: "handle", QualifiedName: "Server.handle", Kind: "method", StartLine: 4, EndLine: 4},
+		{Name: "handle", QualifiedName: "handle", Kind: "func", StartLine: 5, EndLine: 5},
+		{Name: "register", QualifiedName: "register", Kind: "func", StartLine: 6, EndLine: 9},
+	}
+	gaeGot := ExtractHTTP("go", "routes.go", goAnonAndExact, syms)
+	if len(gaeGot) != 2 || gaeGot[0].SymbolName != "handle" || gaeGot[1].HandlerName != "" || gaeGot[1].SymbolName != "register" {
+		t.Fatalf("expected exact SymbolName=handle and anonymous func fallback SymbolName=register, got %+v", gaeGot)
+	}
 }
