@@ -215,14 +215,13 @@ func (s *Server) handleBatchQuery(ctx context.Context, args jsoncodec.RawMessage
 			return errToolResult(fmt.Sprintf("invalid arguments for batch_query: tool %q is not permitted in batch_query", toolName))
 		}
 		id := strings.TrimSpace(q.ID)
-		if id != "" {
-			if _, dup := seenIDs[id]; dup {
-				return errToolResult(fmt.Sprintf("invalid arguments for batch_query: duplicate query id %q", id))
-			}
-			seenIDs[id] = struct{}{}
-		} else {
+		if id == "" {
 			id = fmt.Sprintf("q%d", i)
 		}
+		if _, dup := seenIDs[id]; dup {
+			return errToolResult(fmt.Sprintf("invalid arguments for batch_query: duplicate query id %q", id))
+		}
+		seenIDs[id] = struct{}{}
 		subArgs, err := buildSubQueryArgs(q.Arguments, meta, defaultRepo, defaultRepos, defaultRef)
 		if err != nil {
 			return errToolResult(fmt.Sprintf("invalid arguments for batch_query: queries[%d]: %v", i, err))

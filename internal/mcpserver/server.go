@@ -86,7 +86,7 @@ type Server struct {
 	coordMu           sync.Mutex
 	coord             *coord.Service
 	coordStore        *store.Store
-	traceStore        *traces.TraceStore
+	traceStore        atomic.Pointer[traces.TraceStore]
 	ctrl              SyncController
 	multiMode         bool
 	memoryOnly        bool
@@ -3854,19 +3854,14 @@ func (s *Server) SetTraceStore(ts *traces.TraceStore) {
 	if s == nil {
 		return
 	}
-	s.runtimeMu.Lock()
-	s.traceStore = ts
-	s.runtimeMu.Unlock()
+	s.traceStore.Store(ts)
 }
 
 func (s *Server) activeTraceStore() *traces.TraceStore {
 	if s == nil {
 		return nil
 	}
-	s.runtimeMu.RLock()
-	ts := s.traceStore
-	s.runtimeMu.RUnlock()
-	if ts != nil {
+	if ts := s.traceStore.Load(); ts != nil {
 		return ts
 	}
 	if s.dynCtrl != nil {

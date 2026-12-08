@@ -246,6 +246,38 @@ func TestBatchQueryHeterogeneousParallelInheritanceAndValidation(t *testing.T) {
 		t.Fatalf("unexpected partial isolation results: %+v", partial.Results)
 	}
 
+	// 2b. Top-level `repos` inheritance across multi-repo sub-queries + lock-free `search_traces` inside batch_query.
+	txtRepos, isErr := callMCPToolRaw(t, srv, "batch_query", map[string]any{
+		"repos": []string{"org/repoA", "org/repoB"},
+		"queries": []map[string]any{
+			{
+				"id":   "multi_phrase",
+				"tool": "phrase_search",
+				"arguments": map[string]any{
+					"phrases": []string{"exact_batch_marker_alpha", "exact_batch_marker_other"},
+				},
+			},
+			{
+				"id":        "traces_check",
+				"tool":      "search_traces",
+				"arguments": map[string]any{"limit": 5},
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("batch_query repos inheritance unexpected error: %s", txtRepos)
+	}
+	var reposResp batchResp
+	if err := json.Unmarshal([]byte(txtRepos), &reposResp); err != nil {
+		t.Fatalf("unmarshal repos batch_query: %v", err)
+	}
+	if reposResp.Count != 2 || reposResp.OKCount != 2 {
+		t.Fatalf("expected count=2 ok_count=2, got %+v", reposResp)
+	}
+	if !strings.Contains(string(reposResp.Results[0].Result), "engine.go") || !strings.Contains(string(reposResp.Results[0].Result), "other.go") {
+		t.Fatalf("expected repos inheritance to search both org/repoA and org/repoB, got: %s", string(reposResp.Results[0].Result))
+	}
+
 	// 3. Rejection of empty queries, >16 queries, duplicate IDs, recursive batch_query, and mutating tools.
 	tooMany := make([]map[string]any, 17)
 	for i := range tooMany {
@@ -279,6 +311,16 @@ func TestBatchQueryHeterogeneousParallelInheritanceAndValidation(t *testing.T) {
 				},
 			},
 			want: "duplicate query id",
+		},
+		{
+			name: "resolved_id_collision_default_vs_explicit",
+			args: map[string]any{
+				"queries": []map[string]any{
+					{"tool": "phrase_search", "arguments": map[string]any{"phrase": "a"}},
+					{"id": "q0", "tool": "search_code", "arguments": map[string]any{"query": "a"}},
+				},
+			},
+			want: `duplicate query id "q0"`,
 		},
 		{
 			name: "recursive_batch_query",

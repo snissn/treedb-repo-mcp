@@ -1324,7 +1324,11 @@ func dedupeBatchQueries(primary string, queries []string, maxCount int) []string
 	return out
 }
 
-func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, topK int, locUniqueFile bool, subResults []Response, baseNotes []string) Response {
+func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, topK int, maxPerParent int, dedupeContent bool, responseMode string, subResults []Response, baseNotes []string) Response {
+	if maxPerParent <= 0 {
+		maxPerParent = 2
+	}
+	locUniqueFile := strings.EqualFold(strings.TrimSpace(responseMode), ResponseModeLocations) && maxPerParent == 1
 	type mergedHit struct {
 		hit     Hit
 		matches int
@@ -1372,6 +1376,11 @@ func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, t
 				if h.Score > entries[idx].hit.Score {
 					entries[idx].hit.Score = h.Score
 				}
+				for _, dp := range h.DuplicatePaths {
+					if dp != "" && dp != entries[idx].hit.Path {
+						entries[idx].hit.DuplicatePaths = appendUniqueString(entries[idx].hit.DuplicatePaths, dp)
+					}
+				}
 			} else {
 				byKey[key] = len(entries)
 				entries = append(entries, mergedHit{hit: h, matches: 1})
@@ -1389,15 +1398,44 @@ func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, t
 		}
 		return entries[i].hit.Score > entries[j].hit.Score
 	})
-	totalEntries := len(entries)
+	merged := make([]Hit, len(entries))
+	for i, ent := range entries {
+		merged[i] = ent.hit
+	}
+	if dedupeContent && len(merged) > 1 {
+		usePassageHash := strings.EqualFold(strings.TrimSpace(responseMode), ResponseModePassage)
+		var omittedDedup int
+		merged, omittedDedup = dedupeCodeHits(merged, usePassageHash)
+		sumOmitPost += omittedDedup
+	}
+	if maxPerParent > 0 && len(merged) > 0 {
+		parentCounts := make(map[string]int, len(merged))
+		capped := make([]Hit, 0, len(merged))
+		for _, h := range merged {
+			var parentKey string
+			if h.Path != "" {
+				parentKey = "repo:" + h.Path
+			} else if h.Number > 0 {
+				parentKey = fmt.Sprintf("gh:%d", h.Number)
+			}
+			if parentKey != "" {
+				if parentCounts[parentKey] >= maxPerParent {
+					sumOmitCap++
+					continue
+				}
+				parentCounts[parentKey]++
+			}
+			capped = append(capped, h)
+		}
+		merged = capped
+	}
+	totalEntries := len(merged)
 	more := totalEntries > topK
 	if more {
-		entries = entries[:topK]
+		merged = merged[:topK]
 	}
-	hits := make([]Hit, len(entries))
-	for i, ent := range entries {
-		ent.hit.Rank = i + 1
-		hits[i] = ent.hit
+	for i := range merged {
+		merged[i].Rank = i + 1
 	}
 	return Response{
 		Query:     strings.Join(uniqueQueries, " | "),
@@ -1405,8 +1443,8 @@ func mergeBatchResponses(start time.Time, uniqueQueries []string, mode string, t
 		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
 		Snapshot:  snap,
 		Notes:     notes,
-		Stats:     buildResultStats(hits, max(sumCands, totalEntries), sumOmitCap, sumOmitPost, more || anySubTrunc, anyBudgetHit),
-		Hits:      hits,
+		Stats:     buildResultStats(merged, max(sumCands, totalEntries), sumOmitCap, sumOmitPost, more || anySubTrunc, anyBudgetHit),
+		Hits:      merged,
 	}
 }
 
@@ -1548,8 +1586,7 @@ func (e *Engine) searchCodeBatch(ctx context.Context, opts CodeOptions, uniqueQ 
 	if firstErr != nil {
 		return Response{}, firstErr
 	}
-	locUniqueFile := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), ResponseModeLocations) && opts.MaxChunksPerFile == 1
-	return mergeBatchResponses(start, uniqueQ, mode, topK, locUniqueFile, subResponses, baseNotes), nil
+	return mergeBatchResponses(start, uniqueQ, mode, topK, opts.MaxChunksPerFile, effectiveDedupeContent(opts.DedupeContent), opts.ResponseMode, subResponses, baseNotes), nil
 }
 
 func (e *Engine) searchCodeWithVec(ctx context.Context, opts CodeOptions, precomputedVec []float32, scopeVerified bool, preResolvedOv *commitOverlay) (Response, error) {
@@ -2433,8 +2470,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 			if firstErr != nil {
 				return Response{}, firstErr
 			}
-			locUniqueFile := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), ResponseModeLocations) && opts.MaxPerParent == 1
-			return mergeBatchResponses(start, uniqueP, "phrase", topK, locUniqueFile, subResponses, nil), nil
+			return mergeBatchResponses(start, uniqueP, "phrase", topK, opts.MaxPerParent, opts.DedupeContent, opts.ResponseMode, subResponses, nil), nil
 		}
 	}
 	topK := normalizeTopK(opts.TopK)
@@ -2733,8 +2769,29 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 	if err != nil {
 		return Response{}, err
 	}
+	wantRepo, wantGH := false, false
+	if len(opts.Sources) == 0 {
+		wantRepo, wantGH = true, true
+	} else {
+		for _, src := range opts.Sources {
+			switch strings.ToLower(strings.TrimSpace(src)) {
+			case "repo", "code":
+				wantRepo = true
+			case "issue", "issues", "pr", "prs", "comment", "comments":
+				wantGH = true
+			default:
+				return Response{}, fmt.Errorf("unsupported source %q (want repo, issues, prs, or comments)", src)
+			}
+		}
+	}
+	if opts.PageMin > 0 || opts.PageMax > 0 {
+		wantGH = false
+	}
 	pinnedRef := opts.Ref
 	if strings.TrimSpace(opts.Ref) != "" {
+		if !wantRepo {
+			return Response{}, errors.New("commit-pinned ref is only supported when repo source is included")
+		}
 		ov, ovErr := e.resolveCommitOverlay(ctx, opts.Ref)
 		if ovErr != nil {
 			return Response{}, ovErr
@@ -2745,22 +2802,6 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 	}
 	var baseNotes []string
 	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() {
-		wantRepo, wantGH := false, false
-		if len(opts.Sources) == 0 {
-			wantRepo, wantGH = true, true
-		} else {
-			for _, src := range opts.Sources {
-				switch strings.ToLower(strings.TrimSpace(src)) {
-				case "repo", "code":
-					wantRepo = true
-				case "issue", "issues", "pr", "prs", "comment", "comments":
-					wantGH = true
-				}
-			}
-		}
-		if opts.PageMin > 0 || opts.PageMax > 0 {
-			wantGH = false
-		}
 		backfillPending := false
 		if wantRepo {
 			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
@@ -2832,8 +2873,7 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 	if firstErr != nil {
 		return Response{}, firstErr
 	}
-	locUniqueFile := strings.EqualFold(strings.TrimSpace(opts.ResponseMode), ResponseModeLocations) && opts.MaxPerParent == 1
-	return mergeBatchResponses(start, uniqueQ, mode, topK, locUniqueFile, subResponses, baseNotes), nil
+	return mergeBatchResponses(start, uniqueQ, mode, topK, opts.MaxPerParent, effectiveDedupeContent(opts.DedupeContent), opts.ResponseMode, subResponses, baseNotes), nil
 }
 
 // SearchUnified fans out across repo code/docs, GitHub issues, PRs, and comments concurrently.

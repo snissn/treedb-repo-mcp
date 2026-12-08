@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
@@ -545,5 +548,204 @@ func TestParallelBatchPhraseSymbolAndCodeSearchDeterminism(t *testing.T) {
 	}
 	if len(uRes.Hits) < 2 {
 		t.Fatalf("expected >=2 unified batch hits, got %+v", uRes.Hits)
+	}
+
+	// 5. SearchUnified batch validates sources early before overlay/embedding work.
+	if _, err := eng.SearchUnified(ctx, UnifiedOptions{
+		Queries: []string{"batch_token_one", "batch_token_four"},
+		Sources: []string{"bogus_source"},
+	}); err == nil || !strings.Contains(err.Error(), "unsupported source") {
+		t.Fatalf("expected unsupported source error, got %v", err)
+	}
+}
+
+func TestBatchMergeMaxPerParentAndDedupeContent(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+
+	// Build a multi-chunk file with distinct tokens in different lines/chunks,
+	// plus two verbatim-identical files to exercise cross-subquery DedupeContent.
+	var bigLines []string
+	bigLines = append(bigLines, "package demo", "", "// parent_cap_tok_a")
+	for i := 0; i < 120; i++ {
+		bigLines = append(bigLines, fmt.Sprintf("func padA%d() int { return %d }", i, i))
+	}
+	bigLines = append(bigLines, "// parent_cap_tok_b")
+	for i := 0; i < 120; i++ {
+		bigLines = append(bigLines, fmt.Sprintf("func padB%d() int { return %d }", i, i))
+	}
+	bigLines = append(bigLines, "// parent_cap_tok_c")
+	if err := os.WriteFile(filepath.Join(repoDir, "multi.go"), []byte(strings.Join(bigLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dupBody := "package demo\n\n// dedupe_tok_one dedupe_tok_two\nfunc IdenticalDup() int { return 7 }\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "orig.go"), []byte(dupBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, "mirror"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "mirror", "dup.go"), []byte(dupBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := NewEngine(st)
+
+	// 1. PhraseSearch batch enforces MaxPerParent=1 across sub-queries (compact mode).
+	pCap, err := eng.PhraseSearch(ctx, PhraseOptions{
+		Phrases:      []string{"parent_cap_tok_a", "parent_cap_tok_b", "parent_cap_tok_c"},
+		MaxPerParent: 1,
+		ResponseMode: ResponseModeCompact,
+		Explain:      true,
+		TopK:         10,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch batch MaxPerParent: %v", err)
+	}
+	if len(pCap.Hits) != 1 || pCap.Hits[0].Path != "multi.go" {
+		t.Fatalf("expected 1 hit for multi.go under MaxPerParent=1, got %d: %+v", len(pCap.Hits), pCap.Hits)
+	}
+	if pCap.Stats == nil || pCap.Stats.OmittedByParentCap < 2 {
+		t.Fatalf("expected OmittedByParentCap >= 2, got stats=%+v", pCap.Stats)
+	}
+
+	// 2. SearchCode batch enforces MaxChunksPerFile=1 across sub-queries (compact mode).
+	cCap, err := eng.SearchCode(ctx, CodeOptions{
+		Queries:          []string{"parent_cap_tok_a", "parent_cap_tok_b", "parent_cap_tok_c"},
+		MaxChunksPerFile: 1,
+		ResponseMode:     ResponseModeCompact,
+		Explain:          true,
+		TopK:             10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode batch MaxChunksPerFile: %v", err)
+	}
+	if len(cCap.Hits) != 1 || cCap.Hits[0].Path != "multi.go" {
+		t.Fatalf("expected 1 hit for multi.go under MaxChunksPerFile=1, got %d: %+v", len(cCap.Hits), cCap.Hits)
+	}
+	if cCap.Stats == nil || cCap.Stats.OmittedByParentCap < 1 {
+		t.Fatalf("expected OmittedByParentCap >= 1, got stats=%+v", cCap.Stats)
+	}
+
+	// 3. PhraseSearch batch with DedupeContent=true collapses verbatim duplicates and records DuplicatePaths.
+	pDedup, err := eng.PhraseSearch(ctx, PhraseOptions{
+		Phrases:       []string{"dedupe_tok_one", "dedupe_tok_two"},
+		DedupeContent: true,
+		ResponseMode:  ResponseModeCompact,
+		TopK:          10,
+	})
+	if err != nil {
+		t.Fatalf("PhraseSearch batch DedupeContent: %v", err)
+	}
+	if len(pDedup.Hits) != 1 {
+		t.Fatalf("expected verbatim duplicates to collapse to 1 hit, got %d: %+v", len(pDedup.Hits), pDedup.Hits)
+	}
+	if len(pDedup.Hits[0].DuplicatePaths) != 1 {
+		t.Fatalf("expected 1 duplicate_paths entry, got %+v", pDedup.Hits[0])
+	}
+}
+
+func TestHybridBatchSearchPrewarmsEmbeddingsInSingleRPC(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package demo\n\nfunc HybridAlpha() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "b.go"), []byte("package demo\n\nfunc HybridBeta() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var rpcCount atomic.Int64
+	var lastBatchSize atomic.Int64
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		rpcCount.Add(1)
+		lastBatchSize.Store(int64(len(req.Input)))
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		data := make([]item, len(req.Input))
+		for i, txt := range req.Input {
+			low := strings.ToLower(txt)
+			vec := []float32{0, 0, 1, 0, 0, 0, 0, 0}
+			if strings.Contains(low, "alpha") {
+				vec = []float32{1, 0, 0, 0, 0, 0, 0, 0}
+			} else if strings.Contains(low, "beta") {
+				vec = []float32{0, 1, 0, 0, 0, 0, 0, 0}
+			}
+			data[i] = item{Index: i, Embedding: vec}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embedSrv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	cfg.Embedding.Provider = "openai_compat"
+	cfg.Embedding.BaseURL = embedSrv.URL + "/v1"
+	cfg.Embedding.Model = "batch-test-model-" + t.Name()
+	cfg.Embedding.Dimensions = 8
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if _, err := st.Maintain(ctx, true, false); err != nil {
+		t.Fatalf("Maintain: %v", err)
+	}
+	eng := NewEngine(st)
+
+	// Reset RPC counter after ingest embedding calls.
+	rpcCount.Store(0)
+	lastBatchSize.Store(0)
+
+	// Run hybrid batch SearchCode with 3 unique queries -> MUST make exactly 1 EmbedBatch RPC with batch size 3.
+	res, err := eng.SearchCode(ctx, CodeOptions{
+		Queries: []string{"HybridAlpha unique_prewarm_1", "HybridBeta unique_prewarm_2", "HybridAlpha unique_prewarm_3"},
+		Mode:    "hybrid",
+		TopK:    5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode hybrid batch: %v", err)
+	}
+	if len(res.Hits) == 0 {
+		t.Fatalf("expected non-empty hybrid batch hits")
+	}
+	if got := rpcCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 EmbedQueryBatch RPC for 3 hybrid queries, got %d", got)
+	}
+	if got := lastBatchSize.Load(); got != 3 {
+		t.Fatalf("expected EmbedQueryBatch RPC batch size=3, got %d", got)
 	}
 }
