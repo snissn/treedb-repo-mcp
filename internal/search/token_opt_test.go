@@ -416,3 +416,134 @@ const uniqueDeepLineAnchorToken = 99
 		t.Fatalf("expected long-line PhraseSearch locations excerpt to retain veryLateLineAnchorToken, got %+v err=%v", latePhrase.Hits, err)
 	}
 }
+
+func TestParallelBatchPhraseSymbolAndCodeSearchDeterminism(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"alpha.go": "package demo\n\n// batch_token_one batch_token_two\nfunc AlphaFunc() int { return 1 }\n",
+		"beta.go":  "package demo\n\n// batch_token_two batch_token_three\nfunc BetaFunc() int { return 2 }\n",
+		"gamma.go": "package demo\n\n// batch_token_one batch_token_two batch_token_three\nfunc GammaFunc() int { return 3 }\n",
+		"delta.go": "package demo\n\n// batch_token_four\nfunc DeltaFunc() int { return 4 }\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := NewEngine(st)
+
+	// 1. Parallel PhraseSearch(Phrases) determinism & ranking (gamma matches all 3 phrases -> rank 1).
+	phrases := []string{"batch_token_one", "batch_token_two", "batch_token_three", "batch_token_four"}
+	var baselinePhrase []string
+	for run := 0; run < 5; run++ {
+		res, err := eng.PhraseSearch(ctx, PhraseOptions{
+			Phrases:      phrases,
+			ResponseMode: ResponseModeLocations,
+			MaxPerParent: 1,
+			TopK:         10,
+		})
+		if err != nil {
+			t.Fatalf("run %d PhraseSearch batch: %v", run, err)
+		}
+		if len(res.Hits) != 4 {
+			t.Fatalf("run %d expected 4 phrase hits, got %d: %+v", run, len(res.Hits), res.Hits)
+		}
+		if res.Hits[0].Path != "gamma.go" {
+			t.Fatalf("run %d expected gamma.go ranked first (3 phrase matches), got %+v", run, res.Hits)
+		}
+		paths := make([]string, len(res.Hits))
+		for i, h := range res.Hits {
+			paths[i] = h.Path
+		}
+		if run == 0 {
+			baselinePhrase = paths
+		} else if strings.Join(paths, ",") != strings.Join(baselinePhrase, ",") {
+			t.Fatalf("non-deterministic PhraseSearch batch order: run=%d got=%v want=%v", run, paths, baselinePhrase)
+		}
+	}
+
+	// 2. Parallel SearchSymbols(Names) determinism.
+	names := []string{"AlphaFunc", "BetaFunc", "GammaFunc", "DeltaFunc"}
+	var baselineSyms []string
+	for run := 0; run < 5; run++ {
+		res, err := eng.SearchSymbols(ctx, SymbolOptions{
+			Names:    names,
+			DefsOnly: true,
+			TopK:     16,
+		})
+		if err != nil {
+			t.Fatalf("run %d SearchSymbols batch: %v", run, err)
+		}
+		if len(res.Hits) != 4 {
+			t.Fatalf("run %d expected 4 symbol hits, got %d: %+v", run, len(res.Hits), res.Hits)
+		}
+		got := make([]string, len(res.Hits))
+		for i, h := range res.Hits {
+			got[i] = h.Name
+		}
+		if run == 0 {
+			baselineSyms = got
+		} else if strings.Join(got, ",") != strings.Join(baselineSyms, ",") {
+			t.Fatalf("non-deterministic SearchSymbols batch order: run=%d got=%v want=%v", run, got, baselineSyms)
+		}
+	}
+
+	// 3. Parallel SearchCode(Queries) determinism + DecodeCodeOptions roundtrip.
+	var decodedCode CodeOptions
+	if err := DecodeCodeOptions([]byte(`{"queries":["batch_token_one","batch_token_two","batch_token_three","batch_token_four"],"response_mode":"locations","max_chunks_per_file":1,"top_k":10}`), &decodedCode); err != nil {
+		t.Fatalf("DecodeCodeOptions queries: %v", err)
+	}
+	if len(decodedCode.Queries) != 4 {
+		t.Fatalf("expected 4 decoded queries, got %+v", decodedCode.Queries)
+	}
+	var baselineCode []string
+	for run := 0; run < 5; run++ {
+		res, err := eng.SearchCode(ctx, decodedCode)
+		if err != nil {
+			t.Fatalf("run %d SearchCode batch: %v", run, err)
+		}
+		if len(res.Hits) != 4 {
+			t.Fatalf("run %d expected 4 code hits, got %d: %+v", run, len(res.Hits), res.Hits)
+		}
+		if res.Hits[0].Path != "gamma.go" {
+			t.Fatalf("run %d expected gamma.go ranked first in SearchCode batch, got %+v", run, res.Hits)
+		}
+		paths := make([]string, len(res.Hits))
+		for i, h := range res.Hits {
+			paths[i] = h.Path
+		}
+		if run == 0 {
+			baselineCode = paths
+		} else if strings.Join(paths, ",") != strings.Join(baselineCode, ",") {
+			t.Fatalf("non-deterministic SearchCode batch order: run=%d got=%v want=%v", run, paths, baselineCode)
+		}
+	}
+
+	// 4. Parallel SearchUnified(Queries) determinism + DecodeUnifiedOptions roundtrip.
+	var decodedUnified UnifiedOptions
+	if err := DecodeUnifiedOptions([]byte(`{"queries":["batch_token_one","batch_token_four"],"sources":["repo"],"response_mode":"locations","max_per_parent":1,"top_k":10}`), &decodedUnified); err != nil {
+		t.Fatalf("DecodeUnifiedOptions queries: %v", err)
+	}
+	uRes, err := eng.SearchUnified(ctx, decodedUnified)
+	if err != nil {
+		t.Fatalf("SearchUnified batch: %v", err)
+	}
+	if len(uRes.Hits) < 2 {
+		t.Fatalf("expected >=2 unified batch hits, got %+v", uRes.Hits)
+	}
+}
