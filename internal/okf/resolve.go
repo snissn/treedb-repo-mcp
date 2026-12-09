@@ -17,7 +17,7 @@ import (
 
 var (
 	reURIScheme  = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
-	reNumEntity  = regexp.MustCompile(`&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});`)
+	reAnyEntity  = regexp.MustCompile(`&(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});`)
 	cmLinkParser = goldmark.DefaultParser()
 )
 
@@ -261,14 +261,14 @@ func decodeCommonMarkEntities(s string) string {
 	if strings.IndexByte(s, '&') < 0 {
 		return s
 	}
-	// Named entities: goldmark's exact CommonMark 0.31.2 named entity table
-	// (strictly requires semicolons and preserves unknown names like &copycat;).
-	out := string(util.ResolveEntityNames([]byte(s)))
-	// Numeric character references (&#40;, &#x28;): require semicolon and decode via stdlib html.
-	if strings.Contains(out, "&#") {
-		out = reNumEntity.ReplaceAllStringFunc(out, html.UnescapeString)
-	}
-	return out
+	// Single-pass decoding so decoded output (e.g., `&amp;#46;` -> `&#46;`) is
+	// never re-interpreted as a second character reference.
+	return reAnyEntity.ReplaceAllStringFunc(s, func(tok string) string {
+		if len(tok) > 2 && tok[1] == '#' {
+			return html.UnescapeString(tok)
+		}
+		return string(util.ResolveEntityNames([]byte(tok)))
+	})
 }
 
 // unescapeCommonMarkDest decodes CommonMark §2.4 backslash escapes of ASCII

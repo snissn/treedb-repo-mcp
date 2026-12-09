@@ -327,9 +327,33 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 		t.Fatalf("non-scalar generated.at must fail closed to unverified, got %q", badGenAt.TrustTier)
 	}
 
-	// 5. CommonMark backslash-escaped punctuation, semicolon-terminated HTML entities (not bare &copy),
+	// 5. CommonMark backslash-escaped punctuation, single-pass semicolon-terminated HTML entities
+	// (not bare &copy, unknown &copycat;, or double-decoded &amp;#46; / &amp;#38; / &amp;amp;),
 	// indented code blocks, HTML comments, inline-code-wrapped ref defs, and spaced angle-bracketed ref defs.
-	escBody := "See [report](report\\(final\\).md), [sales](sales&amp;costs.md), [lit](a&copy.md), [unk](sales&copycat;.md), [ref][r], [margin][m], and [fake][codeRef].\n\n<!-- [commented](not-a-link-comment.md) -->\n\n`start\n[codeRef]: fake-code-ref.md\n`\n\n    [indented-code](not-a-link-indented.md)\n\n* List item\n    [list-link](in-list.md)\n\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n[m]: <../metrics/gross margin.md>\n"
+	escBody := "See [report](report\\(final\\).md), [sales](sales&amp;costs.md), [once1](report&amp;#46;md), [once2](sales&amp;#38;costs.md), [once3](a&amp;amp;b.md), [lit](a&copy.md), [unk](sales&copycat;.md), [ref][r], [margin][m], and [fake][codeRef].\n\n<!-- [commented](not-a-link-comment.md) -->\n\n`start\n[codeRef]: fake-code-ref.md\n`\n\n    [indented-code](not-a-link-indented.md)\n\n* List item\n    [list-link](in-list.md)\n\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n[m]: <../metrics/gross margin.md>\n"
+	bodyLinks := okf.ExtractBodyLinks(escBody, 3)
+	gotTargets := make([]string, 0, len(bodyLinks))
+	for _, bl := range bodyLinks {
+		gotTargets = append(gotTargets, bl.Target)
+	}
+	wantTargets := []string{
+		"<../metrics/gross margin.md>",
+		"a&amp;b.md",
+		"a&copy.md",
+		"in-list.md",
+		"q1(rev).md",
+		"real.md",
+		"report&#46;md",
+		"report(final).md",
+		"sales&#38;costs.md",
+		"sales&costs.md",
+		"sales&copycat;.md",
+	}
+	slices.Sort(gotTargets)
+	slices.Sort(wantTargets)
+	if !slices.Equal(gotTargets, wantTargets) {
+		t.Fatalf("expected single-pass CommonMark link decoding, got=%v want=%v", gotTargets, wantTargets)
+	}
 	escDoc := okf.ParseDocument("bundles/adv/concepts/esc.md", "bundles/adv", []byte("---\ntype: Concept\n---\n"+escBody))
 	escEdges, _ := okf.BuildBundleEdges(escDoc, escBody, 3, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
 	gotEsc := make([]string, 0, len(escEdges))
@@ -337,11 +361,14 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 		gotEsc = append(gotEsc, e.TargetPath)
 	}
 	wantEsc := []string{
+		"bundles/adv/concepts/a&amp;b.md",
 		"bundles/adv/concepts/a&copy.md",
 		"bundles/adv/concepts/in-list.md",
 		"bundles/adv/concepts/q1(rev).md",
 		"bundles/adv/concepts/real.md",
+		"bundles/adv/concepts/report&",
 		"bundles/adv/concepts/report(final).md",
+		"bundles/adv/concepts/sales&",
 		"bundles/adv/concepts/sales&costs.md",
 		"bundles/adv/concepts/sales&copycat;.md",
 		"bundles/adv/metrics/gross margin.md",
