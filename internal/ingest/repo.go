@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -141,6 +142,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 
 	present := make(map[string]struct{}, len(files))
 	seenPaths := make(map[string]struct{}, len(files))
+	allRepoFiles := make([]string, 0, len(files))
 	changedPaths := make([]string, 0, len(files))
 	for _, rel := range files {
 		if err := ctx.Err(); err != nil {
@@ -151,6 +153,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 			continue
 		}
 		seenPaths[norm] = struct{}{}
+		allRepoFiles = append(allRepoFiles, norm)
 		_, _, include, _ := cfg.ClassifyRepoFile(norm)
 		if !include {
 			stats.FilesSkipped++
@@ -176,7 +179,7 @@ func SyncRepo(ctx context.Context, st *store.Store, opts RepoSyncOptions) (RepoS
 		stats.FilesDeleted = deleted
 	}
 
-	if err := syncFileList(ctx, st, repoRoot, changedPaths, existingMeta, &stats, opts); err != nil {
+	if err := syncFileList(ctx, st, repoRoot, changedPaths, allRepoFiles, existingMeta, &stats, opts); err != nil {
 		return stats, err
 	}
 
@@ -396,7 +399,7 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		stats.FilesDeleted = del
 	}
 	if len(toIndex) > 0 {
-		if err := syncFileList(ctx, st, repoRoot, toIndex, existing, &stats, opts); err != nil {
+		if err := syncFileList(ctx, st, repoRoot, toIndex, nil, existing, &stats, opts); err != nil {
 			return stats, err
 		}
 	}
@@ -1031,6 +1034,7 @@ func syncFileList(
 	st *store.Store,
 	repoRoot *os.Root,
 	paths []string,
+	allRepoFiles []string,
 	existingMeta map[string]RepoFileMeta,
 	stats *RepoSyncStats,
 	opts RepoSyncOptions,
@@ -1087,6 +1091,8 @@ func syncFileList(
 	bundleReg := okf.DiscoverBundleRoots(paths, cfg.IsCorpus(), func(relIndexPath string) ([]byte, bool) {
 		return readSafeRepoFileHeaderWithDirCache(repoRoot, relIndexPath, okf.MaxFrontmatterBytes+64, dirCache)
 	})
+	bundleFPs := buildOKFBundleFileFingerprints(paths, allRepoFiles, bundleReg)
+	hasFullRepoFiles := len(allRepoFiles) > 0
 	var readWG sync.WaitGroup
 	defer func() {
 		pipeCancel()
@@ -1945,9 +1951,13 @@ func syncFileList(
 		wantOKFBundleCtx := ""
 		if isOKFManaged {
 			wantOKFVer = okf.ExtractVersion
-			wantOKFBundleCtx = okfBundleContextKey(inBundle, bundleInfo)
+			fpRoot := ""
+			if inBundle {
+				fpRoot = bundleInfo.Root
+			}
+			wantOKFBundleCtx = okfBundleContextKey(inBundle, bundleInfo, bundleFPs[fpRoot])
 		}
-		okfMatches := prev.OKFVersion == wantOKFVer && prev.OKFBundleContext == wantOKFBundleCtx
+		okfMatches := prev.OKFVersion == wantOKFVer && okfBundleContextMatches(prev.OKFBundleContext, wantOKFBundleCtx, hasFullRepoFiles)
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared && okfMatches {
 			if symbolsMatch && edgesMatch && contractsMatch && docCitationsMatch {
 				return processedRepoFile{norm: norm, unchanged: true}
@@ -2868,11 +2878,67 @@ func extractDocumentTitle(normPath, lang, text string) string {
 	return filepath.Base(normPath)
 }
 
-func okfBundleContextKey(inBundle bool, info okf.BundleInfo) string {
-	if !inBundle {
-		return "standalone"
+func buildOKFBundleFileFingerprints(paths, allRepoFiles []string, bundleReg *okf.BundleRegistry) map[string]string {
+	if len(allRepoFiles) == 0 {
+		return nil
 	}
-	return "bundle:" + info.CanonicalBundleKey() + "|" + strings.TrimSpace(info.OKFVersion)
+	rootsNeeded := make(map[string]struct{})
+	for _, p := range paths {
+		if !strings.HasSuffix(strings.ToLower(p), ".md") {
+			continue
+		}
+		inBundle, info := bundleReg.BundleForPath(p)
+		if inBundle {
+			rootsNeeded[info.Root] = struct{}{}
+		} else {
+			rootsNeeded[""] = struct{}{}
+		}
+	}
+	if len(rootsNeeded) == 0 {
+		return nil
+	}
+	sorted := make([]string, len(allRepoFiles))
+	copy(sorted, allRepoFiles)
+	slices.Sort(sorted)
+
+	out := make(map[string]string, len(rootsNeeded))
+	for root := range rootsNeeded {
+		h := sha256.New()
+		prefix := ""
+		if root != "" {
+			prefix = root + "/"
+		}
+		for _, f := range sorted {
+			if prefix == "" || strings.HasPrefix(f, prefix) {
+				_, _ = h.Write([]byte(f))
+				_, _ = h.Write([]byte{0})
+			}
+		}
+		sum := h.Sum(nil)
+		out[root] = hex.EncodeToString(sum[:8])
+	}
+	return out
+}
+
+func okfBundleContextKey(inBundle bool, info okf.BundleInfo, bundleFP string) string {
+	base := "standalone"
+	if inBundle {
+		base = "bundle:" + info.CanonicalBundleKey() + "|" + strings.TrimSpace(info.OKFVersion)
+	}
+	if bundleFP != "" {
+		return base + "|" + bundleFP
+	}
+	return base
+}
+
+func okfBundleContextMatches(prevCtx, wantCtx string, hasFullRepoFiles bool) bool {
+	if prevCtx == wantCtx {
+		return true
+	}
+	if !hasFullRepoFiles && wantCtx != "" && strings.HasPrefix(prevCtx, wantCtx+"|") {
+		return true
+	}
+	return false
 }
 
 func appendUniqueExternalDocEdges(dst, extra []DocEdgeRecord) []DocEdgeRecord {

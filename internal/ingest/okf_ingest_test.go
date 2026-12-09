@@ -725,3 +725,102 @@ func TestIngestOKFPreservesFrontmatterExternalCitations(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestOKFRefreshesEdgesWhenBundleTargetExistenceChanges(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// v0.2 bundle with:
+	// - a missing target /tables/ghost.md (TargetMissing should flip true -> false once added)
+	// - a v0.2 bare fallback source `tables/t.md` that initially resolves to bundle/tables/t.md
+	//   and should switch to bundle/metrics/tables/t.md once that closer file is added.
+	writeTestFile(t, repoDir, "bundle/index.md", []byte("---\nokf_version: \"0.2\"\ntitle: V02 Bundle\n---\n# V02\n"))
+	writeTestFile(t, repoDir, "bundle/tables/t.md", []byte("---\ntype: Table\ntitle: Root T\n---\n# Root T\n"))
+	writeTestFile(t, repoDir, "bundle/metrics/m.md", []byte(strings.Join([]string{
+		"---",
+		"type: Metric",
+		"title: M",
+		"sources:",
+		"  - resource: tables/t.md",
+		"---",
+		"# M",
+		"See [Ghost](/tables/ghost.md).",
+		"",
+	}, "\n")))
+
+	// Unrelated sibling bundle to verify adding files in `bundle/` does NOT re-index `other/`.
+	writeTestFile(t, repoDir, "other/index.md", []byte("---\nokf_version: \"0.3\"\ntitle: Other\n---\n# Other\n"))
+	writeTestFile(t, repoDir, "other/c.md", []byte("---\ntype: Concept\ntitle: C\n---\n# C\n"))
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "okf-target-exist-db")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+
+	findEdge := func(src, kind, target string) (ingest.DocEdgeRecord, bool) {
+		t.Helper()
+		for _, e := range loadDocEdgesForSource(t, st, src) {
+			if e.Kind == kind && e.TargetKey == target {
+				return e, true
+			}
+		}
+		return ingest.DocEdgeRecord{}, false
+	}
+
+	// Initial state: ghost.md is missing, tables/t.md resolves to bundle/tables/t.md via v0.2 fallback.
+	if e, ok := findEdge("bundle/metrics/m.md", okf.EdgeKindLink, "bundle/tables/ghost.md"); !ok || !e.TargetMissing {
+		t.Fatalf("expected ghost.md TargetMissing=true initially, got ok=%v %+v", ok, e)
+	}
+	if e, ok := findEdge("bundle/metrics/m.md", okf.EdgeKindSource, "bundle/tables/t.md"); !ok || e.TargetMissing {
+		t.Fatalf("expected v0.2 fallback to bundle/tables/t.md initially, got ok=%v %+v", ok, e)
+	}
+
+	// 1. Add previously missing target bundle/tables/ghost.md WITHOUT modifying m.md.
+	writeTestFile(t, repoDir, "bundle/tables/ghost.md", []byte("---\ntype: Table\ntitle: Ghost\n---\n# Ghost\n"))
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo after adding ghost.md: %v", err)
+	}
+	if e, ok := findEdge("bundle/metrics/m.md", okf.EdgeKindLink, "bundle/tables/ghost.md"); !ok || e.TargetMissing {
+		t.Fatalf("expected ghost.md TargetMissing=false after adding target, got ok=%v %+v", ok, e)
+	}
+
+	// 2. Add closer bundle/metrics/tables/t.md WITHOUT modifying m.md -> v0.2 fallback must switch!
+	writeTestFile(t, repoDir, "bundle/metrics/tables/t.md", []byte("---\ntype: Table\ntitle: Local T\n---\n# Local T\n"))
+	st2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo after adding metrics/tables/t.md: %v", err)
+	}
+	if st2.FilesUnchanged < 2 {
+		t.Fatalf("expected sibling bundle files (other/index.md, other/c.md) to stay unchanged, got %+v", st2)
+	}
+	if e, ok := findEdge("bundle/metrics/m.md", okf.EdgeKindSource, "bundle/metrics/tables/t.md"); !ok || e.TargetMissing {
+		t.Fatalf("expected v0.2 source edge switched to bundle/metrics/tables/t.md, got ok=%v %+v (all: %+v)", ok, e, loadDocEdgesForSource(t, st, "bundle/metrics/m.md"))
+	}
+	if _, stillOld := findEdge("bundle/metrics/m.md", okf.EdgeKindSource, "bundle/tables/t.md"); stillOld {
+		t.Fatalf("stale v0.2 fallback edge to bundle/tables/t.md should have been replaced")
+	}
+
+	// 3. Subsequent no-op SyncRepo must fast-path skip everything.
+	stNoop, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("noop SyncRepo: %v", err)
+	}
+	if stNoop.FilesIndexed != 0 {
+		t.Fatalf("expected 0 files indexed on no-op SyncRepo, got %+v", stNoop)
+	}
+}
