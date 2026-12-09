@@ -190,7 +190,7 @@ func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 			label := normalizeRefLabel(m[1])
 			if label != "" {
 				if _, exists := refDefs[label]; !exists {
-					refDefs[label] = strings.TrimSpace(m[2])
+					refDefs[label] = unescapeCommonMarkDest(strings.TrimSpace(m[2]))
 				}
 			}
 		}
@@ -392,7 +392,7 @@ func parseInlineLinkDest(s string, start int) (target string, endParen int, ok b
 		if endAngle < 0 {
 			return "", 0, false
 		}
-		inner := strings.TrimSpace(s[i+1 : i+1+endAngle])
+		inner := unescapeCommonMarkDest(strings.TrimSpace(s[i+1 : i+1+endAngle]))
 		if strings.ContainsRune(inner, ' ') {
 			dest = "<" + inner + ">"
 		} else {
@@ -421,7 +421,7 @@ func parseInlineLinkDest(s string, start int) (target string, endParen int, ok b
 			}
 			i++
 		}
-		dest = s[destStart:i]
+		dest = unescapeCommonMarkDest(s[destStart:i])
 	}
 	// Skip optional title until closing ')'.
 	for i < len(s) && s[i] != ')' {
@@ -435,6 +435,30 @@ func parseInlineLinkDest(s string, start int) (target string, endParen int, ok b
 		return "", 0, false
 	}
 	return strings.TrimSpace(dest), i, true
+}
+
+func isCommonMarkASCIIPunct(c byte) bool {
+	return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+// unescapeCommonMarkDest decodes CommonMark §2.4 backslash escapes of ASCII punctuation
+// (e.g. `report\(final\).md` -> `report(final).md`) while leaving non-punctuation
+// backslashes (such as literal Windows paths) intact so path validation rejects them.
+func unescapeCommonMarkDest(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && isCommonMarkASCIIPunct(s[i+1]) {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func trimExcerpt(line string, maxRunes int) string {

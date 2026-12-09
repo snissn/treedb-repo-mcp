@@ -510,6 +510,9 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 	// stale_after (§5.5)
 	if staleNode := lookupMapValue(m, "stale_after"); !isBlankNode(staleNode) {
 		rawStale := scalarString(staleNode)
+		if rawStale == "" {
+			rawStale = "<invalid>"
+		}
 		doc.StaleAfterRaw = rawStale
 		if ts, ok := ParseTimestamp(rawStale); ok {
 			doc.StaleAfterUnix = ts.Unix()
@@ -538,7 +541,13 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 			})
 		} else {
 			by := scalarString(lookupMapValue(genNode, "by"))
-			atRaw := scalarString(lookupMapValue(genNode, "at"))
+			atNode := lookupMapValue(genNode, "at")
+			atRaw := scalarString(atNode)
+			if !isBlankNode(atNode) && atRaw == "" {
+				// Non-scalar generated.at (e.g. at: [2026-12-09]) must stay distinct from absent
+				// so ComputeTrustTier fails closed to TrustUnverified.
+				atRaw = "<invalid>"
+			}
 			if by == "" {
 				doc.Findings = append(doc.Findings, Finding{
 					Path:    doc.RelPath,
@@ -561,6 +570,7 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 				if atRaw != "" {
 					if ts, ok := ParseTimestamp(atRaw); ok {
 						at.AtUnix = ts.Unix()
+						at.AtNano = ts.UnixNano()
 						at.HasValidAt = true
 					} else {
 						doc.Findings = append(doc.Findings, Finding{
@@ -626,6 +636,7 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 				By:         by,
 				AtRaw:      atRaw,
 				AtUnix:     ts.Unix(),
+				AtNano:     ts.UnixNano(),
 				HasValidAt: true,
 			})
 		}

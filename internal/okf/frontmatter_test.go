@@ -314,6 +314,25 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 			t.Fatalf("stale_after=%s must be detected as present and stale: has=%v unix=%d stale=%v", ts, d.HasStaleAfter, d.StaleAfterUnix, d.IsStale(now))
 		}
 	}
+
+	// 3. Fractional-second ordering: verified 0.100Z before generated 0.900Z -> unverified.
+	subsec := okf.ParseDocument("subsec.md", "", []byte("---\ntype: Concept\ngenerated: { by: agent/1.0, at: \"2026-12-09T12:00:00.900Z\" }\nverified:\n  - { by: \"human:alice\", at: \"2026-12-09T12:00:00.100Z\" }\n---\nBody\n"))
+	if subsec.TrustTier != okf.TrustUnverified || !subsec.SupersededVerification {
+		t.Fatalf("expected subsecond-earlier verification to downgrade to unverified, got tier=%q sup=%v", subsec.TrustTier, subsec.SupersededVerification)
+	}
+
+	// 4. Non-scalar generated.at must fail closed to unverified (never treated as absent).
+	badGenAt := okf.ParseDocument("badgen.md", "", []byte("---\ntype: Concept\ngenerated: { by: agent/1.0, at: [2026-12-09] }\nverified:\n  - { by: \"human:alice\", at: \"2026-01-01T00:00:00Z\" }\n---\nBody\n"))
+	if badGenAt.TrustTier != okf.TrustUnverified {
+		t.Fatalf("non-scalar generated.at must fail closed to unverified, got %q", badGenAt.TrustTier)
+	}
+
+	// 5. CommonMark backslash-escaped punctuation in link destination (`report\(final\).md`).
+	escDoc := okf.ParseDocument("bundles/adv/concepts/esc.md", "bundles/adv", []byte("---\ntype: Concept\n---\nSee [report](report\\(final\\).md).\n"))
+	escEdges, _ := okf.BuildBundleEdges(escDoc, "See [report](report\\(final\\).md).\n", 3, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
+	if len(escEdges) != 1 || escEdges[0].TargetPath != "bundles/adv/concepts/report(final).md" {
+		t.Fatalf("expected CommonMark escaped link destination to decode cleanly, got %+v", escEdges)
+	}
 }
 
 func BenchmarkParseFrontmatter(b *testing.B) {

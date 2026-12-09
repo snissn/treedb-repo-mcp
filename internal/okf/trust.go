@@ -85,14 +85,14 @@ func IsValidLicense(raw string) bool {
 // existed strictly before `generated.at` (superseded verification history).
 func ComputeTrustTier(gen *ActorTimestamp, verified []ActorTimestamp) (TrustTier, bool) {
 	hasGenAt := false
-	var genUnix int64
+	var genNano int64
 	if gen != nil && strings.TrimSpace(gen.AtRaw) != "" {
 		if !gen.HasValidAt {
 			// Unparseable generated.at cannot prove any verification is current.
 			return TrustUnverified, false
 		}
 		hasGenAt = true
-		genUnix = gen.AtUnix
+		genNano = actorTimestampNano(*gen)
 	}
 
 	tier := TrustUnverified
@@ -102,7 +102,7 @@ func ComputeTrustTier(gen *ActorTimestamp, verified []ActorTimestamp) (TrustTier
 		if strings.TrimSpace(v.By) == "" || !v.HasValidAt {
 			continue
 		}
-		if hasGenAt && v.AtUnix < genUnix {
+		if hasGenAt && actorTimestampNano(v) < genNano {
 			hadPrior = true
 			continue
 		}
@@ -115,6 +115,13 @@ func ComputeTrustTier(gen *ActorTimestamp, verified []ActorTimestamp) (TrustTier
 		}
 	}
 	return tier, !hasCurrent && hadPrior
+}
+
+func actorTimestampNano(at ActorTimestamp) int64 {
+	if at.AtNano != 0 {
+		return at.AtNano
+	}
+	return at.AtUnix * int64(time.Second)
 }
 
 // IsKnownStatus reports whether status is in OKF §5.4 vocabulary (draft|stable|deprecated).

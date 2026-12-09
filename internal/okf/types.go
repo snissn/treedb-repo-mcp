@@ -88,6 +88,7 @@ type ActorTimestamp struct {
 	By         string `json:"by"`
 	AtRaw      string `json:"at_raw,omitempty"`
 	AtUnix     int64  `json:"at_unix,omitempty"`
+	AtNano     int64  `json:"at_nano,omitempty"`
 	HasValidAt bool   `json:"has_valid_at,omitempty"`
 }
 
