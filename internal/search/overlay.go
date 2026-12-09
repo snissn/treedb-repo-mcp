@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -28,6 +29,7 @@ import (
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/doccodec"
 	"github.com/snissn/treedb-repo-mcp/internal/ingest/symbols"
+	"github.com/snissn/treedb-repo-mcp/internal/okf"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
 )
 
@@ -64,17 +66,28 @@ type overlayChunk struct {
 }
 
 type overlayFile struct {
-	Path       string
-	Status     string // "indexed", "excluded", "deleted"
-	SkipReason string
-	Detail     string
-	Ext        string
-	Lang       string
-	TopDir     string
-	SubDir     string
-	Chunks     []overlayChunk
-	Symbols    []storedSymbolDoc
-	Edges      []storedEdgeDoc
+	Path              string
+	Status            string // "indexed", "excluded", "deleted"
+	SkipReason        string
+	Detail            string
+	Ext               string
+	Lang              string
+	TopDir            string
+	SubDir            string
+	OKFIsConcept      bool
+	OKFBundle         string
+	OKFType           string
+	OKFTags           []string
+	OKFStatus         string
+	OKFTrust          string
+	OKFStaleAfter     int64
+	OKFHasStaleAfter  bool
+	OKFStaleMalformed bool
+	OKFSupersededBy   string
+	OKFAttested       bool
+	Chunks            []overlayChunk
+	Symbols           []storedSymbolDoc
+	Edges             []storedEdgeDoc
 }
 
 type commitOverlay struct {
@@ -709,14 +722,146 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 	}
 
 	spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+	overlayBlobsByPath := make(map[string][]byte, len(toRead))
+	for _, c := range toRead {
+		if blob, exists := blobsByOID[c.oid]; exists {
+			overlayBlobsByPath[c.path] = blob
+		}
+	}
+	bundleCache := make(map[string]cachedOverlayBundleIndex)
 	for _, c := range toRead {
 		blob, exists := blobsByOID[c.oid]
 		if !exists {
 			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q could not be read at %s", c.oid, c.path, targetSHA)
 		}
-		ov.Files[c.path] = buildOverlayFile(cfg, spec, c.path, blob)
+		var bInfo okf.BundleInfo
+		var inBundle bool
+		if c.lang == "markdown" {
+			bInfo, inBundle = e.resolveOverlayOKFBundleInfo(ctx, cfg, repoDir, subdirPrefix, targetSHA, ov.MaskedPaths, overlayBlobsByPath, bundleCache, c.path)
+		}
+		ov.Files[c.path] = buildOverlayFileWithOKF(cfg, spec, c.path, blob, bInfo, inBundle)
 	}
 	return ov, nil
+}
+
+type cachedOverlayBundleIndex struct {
+	ok   bool
+	info okf.BundleInfo
+}
+
+func (e *Engine) resolveOverlayOKFBundleInfo(
+	ctx context.Context,
+	cfg config.Config,
+	repoDir, subdirPrefix, targetSHA string,
+	maskedPaths map[string]struct{},
+	overlayBlobsByPath map[string][]byte,
+	cache map[string]cachedOverlayBundleIndex,
+	normPath string,
+) (okf.BundleInfo, bool) {
+	dir := path.Dir(normPath)
+	if dir == "." {
+		dir = ""
+	}
+	for {
+		idxPath := "index.md"
+		if dir != "" {
+			idxPath = dir + "/index.md"
+		}
+		if cached, ok := cache[idxPath]; ok {
+			if cached.ok {
+				return cached.info, true
+			}
+		} else {
+			res := e.probeOverlayBundleIndex(ctx, cfg, repoDir, subdirPrefix, targetSHA, dir, idxPath, maskedPaths, overlayBlobsByPath)
+			cache[idxPath] = res
+			if res.ok {
+				return res.info, true
+			}
+		}
+		if dir == "" {
+			break
+		}
+		parent := path.Dir(dir)
+		if parent == "." || parent == dir {
+			dir = ""
+		} else {
+			dir = parent
+		}
+	}
+	return okf.BundleInfo{}, false
+}
+
+func (e *Engine) probeOverlayBundleIndex(
+	ctx context.Context,
+	cfg config.Config,
+	repoDir, subdirPrefix, targetSHA, dir, idxPath string,
+	maskedPaths map[string]struct{},
+	overlayBlobsByPath map[string][]byte,
+) cachedOverlayBundleIndex {
+	parseHeader := func(raw []byte) cachedOverlayBundleIndex {
+		if len(raw) == 0 {
+			return cachedOverlayBundleIndex{}
+		}
+		doc := okf.ParseDocument(idxPath, dir, raw)
+		if doc.FrontmatterErr != nil {
+			return cachedOverlayBundleIndex{}
+		}
+		explicit := doc.OKFSpecVersion != "" || doc.License != ""
+		if !explicit && !cfg.IsCorpus() {
+			return cachedOverlayBundleIndex{}
+		}
+		return cachedOverlayBundleIndex{
+			ok: true,
+			info: okf.BundleInfo{
+				Root:        dir,
+				OKFVersion:  doc.OKFSpecVersion,
+				Title:       doc.Title,
+				Description: doc.Description,
+				License:     doc.License,
+				Explicit:    explicit,
+			},
+		}
+	}
+
+	// 1. Check overlay additions/modifications first.
+	if blob, inOverlay := overlayBlobsByPath[idxPath]; inOverlay {
+		return parseHeader(blob)
+	}
+	// 2. Honor overlay deletions/exclusions (do not fall back to base index).
+	if _, masked := maskedPaths[idxPath]; masked {
+		return cachedOverlayBundleIndex{}
+	}
+	// 3. Check base TreeDB ColDocOutlines for unchanged bundle index.
+	if e != nil && e.store != nil && e.store.DocOutlines != nil {
+		if rawOutline, err := doccodec.GetJSON(e.store.DocOutlines, []byte(store.EncodeParentID(idxPath))); err == nil && len(rawOutline) > 0 {
+			var rec storedDocOutline
+			if decodeStoredDocOutline(rawOutline, &rec) == nil &&
+				(rec.OKFRole == string(okf.RoleBundleIndex) || rec.OKFBundle != "") {
+				return cachedOverlayBundleIndex{
+					ok: true,
+					info: okf.BundleInfo{
+						Root:        dir,
+						OKFVersion:  rec.OKFSpecVersion,
+						Title:       rec.DocTitle,
+						Description: rec.OKFDescription,
+						License:     rec.OKFLicense,
+						Explicit:    rec.OKFSpecVersion != "" || rec.OKFLicense != "",
+					},
+				}
+			}
+		}
+	}
+	// 4. Fallback: read git tree blob at targetSHA (for unchanged index.md not yet in DocOutlines).
+	if repoDir != "" && targetSHA != "" {
+		treePath := idxPath
+		if subdirPrefix != "" {
+			treePath = subdirPrefix + idxPath
+		}
+		if blob, err := gitRunStdout(ctx, repoDir, nil, "cat-file", "-p", targetSHA+":"+treePath); err == nil && len(blob) > 0 {
+			return parseHeader(blob)
+		}
+	}
+	return cachedOverlayBundleIndex{}
 }
 
 func isRegularGitMode(mode string) bool {
@@ -931,6 +1076,10 @@ func classifyCommitPathWithPrefix(ctx context.Context, cfg config.Config, repoDi
 }
 
 func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte) *overlayFile {
+	return buildOverlayFileWithOKF(cfg, spec, normPath, raw, okf.BundleInfo{}, false)
+}
+
+func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte, bundleInfo okf.BundleInfo, inBundle bool) *overlayFile {
 	ext, lang, include, reason := cfg.ClassifyRepoFile(normPath)
 	topDir, subDir := overlayTopAndSubDir(normPath)
 	f := &overlayFile{
@@ -960,11 +1109,75 @@ func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath s
 	}
 
 	text := sanitizeOverlayUTF8(string(raw))
-	chunks := chunkOverlayText(cfg, lang, text)
+	var parsedOKF *okf.ParsedDocument
+	if lang == "markdown" && (inBundle || okf.HasLeadingFrontmatterDelimiter(raw)) {
+		parsedOKF = okf.ParseDocument(normPath, bundleInfo.Root, []byte(text))
+	}
+
+	chunkText := text
+	bodyLineOffset := 0
+	if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil {
+		off := parsedOKF.BodyByteOffset
+		if off > len(text) {
+			off = len(text)
+		}
+		bodyLineOffset = strings.Count(text[:off], "\n")
+		chunkText = text[off:]
+	}
+
+	var chunks []simpleOverlayChunk
+	if parsedOKF != nil && parsedOKF.HasFrontmatter && parsedOKF.FrontmatterErr == nil &&
+		(parsedOKF.Role == okf.RoleConcept || parsedOKF.Role == okf.RoleBundleIndex) &&
+		strings.TrimSpace(chunkText) == "" {
+		line := max(1, bodyLineOffset)
+		chunks = []simpleOverlayChunk{{
+			text:      "",
+			startLine: line,
+			endLine:   line,
+		}}
+	} else {
+		chunks = chunkOverlayText(cfg, lang, chunkText)
+		if bodyLineOffset > 0 {
+			for i := range chunks {
+				chunks[i].startLine += bodyLineOffset
+				chunks[i].endLine += bodyLineOffset
+			}
+		}
+	}
 	if len(chunks) == 0 {
 		f.Status = "excluded"
 		f.SkipReason = "empty_or_binary"
 		return f
+	}
+
+	chunkTitle := filepath.Base(normPath)
+	if parsedOKF != nil {
+		if inBundle || parsedOKF.Role == okf.RoleConcept {
+			f.OKFBundle = bundleInfo.CanonicalBundleKey()
+		}
+		if parsedOKF.Role == okf.RoleConcept {
+			f.OKFIsConcept = true
+			f.OKFType = parsedOKF.Type
+			f.OKFTags = parsedOKF.Tags
+			f.OKFStatus = parsedOKF.Status
+			f.OKFTrust = string(parsedOKF.TrustTier)
+			f.OKFStaleAfter = parsedOKF.StaleAfterUnix
+			f.OKFHasStaleAfter = parsedOKF.HasStaleAfter
+			f.OKFStaleMalformed = parsedOKF.MalformedStaleAfter
+			f.OKFAttested = parsedOKF.AttestedDefined
+			if parsedOKF.SupersededBy != "" {
+				f.OKFSupersededBy = parsedOKF.SupersededBy
+				res := okf.ResolveInBundleTarget(bundleInfo.Root, normPath, parsedOKF.SupersededBy, bundleInfo.AllowV02RootFallback(), nil)
+				if res.Kind == okf.TargetInBundle && res.RepoRelPath != "" {
+					f.OKFSupersededBy = res.RepoRelPath
+				}
+			}
+			if parsedOKF.EffectiveTitle != "" {
+				chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
+			}
+		} else if parsedOKF.Role == okf.RoleBundleIndex && parsedOKF.EffectiveTitle != "" {
+			chunkTitle = sanitizeOverlayUTF8(parsedOKF.EffectiveTitle)
+		}
 	}
 
 	pathTerms := analyzeTermFreqs(spec, normPath)
@@ -980,7 +1193,7 @@ func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath s
 		f.Chunks = append(f.Chunks, overlayChunk{
 			ID:           chunking.ChildDocumentID(parentID, i),
 			Path:         normPath,
-			Title:        filepath.Base(normPath),
+			Title:        chunkTitle,
 			Heading:      ch.heading,
 			Ext:          ext,
 			Lang:         lang,
@@ -1171,6 +1384,7 @@ type overlayPhraseClause struct {
 func (e *Engine) searchOverlayCode(
 	ov *commitOverlay,
 	opts CodeOptions,
+	okfQ okfQueryFilter,
 	df decodeFormat,
 	spec store.TextAnalyzerSpec,
 	maxPerFile int,
@@ -1181,14 +1395,15 @@ func (e *Engine) searchOverlayCode(
 	if strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0 {
 		return nil
 	}
+	residualQuery := okfQ.ResidualQuery
 	qMode := normalizeQueryMode(opts.QueryMode)
 	var mustTerms, shouldTerms, notTerms []string
 	var mustPhrases, shouldPhrases, notPhrases []overlayPhraseClause
 	if qMode == collections.TextSearchQueryModeBoolean {
-		mustTerms, shouldTerms, notTerms, mustPhrases, shouldPhrases, notPhrases = parseOverlayBooleanQuery(opts.Query, spec)
+		mustTerms, shouldTerms, notTerms, mustPhrases, shouldPhrases, notPhrases = parseOverlayBooleanQuery(residualQuery, spec)
 	}
 	if len(mustTerms) == 0 && len(shouldTerms) == 0 && len(mustPhrases) == 0 && len(shouldPhrases) == 0 {
-		qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, opts.Query)
+		qToks, err := collections.AnalyzeTextWithOptions(spec.Analyzer, spec.Options, residualQuery)
 		if err != nil || len(qToks) == 0 {
 			return nil
 		}
@@ -1235,7 +1450,7 @@ func (e *Engine) searchOverlayCode(
 	if len(uniqueTerms) == 0 {
 		return nil
 	}
-	requireAll := effectiveOperator(opts.Operator, opts.Query, qMode, spec) == collections.TextSearchOperatorAND
+	requireAll := effectiveOperator(opts.Operator, residualQuery, qMode, spec) == collections.TextSearchOperatorAND
 	fuzzyMode := strings.ToLower(strings.TrimSpace(opts.Fuzzy))
 	if fuzzyMode == "" {
 		fuzzyMode = "auto"
@@ -1264,9 +1479,24 @@ func (e *Engine) searchOverlayCode(
 		return false
 	}
 
+	nowUnix := time.Now().UTC().Unix()
 	var rawHits []Hit
 	for _, f := range ov.Files {
 		if f == nil || f.Status != "indexed" || len(f.Chunks) == 0 {
+			continue
+		}
+		if okfQ.HasQualifiers && !okfQ.matchesMetadata(
+			f.OKFIsConcept,
+			f.OKFBundle,
+			f.OKFType,
+			f.OKFTags,
+			f.OKFTrust,
+			f.OKFStatus,
+			f.OKFStaleAfter,
+			f.OKFHasStaleAfter,
+			f.OKFStaleMalformed,
+			nowUnix,
+		) {
 			continue
 		}
 		if topDirFilter != "" && f.TopDir != topDirFilter {
@@ -1397,7 +1627,7 @@ func (e *Engine) searchOverlayCode(
 				score *= 1.35
 			}
 			if len(uniqueTerms) == 1 {
-				qTrim := strings.TrimSpace(opts.Query)
+				qTrim := strings.TrimSpace(residualQuery)
 				for _, sym := range f.Symbols {
 					if sym.IsDef && sym.StartLine >= ch.StartLine && sym.StartLine <= ch.EndLine &&
 						(sym.Name == qTrim || strings.EqualFold(sym.Name, qTrim)) {
@@ -1427,7 +1657,21 @@ func (e *Engine) searchOverlayCode(
 			if strings.TrimSpace(ch.Body) != "" {
 				h.contentHash = contentBodyHash(ch.Body)
 			}
-			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, opts.Query, spec, ovDF)
+			populateHitOKFFields(
+				&h,
+				f.OKFIsConcept,
+				f.OKFBundle,
+				f.OKFType,
+				f.OKFTags,
+				f.OKFTrust,
+				f.OKFStatus,
+				f.OKFStaleAfter,
+				f.OKFHasStaleAfter,
+				f.OKFStaleMalformed,
+				f.OKFSupersededBy,
+				nowUnix,
+			)
+			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, residualQuery, spec, ovDF)
 			fileHits = append(fileHits, h)
 		}
 		sort.SliceStable(fileHits, func(i, j int) bool {

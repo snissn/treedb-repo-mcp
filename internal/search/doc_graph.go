@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 
@@ -43,20 +44,22 @@ type DocGraphOptions struct {
 // DocGraphEdge represents one directed citation edge annotated with dynamic
 // local corpus resolution when the cited target exists in the indexed corpus.
 type DocGraphEdge struct {
-	SourcePath   string `json:"source_path"`
-	TargetKey    string `json:"target_key"`
-	Kind         string `json:"kind"`
-	Page         int    `json:"page,omitempty"`
-	Excerpt      string `json:"excerpt,omitempty"`
-	ResolvedPath string `json:"resolved_path,omitempty"`
+	SourcePath    string `json:"source_path"`
+	TargetKey     string `json:"target_key"`
+	Kind          string `json:"kind"`
+	Page          int    `json:"page,omitempty"`
+	Excerpt       string `json:"excerpt,omitempty"`
+	ResolvedPath  string `json:"resolved_path,omitempty"`
+	targetMissing bool
 }
 
 // DocGraphTargetSummary summarizes one frequently cited target in summary mode.
 type DocGraphTargetSummary struct {
-	TargetKey    string `json:"target_key"`
-	Kind         string `json:"kind,omitempty"`
-	Count        int    `json:"count"`
-	ResolvedPath string `json:"resolved_path,omitempty"`
+	TargetKey     string `json:"target_key"`
+	Kind          string `json:"kind,omitempty"`
+	Count         int    `json:"count"`
+	ResolvedPath  string `json:"resolved_path,omitempty"`
+	anyNonMissing bool
 }
 
 // DocGraphSummary reports corpus-level citation graph totals and top cited targets.
@@ -75,10 +78,11 @@ type DocGraphResponse struct {
 	TargetPath string           `json:"target_path,omitempty"`
 	DocIDs     []string         `json:"doc_ids,omitempty"`
 	Found      bool             `json:"found,omitempty"`
-	Summary    *DocGraphSummary `json:"summary,omitempty"`
-	Edges      []DocGraphEdge   `json:"edges,omitempty"`
-	PathHops   []DocGraphEdge   `json:"path_hops,omitempty"`
-	TotalEdges int              `json:"total_edges,omitempty"`
+	Summary    *DocGraphSummary    `json:"summary,omitempty"`
+	Edges      []DocGraphEdge      `json:"edges,omitempty"`
+	PathHops   []DocGraphEdge      `json:"path_hops,omitempty"`
+	OKFBundles []okf.BundleSummary `json:"okf_bundles,omitempty"`
+	TotalEdges int                 `json:"total_edges,omitempty"`
 	Truncated  bool             `json:"truncated,omitempty"`
 	Note       string           `json:"note,omitempty"`
 }
@@ -99,9 +103,9 @@ func (e *Engine) DocGraph(ctx context.Context, opts DocGraphOptions) (*DocGraphR
 		mode = "summary"
 	}
 	switch mode {
-	case "summary", "citations", "cited_by", "path":
+	case "summary", "citations", "cited_by", "path", "okf":
 	default:
-		return nil, fmt.Errorf("invalid doc_graph mode %q (want summary, citations, cited_by, or path)", opts.Mode)
+		return nil, fmt.Errorf("invalid doc_graph mode %q (want summary, citations, cited_by, path, or okf)", opts.Mode)
 	}
 
 	topK := opts.TopK
@@ -140,7 +144,7 @@ func (e *Engine) DocGraph(ctx context.Context, opts DocGraphOptions) (*DocGraphR
 	canonTarget := normalizeDocGraphTarget(rawTarget)
 	normTargetPath := normalizeDocGraphPath(rawTargetPath)
 
-	if e == nil || e.store == nil || e.store.DocEdges == nil {
+	if e == nil || e.store == nil || (e.store.DocEdges == nil && mode != "okf") {
 		return &DocGraphResponse{
 			Mode:       mode,
 			Path:       normPath,
@@ -162,8 +166,10 @@ func (e *Engine) DocGraph(ctx context.Context, opts DocGraphOptions) (*DocGraphR
 		return e.docGraphCitedBy(ctx, normPath, canonTarget, topK, resolver)
 	case "path":
 		return e.docGraphPath(ctx, normPath, normTargetPath, depth, resolver)
+	case "okf":
+		return e.docGraphOKF(ctx, normPath, topK, resolver)
 	default:
-		return nil, fmt.Errorf("invalid doc_graph mode %q (want summary, citations, cited_by, or path)", opts.Mode)
+		return nil, fmt.Errorf("invalid doc_graph mode %q (want summary, citations, cited_by, path, or okf)", opts.Mode)
 	}
 }
 
@@ -202,19 +208,22 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 	distinctTargets := 0
 	var curTarget, curKind string
 	curCount := 0
+	curAnyNonMissing := false
 	flushGroup := func() {
 		if curTarget == "" || curCount == 0 {
 			return
 		}
 		distinctTargets++
 		ranked = pushTopDocGraphTarget(ranked, DocGraphTargetSummary{
-			TargetKey: curTarget,
-			Kind:      curKind,
-			Count:     curCount,
+			TargetKey:     curTarget,
+			Kind:          curKind,
+			Count:         curCount,
+			anyNonMissing: curAnyNonMissing,
 		}, topK)
 		curTarget = ""
 		curKind = ""
 		curCount = 0
+		curAnyNonMissing = false
 	}
 
 	_, err = e.store.DocEdges.ScanBorrowedDocumentsByIndexRange("target_key", collections.IndexRangeOptions{
@@ -241,12 +250,16 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 			if curKind == "" && edge.Kind != "" {
 				curKind = edge.Kind
 			}
+			if !edge.TargetMissing {
+				curAnyNonMissing = true
+			}
 			return true, nil
 		}
 		flushGroup()
 		curTarget = edge.TargetKey
 		curKind = edge.Kind
 		curCount = 1
+		curAnyNonMissing = !edge.TargetMissing
 		return true, nil
 	})
 	if err != nil {
@@ -267,9 +280,7 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
 	for i := range ranked {
 		if isLocalPathEdgeKind(ranked[i].Kind) {
-			if resolver.pathExists(ranked[i].TargetKey) {
-				ranked[i].ResolvedPath = ranked[i].TargetKey
-			}
+			ranked[i].ResolvedPath = resolver.resolveEdgeTarget(ctx, ranked[i].Kind, ranked[i].TargetKey, !ranked[i].anyNonMissing)
 		} else if p, ok := resolvedExternal[ranked[i].TargetKey]; ok {
 			ranked[i].ResolvedPath = p
 		}
@@ -347,11 +358,12 @@ func (e *Engine) docGraphCitations(ctx context.Context, normPath string, topK in
 		}
 		total++
 		edges = pushTopDocGraphEdge(edges, DocGraphEdge{
-			SourcePath: stored.SourcePath,
-			TargetKey:  stored.TargetKey,
-			Kind:       stored.Kind,
-			Page:       stored.Page,
-			Excerpt:    stored.Excerpt,
+			SourcePath:    stored.SourcePath,
+			TargetKey:     stored.TargetKey,
+			Kind:          stored.Kind,
+			Page:          stored.Page,
+			Excerpt:       stored.Excerpt,
+			targetMissing: stored.TargetMissing,
 		}, topK, docGraphCitationEdgeBetter)
 		return true, nil
 	})
@@ -373,7 +385,7 @@ func (e *Engine) docGraphCitations(ctx context.Context, normPath string, topK in
 	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
 	for i := range edges {
 		if isLocalPathEdgeKind(edges[i].Kind) {
-			edges[i].ResolvedPath = resolver.resolveTarget(ctx, edges[i].Kind, edges[i].TargetKey)
+			edges[i].ResolvedPath = resolver.resolveEdgeTarget(ctx, edges[i].Kind, edges[i].TargetKey, edges[i].targetMissing)
 		} else {
 			edges[i].ResolvedPath = resolvedExternal[edges[i].TargetKey]
 		}
@@ -455,11 +467,12 @@ func (e *Engine) docGraphCitedBy(ctx context.Context, normPath, canonTarget stri
 			}
 			total++
 			edges = pushTopDocGraphEdge(edges, DocGraphEdge{
-				SourcePath: stored.SourcePath,
-				TargetKey:  stored.TargetKey,
-				Kind:       stored.Kind,
-				Page:       stored.Page,
-				Excerpt:    stored.Excerpt,
+				SourcePath:    stored.SourcePath,
+				TargetKey:     stored.TargetKey,
+				Kind:          stored.Kind,
+				Page:          stored.Page,
+				Excerpt:       stored.Excerpt,
+				targetMissing: stored.TargetMissing,
 			}, topK, docGraphCitedByEdgeBetter)
 			return true, nil
 		})
@@ -494,7 +507,7 @@ func (e *Engine) docGraphCitedBy(ctx context.Context, normPath, canonTarget stri
 		if _, matchesPath := selfKeySet[edges[i].TargetKey]; matchesPath && normPath != "" {
 			edges[i].ResolvedPath = normPath
 		} else if isLocalPathEdgeKind(edges[i].Kind) {
-			edges[i].ResolvedPath = resolver.resolveTarget(ctx, edges[i].Kind, edges[i].TargetKey)
+			edges[i].ResolvedPath = resolver.resolveEdgeTarget(ctx, edges[i].Kind, edges[i].TargetKey, edges[i].targetMissing)
 		} else {
 			edges[i].ResolvedPath = resolvedExternal[edges[i].TargetKey]
 		}
@@ -566,11 +579,12 @@ func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, dept
 					return true, nil
 				}
 				outEdges = append(outEdges, DocGraphEdge{
-					SourcePath: stored.SourcePath,
-					TargetKey:  stored.TargetKey,
-					Kind:       stored.Kind,
-					Page:       stored.Page,
-					Excerpt:    stored.Excerpt,
+					SourcePath:    stored.SourcePath,
+					TargetKey:     stored.TargetKey,
+					Kind:          stored.Kind,
+					Page:          stored.Page,
+					Excerpt:       stored.Excerpt,
+					targetMissing: stored.TargetMissing,
 				})
 				return true, nil
 			})
@@ -587,7 +601,7 @@ func (e *Engine) docGraphPath(ctx context.Context, srcPath, dstPath string, dept
 				return outEdges[i].TargetKey < outEdges[j].TargetKey
 			})
 			for _, edge := range outEdges {
-				nextPath := resolver.resolveTarget(ctx, edge.Kind, edge.TargetKey)
+				nextPath := resolver.resolveEdgeTarget(ctx, edge.Kind, edge.TargetKey, edge.targetMissing)
 				if nextPath == "" || visited[nextPath] {
 					continue
 				}
@@ -757,12 +771,153 @@ func (r *docTargetResolver) pathExists(normPath string) bool {
 	return exists
 }
 
+func (e *Engine) docGraphOKF(ctx context.Context, normPath string, topK int, resolver *docTargetResolver) (*DocGraphResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e == nil || e.store == nil || e.store.DocOutlines == nil {
+		return &DocGraphResponse{
+			Mode: "okf",
+			Path: normPath,
+			Note: "doc_outlines not populated in this store",
+		}, nil
+	}
+
+	filterBundle := ""
+	if normPath != "" {
+		filterBundle = normalizeOKFBundleFilter(normPath)
+	}
+	matchesBundleFilter := func(bKey string) bool {
+		if filterBundle == "" {
+			return true
+		}
+		if filterBundle == "." {
+			return bKey == "."
+		}
+		return bKey == filterBundle || strings.HasPrefix(bKey, filterBundle+"/")
+	}
+
+	docsByBundle := make(map[string][]okf.IndexedDocSummary)
+	bundleByDocPath := make(map[string]string)
+
+	if err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var rec storedDocOutline
+		if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
+			return nil
+		}
+		if rec.OKFRole == "" && rec.OKFBundle == "" {
+			return nil
+		}
+		bKey := normalizeOKFBundleFilter(rec.OKFBundle)
+		if !matchesBundleFilter(bKey) {
+			return nil
+		}
+		bundleRoot := bKey
+		if bundleRoot == "." {
+			bundleRoot = ""
+		}
+		docsByBundle[bKey] = append(docsByBundle[bKey], okf.IndexedDocSummary{
+			Path:                rec.Path,
+			BundleRoot:          bundleRoot,
+			Role:                okf.FileRole(rec.OKFRole),
+			Type:                rec.OKFType,
+			Title:               rec.DocTitle,
+			TrustTier:           okf.TrustTier(rec.OKFTrust),
+			Status:              rec.OKFStatus,
+			SupersededBy:        rec.OKFSupersededBy,
+			StaleAfterUnix:      rec.OKFStaleAfter,
+			HasStaleAfter:       rec.OKFStaleAfter != 0,
+			MalformedStaleAfter: rec.OKFStaleMalformed,
+			OKFVersion:          rec.OKFSpecVersion,
+			Findings:            rec.OKFFindings,
+		})
+		bundleByDocPath[rec.Path] = bKey
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	edgesByBundle := make(map[string][]okf.IndexedEdgeSummary, len(docsByBundle))
+	if e.store.DocEdges != nil && len(bundleByDocPath) > 0 {
+		if err := doccodec.ForEachJSON(e.store.DocEdges, 4096, func(_, raw []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var edge storedDocEdge
+			if decodeStoredDocEdge(raw, &edge) != nil {
+				return nil
+			}
+			if !okf.IsOKFEdgeKind(edge.Kind) {
+				return nil
+			}
+			bKey, ok := bundleByDocPath[edge.SourcePath]
+			if !ok {
+				return nil
+			}
+			edgesByBundle[bKey] = append(edgesByBundle[bKey], okf.IndexedEdgeSummary{
+				SourcePath:    edge.SourcePath,
+				TargetPath:    edge.TargetKey,
+				Kind:          edge.Kind,
+				Line:          edge.Page,
+				RawTarget:     edge.Excerpt,
+				TargetMissing: edge.TargetMissing,
+			})
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	bundleKeys := make([]string, 0, len(docsByBundle))
+	for k := range docsByBundle {
+		bundleKeys = append(bundleKeys, k)
+	}
+	sort.Strings(bundleKeys)
+
+	truncated := false
+	if topK > 0 && len(bundleKeys) > topK {
+		bundleKeys = bundleKeys[:topK]
+		truncated = true
+	}
+
+	now := time.Now().UTC()
+	bundles := make([]okf.BundleSummary, 0, len(bundleKeys))
+	for _, bKey := range bundleKeys {
+		sum := okf.SummarizeIndexedBundle(docsByBundle[bKey], edgesByBundle[bKey], okf.ValidateOptions{
+			Now:          now,
+			TargetExists: resolver.pathExists,
+			MaxItems:     okf.DefaultMaxValidateItems,
+		})
+		if sum.BundleRoot == "" {
+			sum.BundleRoot = bKey
+		}
+		bundles = append(bundles, *sum)
+	}
+
+	return &DocGraphResponse{
+		Mode:       "okf",
+		Path:       normPath,
+		OKFBundles: bundles,
+		Truncated:  truncated,
+	}, nil
+}
+
 func (r *docTargetResolver) resolveTarget(ctx context.Context, kind, targetKey string) string {
+	return r.resolveEdgeTarget(ctx, kind, targetKey, false)
+}
+
+func (r *docTargetResolver) resolveEdgeTarget(ctx context.Context, kind, targetKey string, targetMissing bool) string {
 	if r == nil || targetKey == "" {
 		return ""
 	}
 	if isLocalPathEdgeKind(kind) {
 		if r.pathExists(targetKey) {
+			return targetKey
+		}
+		if okf.IsOKFEdgeKind(kind) && !targetMissing {
 			return targetKey
 		}
 		return ""
