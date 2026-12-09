@@ -874,3 +874,81 @@ func TestSearchOKFOverlayV02SupersededByTargetExists(t *testing.T) {
 	}
 }
 
+func TestSearchOKFOverlayAddedSubBundleIndexRefreshesDescendants(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Base commit: root bundle containing metrics/revenue.md (NO metrics/index.md yet).
+	writeFile("index.md", "---\nokf_version: \"0.3\"\ntitle: Root Bundle\nlicense: CC-BY-4.0\n---\n\n# Root Bundle\n")
+	writeFile("metrics/revenue.md", "---\ntype: Metric\ntitle: Revenue\nstatus: stable\n---\n\n# Revenue\n\nDescendant refresh sentinel subbundle_refresh_sentinel.\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base root bundle")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Commit 2: add metrics/index.md with okf_version: "0.3" WITHOUT modifying metrics/revenue.md!
+	writeFile("metrics/index.md", "---\nokf_version: \"0.3\"\ntitle: Metrics Sub-Bundle\nlicense: CC-BY-4.0\n---\n\n# Metrics Sub-Bundle\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "add metrics/index.md nested bundle root")
+	overlaySHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+
+	// At overlaySHA, metrics/revenue.md MUST now match okf:bundle=metrics...
+	subResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:bundle=metrics subbundle_refresh_sentinel",
+		Ref:   overlaySHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:bundle=metrics at overlaySHA: %v", err)
+	}
+	if len(subResp.Hits) != 1 || subResp.Hits[0].Path != "metrics/revenue.md" {
+		t.Fatalf("expected metrics/revenue.md under okf:bundle=metrics at overlaySHA, got %+v", subResp.Hits)
+	}
+
+	// ...and MUST NOT match okf:bundle=. anymore!
+	rootResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:bundle=. subbundle_refresh_sentinel",
+		Ref:   overlaySHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:bundle=. at overlaySHA: %v", err)
+	}
+	if len(rootResp.Hits) != 0 {
+		t.Fatalf("expected 0 hits under okf:bundle=. at overlaySHA after adding metrics/index.md, got %+v", rootResp.Hits)
+	}
+}
+

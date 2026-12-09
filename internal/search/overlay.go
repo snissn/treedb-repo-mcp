@@ -652,6 +652,65 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 		return nil, fmt.Errorf("commit-pinned ref %q differs from indexed base %s by %d files (exceeds overlay limit %d); run sync first",
 			targetSHA, baseSHA[:min(10, len(baseSHA))], len(masked), defaultMaxOverlayFiles)
 	}
+
+	// If any index.md was added, modified, renamed, or deleted in the diff,
+	// unchanged descendant .md concepts under the affected subtree(s) may have
+	// changed OKFBundle / role / superseded_by resolution. Pull them into the
+	// overlay (or fail closed if the expanded overlay exceeds defaultMaxOverlayFiles).
+	if affectedDirs := collectChangedOKFIndexDirs(masked); len(affectedDirs) > 0 && e.store != nil && e.store.DocOutlines != nil {
+		var descendantPaths []string
+		err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var rec storedDocOutline
+			if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(rec.Path), ".md") {
+				return nil
+			}
+			if _, alreadyMasked := masked[rec.Path]; alreadyMasked {
+				return nil
+			}
+			if !pathUnderAnyDir(rec.Path, affectedDirs) {
+				return nil
+			}
+			descendantPaths = append(descendantPaths, rec.Path)
+			if len(masked)+len(descendantPaths) > defaultMaxOverlayFiles {
+				return fmt.Errorf("commit-pinned ref %q bundle-index change affects more than %d files (exceeds overlay limit %d); run sync first",
+					targetSHA, defaultMaxOverlayFiles, defaultMaxOverlayFiles)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(descendantPaths) > 0 {
+			descOIDs, err := gitBatchListBlobOIDsAtCommit(ctx, repoDir, subdirPrefix, targetSHA, descendantPaths)
+			if err != nil {
+				return nil, fmt.Errorf("commit-pinned ref failed closed: list affected OKF descendants at %s: %w", targetSHA, err)
+			}
+			for _, p := range descendantPaths {
+				oid, ok := descOIDs[p]
+				if !ok || oid == "" {
+					continue
+				}
+				ext, lang, include, _ := cfg.ClassifyRepoFile(p)
+				if !include || lang != "markdown" {
+					continue
+				}
+				masked[p] = struct{}{}
+				candidates = append(candidates, candidateBlob{
+					path: p,
+					oid:  oid,
+					ext:  ext,
+					lang: lang,
+				})
+			}
+		}
+	}
+
 	if len(candidates) == 0 {
 		return ov, nil
 	}
@@ -850,6 +909,84 @@ func (e *Engine) readOverlayBundleIndexHeader(
 		}
 	}
 	return nil, false
+}
+
+func collectChangedOKFIndexDirs(masked map[string]struct{}) []string {
+	var dirs []string
+	seen := make(map[string]struct{})
+	for p := range masked {
+		if p != "index.md" && !strings.HasSuffix(p, "/index.md") {
+			continue
+		}
+		dir := ""
+		if p != "index.md" {
+			dir = strings.TrimSuffix(p, "/index.md")
+		}
+		if _, dup := seen[dir]; !dup {
+			seen[dir] = struct{}{}
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+func pathUnderAnyDir(relPath string, dirs []string) bool {
+	for _, dir := range dirs {
+		if dir == "" {
+			return true
+		}
+		if strings.HasPrefix(relPath, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func gitBatchListBlobOIDsAtCommit(ctx context.Context, repoDir, subdirPrefix, targetSHA string, relPaths []string) (map[string]string, error) {
+	if len(relPaths) == 0 {
+		return nil, nil
+	}
+	args := make([]string, 0, len(relPaths)+5)
+	args = append(args, "ls-tree", "--full-tree", "-z", targetSHA, "--")
+	for _, p := range relPaths {
+		if subdirPrefix != "" {
+			args = append(args, subdirPrefix+p)
+		} else {
+			args = append(args, p)
+		}
+	}
+	rawOut, err := gitRunStdout(ctx, repoDir, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(relPaths))
+	for _, tok := range bytes.Split(rawOut, []byte{0}) {
+		if len(tok) == 0 {
+			continue
+		}
+		entry := string(tok)
+		tabIdx := strings.IndexByte(entry, '\t')
+		if tabIdx < 0 {
+			continue
+		}
+		fields := strings.Fields(entry[:tabIdx])
+		if len(fields) < 3 {
+			continue
+		}
+		mode, objType, oid := fields[0], fields[1], fields[2]
+		if objType != "blob" || !isRegularGitMode(mode) {
+			continue
+		}
+		p := filepath.ToSlash(entry[tabIdx+1:])
+		if subdirPrefix != "" {
+			if !strings.HasPrefix(p, subdirPrefix) {
+				continue
+			}
+			p = strings.TrimPrefix(p, subdirPrefix)
+		}
+		out[p] = oid
+	}
+	return out, nil
 }
 
 func isRegularGitMode(mode string) bool {
