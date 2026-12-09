@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -198,6 +199,7 @@ func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 	root := cmLinkParser.Parse(text.NewReader(src))
 
 	var out []BodyLink
+	var lineStarts []int
 	_ = ast.Walk(root, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
 			return ast.WalkContinue, nil
@@ -219,8 +221,22 @@ func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 		lineNum := startLineOffset + 1
 		excerpt := ""
 		if byteOffset >= 0 && byteOffset <= len(src) {
-			lineNum = startLineOffset + bytes.Count(src[:byteOffset], []byte{'\n'}) + 1
-			excerpt = extractLineExcerpt(src, byteOffset, 160)
+			if lineStarts == nil {
+				lineStarts = computeLineStarts(src)
+			}
+			lineIdx := sort.Search(len(lineStarts), func(i int) bool {
+				return lineStarts[i] > byteOffset
+			}) - 1
+			if lineIdx < 0 {
+				lineIdx = 0
+			}
+			lineNum = startLineOffset + lineIdx + 1
+			lineStart := lineStarts[lineIdx]
+			lineEnd := len(src)
+			if lineIdx+1 < len(lineStarts) {
+				lineEnd = lineStarts[lineIdx+1] - 1
+			}
+			excerpt = trimLineExcerpt(src[lineStart:lineEnd], 160)
 		}
 		out = append(out, BodyLink{
 			Target:  dest,
@@ -309,14 +325,23 @@ func unescapeCommonMarkDest(s string) string {
 	return b.String()
 }
 
-func extractLineExcerpt(src []byte, offset, maxRunes int) string {
-	start := bytes.LastIndexByte(src[:offset], '\n') + 1
-	endRel := bytes.IndexByte(src[offset:], '\n')
-	end := len(src)
-	if endRel >= 0 {
-		end = offset + endRel
+func computeLineStarts(src []byte) []int {
+	starts := make([]int, 1, 16)
+	starts[0] = 0
+	for off := 0; off < len(src); {
+		rel := bytes.IndexByte(src[off:], '\n')
+		if rel < 0 {
+			break
+		}
+		next := off + rel + 1
+		starts = append(starts, next)
+		off = next
 	}
-	line := strings.TrimSpace(strings.TrimRight(string(src[start:end]), "\r"))
+	return starts
+}
+
+func trimLineExcerpt(rawLine []byte, maxRunes int) string {
+	line := strings.TrimSpace(strings.TrimRight(string(rawLine), "\r"))
 	if len(line) <= maxRunes {
 		return line
 	}
