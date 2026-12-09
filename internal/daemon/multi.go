@@ -524,6 +524,9 @@ type MultiDaemon struct {
 	statusCache          atomic.Pointer[multiStatusCacheEntry]
 	statusRefreshRunning atomic.Bool
 	statusCacheGen       atomic.Uint64
+	statusRefreshMu      sync.Mutex
+	statusClosed         bool
+	statusRefreshWg      sync.WaitGroup
 	multiStatusFn        func() MultiStatusReport // optional test hook; defaults to m.MultiStatus
 }
 
@@ -861,7 +864,12 @@ func (m *MultiDaemon) Close() error {
 	m.byLower = make(map[string]*MountedRepo)
 	m.aliasToRepos = make(map[string][]*MountedRepo)
 	m.mu.Unlock()
+
+	m.statusRefreshMu.Lock()
+	m.statusClosed = true
+	m.statusRefreshMu.Unlock()
 	m.invalidateStatusCache()
+	m.statusRefreshWg.Wait()
 
 	// Phase 1: signal every mounted repo to cancel simultaneously so sync,
 	// backfill, and watch workers begin draining in parallel.
@@ -2544,7 +2552,16 @@ func (m *MultiDaemon) MultiStatusCached(maxAge time.Duration) MultiStatusReport 
 			return entry.report
 		}
 		if m.statusRefreshRunning.CompareAndSwap(false, true) {
+			m.statusRefreshMu.Lock()
+			if m.statusClosed {
+				m.statusRefreshRunning.Store(false)
+				m.statusRefreshMu.Unlock()
+				return entry.report
+			}
+			m.statusRefreshWg.Add(1)
+			m.statusRefreshMu.Unlock()
 			go func() {
+				defer m.statusRefreshWg.Done()
 				defer m.statusRefreshRunning.Store(false)
 				gen := m.statusCacheGen.Load()
 				rep := m.computeMultiStatus()

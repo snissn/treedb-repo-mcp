@@ -3825,7 +3825,8 @@ function selectMessageRecipient(btn) {
     document.getElementById('msgTaskRef').value = btn.dataset.task;
   }
   document.getElementById('msgBody').focus();
-  if (state && state.active_agents) updateActiveAgentPickers(state.active_agents);
+  const pickerAgents = (state && state.active_agents) || lastRenderedAgents;
+  if (pickerAgents) updateActiveAgentPickers(pickerAgents);
 }
 
 function openQuickPushBtn(btn) {
