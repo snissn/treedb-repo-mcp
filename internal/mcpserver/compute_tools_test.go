@@ -497,4 +497,38 @@ func TestMCPAgentAndComputeLeaseListIncludeStale(t *testing.T) {
 	if txt, isErr = call("compute_lease", map[string]any{"action": "status"}); isErr || !strings.Contains(txt, `"stale_leases":1`) {
 		t.Fatalf("compute_lease status expected stale_leases=1, got isErr=%v body=%s", isErr, txt)
 	}
+
+	// 9. Regression: stale_count is computed BEFORE applying limit truncation
+	//    (2 active + 1 stale with limit=1 must still report stale_count=1 for both
+	//    include_stale=false and include_stale=true).
+	if txt, isErr = call("agent_lease", map[string]any{
+		"action":   "acquire",
+		"resource": "issue:active-2",
+		"repo":     "snissn/demo",
+		"agent_id": "agy-active-2",
+		"ttl_sec":  1800,
+	}); isErr {
+		t.Fatalf("acquire second active agent lease: %s", txt)
+	}
+	for _, includeStale := range []bool{false, true} {
+		txt, isErr = call("agent_lease", map[string]any{
+			"action":        "list",
+			"limit":         1,
+			"include_stale": includeStale,
+		})
+		if isErr {
+			t.Fatalf("agent_lease list limit=1 include_stale=%v failed: %s", includeStale, txt)
+		}
+		agentList = struct {
+			Leases     []coord.LeaseRecord `json:"leases"`
+			Count      int                 `json:"count"`
+			StaleCount int                 `json:"stale_count"`
+		}{}
+		if err := json.Unmarshal([]byte(txt), &agentList); err != nil {
+			t.Fatalf("unmarshal agent_lease list limit=1 include_stale=%v: %v (%s)", includeStale, err, txt)
+		}
+		if agentList.Count != 1 || len(agentList.Leases) != 1 || agentList.StaleCount != 1 {
+			t.Fatalf("agent_lease list limit=1 include_stale=%v expected count=1 stale_count=1, got %+v", includeStale, agentList)
+		}
+	}
 }

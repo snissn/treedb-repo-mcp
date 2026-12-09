@@ -139,11 +139,24 @@ func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (
 				if leaseStaleAgeSec(rec.ExpiresAt, fallback, nowUnix) < retentionSec {
 					continue
 				}
-				if deleted, err := s.deleteDoc(s.leaseCol, id); err == nil && deleted {
-					res.AgentLeasesPruned++
-					needFlush = true
-					if s.leaseCount.Add(-1) < 0 {
-						s.leaseCount.Store(0)
+				// Preserve a minimal fencing tombstone so reacquiring or
+				// overriding the same resource keeps fence_token strictly
+				// monotonic while hiding the pruned row from ListLeases /
+				// InspectLease / CheckLeasePaths.
+				tombstone := LeaseRecord{
+					Resource:      rec.Resource,
+					Repo:          rec.Repo,
+					FenceToken:    rec.FenceToken,
+					State:         "pruned",
+					ReleasedAt:    nowUnix,
+					ReleasedAtISO: now.Format(time.RFC3339),
+					ReleaseReason: "auto-pruned expired stale lease",
+				}
+				populateLeaseLowerFields(&tombstone)
+				if encoded, mErr := jsoncodec.Marshal(tombstone); mErr == nil {
+					if pErr := s.putDoc(s.leaseCol, id, encoded); pErr == nil {
+						res.AgentLeasesPruned++
+						needFlush = true
 					}
 				}
 			}

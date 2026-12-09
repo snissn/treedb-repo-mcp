@@ -408,4 +408,30 @@ func TestPruneStaleLeasesRetentionWindow(t *testing.T) {
 	if res2.AgentLeasesPruned != 0 || res2.ComputeLeasesPruned != 0 {
 		t.Fatalf("expected 0 pruned on second pass, got %+v", res2)
 	}
+
+	// Pruned tombstone must be excluded from ListLeases(status="all").
+	allAgentLeases := svc.ListLeases(ctx, LeaseFilter{Repo: "snissn/treedb-repo-mcp", Status: "all", Limit: 20})
+	for _, l := range allAgentLeases {
+		if l.Resource == "issue:old-stale" {
+			t.Fatalf("expected pruned tombstone to be excluded from ListLeases(all), got %+v", l)
+		}
+	}
+
+	// Reacquiring the pruned resource must strictly increment fence_token (> previous).
+	prevFence := oldAgent.Lease.FenceToken
+	reacq, err := svc.AcquireLease(ctx, AcquireLeaseInput{
+		Resource: "issue:old-stale",
+		Repo:     "snissn/treedb-repo-mcp",
+		AgentID:  "agy-reacquire",
+		TTLSec:   600,
+	})
+	if err != nil || !reacq.OK || reacq.Lease == nil {
+		t.Fatalf("AcquireLease(reacquire pruned): err=%v res=%+v", err, reacq)
+	}
+	if reacq.Lease.FenceToken <= prevFence {
+		t.Fatalf("expected fence_token > %d after pruning and reacquiring, got %d", prevFence, reacq.Lease.FenceToken)
+	}
+	if reacq.TookOverStale {
+		t.Fatalf("expected TookOverStale=false when reacquiring an already-pruned resource")
+	}
 }

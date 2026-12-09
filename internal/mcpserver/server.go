@@ -1561,33 +1561,19 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		case "list":
 			statusLower := strings.ToLower(strings.TrimSpace(params.Status))
 			hideStale := (statusLower == "" || statusLower == "open") && !params.IncludeStale
-			fetchLimit := params.Limit
-			if hideStale && fetchLimit > 0 && fetchLimit < 500 {
-				fetchLimit = 500
-			}
-			items := coordSvc.ListLeases(ctx, coord.LeaseFilter{
-				Repo:    params.Repo,
-				AgentID: strings.TrimSpace(params.AgentID),
-				Status:  params.Status,
-				Limit:   fetchLimit,
+			items, staleCount := coordSvc.ListLeasesWithStaleCount(ctx, coord.LeaseFilter{
+				Repo:         params.Repo,
+				AgentID:      strings.TrimSpace(params.AgentID),
+				Status:       params.Status,
+				Limit:        params.Limit,
+				ExcludeStale: hideStale,
 			})
-			staleCount := 0
-			filtered := make([]coord.LeaseRecord, 0, len(items))
-			for _, item := range items {
-				if item.State == "stale" {
-					staleCount++
-					if hideStale {
-						continue
-					}
-				}
-				filtered = append(filtered, item)
-			}
-			if params.Limit > 0 && len(filtered) > params.Limit {
-				filtered = filtered[:params.Limit]
+			if items == nil {
+				items = []coord.LeaseRecord{}
 			}
 			return jsonToolResult(map[string]any{
-				"leases":      filtered,
-				"count":       len(filtered),
+				"leases":      items,
+				"count":       len(items),
 				"stale_count": staleCount,
 			})
 		case "check_paths":
