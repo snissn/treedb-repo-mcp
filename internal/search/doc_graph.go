@@ -141,6 +141,11 @@ func (e *Engine) DocGraph(ctx context.Context, opts DocGraphOptions) (*DocGraphR
 	}
 
 	normPath := normalizeDocGraphPath(rawPath)
+	if mode == "okf" && rawPath != "" && normPath == "" {
+		// Preserve explicit root-bundle selector ("." / "./") so doc_graph(mode="okf", path=".")
+		// scopes strictly to the repo-root bundle rather than returning all bundles.
+		normPath = "."
+	}
 	canonTarget := normalizeDocGraphTarget(rawTarget)
 	normTargetPath := normalizeDocGraphPath(rawTargetPath)
 

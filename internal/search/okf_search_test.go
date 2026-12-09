@@ -952,3 +952,127 @@ func TestSearchOKFOverlayAddedSubBundleIndexRefreshesDescendants(t *testing.T) {
 	}
 }
 
+func TestSearchOKFOverlayFrontmatterTitleTerms(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("index.md", "---\nokf_version: \"0.3\"\ntitle: Root Bundle\nlicense: CC-BY-4.0\n---\n\n# Root Bundle\n")
+	writeFile("metrics/x.md", "---\ntype: Metric\ntitle: Initial Placeholder\nstatus: stable\n---\n\nInitial body.\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base commit")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Commit 2: frontmatter title contains "Revenue" ONLY in frontmatter (not in filename or body).
+	writeFile("metrics/x.md", "---\ntype: Metric\ntitle: Revenue\nstatus: stable\n---\n\nSum of net settled order amounts.\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "set frontmatter-only title Revenue")
+	overlaySHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+	resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:        "okf:type=Metric revenue",
+		Ref:          overlaySHA,
+		Mode:         "lexical",
+		ResponseMode: "chunk",
+		TopK:         5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode overlay frontmatter title: %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "metrics/x.md" {
+		t.Fatalf("expected metrics/x.md via frontmatter title 'Revenue', got %+v", resp.Hits)
+	}
+	if strings.Contains(resp.Hits[0].Body, "type: Metric") {
+		t.Fatalf("expected stripped body without YAML frontmatter, got %q", resp.Hits[0].Body)
+	}
+}
+
+func TestDocGraphOKFExplicitRootBundleFilter(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	corpusDir := filepath.Join(tmp, "corpus")
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(corpusDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Root bundle "." AND nested explicit bundle "sub".
+	writeFile("index.md", "---\nokf_version: \"0.3\"\ntitle: Root Bundle\nlicense: CC-BY-4.0\n---\n\n# Root\n")
+	writeFile("root-metric.md", "---\ntype: Metric\ntitle: Root Metric\nstatus: stable\n---\n\nRoot metric.\n")
+	writeFile("sub/index.md", "---\nokf_version: \"0.3\"\ntitle: Sub Bundle\nlicense: CC-BY-4.0\n---\n\n# Sub\n")
+	writeFile("sub/sub-metric.md", "---\ntype: Metric\ntitle: Sub Metric\nstatus: stable\n---\n\nSub metric.\n")
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SourceKind = config.SourceKindCorpus
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	// Unfiltered returns both "." and "sub".
+	allResp, err := eng.DocGraph(ctx, search.DocGraphOptions{Mode: "okf", TopK: 10})
+	if err != nil {
+		t.Fatalf("DocGraph mode=okf all: %v", err)
+	}
+	if len(allResp.OKFBundles) != 2 {
+		t.Fatalf("expected 2 bundles without path filter, got %d (%+v)", len(allResp.OKFBundles), allResp.OKFBundles)
+	}
+
+	// Explicit path="." must scope strictly to the root bundle ".".
+	for _, rootSel := range []string{".", "./"} {
+		rootResp, err := eng.DocGraph(ctx, search.DocGraphOptions{Mode: "okf", Path: rootSel, TopK: 10})
+		if err != nil {
+			t.Fatalf("DocGraph mode=okf path=%q: %v", rootSel, err)
+		}
+		if len(rootResp.OKFBundles) != 1 || rootResp.OKFBundles[0].BundleRoot != "." {
+			t.Fatalf("expected ONLY root bundle '.' for path=%q, got %+v", rootSel, rootResp.OKFBundles)
+		}
+	}
+}
+

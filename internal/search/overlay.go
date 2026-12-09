@@ -1306,6 +1306,17 @@ func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, nor
 	}
 
 	pathTerms := analyzeTermFreqs(spec, normPath)
+	if parsedOKF != nil && chunkTitle != "" {
+		if titleTerms := analyzeTermFreqs(spec, chunkTitle); len(titleTerms) > 0 {
+			if pathTerms == nil {
+				pathTerms = titleTerms
+			} else {
+				for term, count := range titleTerms {
+					pathTerms[term] += count
+				}
+			}
+		}
+	}
 	parentID := store.EncodeParentID(normPath)
 	f.Status = "indexed"
 	f.Chunks = make([]overlayChunk, 0, len(chunks))
@@ -1596,6 +1607,9 @@ func (e *Engine) searchOverlayCode(
 
 	phraseMatchesChunk := func(ch overlayChunk, pc overlayPhraseClause) bool {
 		if _, _, ok := findTokenizedPhraseSpan(ch.Body, pc.tokens, 0, spec.Analyzer, spec.Options); ok {
+			return true
+		}
+		if _, _, ok := findTokenizedPhraseSpan(ch.Title, pc.tokens, 0, spec.Analyzer, spec.Options); ok {
 			return true
 		}
 		if _, _, ok := findTokenizedPhraseSpan(ch.Path, pc.tokens, 0, spec.Analyzer, spec.Options); ok {
