@@ -10,8 +10,7 @@ import (
 )
 
 var (
-	reURIScheme  = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
-	reRefDefLine = regexp.MustCompile(`^\s{0,3}\[([^\]]+)\]:\s*<?([^>\s]+)>?(?:\s+["'(].*["')])?\s*$`)
+	reURIScheme = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
 )
 
 // BodyLink represents one extracted CommonMark link from a Markdown body.
@@ -167,11 +166,14 @@ func joinBundleRepoPath(normBundle, bundleRel string) string {
 func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 	lines := strings.Split(body, "\n")
 
-	// Pass 1: collect reference link definitions `[label]: url` outside fenced code.
+	// Pass 1: collect reference link definitions `[label]: url` outside fenced & indented code blocks.
 	refDefs := make(map[string]string)
 	inFence := false
 	var fenceChar byte
 	fenceLen := 0
+	inParagraph := false
+	inList := false
+	inIndentedCode := false
 	for _, rawLine := range lines {
 		line := strings.TrimRight(rawLine, "\r")
 		trimmed := strings.TrimSpace(line)
@@ -181,26 +183,55 @@ func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 			}
 			continue
 		}
+		if trimmed == "" {
+			inParagraph = false
+			continue
+		}
+		indentCols := leadingIndentCols(line)
+		if indentCols >= 4 && !inParagraph && !inList {
+			inIndentedCode = true
+			continue
+		}
+		if inIndentedCode {
+			if indentCols >= 4 {
+				continue
+			}
+			inIndentedCode = false
+		}
 		if ch, n, ok := parseOpeningFence(trimmed); ok {
 			inFence = true
 			fenceChar = ch
 			fenceLen = n
+			inParagraph = false
+			inList = false
 			continue
 		}
-		if m := reRefDefLine.FindStringSubmatch(line); len(m) == 3 {
-			label := normalizeRefLabel(m[1])
-			if label != "" {
-				if _, exists := refDefs[label]; !exists {
-					refDefs[label] = unescapeCommonMarkDest(strings.TrimSpace(m[2]))
-				}
+		if label, dest, ok := parseRefDefLine(line); ok {
+			if _, exists := refDefs[label]; !exists {
+				refDefs[label] = dest
 			}
+			inParagraph = false
+			inList = false
+			continue
+		}
+		if isListItemLine(trimmed) {
+			inList = true
+			inParagraph = true
+		} else {
+			if indentCols < 2 {
+				inList = false
+			}
+			inParagraph = !isBlockBoundaryLine(trimmed)
 		}
 	}
 
-	// Pass 2: scan inline and reference links outside fenced code & inline code spans
-	// (preserving CommonMark code-span state across lines within the same paragraph).
+	// Pass 2: scan inline and reference links outside fenced code, indented code blocks,
+	// and inline code spans (preserving CommonMark code-span state across paragraph lines).
 	var out []BodyLink
 	inFence = false
+	inParagraph = false
+	inList = false
+	inIndentedCode = false
 	openCodeTicks := 0
 	for idx, rawLine := range lines {
 		line := strings.TrimRight(rawLine, "\r")
@@ -211,25 +242,139 @@ func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 			}
 			continue
 		}
+		if trimmed == "" {
+			// Blank line terminates any CommonMark paragraph and code span.
+			openCodeTicks = 0
+			inParagraph = false
+			continue
+		}
+		indentCols := leadingIndentCols(line)
+		if openCodeTicks == 0 && indentCols >= 4 && !inParagraph && !inList {
+			inIndentedCode = true
+			continue
+		}
+		if inIndentedCode {
+			if indentCols >= 4 {
+				continue
+			}
+			inIndentedCode = false
+		}
 		if ch, n, ok := parseOpeningFence(trimmed); ok {
 			inFence = true
 			fenceChar = ch
 			fenceLen = n
 			openCodeTicks = 0
+			inParagraph = false
+			inList = false
 			continue
 		}
-		if trimmed == "" {
-			// Blank line terminates any CommonMark paragraph and code span.
-			openCodeTicks = 0
-			continue
-		}
-		if openCodeTicks == 0 && reRefDefLine.MatchString(line) {
-			continue
+		if openCodeTicks == 0 {
+			if _, _, ok := parseRefDefLine(line); ok {
+				inParagraph = false
+				inList = false
+				continue
+			}
 		}
 		lineNum := startLineOffset + idx + 1
 		scanLineLinks(lines, idx, line, lineNum, refDefs, &openCodeTicks, &out)
+		if isListItemLine(trimmed) {
+			inList = true
+			inParagraph = true
+		} else {
+			if indentCols < 2 {
+				inList = false
+			}
+			inParagraph = !isBlockBoundaryLine(trimmed)
+		}
 	}
 	return out
+}
+
+func leadingIndentCols(line string) int {
+	cols := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			cols++
+		case '\t':
+			cols += 4 - (cols % 4)
+		default:
+			return cols
+		}
+	}
+	return cols
+}
+
+func isListItemLine(trimmed string) bool {
+	if len(trimmed) >= 2 && (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') && (trimmed[1] == ' ' || trimmed[1] == '\t') {
+		return true
+	}
+	i := 0
+	for i < len(trimmed) && i < 9 && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		i++
+	}
+	if i > 0 && i+1 < len(trimmed) && (trimmed[i] == '.' || trimmed[i] == ')') && (trimmed[i+1] == ' ' || trimmed[i+1] == '\t') {
+		return true
+	}
+	return false
+}
+
+func isBlockBoundaryLine(trimmed string) bool {
+	if _, _, ok := parseATXHeading(trimmed); ok {
+		return true
+	}
+	return strings.HasPrefix(trimmed, ">")
+}
+
+// parseRefDefLine parses a CommonMark link reference definition line:
+//
+//	[label]: <dest with spaces> "optional title"
+//	[label]: dest_no_spaces "optional title"
+func parseRefDefLine(line string) (label, dest string, ok bool) {
+	if leadingIndentCols(line) >= 4 {
+		return "", "", false
+	}
+	s := strings.TrimLeft(line, " ")
+	if !strings.HasPrefix(s, "[") {
+		return "", "", false
+	}
+	closeIdx := findClosingBracket(s, 1)
+	if closeIdx < 0 || closeIdx+1 >= len(s) || s[closeIdx+1] != ':' {
+		return "", "", false
+	}
+	lbl := normalizeRefLabel(s[1:closeIdx])
+	if lbl == "" {
+		return "", "", false
+	}
+	rest := strings.TrimSpace(s[closeIdx+2:])
+	if rest == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(rest, "<") {
+		endAngle := strings.IndexByte(rest[1:], '>')
+		if endAngle < 0 {
+			return "", "", false
+		}
+		inner := unescapeCommonMarkDest(strings.TrimSpace(rest[1 : 1+endAngle]))
+		if inner == "" {
+			return "", "", false
+		}
+		if strings.ContainsRune(inner, ' ') {
+			return lbl, "<" + inner + ">", true
+		}
+		return lbl, inner, true
+	}
+	// Unbracketed destination ends at first whitespace.
+	end := strings.IndexAny(rest, " \t")
+	rawDest := rest
+	if end >= 0 {
+		rawDest = rest[:end]
+	}
+	rawDest = unescapeCommonMarkDest(strings.TrimSpace(rawDest))
+	if rawDest == "" {
+		return "", "", false
+	}
+	return lbl, rawDest, true
 }
 
 func normalizeRefLabel(s string) string {

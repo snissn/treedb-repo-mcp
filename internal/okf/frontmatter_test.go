@@ -327,8 +327,8 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 		t.Fatalf("non-scalar generated.at must fail closed to unverified, got %q", badGenAt.TrustTier)
 	}
 
-	// 5. CommonMark backslash-escaped punctuation & HTML character references in link destinations.
-	escBody := "See [report](report\\(final\\).md) and [sales](sales&amp;costs.md) and [ref][r].\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n"
+	// 5. CommonMark backslash-escaped punctuation, HTML entities, indented code blocks, and spaced angle-bracketed ref defs.
+	escBody := "See [report](report\\(final\\).md), [sales](sales&amp;costs.md), [ref][r], and [margin][m].\n\n    [indented-code](not-a-link-indented.md)\n\n* List item\n    [list-link](in-list.md)\n\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n[m]: <../metrics/gross margin.md>\n"
 	escDoc := okf.ParseDocument("bundles/adv/concepts/esc.md", "bundles/adv", []byte("---\ntype: Concept\n---\n"+escBody))
 	escEdges, _ := okf.BuildBundleEdges(escDoc, escBody, 3, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
 	gotEsc := make([]string, 0, len(escEdges))
@@ -336,14 +336,16 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 		gotEsc = append(gotEsc, e.TargetPath)
 	}
 	wantEsc := []string{
+		"bundles/adv/concepts/in-list.md",
 		"bundles/adv/concepts/q1(rev).md",
 		"bundles/adv/concepts/real.md",
 		"bundles/adv/concepts/report(final).md",
 		"bundles/adv/concepts/sales&costs.md",
+		"bundles/adv/metrics/gross margin.md",
 	}
 	slices.Sort(gotEsc)
 	if !slices.Equal(gotEsc, wantEsc) {
-		t.Fatalf("expected CommonMark escape/entity/multiline-codespan handling, got=%v want=%v", gotEsc, wantEsc)
+		t.Fatalf("expected CommonMark escape/entity/indented-code/spaced-ref handling, got=%v want=%v", gotEsc, wantEsc)
 	}
 }
 
