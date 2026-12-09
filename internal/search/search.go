@@ -1538,7 +1538,16 @@ func (e *Engine) searchCodeBatch(ctx context.Context, opts CodeOptions, uniqueQ 
 	var preVecs [][]float32
 	var baseNotes []string
 	scopeVerified := false
-	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() {
+	embedQueries := make([]string, 0, len(uniqueQ))
+	embedIndices := make([]int, 0, len(uniqueQ))
+	for idx, q := range uniqueQ {
+		parsed := parseOKFQuery(q)
+		if strings.TrimSpace(parsed.ResidualQuery) != "" {
+			embedQueries = append(embedQueries, parsed.ResidualQuery)
+			embedIndices = append(embedIndices, idx)
+		}
+	}
+	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() && len(embedQueries) > 0 {
 		if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
 			if errors.Is(err, store.ErrEmbeddingBackfillPending) {
 				if mode == "vector" {
@@ -1551,25 +1560,14 @@ func (e *Engine) searchCodeBatch(ctx context.Context, opts CodeOptions, uniqueQ 
 			}
 		} else {
 			scopeVerified = true
-			embedQueries := make([]string, 0, len(uniqueQ))
-			embedIndices := make([]int, 0, len(uniqueQ))
-			for idx, q := range uniqueQ {
-				parsed := parseOKFQuery(q)
-				if strings.TrimSpace(parsed.ResidualQuery) != "" {
-					embedQueries = append(embedQueries, parsed.ResidualQuery)
-					embedIndices = append(embedIndices, idx)
-				}
+			vecs, embedErr := e.embedQueryBatch(ctx, embedQueries)
+			if embedErr != nil {
+				return Response{}, embedErr
 			}
-			if len(embedQueries) > 0 {
-				vecs, embedErr := e.embedQueryBatch(ctx, embedQueries)
-				if embedErr != nil {
-					return Response{}, embedErr
-				}
-				preVecs = make([][]float32, len(uniqueQ))
-				for i, origIdx := range embedIndices {
-					if i < len(vecs) {
-						preVecs[origIdx] = vecs[i]
-					}
+			preVecs = make([][]float32, len(uniqueQ))
+			for i, origIdx := range embedIndices {
+				if i < len(vecs) {
+					preVecs[origIdx] = vecs[i]
 				}
 			}
 		}
@@ -2844,7 +2842,7 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 		if !parsed.HasQualifiers {
 			allOKFQualified = false
 		}
-		if strings.TrimSpace(parsed.ResidualQuery) != "" {
+		if strings.TrimSpace(parsed.ResidualQuery) != "" && (wantRepo || (!parsed.HasQualifiers && wantGH)) {
 			embedQueries = append(embedQueries, parsed.ResidualQuery)
 		}
 	}
@@ -2865,7 +2863,7 @@ func (e *Engine) searchUnifiedBatch(ctx context.Context, opts UnifiedOptions, un
 		}
 	}
 	var baseNotes []string
-	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() && len(embedQueries) > 0 {
+	if (mode == "hybrid" || mode == "vector") && e.store != nil && e.store.HasEmbedder() && len(embedQueries) > 0 && (wantRepo || wantGH) {
 		backfillPending := false
 		if wantRepo {
 			if err := e.store.VerifyEmbeddingForScope("repo"); err != nil {
@@ -3024,6 +3022,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		maxPerParent = 2
 	}
 
+	needEmbed := !(okfQ.HasQualifiers && strings.TrimSpace(okfQ.ResidualQuery) == "")
 	var pinnedOverlay *commitOverlay
 	if strings.TrimSpace(opts.Ref) != "" {
 		if !wantRepo {
@@ -3033,7 +3032,7 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 		if ovErr != nil {
 			return Response{}, ovErr
 		}
-		if mode == "vector" && !ov.isFastPath() {
+		if mode == "vector" && needEmbed && !ov.isFastPath() {
 			return Response{}, errors.New("commit-pinned ref failed closed: pure vector mode cannot search uncommitted/diffed overlay files without drift; use lexical or hybrid mode")
 		}
 		if !ov.isFastPath() && (strings.TrimSpace(opts.Author) != "" || opts.PageMin > 0 || opts.PageMax > 0) {
@@ -3069,7 +3068,6 @@ func (e *Engine) SearchUnified(ctx context.Context, opts UnifiedOptions) (Respon
 	var qVec []float32
 	var notes []string
 	scopeVerified := false
-	needEmbed := !(okfQ.HasQualifiers && strings.TrimSpace(okfQ.ResidualQuery) == "")
 	if (mode == "hybrid" || mode == "vector") && needEmbed {
 		// Pre-verify requested embedding scopes before making any embedding HTTP call
 		// so scope mismatches fail closed immediately without wasted work.

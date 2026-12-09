@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections/chunking"
 
@@ -84,8 +85,12 @@ func splitOKFQueryTokens(s string) []string {
 	n := len(s)
 	i := 0
 	for i < n {
-		for i < n && unicode.IsSpace(rune(s[i])) {
-			i++
+		for i < n {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += sz
 		}
 		if i >= n {
 			break
@@ -93,25 +98,28 @@ func splitOKFQueryTokens(s string) []string {
 		start := i
 		inQuotes := false
 		for i < n {
-			c := s[i]
 			if inQuotes {
-				if c == '\\' && i+1 < n {
+				if s[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}
-				if c == '"' {
+				if s[i] == '"' {
 					inQuotes = false
+					i++
+					continue
 				}
-				i++
+				_, sz := utf8.DecodeRuneInString(s[i:])
+				i += sz
 				continue
 			}
-			if unicode.IsSpace(rune(c)) {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) {
 				break
 			}
-			if c == '"' {
+			if r == '"' {
 				inQuotes = true
 			}
-			i++
+			i += sz
 		}
 		out = append(out, s[start:i])
 	}
@@ -414,7 +422,11 @@ func applyOKFDeprecatedDownWeight(hits []Hit, f okfQueryFilter) {
 		if hits[i].okfIsConcept &&
 			!hits[i].okfDeprecatedPenalized &&
 			strings.EqualFold(strings.TrimSpace(hits[i].okfRawStatus), "deprecated") {
-			hits[i].Score *= okfDeprecatedScoreMultiplier
+			if hits[i].Score < 0 {
+				hits[i].Score /= okfDeprecatedScoreMultiplier
+			} else {
+				hits[i].Score *= okfDeprecatedScoreMultiplier
+			}
 			hits[i].okfDeprecatedPenalized = true
 		}
 	}
@@ -752,6 +764,9 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 				h.UpdatedAt = formatUnix(d.Meta.UpdatedAt)
 				populateRepoHitPDFMeta(&h, &d)
 				populateRepoHitOKFMeta(&h, &d, nowUnix)
+				if !okfQ.matchesHit(h, nowUnix) {
+					continue
+				}
 				if hasPDFMetaFilter && !matchesPDFMetaFilters(h) {
 					continue
 				}

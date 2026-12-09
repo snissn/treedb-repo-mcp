@@ -59,7 +59,8 @@ type DocGraphTargetSummary struct {
 	Kind          string `json:"kind,omitempty"`
 	Count         int    `json:"count"`
 	ResolvedPath  string `json:"resolved_path,omitempty"`
-	anyNonMissing bool
+	hasOKF        bool
+	okfNonMissing bool
 }
 
 // DocGraphSummary reports corpus-level citation graph totals and top cited targets.
@@ -213,7 +214,8 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 	distinctTargets := 0
 	var curTarget, curKind string
 	curCount := 0
-	curAnyNonMissing := false
+	curHasOKF := false
+	curOKFNonMissing := false
 	flushGroup := func() {
 		if curTarget == "" || curCount == 0 {
 			return
@@ -223,12 +225,14 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 			TargetKey:     curTarget,
 			Kind:          curKind,
 			Count:         curCount,
-			anyNonMissing: curAnyNonMissing,
+			hasOKF:        curHasOKF,
+			okfNonMissing: curOKFNonMissing,
 		}, topK)
 		curTarget = ""
 		curKind = ""
 		curCount = 0
-		curAnyNonMissing = false
+		curHasOKF = false
+		curOKFNonMissing = false
 	}
 
 	_, err = e.store.DocEdges.ScanBorrowedDocumentsByIndexRange("target_key", collections.IndexRangeOptions{
@@ -255,8 +259,11 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 			if curKind == "" && edge.Kind != "" {
 				curKind = edge.Kind
 			}
-			if !edge.TargetMissing {
-				curAnyNonMissing = true
+			if okf.IsOKFEdgeKind(edge.Kind) {
+				curHasOKF = true
+				if !edge.TargetMissing {
+					curOKFNonMissing = true
+				}
 			}
 			return true, nil
 		}
@@ -264,7 +271,10 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 		curTarget = edge.TargetKey
 		curKind = edge.Kind
 		curCount = 1
-		curAnyNonMissing = !edge.TargetMissing
+		if okf.IsOKFEdgeKind(edge.Kind) {
+			curHasOKF = true
+			curOKFNonMissing = !edge.TargetMissing
+		}
 		return true, nil
 	})
 	if err != nil {
@@ -285,7 +295,8 @@ func (e *Engine) docGraphSummary(ctx context.Context, topK int, resolver *docTar
 	resolvedExternal := resolver.resolveExternalIDs(ctx, externalKeys)
 	for i := range ranked {
 		if isLocalPathEdgeKind(ranked[i].Kind) {
-			ranked[i].ResolvedPath = resolver.resolveEdgeTarget(ctx, ranked[i].Kind, ranked[i].TargetKey, !ranked[i].anyNonMissing)
+			targetMissing := ranked[i].hasOKF && !ranked[i].okfNonMissing
+			ranked[i].ResolvedPath = resolver.resolveEdgeTarget(ctx, ranked[i].Kind, ranked[i].TargetKey, targetMissing)
 		} else if p, ok := resolvedExternal[ranked[i].TargetKey]; ok {
 			ranked[i].ResolvedPath = p
 		}

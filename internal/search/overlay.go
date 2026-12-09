@@ -653,11 +653,16 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 			targetSHA, baseSHA[:min(10, len(baseSHA))], len(masked), defaultMaxOverlayFiles)
 	}
 
-	// If any index.md was added, modified, renamed, or deleted in the diff,
-	// unchanged descendant .md concepts under the affected subtree(s) may have
-	// changed OKFBundle / role / superseded_by resolution. Pull them into the
-	// overlay (or fail closed if the expanded overlay exceeds defaultMaxOverlayFiles).
-	if affectedDirs := collectChangedOKFIndexDirs(masked); len(affectedDirs) > 0 && e.store != nil && e.store.DocOutlines != nil {
+	// If any index.md was added, deleted, or changed its bundle-discovery header
+	// (isIndex / explicit okf_version / license), unchanged descendant .md concepts
+	// under the affected subtree(s) may have changed OKFBundle / role / superseded_by
+	// resolution. Body-only edits to index.md do NOT expand descendants.
+	candidateOIDByPath := make(map[string]string, len(candidates))
+	for _, c := range candidates {
+		candidateOIDByPath[c.path] = c.oid
+	}
+	overlayIndexHeaders := make(map[string][]byte)
+	if affectedDirs := e.collectBundleAffectingIndexDirs(ctx, repoDir, targetSHA, masked, candidateOIDByPath, ov.Files, overlayIndexHeaders); len(affectedDirs) > 0 && e.store != nil && e.store.DocOutlines != nil {
 		var descendantPaths []string
 		err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
 			if err := ctx.Err(); err != nil {
@@ -757,6 +762,15 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 				TopDir:     topDir,
 				SubDir:     subDir,
 			}
+			// Preserve bounded frontmatter header (16 KiB) for oversized changed index.md
+			// so okf.DiscoverBundleRoots still sees its bundle root metadata.
+			if c.path == "index.md" || strings.HasSuffix(c.path, "/index.md") {
+				if _, cached := overlayIndexHeaders[c.path]; !cached {
+					if hdr, hErr := gitReadBlobPrefixByOID(ctx, repoDir, c.oid, 16*1024); hErr == nil && len(hdr) > 0 {
+						overlayIndexHeaders[c.path] = hdr
+					}
+				}
+			}
 			continue
 		}
 		totalBytes += sz
@@ -794,7 +808,7 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 	var overlayBundleReg *okf.BundleRegistry
 	if len(mdPaths) > 0 {
 		overlayBundleReg = okf.DiscoverBundleRoots(mdPaths, cfg.IsCorpus(), func(idxPath string) ([]byte, bool) {
-			return e.readOverlayBundleIndexHeader(ctx, repoDir, subdirPrefix, targetSHA, idxPath, ov.MaskedPaths, overlayBlobsByPath)
+			return e.readOverlayBundleIndexHeader(ctx, repoDir, subdirPrefix, targetSHA, idxPath, ov.MaskedPaths, overlayBlobsByPath, overlayIndexHeaders)
 		})
 	}
 
@@ -832,8 +846,27 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 			if subdirPrefix != "" {
 				treePath = subdirPrefix + norm
 			}
-			if out, gErr := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", targetSHA, "--", treePath); gErr == nil && len(out) > 0 {
-				exists = true
+			if out, gErr := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", "-z", targetSHA, "--", treePath); gErr == nil && len(out) > 0 {
+				for _, tok := range bytes.Split(out, []byte{0}) {
+					if len(tok) == 0 {
+						continue
+					}
+					entry := string(tok)
+					tabIdx := strings.IndexByte(entry, '\t')
+					if tabIdx < 0 {
+						continue
+					}
+					fields := strings.Fields(entry[:tabIdx])
+					if len(fields) < 3 {
+						continue
+					}
+					mode, objType := fields[0], fields[1]
+					gotPath := filepath.ToSlash(entry[tabIdx+1:])
+					if objType == "blob" && isRegularGitMode(mode) && gotPath == treePath {
+						exists = true
+						break
+					}
+				}
 			}
 		}
 		existsCache[norm] = exists
@@ -860,10 +893,14 @@ func (e *Engine) readOverlayBundleIndexHeader(
 	repoDir, subdirPrefix, targetSHA, idxPath string,
 	maskedPaths map[string]struct{},
 	overlayBlobsByPath map[string][]byte,
+	overlayIndexHeaders map[string][]byte,
 ) ([]byte, bool) {
-	// 1. Check overlay additions/modifications first.
+	// 1. Check overlay additions/modifications first (including bounded 16 KiB headers for oversized index.md).
 	if blob, inOverlay := overlayBlobsByPath[idxPath]; inOverlay {
 		return blob, true
+	}
+	if hdr, inHeaders := overlayIndexHeaders[idxPath]; inHeaders {
+		return hdr, true
 	}
 	// 2. Honor overlay deletions/exclusions (do not fall back to base index).
 	if _, masked := maskedPaths[idxPath]; masked {
@@ -911,9 +948,23 @@ func (e *Engine) readOverlayBundleIndexHeader(
 	return nil, false
 }
 
-func collectChangedOKFIndexDirs(masked map[string]struct{}) []string {
+func (e *Engine) collectBundleAffectingIndexDirs(
+	ctx context.Context,
+	repoDir, targetSHA string,
+	masked map[string]struct{},
+	candidateOIDByPath map[string]string,
+	overlayFiles map[string]*overlayFile,
+	overlayIndexHeaders map[string][]byte,
+) []string {
 	var dirs []string
 	seen := make(map[string]struct{})
+	addDir := func(dir string) {
+		if _, dup := seen[dir]; !dup {
+			seen[dir] = struct{}{}
+			dirs = append(dirs, dir)
+		}
+	}
+
 	for p := range masked {
 		if p != "index.md" && !strings.HasSuffix(p, "/index.md") {
 			continue
@@ -922,12 +973,86 @@ func collectChangedOKFIndexDirs(masked map[string]struct{}) []string {
 		if p != "index.md" {
 			dir = strings.TrimSuffix(p, "/index.md")
 		}
-		if _, dup := seen[dir]; !dup {
-			seen[dir] = struct{}{}
-			dirs = append(dirs, dir)
+		// Deletion or non-regular replacement always affects bundle discovery.
+		if f, exists := overlayFiles[p]; exists && f != nil && f.Status == "deleted" {
+			addDir(dir)
+			continue
+		}
+		oid, hasOID := candidateOIDByPath[p]
+		if !hasOID || oid == "" {
+			addDir(dir)
+			continue
+		}
+
+		// Compare base ColDocOutlines bundle-discovery inputs against the target
+		// commit's bounded 16 KiB frontmatter header; skip body-only edits.
+		var baseExists, baseIsIndex, baseExplicit bool
+		var baseVer, baseLic string
+		if e != nil && e.store != nil && e.store.DocOutlines != nil {
+			if rawOutline, err := doccodec.GetJSON(e.store.DocOutlines, []byte(store.EncodeParentID(p))); err == nil && len(rawOutline) > 0 {
+				var rec storedDocOutline
+				if decodeStoredDocOutline(rawOutline, &rec) == nil {
+					baseExists = true
+					baseIsIndex = rec.OKFRole == string(okf.RoleBundleIndex) || rec.OKFRole == string(okf.RoleSubIndex)
+					baseVer = rec.OKFSpecVersion
+					baseLic = rec.OKFLicense
+					baseExplicit = rec.OKFRole == string(okf.RoleBundleIndex) && (baseVer != "" || baseLic != "")
+				}
+			}
+		}
+		if !baseExists {
+			// Newly added index.md (or previously unindexed) always affects bundle discovery.
+			addDir(dir)
+			continue
+		}
+
+		hdr, err := gitReadBlobPrefixByOID(ctx, repoDir, oid, 16*1024)
+		if err != nil {
+			// Fail safe: if header cannot be inspected, treat as bundle-affecting.
+			addDir(dir)
+			continue
+		}
+		if len(hdr) > 0 {
+			overlayIndexHeaders[p] = hdr
+		}
+		doc := okf.ParseDocument(p, dir, hdr)
+		newVer := ""
+		newLic := ""
+		newExplicit := false
+		if doc.FrontmatterErr == nil {
+			newVer = doc.OKFSpecVersion
+			newLic = doc.License
+			newExplicit = newVer != "" || newLic != ""
+		}
+		if !baseIsIndex || baseExplicit != newExplicit || baseVer != newVer || baseLic != newLic {
+			addDir(dir)
 		}
 	}
 	return dirs
+}
+
+func gitReadBlobPrefixByOID(ctx context.Context, repoDir, oid string, maxBytes int64) ([]byte, error) {
+	if repoDir == "" || oid == "" || maxBytes <= 0 {
+		return nil, nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "cat-file", "blob", oid)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	buf, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes))
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if len(buf) == 0 && waitErr != nil {
+		return nil, waitErr
+	}
+	return buf, nil
 }
 
 func pathUnderAnyDir(relPath string, dirs []string) bool {

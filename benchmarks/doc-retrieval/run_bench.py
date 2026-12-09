@@ -2193,7 +2193,16 @@ def run_okf_benchmark(
     acme_src = repo_root / "internal" / "okf" / "testdata" / "acme_retail"
     if not acme_src.is_dir():
         raise RuntimeError(f"acme_retail testdata not found at {acme_src}")
-    shutil.copytree(acme_src, corpus_dir / "acme_retail")
+    acme_dst = corpus_dir / "acme_retail"
+    shutil.copytree(acme_src, acme_dst)
+    # Keep okf:fresh expectations calendar-independent by shifting fixed
+    # stale_after dates in the copied benchmark corpus to today + 365 days.
+    future_stale_after = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime(time.time() + 365 * 86400))
+    for md_file in acme_dst.rglob("*.md"):
+        content = md_file.read_text(encoding="utf-8", errors="replace")
+        updated = re.sub(r"(?m)^(stale_after:\s*)2026-12-31T00:00:00Z\b", rf"\g<1>{future_stale_after}", content)
+        if updated != content:
+            md_file.write_text(updated, encoding="utf-8")
 
     mounted_bundles = ["acme_retail"]
     upstream_dir = Path(args.okf_upstream_dir).resolve() if args.okf_upstream_dir else None

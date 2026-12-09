@@ -1076,3 +1076,70 @@ func TestDocGraphOKFExplicitRootBundleFilter(t *testing.T) {
 	}
 }
 
+func TestSearchOKFCodeRabbitRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Unicode whitespace (NBSP / em-space) in okf:* qualifier tokenizer.
+	_, eng, _ := openAcmeRetailCorpus(t, nil)
+	uniResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:type=Metric\u00a0okf:trust=human\u2003revenue",
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode unicode whitespace qualifiers: %v", err)
+	}
+	if len(uniResp.Hits) == 0 || uniResp.Hits[0].Path != "metrics/revenue.md" {
+		t.Fatalf("expected metrics/revenue.md with Unicode whitespace qualifiers, got %+v", uniResp.Hits)
+	}
+
+	// 2. Body-only edit to index.md MUST NOT expand unchanged descendant concepts in overlay.
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	copyDirRecursive(t, filepath.Join("..", "okf", "testdata", "acme_retail"), repoDir)
+	runGitCommit(t, repoDir, "init", "-b", "main")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base acme_retail")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	idxPath := filepath.Join(repoDir, "index.md")
+	origIdx, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idxPath, append(origIdx, []byte("\nBody-only note body_only_index_edit_marker.\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "body-only edit to index.md")
+	bodyEditSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	gitEng := search.NewEngine(st)
+	ovResp, err := gitEng.SearchCode(ctx, search.CodeOptions{
+		Query: "body_only_index_edit_marker",
+		Ref:   bodyEditSHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode body-only index.md edit: %v", err)
+	}
+	if ovResp.Snapshot == nil || ovResp.Snapshot.OverlayFiles != 1 {
+		t.Fatalf("expected OverlayFiles==1 for body-only index.md edit (no descendant expansion), got %+v", ovResp.Snapshot)
+	}
+}
+
