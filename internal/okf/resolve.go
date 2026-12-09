@@ -2,6 +2,7 @@ package okf
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"path"
 	"regexp"
@@ -196,9 +197,11 @@ func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 		}
 	}
 
-	// Pass 2: scan inline and reference links outside fenced code & inline code spans.
+	// Pass 2: scan inline and reference links outside fenced code & inline code spans
+	// (preserving CommonMark code-span state across lines within the same paragraph).
 	var out []BodyLink
 	inFence = false
+	openCodeTicks := 0
 	for idx, rawLine := range lines {
 		line := strings.TrimRight(rawLine, "\r")
 		trimmed := strings.TrimSpace(line)
@@ -212,13 +215,19 @@ func ExtractBodyLinks(body string, startLineOffset int) []BodyLink {
 			inFence = true
 			fenceChar = ch
 			fenceLen = n
+			openCodeTicks = 0
 			continue
 		}
-		if reRefDefLine.MatchString(line) {
+		if trimmed == "" {
+			// Blank line terminates any CommonMark paragraph and code span.
+			openCodeTicks = 0
+			continue
+		}
+		if openCodeTicks == 0 && reRefDefLine.MatchString(line) {
 			continue
 		}
 		lineNum := startLineOffset + idx + 1
-		scanLineLinks(line, lineNum, refDefs, &out)
+		scanLineLinks(lines, idx, line, lineNum, refDefs, &openCodeTicks, &out)
 	}
 	return out
 }
@@ -227,15 +236,43 @@ func normalizeRefLabel(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
-func scanLineLinks(line string, lineNum int, refDefs map[string]string, out *[]BodyLink) {
+// hasClosingBackticksInParagraph reports whether a matching run of exactly `ticks`
+// backticks appears on a subsequent line before the next blank line or fence.
+func hasClosingBackticksInParagraph(lines []string, nextIdx, ticks int) bool {
+	for j := nextIdx; j < len(lines); j++ {
+		l := strings.TrimRight(lines[j], "\r")
+		tr := strings.TrimSpace(l)
+		if tr == "" {
+			return false
+		}
+		if _, _, ok := parseOpeningFence(tr); ok {
+			return false
+		}
+		if findClosingBackticks(l, 0, ticks) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func scanLineLinks(lines []string, lineIdx int, line string, lineNum int, refDefs map[string]string, openCodeTicks *int, out *[]BodyLink) {
 	n := len(line)
-	for i := 0; i < n; {
+	i := 0
+	if *openCodeTicks > 0 {
+		closeIdx := findClosingBackticks(line, 0, *openCodeTicks)
+		if closeIdx < 0 {
+			return
+		}
+		i = closeIdx + *openCodeTicks
+		*openCodeTicks = 0
+	}
+	for i < n {
 		// Skip backslash escapes.
 		if line[i] == '\\' && i+1 < n {
 			i += 2
 			continue
 		}
-		// Skip inline code spans (`...` or ``...``).
+		// Skip inline code spans (`...` or ``...``), including multi-line spans in a paragraph.
 		if line[i] == '`' {
 			ticks := 0
 			for i+ticks < n && line[i+ticks] == '`' {
@@ -245,6 +282,10 @@ func scanLineLinks(line string, lineNum int, refDefs map[string]string, out *[]B
 			if closeIdx >= 0 {
 				i = closeIdx + ticks
 				continue
+			}
+			if hasClosingBackticksInParagraph(lines, lineIdx+1, ticks) {
+				*openCodeTicks = ticks
+				return
 			}
 			i += ticks
 			continue
@@ -441,23 +482,43 @@ func isCommonMarkASCIIPunct(c byte) bool {
 	return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
 }
 
-// unescapeCommonMarkDest decodes CommonMark §2.4 backslash escapes of ASCII punctuation
-// (e.g. `report\(final\).md` -> `report(final).md`) while leaving non-punctuation
-// backslashes (such as literal Windows paths) intact so path validation rejects them.
+// unescapeCommonMarkDest decodes CommonMark §2.4 backslash escapes of ASCII
+// punctuation (e.g. `report\(final\).md` -> `report(final).md`) and §6.2 HTML
+// character references (e.g. `sales&amp;costs.md` -> `sales&costs.md`) while
+// leaving non-punctuation backslashes (such as literal Windows paths) intact and
+// keeping backslash-escaped ampersands (`\&amp;`) literal.
 func unescapeCommonMarkDest(s string) string {
-	if strings.IndexByte(s, '\\') < 0 {
+	hasBackslash := strings.IndexByte(s, '\\') >= 0
+	hasAmp := strings.IndexByte(s, '&') >= 0
+	if !hasBackslash && !hasAmp {
 		return s
+	}
+	if !hasBackslash {
+		return html.UnescapeString(s)
 	}
 	var b strings.Builder
 	b.Grow(len(s))
+	segStart := 0
+	flush := func(end int) {
+		if end <= segStart {
+			return
+		}
+		seg := s[segStart:end]
+		if hasAmp && strings.IndexByte(seg, '&') >= 0 {
+			b.WriteString(html.UnescapeString(seg))
+		} else {
+			b.WriteString(seg)
+		}
+	}
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' && i+1 < len(s) && isCommonMarkASCIIPunct(s[i+1]) {
+			flush(i)
 			b.WriteByte(s[i+1])
 			i++
-			continue
+			segStart = i + 1
 		}
-		b.WriteByte(s[i])
 	}
+	flush(len(s))
 	return b.String()
 }
 

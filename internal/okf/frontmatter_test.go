@@ -327,11 +327,23 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 		t.Fatalf("non-scalar generated.at must fail closed to unverified, got %q", badGenAt.TrustTier)
 	}
 
-	// 5. CommonMark backslash-escaped punctuation in link destination (`report\(final\).md`).
-	escDoc := okf.ParseDocument("bundles/adv/concepts/esc.md", "bundles/adv", []byte("---\ntype: Concept\n---\nSee [report](report\\(final\\).md).\n"))
-	escEdges, _ := okf.BuildBundleEdges(escDoc, "See [report](report\\(final\\).md).\n", 3, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
-	if len(escEdges) != 1 || escEdges[0].TargetPath != "bundles/adv/concepts/report(final).md" {
-		t.Fatalf("expected CommonMark escaped link destination to decode cleanly, got %+v", escEdges)
+	// 5. CommonMark backslash-escaped punctuation & HTML character references in link destinations.
+	escBody := "See [report](report\\(final\\).md) and [sales](sales&amp;costs.md) and [ref][r].\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n"
+	escDoc := okf.ParseDocument("bundles/adv/concepts/esc.md", "bundles/adv", []byte("---\ntype: Concept\n---\n"+escBody))
+	escEdges, _ := okf.BuildBundleEdges(escDoc, escBody, 3, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
+	gotEsc := make([]string, 0, len(escEdges))
+	for _, e := range escEdges {
+		gotEsc = append(gotEsc, e.TargetPath)
+	}
+	wantEsc := []string{
+		"bundles/adv/concepts/q1(rev).md",
+		"bundles/adv/concepts/real.md",
+		"bundles/adv/concepts/report(final).md",
+		"bundles/adv/concepts/sales&costs.md",
+	}
+	slices.Sort(gotEsc)
+	if !slices.Equal(gotEsc, wantEsc) {
+		t.Fatalf("expected CommonMark escape/entity/multiline-codespan handling, got=%v want=%v", gotEsc, wantEsc)
 	}
 }
 
