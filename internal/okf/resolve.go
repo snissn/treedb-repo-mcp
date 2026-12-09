@@ -16,6 +16,7 @@ import (
 
 var (
 	reURIScheme  = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
+	reSemiEntity = regexp.MustCompile(`&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});`)
 	cmLinkParser = goldmark.DefaultParser()
 )
 
@@ -239,8 +240,18 @@ func isCommonMarkASCIIPunct(c byte) bool {
 	return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
 }
 
+func decodeCommonMarkEntities(s string) string {
+	if strings.IndexByte(s, '&') < 0 {
+		return s
+	}
+	// CommonMark §6.2 strictly requires a trailing semicolon on entity/numeric references;
+	// Go's html.UnescapeString also decodes legacy semicolon-less HTML4 entities like &copy.
+	return reSemiEntity.ReplaceAllStringFunc(s, html.UnescapeString)
+}
+
 // unescapeCommonMarkDest decodes CommonMark §2.4 backslash escapes of ASCII
-// punctuation and §6.2 HTML character references on goldmark's raw link.Destination.
+// punctuation and §6.2 semicolon-terminated HTML character references on
+// goldmark's raw link.Destination.
 func unescapeCommonMarkDest(s string) string {
 	hasBackslash := strings.IndexByte(s, '\\') >= 0
 	hasAmp := strings.IndexByte(s, '&') >= 0
@@ -248,7 +259,7 @@ func unescapeCommonMarkDest(s string) string {
 		return s
 	}
 	if !hasBackslash {
-		return html.UnescapeString(s)
+		return decodeCommonMarkEntities(s)
 	}
 	var b strings.Builder
 	b.Grow(len(s))
@@ -259,7 +270,7 @@ func unescapeCommonMarkDest(s string) string {
 		}
 		seg := s[segStart:end]
 		if hasAmp && strings.IndexByte(seg, '&') >= 0 {
-			b.WriteString(html.UnescapeString(seg))
+			b.WriteString(decodeCommonMarkEntities(seg))
 		} else {
 			b.WriteString(seg)
 		}
