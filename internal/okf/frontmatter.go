@@ -556,21 +556,23 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 					Code:    "W103",
 					Message: "generated entry missing required 'by' key (OKF §5.2, §11.2)",
 				})
-			} else {
-				if !IsValidActor(by) {
-					doc.Findings = append(doc.Findings, Finding{
-						Path:    doc.RelPath,
-						Line:    genNode.Line + 1,
-						Level:   LevelWarning,
-						Code:    "W107",
-						Message: fmt.Sprintf("malformed actor %q in generated.by (OKF §7)", by),
-					})
-				}
+			} else if !IsValidActor(by) {
+				doc.Findings = append(doc.Findings, Finding{
+					Path:    doc.RelPath,
+					Line:    genNode.Line + 1,
+					Level:   LevelWarning,
+					Code:    "W107",
+					Message: fmt.Sprintf("malformed actor %q in generated.by (OKF §7)", by),
+				})
+			}
+			// Always retain generated.at on doc.Generated even if generated.by is missing
+			// so ComputeTrustTier still enforces verified.at >= generated.at (and fail-closed malformed at).
+			if by != "" || atRaw != "" {
 				at := ActorTimestamp{By: by, AtRaw: atRaw}
 				if atRaw != "" {
 					if ts, ok := ParseTimestamp(atRaw); ok {
 						at.AtUnix = ts.Unix()
-						at.AtNano = ts.UnixNano()
+						at.AtNsec = ts.Nanosecond()
 						at.HasValidAt = true
 					} else {
 						doc.Findings = append(doc.Findings, Finding{
@@ -636,7 +638,7 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 				By:         by,
 				AtRaw:      atRaw,
 				AtUnix:     ts.Unix(),
-				AtNano:     ts.UnixNano(),
+				AtNsec:     ts.Nanosecond(),
 				HasValidAt: true,
 			})
 		}

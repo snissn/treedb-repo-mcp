@@ -349,6 +349,34 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 	if !slices.Equal(gotEsc, wantEsc) {
 		t.Fatalf("expected CommonMark escape/entity/indented-code/spaced-ref handling, got=%v want=%v", gotEsc, wantEsc)
 	}
+
+	// 6. Far-future year 2300 (overflows time.UnixNano) must still order cleanly after 2026.
+	farFuture := okf.ParseDocument("future.md", "", []byte("---\ntype: Concept\ngenerated: { by: agent/1.0, at: \"2300-01-01T00:00:00Z\" }\nverified:\n  - { by: \"human:alice\", at: \"2026-12-09T00:00:00Z\" }\n---\nBody\n"))
+	if farFuture.TrustTier != okf.TrustUnverified || !farFuture.SupersededVerification {
+		t.Fatalf("far-future 2300 generated.at must downgrade 2026 verification without UnixNano overflow, got tier=%q sup=%v", farFuture.TrustTier, farFuture.SupersededVerification)
+	}
+
+	// 7. generated.at must remain effective when generated.by is missing; malformed verified.by ("human: Alice") must not confer trust.
+	noGenBy := okf.ParseDocument("nogenby.md", "", []byte("---\ntype: Concept\ngenerated: { at: \"2026-12-09\" }\nverified:\n  - { by: \"human:alice\", at: \"2026-01-01\" }\n---\nBody\n"))
+	if noGenBy.TrustTier != okf.TrustUnverified {
+		t.Fatalf("generated.at without generated.by must still downgrade older verification, got %q", noGenBy.TrustTier)
+	}
+	badActor := okf.ParseDocument("badactor.md", "", []byte("---\ntype: Concept\nverified:\n  - { by: \"human: Alice\", at: \"2026-12-09\" }\n---\nBody\n"))
+	if badActor.TrustTier != okf.TrustUnverified {
+		t.Fatalf("malformed actor 'human: Alice' must not confer trust, got %q", badActor.TrustTier)
+	}
+
+	// 8. v0.2 directory target `tables/` checks `tables/index.md` before falling back to bundle root.
+	v02Dir := okf.ResolveInBundleTarget(
+		"bundles/legacy",
+		"bundles/legacy/computations/rev.md",
+		"tables/",
+		true,
+		func(p string) bool { return p == "bundles/legacy/tables/index.md" },
+	)
+	if v02Dir.Kind != okf.TargetInBundle || v02Dir.RepoRelPath != "bundles/legacy/tables/index.md" {
+		t.Fatalf("expected v0.2 directory fallback to resolve bundles/legacy/tables/index.md, got %+v", v02Dir)
+	}
 }
 
 func BenchmarkParseFrontmatter(b *testing.B) {

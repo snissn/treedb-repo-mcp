@@ -118,11 +118,27 @@ func ResolveInBundleTarget(
 		}
 		srcDir := parentDir(srcBundleRel)
 		bundleRel, escaped = resolveFromBase(srcDir, unescaped)
-		if !escaped && allowV02RootFallback && existsInRepo != nil && bundleRel != "" {
-			candRepo := joinBundleRepoPath(normBundle, bundleRel)
+		if !escaped && allowV02RootFallback && existsInRepo != nil && (bundleRel != "" || isDir) {
+			candBundle := bundleRel
+			if isDir {
+				if candBundle == "" {
+					candBundle = "index.md"
+				} else {
+					candBundle = path.Join(candBundle, "index.md")
+				}
+			}
+			candRepo := joinBundleRepoPath(normBundle, candBundle)
 			if !existsInRepo(candRepo) {
-				if altRel, altEsc := resolveFromBase("", unescaped); !altEsc && altRel != "" {
-					altRepo := joinBundleRepoPath(normBundle, altRel)
+				if altRel, altEsc := resolveFromBase("", unescaped); !altEsc && (altRel != "" || isDir) {
+					altBundle := altRel
+					if isDir {
+						if altBundle == "" {
+							altBundle = "index.md"
+						} else {
+							altBundle = path.Join(altBundle, "index.md")
+						}
+					}
+					altRepo := joinBundleRepoPath(normBundle, altBundle)
 					if existsInRepo(altRepo) {
 						bundleRel = altRel
 					}
