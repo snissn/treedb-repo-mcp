@@ -718,3 +718,159 @@ func TestSearchOKFEpochZeroStaleAfterPersistence(t *testing.T) {
 	}
 }
 
+func TestSearchOKFQualifierOnlyBoundedTopKOrder(t *testing.T) {
+	ctx := context.Background()
+	_, eng, _ := openAcmeRetailCorpus(t, nil)
+
+	allResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:status=any",
+		Mode:  "lexical",
+		TopK:  20,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:status=any TopK=20: %v", err)
+	}
+	if len(allResp.Hits) < 5 {
+		t.Fatalf("expected >=5 concepts in acme_retail, got %d", len(allResp.Hits))
+	}
+
+	top3Resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:status=any",
+		Mode:  "lexical",
+		TopK:  3,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:status=any TopK=3: %v", err)
+	}
+	if len(top3Resp.Hits) != 3 {
+		t.Fatalf("expected 3 hits for TopK=3, got %d", len(top3Resp.Hits))
+	}
+	if top3Resp.Stats == nil || !top3Resp.Stats.Truncated {
+		t.Fatalf("expected Stats.Truncated=true for TopK=3, got %+v", top3Resp.Stats)
+	}
+	for i := 0; i < 3; i++ {
+		if top3Resp.Hits[i].Path != allResp.Hits[i].Path {
+			t.Fatalf("top-3 hit[%d] mismatch: got %q, want %q", i, top3Resp.Hits[i].Path, allResp.Hits[i].Path)
+		}
+	}
+}
+
+func TestSearchOKFOverlaySubIndexBundleRootPrecedence(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	copyDirRecursive(t, filepath.Join("..", "okf", "testdata", "acme_retail"), repoDir)
+	runGitCommit(t, repoDir, "init", "-b", "main")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base acme_retail")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Edit ONLY metrics/revenue.md (metrics/index.md is an unchanged sub-index;
+	// root index.md has explicit okf_version: "0.3").
+	revPath := filepath.Join(repoDir, "metrics", "revenue.md")
+	origBytes, err := os.ReadFile(revPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := string(origBytes) + "\nOverlay revenue marker subindex_precedence_sentinel.\n"
+	if err := os.WriteFile(revPath, []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "edit metrics/revenue.md")
+	overlaySHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+	resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:bundle=. subindex_precedence_sentinel",
+		Ref:   overlaySHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode overlay okf:bundle=.: %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "metrics/revenue.md" {
+		t.Fatalf("expected metrics/revenue.md to resolve to explicit root bundle '.', got %+v", resp.Hits)
+	}
+}
+
+func TestSearchOKFOverlayV02SupersededByTargetExists(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("index.md", "---\nokf_version: \"0.2\"\ntitle: Legacy v0.2 Bundle\nlicense: CC-BY-4.0\n---\n\n# Legacy Bundle\n")
+	writeFile("metrics/new.md", "---\ntype: Metric\ntitle: New Metric\nstatus: stable\n---\n\n# New Metric\n\nActive definition.\n")
+	writeFile("metrics/old.md", "---\ntype: Metric\ntitle: Old Metric\nstatus: stable\n---\n\n# Old Metric\n\nInitial definition.\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base v0.2 bundle")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Edit metrics/old.md in overlay to deprecate with bare root-relative v0.2 path "metrics/new.md".
+	writeFile("metrics/old.md", "---\ntype: Metric\ntitle: Old Metric\nstatus: deprecated\nsuperseded_by: metrics/new.md\n---\n\n# Old Metric\n\nLegacy sentinel v02_redirect_sentinel.\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "deprecate old metric with v0.2 bare root-relative path")
+	overlaySHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+	resp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:status=deprecated v02_redirect_sentinel",
+		Ref:   overlaySHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode v0.2 overlay redirect: %v", err)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "metrics/old.md" {
+		t.Fatalf("expected metrics/old.md hit, got %+v", resp.Hits)
+	}
+	if resp.Hits[0].OKFSupersededBy != "metrics/new.md" {
+		t.Fatalf("expected OKFSupersededBy=%q (v0.2 root-relative target exists), got %q", "metrics/new.md", resp.Hits[0].OKFSupersededBy)
+	}
+}
+

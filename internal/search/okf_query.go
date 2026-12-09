@@ -1,6 +1,7 @@
 package search
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -419,6 +420,40 @@ func applyOKFDeprecatedDownWeight(hits []Hit, f okfQueryFilter) {
 	}
 }
 
+type okfCandidate struct {
+	path       string
+	trustRank  int
+	statusRank int
+	outline    storedDocOutline
+	overlay    *overlayFile
+}
+
+func okfCandidateBetter(a, b okfCandidate) bool {
+	if a.trustRank != b.trustRank {
+		return a.trustRank > b.trustRank
+	}
+	if a.statusRank != b.statusRank {
+		return a.statusRank > b.statusRank
+	}
+	return a.path < b.path
+}
+
+// okfWorstFirstHeap is a min-heap ordered with the WORST candidate at index 0
+// so searchCodeOKFQualifiersOnly retains strictly O(topK) candidates in heap.
+type okfWorstFirstHeap []okfCandidate
+
+func (h okfWorstFirstHeap) Len() int           { return len(h) }
+func (h okfWorstFirstHeap) Less(i, j int) bool { return okfCandidateBetter(h[j], h[i]) }
+func (h okfWorstFirstHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *okfWorstFirstHeap) Push(x any)        { *h = append(*h, x.(okfCandidate)) }
+func (h *okfWorstFirstHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
 func (e *Engine) searchCodeOKFQualifiersOnly(
 	ctx context.Context,
 	opts CodeOptions,
@@ -504,14 +539,6 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 		return true
 	}
 
-	type okfCandidate struct {
-		path       string
-		trustRank  int
-		statusRank int
-		outline    storedDocOutline
-		overlay    *overlayFile
-	}
-
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var ov *commitOverlay
 		if hasOverlayReq {
@@ -539,7 +566,19 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 		}
 
 		nowUnix := time.Now().UTC().Unix()
-		var candidates []okfCandidate
+		candHeap := make(okfWorstFirstHeap, 0, max(topK, 1))
+		truncated := false
+		pushCandidate := func(cand okfCandidate) {
+			if topK <= 0 || len(candHeap) < topK {
+				heap.Push(&candHeap, cand)
+				return
+			}
+			truncated = true
+			if okfCandidateBetter(cand, candHeap[0]) {
+				candHeap[0] = cand
+				heap.Fix(&candHeap, 0)
+			}
+		}
 		evaluated := 0
 
 		if e.store != nil && e.store.DocOutlines != nil {
@@ -585,7 +624,7 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 				) {
 					return nil
 				}
-				candidates = append(candidates, okfCandidate{
+				pushCandidate(okfCandidate{
 					path:       rec.Path,
 					trustRank:  okf.TrustRank(okf.TrustTier(rec.OKFTrust)),
 					statusRank: okfStatusRank(rec.OKFStatus),
@@ -621,7 +660,7 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 				) {
 					continue
 				}
-				candidates = append(candidates, okfCandidate{
+				pushCandidate(okfCandidate{
 					path:       f.Path,
 					trustRank:  okf.TrustRank(okf.TrustTier(f.OKFTrust)),
 					statusRank: okfStatusRank(f.OKFStatus),
@@ -630,24 +669,14 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 			}
 		}
 
+		candidates := []okfCandidate(candHeap)
 		sort.Slice(candidates, func(i, j int) bool {
-			if candidates[i].trustRank != candidates[j].trustRank {
-				return candidates[i].trustRank > candidates[j].trustRank
-			}
-			if candidates[i].statusRank != candidates[j].statusRank {
-				return candidates[i].statusRank > candidates[j].statusRank
-			}
-			return candidates[i].path < candidates[j].path
+			return okfCandidateBetter(candidates[i], candidates[j])
 		})
 
 		repoSpec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-		hits := make([]Hit, 0, min(len(candidates), max(topK, 1)))
-		truncated := false
+		hits := make([]Hit, 0, len(candidates))
 		for _, cand := range candidates {
-			if topK > 0 && len(hits) >= topK {
-				truncated = true
-				break
-			}
 			var h Hit
 			if cand.overlay != nil {
 				ch := cand.overlay.Chunks[0]

@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -723,12 +722,65 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 
 	spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
 	overlayBlobsByPath := make(map[string][]byte, len(toRead))
+	var mdPaths []string
 	for _, c := range toRead {
 		if blob, exists := blobsByOID[c.oid]; exists {
 			overlayBlobsByPath[c.path] = blob
+			if c.lang == "markdown" {
+				mdPaths = append(mdPaths, c.path)
+			}
 		}
 	}
-	bundleCache := make(map[string]cachedOverlayBundleIndex)
+
+	var overlayBundleReg *okf.BundleRegistry
+	if len(mdPaths) > 0 {
+		overlayBundleReg = okf.DiscoverBundleRoots(mdPaths, cfg.IsCorpus(), func(idxPath string) ([]byte, bool) {
+			return e.readOverlayBundleIndexHeader(ctx, repoDir, subdirPrefix, targetSHA, idxPath, ov.MaskedPaths, overlayBlobsByPath)
+		})
+	}
+
+	existsCache := make(map[string]bool)
+	existsInTargetTree := func(repoRelPath string) bool {
+		norm := okf.NormalizeRelPath(repoRelPath)
+		if norm == "" {
+			return false
+		}
+		if _, inOverlay := overlayBlobsByPath[norm]; inOverlay {
+			return true
+		}
+		if _, masked := ov.MaskedPaths[norm]; masked {
+			return false
+		}
+		if cached, ok := existsCache[norm]; ok {
+			return cached
+		}
+		exists := false
+		parentID := []byte(store.EncodeParentID(norm))
+		if e != nil && e.store != nil {
+			if e.store.RepoFilesMeta != nil {
+				if raw, gErr := e.store.RepoFilesMeta.Get(parentID); gErr == nil && len(raw) > 0 {
+					exists = true
+				}
+			}
+			if !exists && e.store.DocOutlines != nil {
+				if raw, gErr := doccodec.GetJSON(e.store.DocOutlines, parentID); gErr == nil && len(raw) > 0 {
+					exists = true
+				}
+			}
+		}
+		if !exists && repoDir != "" && targetSHA != "" {
+			treePath := norm
+			if subdirPrefix != "" {
+				treePath = subdirPrefix + norm
+			}
+			if out, gErr := gitRunStdout(ctx, repoDir, nil, "ls-tree", "--full-tree", targetSHA, "--", treePath); gErr == nil && len(out) > 0 {
+				exists = true
+			}
+		}
+		existsCache[norm] = exists
+		return exists
+	}
+
 	for _, c := range toRead {
 		blob, exists := blobsByOID[c.oid]
 		if !exists {
@@ -736,132 +788,68 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 		}
 		var bInfo okf.BundleInfo
 		var inBundle bool
-		if c.lang == "markdown" {
-			bInfo, inBundle = e.resolveOverlayOKFBundleInfo(ctx, cfg, repoDir, subdirPrefix, targetSHA, ov.MaskedPaths, overlayBlobsByPath, bundleCache, c.path)
+		if c.lang == "markdown" && overlayBundleReg != nil {
+			inBundle, bInfo = overlayBundleReg.BundleForPath(c.path)
 		}
-		ov.Files[c.path] = buildOverlayFileWithOKF(cfg, spec, c.path, blob, bInfo, inBundle)
+		ov.Files[c.path] = buildOverlayFileWithOKF(cfg, spec, c.path, blob, bInfo, inBundle, existsInTargetTree)
 	}
 	return ov, nil
 }
 
-type cachedOverlayBundleIndex struct {
-	ok   bool
-	info okf.BundleInfo
-}
-
-func (e *Engine) resolveOverlayOKFBundleInfo(
+func (e *Engine) readOverlayBundleIndexHeader(
 	ctx context.Context,
-	cfg config.Config,
-	repoDir, subdirPrefix, targetSHA string,
+	repoDir, subdirPrefix, targetSHA, idxPath string,
 	maskedPaths map[string]struct{},
 	overlayBlobsByPath map[string][]byte,
-	cache map[string]cachedOverlayBundleIndex,
-	normPath string,
-) (okf.BundleInfo, bool) {
-	dir := path.Dir(normPath)
-	if dir == "." {
-		dir = ""
-	}
-	for {
-		idxPath := "index.md"
-		if dir != "" {
-			idxPath = dir + "/index.md"
-		}
-		if cached, ok := cache[idxPath]; ok {
-			if cached.ok {
-				return cached.info, true
-			}
-		} else {
-			res := e.probeOverlayBundleIndex(ctx, cfg, repoDir, subdirPrefix, targetSHA, dir, idxPath, maskedPaths, overlayBlobsByPath)
-			cache[idxPath] = res
-			if res.ok {
-				return res.info, true
-			}
-		}
-		if dir == "" {
-			break
-		}
-		parent := path.Dir(dir)
-		if parent == "." || parent == dir {
-			dir = ""
-		} else {
-			dir = parent
-		}
-	}
-	return okf.BundleInfo{}, false
-}
-
-func (e *Engine) probeOverlayBundleIndex(
-	ctx context.Context,
-	cfg config.Config,
-	repoDir, subdirPrefix, targetSHA, dir, idxPath string,
-	maskedPaths map[string]struct{},
-	overlayBlobsByPath map[string][]byte,
-) cachedOverlayBundleIndex {
-	parseHeader := func(raw []byte) cachedOverlayBundleIndex {
-		if len(raw) == 0 {
-			return cachedOverlayBundleIndex{}
-		}
-		doc := okf.ParseDocument(idxPath, dir, raw)
-		if doc.FrontmatterErr != nil {
-			return cachedOverlayBundleIndex{}
-		}
-		explicit := doc.OKFSpecVersion != "" || doc.License != ""
-		if !explicit && !cfg.IsCorpus() {
-			return cachedOverlayBundleIndex{}
-		}
-		return cachedOverlayBundleIndex{
-			ok: true,
-			info: okf.BundleInfo{
-				Root:        dir,
-				OKFVersion:  doc.OKFSpecVersion,
-				Title:       doc.Title,
-				Description: doc.Description,
-				License:     doc.License,
-				Explicit:    explicit,
-			},
-		}
-	}
-
+) ([]byte, bool) {
 	// 1. Check overlay additions/modifications first.
 	if blob, inOverlay := overlayBlobsByPath[idxPath]; inOverlay {
-		return parseHeader(blob)
+		return blob, true
 	}
 	// 2. Honor overlay deletions/exclusions (do not fall back to base index).
 	if _, masked := maskedPaths[idxPath]; masked {
-		return cachedOverlayBundleIndex{}
+		return nil, false
 	}
-	// 3. Check base TreeDB ColDocOutlines for unchanged bundle index.
+	// 3. Check base TreeDB ColDocOutlines for unchanged index.md (avoiding git subprocesses).
 	if e != nil && e.store != nil && e.store.DocOutlines != nil {
 		if rawOutline, err := doccodec.GetJSON(e.store.DocOutlines, []byte(store.EncodeParentID(idxPath))); err == nil && len(rawOutline) > 0 {
 			var rec storedDocOutline
-			if decodeStoredDocOutline(rawOutline, &rec) == nil &&
-				(rec.OKFRole == string(okf.RoleBundleIndex) || rec.OKFBundle != "") {
-				return cachedOverlayBundleIndex{
-					ok: true,
-					info: okf.BundleInfo{
-						Root:        dir,
-						OKFVersion:  rec.OKFSpecVersion,
-						Title:       rec.DocTitle,
-						Description: rec.OKFDescription,
-						License:     rec.OKFLicense,
-						Explicit:    rec.OKFSpecVersion != "" || rec.OKFLicense != "",
-					},
+			if decodeStoredDocOutline(rawOutline, &rec) == nil {
+				if rec.OKFRole == string(okf.RoleBundleIndex) && (rec.OKFSpecVersion != "" || rec.OKFLicense != "") {
+					var hdr strings.Builder
+					hdr.WriteString("---\n")
+					if rec.OKFSpecVersion != "" {
+						fmt.Fprintf(&hdr, "okf_version: %q\n", rec.OKFSpecVersion)
+					}
+					if rec.OKFLicense != "" {
+						fmt.Fprintf(&hdr, "license: %q\n", rec.OKFLicense)
+					}
+					if rec.DocTitle != "" {
+						fmt.Fprintf(&hdr, "title: %q\n", rec.DocTitle)
+					}
+					if rec.OKFDescription != "" {
+						fmt.Fprintf(&hdr, "description: %q\n", rec.OKFDescription)
+					}
+					hdr.WriteString("---\n")
+					return []byte(hdr.String()), true
+				}
+				if rec.OKFRole == string(okf.RoleSubIndex) || rec.OKFRole == string(okf.RoleBundleIndex) {
+					return []byte("# index\n"), true
 				}
 			}
 		}
 	}
-	// 4. Fallback: read git tree blob at targetSHA (for unchanged index.md not yet in DocOutlines).
+	// 4. Fallback: read git tree blob at targetSHA for unchanged index.md not in DocOutlines.
 	if repoDir != "" && targetSHA != "" {
 		treePath := idxPath
 		if subdirPrefix != "" {
 			treePath = subdirPrefix + idxPath
 		}
 		if blob, err := gitRunStdout(ctx, repoDir, nil, "cat-file", "-p", targetSHA+":"+treePath); err == nil && len(blob) > 0 {
-			return parseHeader(blob)
+			return blob, true
 		}
 	}
-	return cachedOverlayBundleIndex{}
+	return nil, false
 }
 
 func isRegularGitMode(mode string) bool {
@@ -1076,10 +1064,10 @@ func classifyCommitPathWithPrefix(ctx context.Context, cfg config.Config, repoDi
 }
 
 func buildOverlayFile(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte) *overlayFile {
-	return buildOverlayFileWithOKF(cfg, spec, normPath, raw, okf.BundleInfo{}, false)
+	return buildOverlayFileWithOKF(cfg, spec, normPath, raw, okf.BundleInfo{}, false, nil)
 }
 
-func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte, bundleInfo okf.BundleInfo, inBundle bool) *overlayFile {
+func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, normPath string, raw []byte, bundleInfo okf.BundleInfo, inBundle bool, existsInRepo func(string) bool) *overlayFile {
 	ext, lang, include, reason := cfg.ClassifyRepoFile(normPath)
 	topDir, subDir := overlayTopAndSubDir(normPath)
 	f := &overlayFile{
@@ -1167,7 +1155,7 @@ func buildOverlayFileWithOKF(cfg config.Config, spec store.TextAnalyzerSpec, nor
 			f.OKFAttested = parsedOKF.AttestedDefined
 			if parsedOKF.SupersededBy != "" {
 				f.OKFSupersededBy = parsedOKF.SupersededBy
-				res := okf.ResolveInBundleTarget(bundleInfo.Root, normPath, parsedOKF.SupersededBy, bundleInfo.AllowV02RootFallback(), nil)
+				res := okf.ResolveInBundleTarget(bundleInfo.Root, normPath, parsedOKF.SupersededBy, bundleInfo.AllowV02RootFallback(), existsInRepo)
 				if res.Kind == okf.TargetInBundle && res.RepoRelPath != "" {
 					f.OKFSupersededBy = res.RepoRelPath
 				}
