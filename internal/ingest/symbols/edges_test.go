@@ -155,3 +155,125 @@ int dispatch(void) { return leaf(); }
 		})
 	}
 }
+
+func TestExtractWithEdges_TypeScriptValuePassedClasses(t *testing.T) {
+	src := []byte(`import { UseGuards, Module, Controller, Get } from "@nestjs/common";
+import { AuthGuard, RolesGuard, AdminGuard } from "./guards";
+import type { TypeOnlyGuard, TypeOnlyReturn, TypeArgOnly, CastOnlyType, BaseIface } from "./types";
+
+export const APP_GUARD = "APP_GUARD";
+export const AUTH_PROVIDERS = [AuthGuard, { provide: APP_GUARD, useClass: RolesGuard }];
+
+@Controller("users")
+@UseGuards(AuthGuard)
+export class UsersController {
+  @Get("me")
+  @UseGuards(AdminGuard, RolesGuard)
+  getProfile(moduleRef: any, authGuard: TypeOnlyGuard): TypeOnlyReturn {
+    const token = "auth";
+    const resolved = moduleRef.resolve(AuthGuard);
+    const typed = moduleRef.resolve<TypeArgOnly>(token);
+    const ns = moduleRef.resolve(guards.NamespacedGuard);
+    const cast = (resolved as CastOnlyType);
+    handle(authGuard, APP_GUARD, String, Error, Promise, Map, Object, { PropKeyOnly: 123 }, "StringLiteralOnly");
+    return typed ?? cast ?? ns;
+  }
+}
+
+@Module({
+  controllers: [UsersController],
+  providers: [AuthGuard, { provide: APP_GUARD, useClass: AdminGuard }],
+})
+export class AppModule {}
+
+export class SubAuthGuard extends AuthGuard {}
+
+export interface MyIface extends BaseIface {
+  guard: TypeOnlyGuard;
+}
+
+@BareDecorator
+export class DecoratedService {}
+`)
+
+	_, edges, err := ExtractWithEdges("typescript", "src/users.controller.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+
+	hasCall := func(callerQual, calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == callerQual && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+	hasAnyCallee := func(calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Positive cases: decorator args, DI lookups, provider arrays/objects, extends, bare decorator, namespaced value.
+	wantCalls := []struct {
+		callerQual string
+		calleeName string
+	}{
+		{"UsersController", "AuthGuard"},
+		{"UsersController.getProfile", "AdminGuard"},
+		{"UsersController.getProfile", "RolesGuard"},
+		{"UsersController.getProfile", "AuthGuard"},
+		{"UsersController.getProfile", "NamespacedGuard"},
+		{"AppModule", "UsersController"},
+		{"AppModule", "AuthGuard"},
+		{"AppModule", "AdminGuard"},
+		{"SubAuthGuard", "AuthGuard"},
+		{"DecoratedService", "BareDecorator"},
+		{"src/users.controller.ts", "AuthGuard"},
+		{"src/users.controller.ts", "RolesGuard"},
+	}
+	for _, w := range wantCalls {
+		if !hasCall(w.callerQual, w.calleeName) {
+			t.Errorf("missing expected call edge %s -> %s; edges=%+v", w.callerQual, w.calleeName, edges)
+		}
+	}
+
+	// Verify qualified name on namespaced class reference.
+	foundNamespaced := false
+	for _, e := range edges {
+		if e.Kind == "calls" && e.CalleeName == "NamespacedGuard" && e.CalleeQualifiedName == "guards.NamespacedGuard" {
+			foundNamespaced = true
+			break
+		}
+	}
+	if !foundNamespaced {
+		t.Errorf("expected qualified callee guards.NamespacedGuard, got edges=%+v", edges)
+	}
+
+	// Negative / no-false-positive cases: locals, ALL_CAPS constants, builtins, type-only positions, object keys, strings.
+	for _, forbidden := range []string{
+		"authGuard",
+		"token",
+		"APP_GUARD",
+		"String",
+		"Error",
+		"Promise",
+		"Map",
+		"Object",
+		"TypeOnlyGuard",
+		"TypeOnlyReturn",
+		"TypeArgOnly",
+		"CastOnlyType",
+		"BaseIface",
+		"PropKeyOnly",
+		"StringLiteralOnly",
+	} {
+		if hasAnyCallee(forbidden) {
+			t.Errorf("unexpected false-positive call edge for %q; edges=%+v", forbidden, edges)
+		}
+	}
+}
