@@ -762,11 +762,11 @@ func (e *Engine) buildCommitOverlay(ctx context.Context, cfg config.Config, repo
 				TopDir:     topDir,
 				SubDir:     subDir,
 			}
-			// Preserve bounded frontmatter header (16 KiB) for oversized changed index.md
+			// Preserve bounded frontmatter header for oversized changed index.md
 			// so okf.DiscoverBundleRoots still sees its bundle root metadata.
 			if c.path == "index.md" || strings.HasSuffix(c.path, "/index.md") {
 				if _, cached := overlayIndexHeaders[c.path]; !cached {
-					if hdr, hErr := gitReadBlobPrefixByOID(ctx, repoDir, c.oid, 16*1024); hErr == nil && len(hdr) > 0 {
+					if hdr, hErr := gitReadBlobPrefixByOID(ctx, repoDir, c.oid, okf.MaxFrontmatterBytes+64); hErr == nil && len(hdr) > 0 {
 						overlayIndexHeaders[c.path] = hdr
 					}
 				}
@@ -935,13 +935,14 @@ func (e *Engine) readOverlayBundleIndexHeader(
 			}
 		}
 	}
-	// 4. Fallback: read git tree blob at targetSHA for unchanged index.md not in DocOutlines.
+	// 4. Fallback: read bounded frontmatter prefix of git tree blob at targetSHA
+	// for unchanged index.md not in DocOutlines.
 	if repoDir != "" && targetSHA != "" {
 		treePath := idxPath
 		if subdirPrefix != "" {
 			treePath = subdirPrefix + idxPath
 		}
-		if blob, err := gitRunStdout(ctx, repoDir, nil, "cat-file", "-p", targetSHA+":"+treePath); err == nil && len(blob) > 0 {
+		if blob, err := gitReadBlobPrefixByOID(ctx, repoDir, targetSHA+":"+treePath, okf.MaxFrontmatterBytes+64); err == nil && len(blob) > 0 {
 			return blob, true
 		}
 	}
@@ -1006,7 +1007,7 @@ func (e *Engine) collectBundleAffectingIndexDirs(
 			continue
 		}
 
-		hdr, err := gitReadBlobPrefixByOID(ctx, repoDir, oid, 16*1024)
+		hdr, err := gitReadBlobPrefixByOID(ctx, repoDir, oid, okf.MaxFrontmatterBytes+64)
 		if err != nil {
 			// Fail safe: if header cannot be inspected, treat as bundle-affecting.
 			addDir(dir)
