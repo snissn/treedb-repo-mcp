@@ -329,3 +329,37 @@ export class UsersController {
 		t.Errorf("expected comment-separated method decorator to attribute to UsersController.getProfile; edges=%+v", edges)
 	}
 }
+
+func TestExtractWithEdges_TypeScriptSingleLineClassExtendsAndDecorator(t *testing.T) {
+	src := []byte(`export class AdminGuard extends AuthGuard { canActivate() { return check(); } }
+@UseGuards(RolesGuard) class LocalGuard extends BaseGuard { canActivate() {} }
+@UseGuards(AuditGuard) export class ExportedGuard { canActivate() {} }
+`)
+	_, edges, err := ExtractWithEdges("typescript", "src/single_line.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+	hasCall := func(callerQual, callerKind, calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == callerQual && e.CallerKind == callerKind && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasCall("AdminGuard", "class", "AuthGuard") {
+		t.Errorf("expected single-line extends edge AdminGuard -> AuthGuard (class); edges=%+v", edges)
+	}
+	if hasCall("AdminGuard.canActivate", "method", "AuthGuard") {
+		t.Errorf("extends edge must not attribute to method AdminGuard.canActivate; edges=%+v", edges)
+	}
+	if !hasCall("AdminGuard.canActivate", "method", "check") {
+		t.Errorf("expected body call AdminGuard.canActivate -> check (method); edges=%+v", edges)
+	}
+	if !hasCall("LocalGuard", "class", "RolesGuard") || !hasCall("LocalGuard", "class", "BaseGuard") {
+		t.Errorf("expected single-line non-exported class decorator & extends to attribute to LocalGuard (class); edges=%+v", edges)
+	}
+	if !hasCall("ExportedGuard", "class", "AuditGuard") {
+		t.Errorf("expected single-line exported class decorator to attribute to ExportedGuard (class); edges=%+v", edges)
+	}
+}

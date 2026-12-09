@@ -56,7 +56,8 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 	}
 	isJSTS := langName == "typescript" || langName == "javascript"
 	callers := make([]callerSpan, 0, len(syms))
-	callerByStartLine := make(map[int]int, len(syms))
+	classCallerByStartLine := make(map[int]int, len(syms))
+	methodCallerByStartLine := make(map[int]int, len(syms))
 	for _, s := range syms {
 		if !s.IsDef {
 			continue
@@ -71,8 +72,10 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 				startLine: s.StartLine,
 				endLine:   s.EndLine,
 			})
-			if _, exists := callerByStartLine[s.StartLine]; !exists {
-				callerByStartLine[s.StartLine] = idx
+			if s.Kind == "method" {
+				if _, exists := methodCallerByStartLine[s.StartLine]; !exists {
+					methodCallerByStartLine[s.StartLine] = idx
+				}
 			}
 		case "class":
 			if isJSTS {
@@ -84,8 +87,8 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 					startLine: s.StartLine,
 					endLine:   s.EndLine,
 				})
-				if _, exists := callerByStartLine[s.StartLine]; !exists {
-					callerByStartLine[s.StartLine] = idx
+				if _, exists := classCallerByStartLine[s.StartLine]; !exists {
+					classCallerByStartLine[s.StartLine] = idx
 				}
 			}
 		}
@@ -263,17 +266,31 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 				})
 			}
 		}
+		var classSelfOverride *callerSpan
+		if isJSTS && (typ == "class_declaration" || typ == "abstract_class_declaration") {
+			cLine, _ := nodeLineRange(n)
+			if idx, ok := classCallerByStartLine[cLine]; ok {
+				classSelfOverride = &callers[idx]
+			}
+		}
 		for i := 0; i < n.ChildCount(); i++ {
 			ch := n.Child(i)
 			if ch == nil || !ch.IsNamed() {
 				continue
 			}
+			chType := ch.Type(lang)
 			childOverride := override
+			// Attribute class heritage (`extends_clause`) and direct class-level
+			// `decorator` children explicitly to the containing class so single-line
+			// classes with methods don't misattribute them to a method.
+			if classSelfOverride != nil && (chType == "class_heritage" || chType == "decorator") {
+				childOverride = classSelfOverride
+			}
 			// In tree-sitter-typescript, decorators on exported classes or class methods
 			// often appear as sibling `decorator` nodes immediately preceding the
 			// decorated declaration. Attribute those decorators to the decorated
 			// class/method so callers and multi-hop blast_radius flow through it.
-			if isJSTS && ch.Type(lang) == "decorator" && childOverride == nil {
+			if isJSTS && chType == "decorator" && childOverride == nil {
 				for j := i + 1; j < n.ChildCount(); j++ {
 					sib := n.Child(j)
 					if sib == nil || !sib.IsNamed() {
@@ -283,9 +300,14 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 					if st == "decorator" || st == "comment" {
 						continue
 					}
-					if st == "class_declaration" || st == "abstract_class_declaration" || st == "method_definition" {
-						sLine, _ := nodeLineRange(sib)
-						if idx, ok := callerByStartLine[sLine]; ok {
+					sLine, _ := nodeLineRange(sib)
+					switch st {
+					case "class_declaration", "abstract_class_declaration":
+						if idx, ok := classCallerByStartLine[sLine]; ok {
+							childOverride = &callers[idx]
+						}
+					case "method_definition":
+						if idx, ok := methodCallerByStartLine[sLine]; ok {
 							childOverride = &callers[idx]
 						}
 					}
