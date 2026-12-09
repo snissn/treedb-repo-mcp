@@ -191,7 +191,9 @@ func (s *Service) PruneStaleLeases(_ context.Context, retention time.Duration) (
 	}()
 
 	if needFlush {
-		_ = s.flushUnlocked()
+		if err := s.flushUnlocked(); err != nil {
+			return res, err
+		}
 	}
 	return res, nil
 }
