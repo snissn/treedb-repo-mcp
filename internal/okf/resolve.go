@@ -12,11 +12,12 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 var (
 	reURIScheme  = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
-	reSemiEntity = regexp.MustCompile(`&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});`)
+	reNumEntity  = regexp.MustCompile(`&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});`)
 	cmLinkParser = goldmark.DefaultParser()
 )
 
@@ -260,9 +261,14 @@ func decodeCommonMarkEntities(s string) string {
 	if strings.IndexByte(s, '&') < 0 {
 		return s
 	}
-	// CommonMark §6.2 strictly requires a trailing semicolon on entity/numeric references;
-	// Go's html.UnescapeString also decodes legacy semicolon-less HTML4 entities like &copy.
-	return reSemiEntity.ReplaceAllStringFunc(s, html.UnescapeString)
+	// Named entities: goldmark's exact CommonMark 0.31.2 named entity table
+	// (strictly requires semicolons and preserves unknown names like &copycat;).
+	out := string(util.ResolveEntityNames([]byte(s)))
+	// Numeric character references (&#40;, &#x28;): require semicolon and decode via stdlib html.
+	if strings.Contains(out, "&#") {
+		out = reNumEntity.ReplaceAllStringFunc(out, html.UnescapeString)
+	}
+	return out
 }
 
 // unescapeCommonMarkDest decodes CommonMark §2.4 backslash escapes of ASCII

@@ -329,7 +329,7 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 
 	// 5. CommonMark backslash-escaped punctuation, semicolon-terminated HTML entities (not bare &copy),
 	// indented code blocks, HTML comments, inline-code-wrapped ref defs, and spaced angle-bracketed ref defs.
-	escBody := "See [report](report\\(final\\).md), [sales](sales&amp;costs.md), [lit](a&copy.md), [ref][r], [margin][m], and [fake][codeRef].\n\n<!-- [commented](not-a-link-comment.md) -->\n\n`start\n[codeRef]: fake-code-ref.md\n`\n\n    [indented-code](not-a-link-indented.md)\n\n* List item\n    [list-link](in-list.md)\n\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n[m]: <../metrics/gross margin.md>\n"
+	escBody := "See [report](report\\(final\\).md), [sales](sales&amp;costs.md), [lit](a&copy.md), [unk](sales&copycat;.md), [ref][r], [margin][m], and [fake][codeRef].\n\n<!-- [commented](not-a-link-comment.md) -->\n\n`start\n[codeRef]: fake-code-ref.md\n`\n\n    [indented-code](not-a-link-indented.md)\n\n* List item\n    [list-link](in-list.md)\n\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n[m]: <../metrics/gross margin.md>\n"
 	escDoc := okf.ParseDocument("bundles/adv/concepts/esc.md", "bundles/adv", []byte("---\ntype: Concept\n---\n"+escBody))
 	escEdges, _ := okf.BuildBundleEdges(escDoc, escBody, 3, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
 	gotEsc := make([]string, 0, len(escEdges))
@@ -343,9 +343,11 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 		"bundles/adv/concepts/real.md",
 		"bundles/adv/concepts/report(final).md",
 		"bundles/adv/concepts/sales&costs.md",
+		"bundles/adv/concepts/sales&copycat;.md",
 		"bundles/adv/metrics/gross margin.md",
 	}
 	slices.Sort(gotEsc)
+	slices.Sort(wantEsc)
 	if !slices.Equal(gotEsc, wantEsc) {
 		t.Fatalf("expected CommonMark escape/entity/indented-code/spaced-ref handling, got=%v want=%v", gotEsc, wantEsc)
 	}
