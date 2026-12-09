@@ -130,6 +130,7 @@ func ValidateBundleFS(bundleRootDir string, opts ValidateOptions) (*BundleSummar
 
 	var files []walkedFile
 	existingFiles := make(map[string]struct{})
+	existingDirs := make(map[string]struct{})
 	var fsFindings []Finding
 
 	err = filepath.WalkDir(realRoot, func(fullPath string, d fs.DirEntry, walkErr error) error {
@@ -174,11 +175,12 @@ func ValidateBundleFS(bundleRootDir string, opts ValidateOptions) (*BundleSummar
 				return nil
 			}
 			targetStat, statErr := os.Stat(resolved)
-			if statErr != nil || targetStat.IsDir() {
-				// Do not recurse into symlinked directories to avoid cycles.
+			if statErr != nil || !targetStat.Mode().IsRegular() {
+				// Do not recurse into symlinked directories or read non-regular files (FIFOs, sockets, devices).
 				return nil
 			}
 			existingFiles[relSlash] = struct{}{}
+			recordAncestorDirs(existingDirs, relSlash)
 			files = append(files, walkedFile{
 				relPath:  relSlash,
 				fullPath: resolved,
@@ -188,10 +190,15 @@ func ValidateBundleFS(bundleRootDir string, opts ValidateOptions) (*BundleSummar
 		}
 
 		if d.IsDir() {
+			existingDirs[relSlash] = struct{}{}
+			return nil
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 
 		existingFiles[relSlash] = struct{}{}
+		recordAncestorDirs(existingDirs, relSlash)
 		files = append(files, walkedFile{
 			relPath:  relSlash,
 			fullPath: fullPath,
@@ -267,6 +274,16 @@ func ValidateBundleFS(bundleRootDir string, opts ValidateOptions) (*BundleSummar
 			bodyStartLine = bytes.Count(raw[:parsed.BodyByteOffset], []byte("\n"))
 		}
 
+		// Rebase body-derived log.md findings (E005/W118) to physical file line numbers
+		// when forbidden frontmatter preceded the log body.
+		if parsed.Role == RoleLog && parsed.HasFrontmatter && parsed.FrontmatterErr == nil && bodyStartLine > 0 {
+			for i := range docFindings {
+				if (docFindings[i].Code == "E005" || docFindings[i].Code == "W118") && docFindings[i].Line > 0 {
+					docFindings[i].Line += bodyStartLine
+				}
+			}
+		}
+
 		bundleEdges, edgeFindings := BuildBundleEdges(parsed, body, bodyStartLine, bundleInfo, existsFn)
 		docFindings = append(docFindings, edgeFindings...)
 
@@ -275,6 +292,9 @@ func ValidateBundleFS(bundleRootDir string, opts ValidateOptions) (*BundleSummar
 			res := ResolveInBundleTarget("", parsed.RelPath, parsed.SupersededBy, bundleInfo.AllowV02RootFallback(), existsFn)
 			if res.Kind == TargetInBundle && res.RepoRelPath != "" {
 				supersededTarget = res.RepoRelPath
+			}
+			if NormalizeRelPath(supersededTarget) == parsed.RelPath {
+				supersededTarget = ""
 			}
 		}
 
@@ -296,13 +316,23 @@ func ValidateBundleFS(bundleRootDir string, opts ValidateOptions) (*BundleSummar
 		})
 
 		for _, e := range bundleEdges {
+			targetExists := existsFn(e.TargetPath)
+			if !targetExists {
+				if dirPath, isDir := directoryTargetPath(e.RawTarget, e.TargetPath); isDir {
+					if dirPath == "" {
+						targetExists = true
+					} else if _, ok := existingDirs[dirPath]; ok {
+						targetExists = true
+					}
+				}
+			}
 			edges = append(edges, IndexedEdgeSummary{
 				SourcePath:    e.SourcePath,
 				TargetPath:    e.TargetPath,
 				Kind:          e.Kind,
 				Line:          e.Line,
 				RawTarget:     e.RawTarget,
-				TargetMissing: !existsFn(e.TargetPath),
+				TargetMissing: !targetExists,
 			})
 		}
 	}
@@ -341,6 +371,7 @@ func SummarizeIndexedBundle(
 	}
 
 	docSet := make(map[string]struct{}, len(docs))
+	dirSet := make(map[string]struct{})
 	roleByPath := make(map[string]FileRole, len(docs))
 	supersededEdgeBySource := make(map[string]string)
 
@@ -365,6 +396,7 @@ func SummarizeIndexedBundle(
 		if docPath != "" && d.Role != RoleExcluded {
 			docSet[docPath] = struct{}{}
 			roleByPath[docPath] = d.Role
+			recordAncestorDirs(dirSet, docPath)
 		}
 		if summary.BundleRoot == "" && d.BundleRoot != "" {
 			summary.BundleRoot = NormalizeRelPath(d.BundleRoot)
@@ -433,6 +465,9 @@ func SummarizeIndexedBundle(
 					target = strings.TrimSpace(d.SupersededBy)
 				}
 			}
+			if NormalizeRelPath(target) == docPath {
+				target = ""
+			}
 			superseded = append(superseded, SupersededRedirect{
 				Path:         docPath,
 				SupersededBy: target,
@@ -478,10 +513,23 @@ func SummarizeIndexedBundle(
 			}
 		}
 
-		// Broken link check: TargetMissing AND not in docs AND not confirmed by TargetExists.
+		// Broken link check: TargetMissing AND not in docs AND not confirmed by TargetExists
+		// (allowing directory targets when the target directory exists per OKF §6.1 / §8).
 		if e.TargetMissing {
 			_, inDocs := docSet[dst]
-			if !inDocs && (opts.TargetExists == nil || !opts.TargetExists(dst)) {
+			targetOK := inDocs || (opts.TargetExists != nil && opts.TargetExists(dst))
+			if !targetOK {
+				if dirPath, isDir := directoryTargetPath(e.RawTarget, dst); isDir {
+					if dirPath == "" && len(docSet) > 0 {
+						targetOK = true
+					} else if _, ok := dirSet[dirPath]; ok {
+						targetOK = true
+					} else if opts.TargetExists != nil && opts.TargetExists(dirPath) {
+						targetOK = true
+					}
+				}
+			}
+			if !targetOK {
 				line := e.Line
 				if line <= 0 {
 					line = 1
@@ -617,4 +665,37 @@ func isPathWithinRoot(realRoot, candidate string) bool {
 		return true
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func recordAncestorDirs(dirs map[string]struct{}, relPath string) {
+	for dir := parentDir(relPath); dir != ""; dir = parentDir(dir) {
+		dirs[dir] = struct{}{}
+	}
+}
+
+// directoryTargetPath reports whether rawTarget was a trailing-slash directory link
+// (e.g. "guides/" or "/guides/#top") resolved to "<dir>/index.md" or "index.md",
+// returning the normalized directory path ("guides" or "").
+func directoryTargetPath(rawTarget, resolvedTargetPath string) (string, bool) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">") && len(trimmed) >= 2 {
+		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
+	if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if idx := strings.IndexByte(trimmed, '?'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if !strings.HasSuffix(trimmed, "/") {
+		return "", false
+	}
+	norm := NormalizeRelPath(resolvedTargetPath)
+	if norm == "index.md" {
+		return "", true
+	}
+	if strings.HasSuffix(norm, "/index.md") {
+		return strings.TrimSuffix(norm, "/index.md"), true
+	}
+	return "", false
 }

@@ -3,6 +3,7 @@ package okf_test
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -213,11 +214,11 @@ func TestValidateBundle_AdversarialFindings(t *testing.T) {
 		if res.Conformant {
 			t.Fatalf("expected Conformant=false for log.md E006/E005 errors")
 		}
-		if !hasFinding(res.Findings, okf.LevelError, "E006", "log.md") {
-			t.Errorf("expected E006 error for log.md frontmatter; findings=%+v", res.Findings)
+		if !hasFindingAtLine(res.Findings, okf.LevelError, "E006", "log.md", 1) {
+			t.Errorf("expected E006 error at line 1 for log.md frontmatter; findings=%+v", res.Findings)
 		}
-		if !hasFinding(res.Findings, okf.LevelError, "E005", "log.md") {
-			t.Errorf("expected E005 error for log.md non-ISO heading; findings=%+v", res.Findings)
+		if !hasFindingAtLine(res.Findings, okf.LevelError, "E005", "log.md", 7) {
+			t.Errorf("expected E005 error at physical line 7 for log.md non-ISO heading; findings=%+v", res.Findings)
 		}
 	})
 
@@ -296,15 +297,18 @@ func TestSummarizeIndexedBundleParity(t *testing.T) {
 			// plus a zero-FS asset existence oracle (mirroring TreeDB ColFiles lookup).
 			files := loadFixtureTree(t, bundleDir)
 			assetSet := make(map[string]struct{})
+			mdSet := make(map[string]struct{})
 			var mdPaths []string
 			for rel := range files {
 				if isDotRelPath(rel) {
 					continue
 				}
+				norm := okf.NormalizeRelPath(rel)
 				if filepath.Ext(rel) != ".md" {
-					assetSet[okf.NormalizeRelPath(rel)] = struct{}{}
+					assetSet[norm] = struct{}{}
 					continue
 				}
+				mdSet[norm] = struct{}{}
 				mdPaths = append(mdPaths, rel)
 			}
 			slices.Sort(mdPaths)
@@ -314,8 +318,8 @@ func TestSummarizeIndexedBundleParity(t *testing.T) {
 				if _, ok := assetSet[norm]; ok {
 					return true
 				}
-				_, ok := files[norm]
-				return ok && !isDotRelPath(norm)
+				_, ok := mdSet[norm]
+				return ok
 			}
 
 			bundleInfo := okf.BundleInfo{Root: ""}
@@ -364,10 +368,9 @@ func TestSummarizeIndexedBundleParity(t *testing.T) {
 				})
 
 				for _, e := range bEdges {
-					// Simulate DocEdgeRecord where non-.md assets (not in DocOutlineRecord)
-					// have TargetMissing=true until confirmed by opts.TargetExists.
-					_, targetIsMD := files[e.TargetPath]
-					isMDTarget := targetIsMD && filepath.Ext(e.TargetPath) == ".md"
+					// Simulate DocEdgeRecord where non-.md assets and excluded dot-paths
+					// (not in DocOutlineRecord) have TargetMissing=true until confirmed by opts.TargetExists.
+					_, isMDTarget := mdSet[okf.NormalizeRelPath(e.TargetPath)]
 					edges = append(edges, okf.IndexedEdgeSummary{
 						SourcePath:    e.SourcePath,
 						TargetPath:    e.TargetPath,
@@ -486,6 +489,201 @@ func hasFinding(findings []okf.Finding, level, code, path string) bool {
 		}
 	}
 	return false
+}
+
+func hasFindingAtLine(findings []okf.Finding, level, code, path string, line int) bool {
+	for _, f := range findings {
+		if f.Level == level && f.Code == code && f.Path == path && f.Line == line {
+			return true
+		}
+	}
+	return false
+}
+
+func TestValidateBundle_SkipsNonRegularFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mkfifo not available on windows")
+	}
+	if _, err := exec.LookPath("mkfifo"); err != nil {
+		t.Skip("mkfifo command unavailable")
+	}
+
+	tmp := t.TempDir()
+	writeTestFile(t, filepath.Join(tmp, "index.md"), "---\nokf_version: \"0.3\"\ntitle: FIFO Test\n---\n\n# Index\n")
+	pipePath := filepath.Join(tmp, "hang.md")
+	if out, err := exec.Command("mkfifo", pipePath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo %s: %v (%s)", pipePath, err, string(out))
+	}
+
+	summary, err := okf.ValidateBundleFS(tmp, okf.ValidateOptions{Now: fixedValidateNow})
+	if err != nil {
+		t.Fatalf("ValidateBundleFS(FIFO): %v", err)
+	}
+	if !summary.Conformant || summary.ErrorCount != 0 || summary.WarningCount != 0 {
+		t.Fatalf("expected FIFO to be ignored cleanly, got err=%d warn=%d findings=%+v",
+			summary.ErrorCount, summary.WarningCount, summary.Findings)
+	}
+}
+
+func TestValidateBundle_DirectoryLinkWithoutIndexParity(t *testing.T) {
+	tmp := t.TempDir()
+	indexMD := "---\nokf_version: \"0.3\"\ntitle: Dir Link Test\n---\n\n* [Guides](guides/)\n* [Intro](guides/intro.md)\n"
+	introMD := "---\ntype: Guide\ntitle: Intro\n---\n\nWelcome.\n"
+	writeTestFile(t, filepath.Join(tmp, "index.md"), indexMD)
+	writeTestFile(t, filepath.Join(tmp, "guides", "intro.md"), introMD)
+
+	fsSummary, err := okf.ValidateBundleFS(tmp, okf.ValidateOptions{Now: fixedValidateNow})
+	if err != nil {
+		t.Fatalf("ValidateBundleFS(dir link): %v", err)
+	}
+	if !fsSummary.Conformant || fsSummary.ErrorCount != 0 || fsSummary.WarningCount != 0 || fsSummary.BrokenLinkCount != 0 {
+		t.Fatalf("expected directory link guides/ without guides/index.md to have 0 W116 warnings, got err=%d warn=%d broken=%d findings=%+v",
+			fsSummary.ErrorCount, fsSummary.WarningCount, fsSummary.BrokenLinkCount, fsSummary.Findings)
+	}
+
+	parsedIdx := okf.ParseDocument("index.md", "", []byte(indexMD))
+	parsedIntro := okf.ParseDocument("guides/intro.md", "", []byte(introMD))
+	docs := []okf.IndexedDocSummary{
+		{
+			Path:       parsedIdx.RelPath,
+			Role:       parsedIdx.Role,
+			Title:      parsedIdx.EffectiveTitle,
+			OKFVersion: parsedIdx.OKFSpecVersion,
+			Findings:   parsedIdx.Findings,
+		},
+		{
+			Path:      parsedIntro.RelPath,
+			Role:      parsedIntro.Role,
+			Type:      parsedIntro.Type,
+			Title:     parsedIntro.EffectiveTitle,
+			TrustTier: parsedIntro.TrustTier,
+			Status:    parsedIntro.Status,
+			Findings:  parsedIntro.Findings,
+		},
+	}
+	edges := []okf.IndexedEdgeSummary{
+		{
+			SourcePath:    "index.md",
+			TargetPath:    "guides/index.md",
+			Kind:          okf.EdgeKindIndexLink,
+			Line:          6,
+			RawTarget:     "guides/",
+			TargetMissing: true, // guides/index.md does not exist in DocOutlineRecord
+		},
+		{
+			SourcePath:    "index.md",
+			TargetPath:    "guides/intro.md",
+			Kind:          okf.EdgeKindIndexLink,
+			Line:          7,
+			RawTarget:     "guides/intro.md",
+			TargetMissing: false,
+		},
+	}
+
+	indexedSummary := okf.SummarizeIndexedBundle(docs, edges, okf.ValidateOptions{Now: fixedValidateNow})
+	if !reflect.DeepEqual(indexedSummary, fsSummary) {
+		t.Fatalf("SummarizeIndexedBundle diverged from ValidateBundleFS for directory link:\nindexed: %+v\n     fs: %+v",
+			indexedSummary, fsSummary)
+	}
+}
+
+func TestValidateBundle_SelfSupersededConceptHasEmptyReplacement(t *testing.T) {
+	tmp := t.TempDir()
+	indexMD := "---\nokf_version: \"0.3\"\ntitle: Self Superseded\n---\n\n* [Self](metrics/self.md)\n"
+	selfMD := "---\ntype: Metric\ntitle: Self Metric\nstatus: deprecated\nsuperseded_by: /metrics/self.md\n---\n\nRetired.\n"
+	writeTestFile(t, filepath.Join(tmp, "index.md"), indexMD)
+	writeTestFile(t, filepath.Join(tmp, "metrics", "self.md"), selfMD)
+
+	fsSummary, err := okf.ValidateBundleFS(tmp, okf.ValidateOptions{
+		Now:                  fixedValidateNow,
+		IncludeLifecycleInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("ValidateBundleFS(self-superseded): %v", err)
+	}
+	wantSuperseded := []okf.SupersededRedirect{{Path: "metrics/self.md", SupersededBy: ""}}
+	if !reflect.DeepEqual(fsSummary.Superseded, wantSuperseded) {
+		t.Fatalf("Superseded mismatch:\n got: %+v\nwant: %+v", fsSummary.Superseded, wantSuperseded)
+	}
+
+	parsedIdx := okf.ParseDocument("index.md", "", []byte(indexMD))
+	parsedSelf := okf.ParseDocument("metrics/self.md", "", []byte(selfMD))
+	docs := []okf.IndexedDocSummary{
+		{
+			Path:       parsedIdx.RelPath,
+			Role:       parsedIdx.Role,
+			Title:      parsedIdx.EffectiveTitle,
+			OKFVersion: parsedIdx.OKFSpecVersion,
+		},
+		{
+			Path:         parsedSelf.RelPath,
+			Role:         parsedSelf.Role,
+			Type:         parsedSelf.Type,
+			Title:        parsedSelf.EffectiveTitle,
+			TrustTier:    parsedSelf.TrustTier,
+			Status:       parsedSelf.Status,
+			SupersededBy: parsedSelf.SupersededBy,
+		},
+	}
+	edges := []okf.IndexedEdgeSummary{
+		{
+			SourcePath: "index.md",
+			TargetPath: "metrics/self.md",
+			Kind:       okf.EdgeKindIndexLink,
+			Line:       6,
+			RawTarget:  "metrics/self.md",
+		},
+	}
+	indexedSummary := okf.SummarizeIndexedBundle(docs, edges, okf.ValidateOptions{
+		Now:                  fixedValidateNow,
+		IncludeLifecycleInfo: true,
+	})
+	if !reflect.DeepEqual(indexedSummary, fsSummary) {
+		t.Fatalf("SummarizeIndexedBundle diverged from ValidateBundleFS for self-superseded:\nindexed: %+v\n     fs: %+v",
+			indexedSummary, fsSummary)
+	}
+}
+
+func TestValidateBundle_LinkToHiddenFileBrokenParity(t *testing.T) {
+	tmp := t.TempDir()
+	indexMD := "---\nokf_version: \"0.3\"\ntitle: Hidden Link\n---\n\n* [Secret](.hidden/secret.md)\n"
+	secretMD := "---\ntype: Secret\ntitle: Hidden\n---\n\nExcluded.\n"
+	writeTestFile(t, filepath.Join(tmp, "index.md"), indexMD)
+	writeTestFile(t, filepath.Join(tmp, ".hidden", "secret.md"), secretMD)
+
+	fsSummary, err := okf.ValidateBundleFS(tmp, okf.ValidateOptions{Now: fixedValidateNow})
+	if err != nil {
+		t.Fatalf("ValidateBundleFS(hidden link): %v", err)
+	}
+	if fsSummary.BrokenLinkCount != 1 || !hasFinding(fsSummary.Findings, okf.LevelWarning, "W116", "index.md") {
+		t.Fatalf("expected W116 broken link for .hidden/secret.md, got broken=%d findings=%+v",
+			fsSummary.BrokenLinkCount, fsSummary.Findings)
+	}
+
+	parsedIdx := okf.ParseDocument("index.md", "", []byte(indexMD))
+	docs := []okf.IndexedDocSummary{
+		{
+			Path:       parsedIdx.RelPath,
+			Role:       parsedIdx.Role,
+			Title:      parsedIdx.EffectiveTitle,
+			OKFVersion: parsedIdx.OKFSpecVersion,
+		},
+	}
+	edges := []okf.IndexedEdgeSummary{
+		{
+			SourcePath:    "index.md",
+			TargetPath:    ".hidden/secret.md",
+			Kind:          okf.EdgeKindIndexLink,
+			Line:          6,
+			RawTarget:     ".hidden/secret.md",
+			TargetMissing: true,
+		},
+	}
+	indexedSummary := okf.SummarizeIndexedBundle(docs, edges, okf.ValidateOptions{Now: fixedValidateNow})
+	if !reflect.DeepEqual(indexedSummary, fsSummary) {
+		t.Fatalf("SummarizeIndexedBundle diverged from ValidateBundleFS for hidden link:\nindexed: %+v\n     fs: %+v",
+			indexedSummary, fsSummary)
+	}
 }
 
 func assertFindingsSorted(t *testing.T, findings []okf.Finding) {
