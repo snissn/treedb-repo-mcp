@@ -208,6 +208,7 @@ type ParsedDocument struct {
 	SupersededBy           string
 	StaleAfterRaw          string
 	StaleAfterUnix         int64
+	HasStaleAfter          bool
 	MalformedStaleAfter    bool
 
 	// Attested Computation fields (§10)

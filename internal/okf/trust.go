@@ -138,11 +138,20 @@ func IsCurrentKnowledge(status string) bool {
 //   - Absent `stale_after` (staleAfterUnix == 0 && !malformed) -> false.
 //   - Malformed `stale_after` -> true (MUST NOT be treated as fresh).
 //   - Otherwise `now.Unix() >= staleAfterUnix`.
+//
+// Callers that track pre-epoch or 1970-01-01 timestamps should use IsStaleWithPresence.
 func IsStale(staleAfterUnix int64, malformed bool, now time.Time) bool {
+	return IsStaleWithPresence(staleAfterUnix, staleAfterUnix != 0, malformed, now)
+}
+
+// IsStaleWithPresence evaluates OKF §5.5 staleness with an explicit presence flag
+// so valid pre-epoch (< 1970) and epoch-zero (1970-01-01T00:00:00Z) dates are
+// never confused with absent freshness metadata.
+func IsStaleWithPresence(staleAfterUnix int64, hasStaleAfter, malformed bool, now time.Time) bool {
 	if malformed {
 		return true
 	}
-	if staleAfterUnix <= 0 {
+	if !hasStaleAfter {
 		return false
 	}
 	return now.Unix() >= staleAfterUnix
@@ -153,5 +162,5 @@ func (d *ParsedDocument) IsStale(now time.Time) bool {
 	if d == nil {
 		return false
 	}
-	return IsStale(d.StaleAfterUnix, d.MalformedStaleAfter, now)
+	return IsStaleWithPresence(d.StaleAfterUnix, d.HasStaleAfter, d.MalformedStaleAfter, now)
 }

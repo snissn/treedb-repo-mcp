@@ -479,6 +479,11 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 		doc.Status = "stable"
 	} else {
 		doc.Status = scalarString(statusNode)
+		if doc.Status == "" {
+			// Non-scalar YAML value (e.g. status: [deprecated]) must NOT collapse to
+			// the absent-status sentinel "" which IsCurrentKnowledge treats as stable.
+			doc.Status = "<invalid>"
+		}
 		if !IsKnownStatus(doc.Status) {
 			doc.Findings = append(doc.Findings, Finding{
 				Path:    doc.RelPath,
@@ -508,6 +513,7 @@ func populateConceptMetadata(doc *ParsedDocument, m *yaml.Node, body string) {
 		doc.StaleAfterRaw = rawStale
 		if ts, ok := ParseTimestamp(rawStale); ok {
 			doc.StaleAfterUnix = ts.Unix()
+			doc.HasStaleAfter = true
 		} else {
 			doc.MalformedStaleAfter = true
 			doc.Findings = append(doc.Findings, Finding{

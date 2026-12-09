@@ -38,8 +38,12 @@ func ResolveInBundleTarget(
 	if trimmed == "" {
 		return ResolvedTarget{Kind: TargetEmpty, RawTarget: rawTarget}
 	}
-	// Strip angle brackets used in CommonMark destinations: <path/to/file.md>
+	// Strip angle brackets used in CommonMark destinations: <path/to/my file.md>.
+	// Angle-bracketed destinations are explicitly parsed Markdown paths (may contain
+	// spaces), whereas unbracketed frontmatter strings with spaces are §5.1 scope descriptors.
+	wasAngleBracketed := false
 	if strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">") && len(trimmed) >= 2 {
+		wasAngleBracketed = true
 		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
 	}
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -48,8 +52,9 @@ func ResolveInBundleTarget(
 	if reURIScheme.MatchString(trimmed) || strings.HasPrefix(trimmed, "//") {
 		return ResolvedTarget{Kind: TargetExternal, RawTarget: rawTarget}
 	}
-	// Unencoded spaces or control chars indicate a §5.1 scope descriptor, not a URI path.
-	if strings.ContainsAny(trimmed, " \t\r\n\x00\\") {
+	// Reject control chars/backslashes always; reject spaces only when not an angle-bracketed
+	// CommonMark link destination (preserving §5.1 scope descriptors like "all queries in project X").
+	if strings.ContainsAny(trimmed, "\t\r\n\x00\\") || (!wasAngleBracketed && strings.ContainsRune(trimmed, ' ')) {
 		return ResolvedTarget{Kind: TargetExternal, RawTarget: rawTarget}
 	}
 
@@ -387,7 +392,12 @@ func parseInlineLinkDest(s string, start int) (target string, endParen int, ok b
 		if endAngle < 0 {
 			return "", 0, false
 		}
-		dest = s[i+1 : i+1+endAngle]
+		inner := strings.TrimSpace(s[i+1 : i+1+endAngle])
+		if strings.ContainsRune(inner, ' ') {
+			dest = "<" + inner + ">"
+		} else {
+			dest = inner
+		}
 		i = i + 1 + endAngle + 1
 	} else {
 		destStart := i

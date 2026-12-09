@@ -288,6 +288,32 @@ func TestResolveInBundleTargetAndEdges(t *testing.T) {
 	if v02Res.Kind != okf.TargetInBundle || v02Res.RepoRelPath != "bundles/legacy/tables/orders.md" {
 		t.Fatalf("expected v0.2 root fallback to resolve bundles/legacy/tables/orders.md, got %+v", v02Res)
 	}
+
+	// Verify angle-bracketed space-containing CommonMark link destination resolves in-bundle,
+	// while unbracketed §5.1 scope descriptors with spaces remain TargetExternal.
+	spacedDoc := okf.ParseDocument("bundles/adv/concepts/spaced.md", "bundles/adv", []byte("---\ntype: Concept\nsources:\n  - resource: all queries in BigQuery project X\n---\nSee [margin](<../metrics/gross margin.md>).\n"))
+	spacedEdges, _ := okf.BuildBundleEdges(spacedDoc, "See [margin](<../metrics/gross margin.md>).\n", 5, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
+	if len(spacedEdges) != 1 || spacedEdges[0].TargetPath != "bundles/adv/metrics/gross margin.md" {
+		t.Fatalf("expected angle-bracketed spaced link to resolve in-bundle and scope descriptor to stay external, got %+v", spacedEdges)
+	}
+}
+
+func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
+	now := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	// 1. Non-scalar status must NOT be treated as current knowledge.
+	badStatus := okf.ParseDocument("bad.md", "", []byte("---\ntype: Concept\nstatus: [deprecated]\n---\nBody\n"))
+	if okf.IsCurrentKnowledge(badStatus.Status) {
+		t.Fatalf("non-scalar status must not be treated as current knowledge, got status=%q", badStatus.Status)
+	}
+
+	// 2. Pre-epoch (< 1970) and epoch-zero (1970-01-01) stale_after must evaluate stale, not absent.
+	for _, ts := range []string{"1969-12-31", "1970-01-01"} {
+		d := okf.ParseDocument("old.md", "", []byte("---\ntype: Concept\nstale_after: \""+ts+"\"\n---\nBody\n"))
+		if !d.HasStaleAfter || !d.IsStale(now) {
+			t.Fatalf("stale_after=%s must be detected as present and stale: has=%v unix=%d stale=%v", ts, d.HasStaleAfter, d.StaleAfterUnix, d.IsStale(now))
+		}
+	}
 }
 
 func BenchmarkParseFrontmatter(b *testing.B) {
