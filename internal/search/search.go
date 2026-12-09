@@ -4890,6 +4890,7 @@ type repoChunkDoc struct {
 		OKFStatus         string        `json:"okf_status,omitempty"`
 		OKFTrust          string        `json:"okf_trust,omitempty"`
 		OKFStaleAfter     int64         `json:"okf_stale_after,omitempty"`
+		OKFHasStaleAfter  bool          `json:"okf_has_stale_after,omitempty"`
 		OKFStaleMalformed bool          `json:"okf_stale_malformed,omitempty"`
 		OKFSupersededBy   string        `json:"okf_superseded_by,omitempty"`
 		OKFAttested       bool          `json:"okf_attested,omitempty"`

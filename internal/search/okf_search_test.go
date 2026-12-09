@@ -462,6 +462,23 @@ func TestSearchOKFSingleFileCommitOverlayNestedBundle(t *testing.T) {
 	if h.StartLine < 10 {
 		t.Fatalf("expected frontmatter-stripped 1-based StartLine >= 10, got %d", h.StartLine)
 	}
+
+	// Qualifier-only query with commit-pinned Ref must also verify overlay base stability and stamp snapshot.
+	qualOverlayResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:bundle=knowledge/finance okf:tag=overlay_tag okf:status=draft",
+		Ref:   overlaySHA,
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode qualifier-only overlay OKF: %v", err)
+	}
+	if len(qualOverlayResp.Hits) != 1 || qualOverlayResp.Hits[0].Path != "knowledge/finance/metrics/ebitda.md" {
+		t.Fatalf("expected 1 qualifier-only overlay hit, got %+v", qualOverlayResp.Hits)
+	}
+	if qualOverlayResp.Snapshot == nil || qualOverlayResp.Snapshot.VerifiedCommit != overlaySHA {
+		t.Fatalf("expected stamped VerifiedCommit=%s on qualifier-only overlay response, got %+v", overlaySHA, qualOverlayResp.Snapshot)
+	}
 }
 
 func TestDocGraphOKFZeroFSAndMultiHopPath(t *testing.T) {
@@ -516,3 +533,188 @@ func TestDocGraphOKFZeroFSAndMultiHopPath(t *testing.T) {
 		t.Fatalf("unexpected path hops: %+v", pathResp.PathHops)
 	}
 }
+
+func TestDocGraphOKFBoundedMultiBundleTopK(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	corpusDir := filepath.Join(tmp, "corpus")
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(corpusDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create 3 distinct OKF bundles: gamma, alpha, beta (out of order).
+	for _, b := range []string{"gamma", "alpha", "beta"} {
+		writeFile(b+"/index.md", "---\nokf_version: \"0.3\"\ntitle: "+b+" bundle\nlicense: CC-BY-4.0\n---\n\n# "+b+"\n\n- [Concept A](concepts/a.md)\n")
+		writeFile(b+"/concepts/a.md", "---\ntype: Metric\ntitle: "+b+" A\nstatus: stable\n---\n\n# A\n\nSee [Concept B](./b.md).\n")
+		writeFile(b+"/concepts/b.md", "---\ntype: Policy\ntitle: "+b+" B\nstatus: stable\n---\n\n# B\n\nPolicy body.\n")
+	}
+
+	cfg, err := config.DefaultConfig(corpusDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SourceKind = config.SourceKindCorpus
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+
+	// top_k=1 must return ONLY lexicographically smallest bundle "alpha" with Truncated=true.
+	resp1, err := eng.DocGraph(ctx, search.DocGraphOptions{Mode: "okf", TopK: 1})
+	if err != nil {
+		t.Fatalf("DocGraph mode=okf top_k=1: %v", err)
+	}
+	if !resp1.Truncated || len(resp1.OKFBundles) != 1 {
+		t.Fatalf("expected 1 bundle with Truncated=true, got len=%d truncated=%v", len(resp1.OKFBundles), resp1.Truncated)
+	}
+	if resp1.OKFBundles[0].BundleRoot != "alpha" || resp1.OKFBundles[0].ConceptCount != 2 || resp1.OKFBundles[0].BrokenLinkCount != 0 {
+		t.Fatalf("unexpected top_k=1 bundle summary: %+v", resp1.OKFBundles[0])
+	}
+
+	// top_k=2 must return "alpha", "beta" in deterministic order with Truncated=true.
+	resp2, err := eng.DocGraph(ctx, search.DocGraphOptions{Mode: "okf", TopK: 2})
+	if err != nil {
+		t.Fatalf("DocGraph mode=okf top_k=2: %v", err)
+	}
+	if !resp2.Truncated || len(resp2.OKFBundles) != 2 || resp2.OKFBundles[0].BundleRoot != "alpha" || resp2.OKFBundles[1].BundleRoot != "beta" {
+		t.Fatalf("expected [alpha, beta] truncated=true, got %+v truncated=%v", resp2.OKFBundles, resp2.Truncated)
+	}
+}
+
+func TestSearchOKFQualifierOnlyAuthorAndPageFilters(t *testing.T) {
+	ctx := context.Background()
+	_, eng, _ := openAcmeRetailCorpus(t, nil)
+
+	// page_min=1 must exclude Markdown OKF concepts (StartPage==0), matching text-bearing search.
+	pageResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:   "okf:type=Metric",
+		PageMin: 1,
+		Mode:    "lexical",
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:type=Metric page_min=1: %v", err)
+	}
+	if len(pageResp.Hits) != 0 {
+		t.Fatalf("expected 0 hits when page_min=1 applied to qualifier-only Markdown query, got %d (%+v)", len(pageResp.Hits), pageResp.Hits)
+	}
+
+	// Unmatched author filter must exclude Markdown OKF concepts in both SearchCode & SearchUnified.
+	authCodeResp, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query:  "okf:type=Metric",
+		Author: "nonexistent-author-xyz",
+		Mode:   "lexical",
+		TopK:   10,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:type=Metric author: %v", err)
+	}
+	if len(authCodeResp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for unmatched author on qualifier-only SearchCode, got %d", len(authCodeResp.Hits))
+	}
+
+	authUnifiedResp, err := eng.SearchUnified(ctx, search.UnifiedOptions{
+		Query:   "okf:type=Metric",
+		Author:  "nonexistent-author-xyz",
+		PageMin: 1,
+		Mode:    "lexical",
+		TopK:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchUnified okf:type=Metric author/page_min: %v", err)
+	}
+	if len(authUnifiedResp.Hits) != 0 {
+		t.Fatalf("expected 0 hits for unmatched author/page_min on qualifier-only SearchUnified, got %d", len(authUnifiedResp.Hits))
+	}
+}
+
+func TestSearchOKFEpochZeroStaleAfterPersistence(t *testing.T) {
+	ctx := context.Background()
+	_, eng, _ := openAcmeRetailCorpus(t, map[string]string{
+		"metrics/epoch-zero.md": strings.Join([]string{
+			"---",
+			"type: Metric",
+			"title: Epoch Zero Stale Metric",
+			"tags: [epoch-zero-tag]",
+			"status: stable",
+			"stale_after: \"1970-01-01T00:00:00Z\"",
+			"---",
+			"",
+			"# Epoch Zero Stale Metric",
+			"",
+			"Unique sentinel token epoch_zero_stale_sentinel.",
+		}, "\n") + "\n",
+	})
+
+	// 1. Text search without okf:fresh returns hit with OKFStale == true.
+	res, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "epoch_zero_stale_sentinel",
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode epoch_zero_stale_sentinel: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Path != "metrics/epoch-zero.md" || !res.Hits[0].OKFStale {
+		t.Fatalf("expected metrics/epoch-zero.md with OKFStale=true, got %+v", res.Hits)
+	}
+
+	// 2. okf:fresh excludes it in both text-bearing and qualifier-only queries.
+	freshText, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:fresh epoch_zero_stale_sentinel",
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:fresh text: %v", err)
+	}
+	if len(freshText.Hits) != 0 {
+		t.Fatalf("expected okf:fresh text query to exclude epoch-zero stale concept, got %+v", freshText.Hits)
+	}
+
+	freshQualOnly, err := eng.SearchCode(ctx, search.CodeOptions{
+		Query: "okf:tag=epoch-zero-tag okf:fresh",
+		Mode:  "lexical",
+		TopK:  5,
+	})
+	if err != nil {
+		t.Fatalf("SearchCode okf:fresh qualifier-only: %v", err)
+	}
+	if len(freshQualOnly.Hits) != 0 {
+		t.Fatalf("expected okf:fresh qualifier-only query to exclude epoch-zero stale concept, got %+v", freshQualOnly.Hits)
+	}
+
+	// 3. doc_graph(mode="okf") counts it in StaleCount and emits I201.
+	dg, err := eng.DocGraph(ctx, search.DocGraphOptions{Mode: "okf", TopK: 10})
+	if err != nil {
+		t.Fatalf("DocGraph mode=okf: %v", err)
+	}
+	if len(dg.OKFBundles) != 1 || dg.OKFBundles[0].StaleCount < 1 {
+		t.Fatalf("expected StaleCount >= 1 for epoch-zero stale_after, got %+v", dg.OKFBundles)
+	}
+	foundI201 := false
+	for _, f := range dg.OKFBundles[0].Findings {
+		if f.Code == "I201" && f.Path == "metrics/epoch-zero.md" {
+			foundI201 = true
+			break
+		}
+	}
+	if !foundI201 {
+		t.Fatalf("expected I201 finding for metrics/epoch-zero.md, got findings=%+v", dg.OKFBundles[0].Findings)
+	}
+}
+

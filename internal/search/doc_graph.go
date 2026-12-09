@@ -797,8 +797,12 @@ func (e *Engine) docGraphOKF(ctx context.Context, normPath string, topK int, res
 		return bKey == filterBundle || strings.HasPrefix(bKey, filterBundle+"/")
 	}
 
-	docsByBundle := make(map[string][]okf.IndexedDocSummary)
-	bundleByDocPath := make(map[string]string)
+	// Pass 1: stream DocOutlines keeping ONLY a bounded set of at most topK
+	// lexicographically smallest distinct bundle keys (O(topK) strings in heap,
+	// never materializing full-corpus docs/edges before applying topK).
+	selectedBundles := make([]string, 0, max(topK, 1))
+	selectedSet := make(map[string]struct{}, max(topK, 1))
+	truncated := false
 
 	if err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
 		if err := ctx.Err(); err != nil {
@@ -815,78 +819,157 @@ func (e *Engine) docGraphOKF(ctx context.Context, normPath string, topK int, res
 		if !matchesBundleFilter(bKey) {
 			return nil
 		}
-		bundleRoot := bKey
-		if bundleRoot == "." {
-			bundleRoot = ""
+		if _, exists := selectedSet[bKey]; exists {
+			return nil
 		}
-		docsByBundle[bKey] = append(docsByBundle[bKey], okf.IndexedDocSummary{
-			Path:                rec.Path,
-			BundleRoot:          bundleRoot,
-			Role:                okf.FileRole(rec.OKFRole),
-			Type:                rec.OKFType,
-			Title:               rec.DocTitle,
-			TrustTier:           okf.TrustTier(rec.OKFTrust),
-			Status:              rec.OKFStatus,
-			SupersededBy:        rec.OKFSupersededBy,
-			StaleAfterUnix:      rec.OKFStaleAfter,
-			HasStaleAfter:       rec.OKFStaleAfter != 0,
-			MalformedStaleAfter: rec.OKFStaleMalformed,
-			OKFVersion:          rec.OKFSpecVersion,
-			Findings:            rec.OKFFindings,
-		})
-		bundleByDocPath[rec.Path] = bKey
+		if topK <= 0 || len(selectedBundles) < topK {
+			selectedBundles = append(selectedBundles, bKey)
+			selectedSet[bKey] = struct{}{}
+			return nil
+		}
+		truncated = true
+		maxIdx := 0
+		for i := 1; i < len(selectedBundles); i++ {
+			if selectedBundles[i] > selectedBundles[maxIdx] {
+				maxIdx = i
+			}
+		}
+		if bKey < selectedBundles[maxIdx] {
+			delete(selectedSet, selectedBundles[maxIdx])
+			selectedBundles[maxIdx] = bKey
+			selectedSet[bKey] = struct{}{}
+		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 
-	edgesByBundle := make(map[string][]okf.IndexedEdgeSummary, len(docsByBundle))
-	if e.store.DocEdges != nil && len(bundleByDocPath) > 0 {
-		if err := doccodec.ForEachJSON(e.store.DocEdges, 4096, func(_, raw []byte) error {
+	sort.Strings(selectedBundles)
+
+	var edgeReader *doccodec.Reader
+	if e.store.DocEdges != nil && len(selectedBundles) > 0 {
+		var rErr error
+		edgeReader, rErr = doccodec.NewReader(e.store.DocEdges)
+		if rErr != nil {
+			return nil, rErr
+		}
+		defer edgeReader.Close()
+	}
+
+	// Pass 2: summarize ONE selected bundle at a time so only a single bundle's
+	// working doc/edge slices reside in memory at once.
+	now := time.Now().UTC()
+	bundles := make([]okf.BundleSummary, 0, len(selectedBundles))
+	for _, bKey := range selectedBundles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		bundleRoot := bKey
+		if bundleRoot == "." {
+			bundleRoot = ""
+		}
+
+		var bundleDocs []okf.IndexedDocSummary
+		bundleDocPaths := make(map[string]struct{})
+		if err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var edge storedDocEdge
-			if decodeStoredDocEdge(raw, &edge) != nil {
+			var rec storedDocOutline
+			if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
 				return nil
 			}
-			if !okf.IsOKFEdgeKind(edge.Kind) {
+			if rec.OKFRole == "" && rec.OKFBundle == "" {
 				return nil
 			}
-			bKey, ok := bundleByDocPath[edge.SourcePath]
-			if !ok {
+			if normalizeOKFBundleFilter(rec.OKFBundle) != bKey {
 				return nil
 			}
-			edgesByBundle[bKey] = append(edgesByBundle[bKey], okf.IndexedEdgeSummary{
-				SourcePath:    edge.SourcePath,
-				TargetPath:    edge.TargetKey,
-				Kind:          edge.Kind,
-				Line:          edge.Page,
-				RawTarget:     edge.Excerpt,
-				TargetMissing: edge.TargetMissing,
+			bundleDocs = append(bundleDocs, okf.IndexedDocSummary{
+				Path:                rec.Path,
+				BundleRoot:          bundleRoot,
+				Role:                okf.FileRole(rec.OKFRole),
+				Type:                rec.OKFType,
+				Title:               rec.DocTitle,
+				TrustTier:           okf.TrustTier(rec.OKFTrust),
+				Status:              rec.OKFStatus,
+				SupersededBy:        rec.OKFSupersededBy,
+				StaleAfterUnix:      rec.OKFStaleAfter,
+				HasStaleAfter:       rec.OKFHasStaleAfter || rec.OKFStaleAfter != 0,
+				MalformedStaleAfter: rec.OKFStaleMalformed,
+				OKFVersion:          rec.OKFSpecVersion,
+				Findings:            rec.OKFFindings,
 			})
+			bundleDocPaths[rec.Path] = struct{}{}
 			return nil
 		}); err != nil {
 			return nil, err
 		}
-	}
 
-	bundleKeys := make([]string, 0, len(docsByBundle))
-	for k := range docsByBundle {
-		bundleKeys = append(bundleKeys, k)
-	}
-	sort.Strings(bundleKeys)
+		var bundleEdges []okf.IndexedEdgeSummary
+		if e.store.DocEdges != nil && len(bundleDocPaths) > 0 {
+			appendEdge := func(edge storedDocEdge) {
+				if !okf.IsOKFEdgeKind(edge.Kind) {
+					return
+				}
+				if _, ok := bundleDocPaths[edge.SourcePath]; !ok {
+					return
+				}
+				bundleEdges = append(bundleEdges, okf.IndexedEdgeSummary{
+					SourcePath:    edge.SourcePath,
+					TargetPath:    edge.TargetKey,
+					Kind:          edge.Kind,
+					Line:          edge.Page,
+					RawTarget:     edge.Excerpt,
+					TargetMissing: edge.TargetMissing,
+				})
+			}
 
-	truncated := false
-	if topK > 0 && len(bundleKeys) > topK {
-		bundleKeys = bundleKeys[:topK]
-		truncated = true
-	}
+			if bKey != "." && edgeReader != nil {
+				prefix := bKey + "/"
+				upper := bKey + "0" // '/' (0x2f) + 1 == '0' (0x30)
+				scanned := 0
+				_, err := e.store.DocEdges.ScanBorrowedDocumentsByIndexRange("source_path", collections.IndexRangeOptions{
+					Lower: collections.IndexRangeBound{Value: prefix, Inclusive: true},
+					Upper: collections.IndexRangeBound{Value: upper, Inclusive: false},
+					Limit: math.MaxInt,
+				}, func(doc collections.BorrowedDocumentRecord) (bool, error) {
+					if scanned&63 == 0 {
+						if cErr := ctx.Err(); cErr != nil {
+							return false, cErr
+						}
+					}
+					scanned++
+					jsonDoc, mErr := edgeReader.JSON(doc.Document)
+					if mErr != nil || len(jsonDoc) == 0 {
+						return true, nil
+					}
+					var edge storedDocEdge
+					if decodeStoredDocEdge(jsonDoc, &edge) == nil {
+						appendEdge(edge)
+					}
+					return true, nil
+				})
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				if err := doccodec.ForEachJSON(e.store.DocEdges, 4096, func(_, raw []byte) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					var edge storedDocEdge
+					if decodeStoredDocEdge(raw, &edge) == nil {
+						appendEdge(edge)
+					}
+					return nil
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
 
-	now := time.Now().UTC()
-	bundles := make([]okf.BundleSummary, 0, len(bundleKeys))
-	for _, bKey := range bundleKeys {
-		sum := okf.SummarizeIndexedBundle(docsByBundle[bKey], edgesByBundle[bKey], okf.ValidateOptions{
+		sum := okf.SummarizeIndexedBundle(bundleDocs, bundleEdges, okf.ValidateOptions{
 			Now:          now,
 			TargetExists: resolver.pathExists,
 			MaxItems:     okf.DefaultMaxValidateItems,

@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -397,7 +398,7 @@ func populateRepoHitOKFMeta(h *Hit, d *repoChunkDoc, nowUnix int64) {
 		d.Meta.OKFTrust,
 		d.Meta.OKFStatus,
 		d.Meta.OKFStaleAfter,
-		d.Meta.OKFStaleAfter != 0,
+		d.Meta.OKFHasStaleAfter || d.Meta.OKFStaleAfter != 0,
 		d.Meta.OKFStaleMalformed,
 		d.Meta.OKFSupersededBy,
 		nowUnix,
@@ -440,20 +441,16 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 		return Response{}, errors.New("page_max must be >= page_min")
 	}
 
-	var ov *commitOverlay
-	if preResolvedOv != nil || strings.TrimSpace(opts.Ref) != "" {
-		if preResolvedOv != nil {
-			ov = preResolvedOv
-		} else {
-			var ovErr error
-			ov, ovErr = e.resolveCommitOverlay(ctx, opts.Ref)
-			if ovErr != nil {
-				return Response{}, ovErr
-			}
-		}
+	authorFilter := strings.ToLower(strings.TrimSpace(opts.Author))
+	hasPageFilter := opts.PageMin > 0 || opts.PageMax > 0
+	hasPDFMetaFilter := authorFilter != "" || hasPageFilter
+
+	hasOverlayReq := preResolvedOv != nil || strings.TrimSpace(opts.Ref) != ""
+	maxAttempts := 1
+	if hasOverlayReq {
+		maxAttempts = 2
 	}
 
-	nowUnix := time.Now().UTC().Unix()
 	topDirFilter := normalizeTopDirFilter(opts.TopDir)
 	subDirFilter := normalizeTopDirFilter(opts.SubDir)
 	extFilter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opts.Ext), "."))
@@ -494,6 +491,19 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 		return true
 	}
 
+	matchesPDFMetaFilters := func(h Hit) bool {
+		if authorFilter != "" && !strings.Contains(strings.ToLower(h.Author), authorFilter) {
+			return false
+		}
+		if opts.PageMin > 0 && (h.StartPage <= 0 || max(h.EndPage, h.StartPage) < opts.PageMin) {
+			return false
+		}
+		if opts.PageMax > 0 && (h.StartPage <= 0 || h.StartPage > opts.PageMax) {
+			return false
+		}
+		return true
+	}
+
 	type okfCandidate struct {
 		path       string
 		trustRank  int
@@ -502,219 +512,273 @@ func (e *Engine) searchCodeOKFQualifiersOnly(
 		overlay    *overlayFile
 	}
 
-	var candidates []okfCandidate
-	evaluated := 0
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var ov *commitOverlay
+		if hasOverlayReq {
+			ov = preResolvedOv
+			if ov == nil || attempt > 0 {
+				var ovErr error
+				ov, ovErr = e.resolveCommitOverlay(ctx, opts.Ref)
+				if ovErr != nil {
+					return Response{}, ovErr
+				}
+			}
+			if ov != nil && !ov.isFastPath() && hasPDFMetaFilter {
+				includeHTML := e.store != nil && e.store.Config().EffectiveIndexRichDocs()
+				if docPath, hasChangedDoc := ov.firstChangedStructuredDoc(includeHTML); hasChangedDoc {
+					refLabel := strings.TrimSpace(opts.Ref)
+					if refLabel == "" {
+						refLabel = ov.TargetSHA
+					}
+					return Response{}, fmt.Errorf(
+						"commit-pinned ref failed closed: page/author filters cannot be served for ref %q because document %q changed relative to indexed commit %s",
+						refLabel, docPath, ov.BaseSHA,
+					)
+				}
+			}
+		}
 
-	if e.store != nil && e.store.DocOutlines != nil {
-		err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			var rec storedDocOutline
-			if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
-				return nil
-			}
-			if rec.OKFRole != string(okf.RoleConcept) {
-				return nil
-			}
-			if ov != nil && !ov.isFastPath() {
-				if _, masked := ov.MaskedPaths[rec.Path]; masked {
+		nowUnix := time.Now().UTC().Unix()
+		var candidates []okfCandidate
+		evaluated := 0
+
+		if e.store != nil && e.store.DocOutlines != nil {
+			err := doccodec.ForEachJSON(e.store.DocOutlines, 4096, func(_, raw []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				var rec storedDocOutline
+				if decodeStoredDocOutline(raw, &rec) != nil || rec.Path == "" {
 					return nil
 				}
-			}
-			evaluated++
-			ext := strings.TrimPrefix(strings.ToLower(path.Ext(rec.Path)), ".")
-			lang := "markdown"
-			if !matchesPathFilters(rec.Path, ext, lang) {
+				if rec.OKFRole != string(okf.RoleConcept) {
+					return nil
+				}
+				if ov != nil && !ov.isFastPath() {
+					if _, masked := ov.MaskedPaths[rec.Path]; masked {
+						return nil
+					}
+				}
+				evaluated++
+				ext := strings.TrimPrefix(strings.ToLower(path.Ext(rec.Path)), ".")
+				lang := "markdown"
+				if !matchesPathFilters(rec.Path, ext, lang) {
+					return nil
+				}
+				if hasPageFilter && rec.PageCount <= 0 {
+					return nil
+				}
+				if authorFilter != "" && !strings.Contains(strings.ToLower(rec.DocAuthor), authorFilter) {
+					return nil
+				}
+				if !okfQ.matchesMetadata(
+					true,
+					rec.OKFBundle,
+					rec.OKFType,
+					rec.OKFTags,
+					rec.OKFTrust,
+					rec.OKFStatus,
+					rec.OKFStaleAfter,
+					rec.OKFHasStaleAfter || rec.OKFStaleAfter != 0,
+					rec.OKFStaleMalformed,
+					nowUnix,
+				) {
+					return nil
+				}
+				candidates = append(candidates, okfCandidate{
+					path:       rec.Path,
+					trustRank:  okf.TrustRank(okf.TrustTier(rec.OKFTrust)),
+					statusRank: okfStatusRank(rec.OKFStatus),
+					outline:    rec,
+				})
 				return nil
-			}
-			if !okfQ.matchesMetadata(
-				true,
-				rec.OKFBundle,
-				rec.OKFType,
-				rec.OKFTags,
-				rec.OKFTrust,
-				rec.OKFStatus,
-				rec.OKFStaleAfter,
-				rec.OKFStaleAfter != 0,
-				rec.OKFStaleMalformed,
-				nowUnix,
-			) {
-				return nil
-			}
-			candidates = append(candidates, okfCandidate{
-				path:       rec.Path,
-				trustRank:  okf.TrustRank(okf.TrustTier(rec.OKFTrust)),
-				statusRank: okfStatusRank(rec.OKFStatus),
-				outline:    rec,
 			})
-			return nil
+			if err != nil {
+				return Response{}, err
+			}
+		}
+
+		if ov != nil && !ov.isFastPath() && !hasPDFMetaFilter {
+			for _, f := range ov.Files {
+				if f == nil || f.Status != "indexed" || !f.OKFIsConcept || len(f.Chunks) == 0 {
+					continue
+				}
+				evaluated++
+				if !matchesPathFilters(f.Path, f.Ext, f.Lang) {
+					continue
+				}
+				if !okfQ.matchesMetadata(
+					true,
+					f.OKFBundle,
+					f.OKFType,
+					f.OKFTags,
+					f.OKFTrust,
+					f.OKFStatus,
+					f.OKFStaleAfter,
+					f.OKFHasStaleAfter,
+					f.OKFStaleMalformed,
+					nowUnix,
+				) {
+					continue
+				}
+				candidates = append(candidates, okfCandidate{
+					path:       f.Path,
+					trustRank:  okf.TrustRank(okf.TrustTier(f.OKFTrust)),
+					statusRank: okfStatusRank(f.OKFStatus),
+					overlay:    f,
+				})
+			}
+		}
+
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].trustRank != candidates[j].trustRank {
+				return candidates[i].trustRank > candidates[j].trustRank
+			}
+			if candidates[i].statusRank != candidates[j].statusRank {
+				return candidates[i].statusRank > candidates[j].statusRank
+			}
+			return candidates[i].path < candidates[j].path
 		})
-		if err != nil {
-			return Response{}, err
-		}
-	}
 
-	if ov != nil && !ov.isFastPath() {
-		for _, f := range ov.Files {
-			if f == nil || f.Status != "indexed" || !f.OKFIsConcept || len(f.Chunks) == 0 {
+		repoSpec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+		hits := make([]Hit, 0, min(len(candidates), max(topK, 1)))
+		truncated := false
+		for _, cand := range candidates {
+			if topK > 0 && len(hits) >= topK {
+				truncated = true
+				break
+			}
+			var h Hit
+			if cand.overlay != nil {
+				ch := cand.overlay.Chunks[0]
+				ord := ch.ChunkOrdinal
+				h = Hit{
+					ID:           ch.ID,
+					Source:       "repo",
+					ScoreKind:    "okf_filter",
+					Title:        ch.Title,
+					Path:         ch.Path,
+					Ext:          ch.Ext,
+					Lang:         ch.Lang,
+					Heading:      ch.Heading,
+					StartLine:    ch.StartLine,
+					EndLine:      ch.EndLine,
+					ChunkOrdinal: &ord,
+					ChunkCount:   ch.ChunkCount,
+				}
+				populateHitOKFFields(
+					&h,
+					true,
+					cand.overlay.OKFBundle,
+					cand.overlay.OKFType,
+					cand.overlay.OKFTags,
+					cand.overlay.OKFTrust,
+					cand.overlay.OKFStatus,
+					cand.overlay.OKFStaleAfter,
+					cand.overlay.OKFHasStaleAfter,
+					cand.overlay.OKFStaleMalformed,
+					cand.overlay.OKFSupersededBy,
+					nowUnix,
+				)
+				if hasPDFMetaFilter && !matchesPDFMetaFilters(h) {
+					continue
+				}
+				ovDF := df
+				ovDF.enclosing = ov.enclosingSpan
+				applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, "", repoSpec, ovDF)
+				hits = append(hits, h)
 				continue
 			}
-			evaluated++
-			if !matchesPathFilters(f.Path, f.Ext, f.Lang) {
-				continue
-			}
-			if !okfQ.matchesMetadata(
-				true,
-				f.OKFBundle,
-				f.OKFType,
-				f.OKFTags,
-				f.OKFTrust,
-				f.OKFStatus,
-				f.OKFStaleAfter,
-				f.OKFHasStaleAfter,
-				f.OKFStaleMalformed,
-				nowUnix,
-			) {
-				continue
-			}
-			candidates = append(candidates, okfCandidate{
-				path:       f.Path,
-				trustRank:  okf.TrustRank(okf.TrustTier(f.OKFTrust)),
-				statusRank: okfStatusRank(f.OKFStatus),
-				overlay:    f,
-			})
-		}
-	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].trustRank != candidates[j].trustRank {
-			return candidates[i].trustRank > candidates[j].trustRank
-		}
-		if candidates[i].statusRank != candidates[j].statusRank {
-			return candidates[i].statusRank > candidates[j].statusRank
-		}
-		return candidates[i].path < candidates[j].path
-	})
-
-	truncated := false
-	if topK > 0 && len(candidates) > topK {
-		candidates = candidates[:topK]
-		truncated = true
-	}
-
-	repoSpec := e.store.TextAnalyzerFor(e.store.RepoChunks)
-	hits := make([]Hit, 0, len(candidates))
-	for i, cand := range candidates {
-		if cand.overlay != nil {
-			ch := cand.overlay.Chunks[0]
-			ord := ch.ChunkOrdinal
-			h := Hit{
-				ID:           ch.ID,
-				Source:       "repo",
-				Rank:         i + 1,
-				Score:        float64(len(candidates) - i),
-				ScoreKind:    "okf_filter",
-				Title:        ch.Title,
-				Path:         ch.Path,
-				Ext:          ch.Ext,
-				Lang:         ch.Lang,
-				Heading:      ch.Heading,
-				StartLine:    ch.StartLine,
-				EndLine:      ch.EndLine,
-				ChunkOrdinal: &ord,
-				ChunkCount:   ch.ChunkCount,
-			}
-			populateHitOKFFields(
-				&h,
-				true,
-				cand.overlay.OKFBundle,
-				cand.overlay.OKFType,
-				cand.overlay.OKFTags,
-				cand.overlay.OKFTrust,
-				cand.overlay.OKFStatus,
-				cand.overlay.OKFStaleAfter,
-				cand.overlay.OKFHasStaleAfter,
-				cand.overlay.OKFStaleMalformed,
-				cand.overlay.OKFSupersededBy,
-				nowUnix,
-			)
-			ovDF := df
-			ovDF.enclosing = ov.enclosingSpan
-			applyHitBodyFormat(&h, ch.Body, ch.StartLine, ch.Path, "", repoSpec, ovDF)
-			hits = append(hits, h)
-			continue
-		}
-
-		parentID := store.EncodeParentID(cand.path)
-		chunkID := chunking.ChildDocumentID(parentID, 0)
-		var d repoChunkDoc
-		var gotChunk bool
-		if e.store != nil && e.store.RepoChunks != nil {
-			if rawChunk, gErr := doccodec.GetJSON(e.store.RepoChunks, []byte(chunkID)); gErr == nil && len(rawChunk) > 0 {
-				if decodeRepoChunkDoc(rawChunk, &d) == nil {
-					gotChunk = true
+			parentID := store.EncodeParentID(cand.path)
+			chunkID := chunking.ChildDocumentID(parentID, 0)
+			var d repoChunkDoc
+			var gotChunk bool
+			if e.store != nil && e.store.RepoChunks != nil {
+				if rawChunk, gErr := doccodec.GetJSON(e.store.RepoChunks, []byte(chunkID)); gErr == nil && len(rawChunk) > 0 {
+					if decodeRepoChunkDoc(rawChunk, &d) == nil {
+						gotChunk = true
+					}
 				}
 			}
+
+			ord := 0
+			h = Hit{
+				ID:           chunkID,
+				Source:       "repo",
+				ScoreKind:    "okf_filter",
+				Path:         cand.path,
+				Ext:          strings.TrimPrefix(strings.ToLower(path.Ext(cand.path)), "."),
+				Lang:         "markdown",
+				ChunkOrdinal: &ord,
+			}
+			if gotChunk {
+				h.Title = d.Title
+				h.Ext = d.Meta.Ext
+				h.Lang = d.Meta.Lang
+				h.Heading = d.Heading
+				h.StartLine = d.Meta.StartLine
+				h.EndLine = d.Meta.EndLine
+				h.ChunkCount = d.Meta.ChunkCount
+				h.UpdatedAt = formatUnix(d.Meta.UpdatedAt)
+				populateRepoHitPDFMeta(&h, &d)
+				populateRepoHitOKFMeta(&h, &d, nowUnix)
+				if hasPDFMetaFilter && !matchesPDFMetaFilters(h) {
+					continue
+				}
+				applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, "", repoSpec, df)
+			} else {
+				h.Title = cand.outline.DocTitle
+				h.Author = cand.outline.DocAuthor
+				h.StartLine = 1
+				h.EndLine = 1
+				populateHitOKFFields(
+					&h,
+					true,
+					cand.outline.OKFBundle,
+					cand.outline.OKFType,
+					cand.outline.OKFTags,
+					cand.outline.OKFTrust,
+					cand.outline.OKFStatus,
+					cand.outline.OKFStaleAfter,
+					cand.outline.OKFHasStaleAfter || cand.outline.OKFStaleAfter != 0,
+					cand.outline.OKFStaleMalformed,
+					cand.outline.OKFSupersededBy,
+					nowUnix,
+				)
+				if hasPDFMetaFilter && !matchesPDFMetaFilters(h) {
+					continue
+				}
+			}
+			hits = append(hits, h)
 		}
 
-		ord := 0
-		h := Hit{
-			ID:           chunkID,
-			Source:       "repo",
-			Rank:         i + 1,
-			Score:        float64(len(candidates) - i),
-			ScoreKind:    "okf_filter",
-			Path:         cand.path,
-			Ext:          strings.TrimPrefix(strings.ToLower(path.Ext(cand.path)), "."),
-			Lang:         "markdown",
-			ChunkOrdinal: &ord,
+		if ov != nil && !e.verifyOverlayBaseStable(ov) {
+			if attempt == 0 && preResolvedOv == nil {
+				continue
+			}
+			return Response{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
 		}
-		if gotChunk {
-			h.Title = d.Title
-			h.Ext = d.Meta.Ext
-			h.Lang = d.Meta.Lang
-			h.Heading = d.Heading
-			h.StartLine = d.Meta.StartLine
-			h.EndLine = d.Meta.EndLine
-			h.ChunkCount = d.Meta.ChunkCount
-			h.UpdatedAt = formatUnix(d.Meta.UpdatedAt)
-			populateRepoHitOKFMeta(&h, &d, nowUnix)
-			applyHitBodyFormat(&h, d.Body, d.Meta.StartLine, d.Path, "", repoSpec, df)
-		} else {
-			h.Title = cand.outline.DocTitle
-			h.StartLine = 1
-			h.EndLine = 1
-			populateHitOKFFields(
-				&h,
-				true,
-				cand.outline.OKFBundle,
-				cand.outline.OKFType,
-				cand.outline.OKFTags,
-				cand.outline.OKFTrust,
-				cand.outline.OKFStatus,
-				cand.outline.OKFStaleAfter,
-				cand.outline.OKFStaleAfter != 0,
-				cand.outline.OKFStaleMalformed,
-				cand.outline.OKFSupersededBy,
-				nowUnix,
-			)
-		}
-		hits = append(hits, h)
-	}
 
-	snap := e.currentSnapshot()
-	if ov != nil {
-		snap = ov.stampSnapshot(snap)
+		for i := range hits {
+			hits[i].Rank = i + 1
+			hits[i].Score = float64(len(hits) - i)
+		}
+
+		snap := e.currentSnapshot()
+		if ov != nil {
+			snap = ov.stampSnapshot(snap)
+		}
+		resp := Response{
+			Query:     opts.Query,
+			Mode:      "lexical",
+			ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
+			Snapshot:  snap,
+			Stats:     buildResultStats(hits, evaluated, 0, max(0, evaluated-len(hits)), truncated, false),
+			Hits:      hits,
+		}
+		projectResponseForMode(&resp, df)
+		return resp, nil
 	}
-	resp := Response{
-		Query:     opts.Query,
-		Mode:      "lexical",
-		ElapsedMs: float64(time.Since(start).Microseconds()) / 1000.0,
-		Snapshot:  snap,
-		Stats:     buildResultStats(hits, evaluated, 0, max(0, evaluated-len(hits)), truncated, false),
-		Hits:      hits,
-	}
-	projectResponseForMode(&resp, df)
-	return resp, nil
+	return Response{}, errors.New("commit-pinned ref failed closed: base index changed concurrently during query; retry")
 }

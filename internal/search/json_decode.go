@@ -187,6 +187,8 @@ func decodeRepoChunkDoc(data []byte, doc *repoChunkDoc) error {
 						doc.Meta.OKFTrust, mErr = jsoncodec.String(mv, mdt, &scratch)
 					case "okf_stale_after":
 						doc.Meta.OKFStaleAfter, mErr = jsoncodec.Int64(mv, mdt)
+					case "okf_has_stale_after":
+						doc.Meta.OKFHasStaleAfter, mErr = jsoncodec.Bool(mv, mdt)
 					case "okf_stale_malformed":
 						doc.Meta.OKFStaleMalformed, mErr = jsoncodec.Bool(mv, mdt)
 					case "okf_superseded_by":
@@ -744,6 +746,7 @@ type storedDocOutline struct {
 	OKFStatus         string
 	OKFTrust          string
 	OKFStaleAfter     int64
+	OKFHasStaleAfter  bool
 	OKFStaleMalformed bool
 	OKFSupersededBy   string
 	OKFAttested       bool
@@ -888,6 +891,8 @@ func decodeStoredDocOutline(data []byte, out *storedDocOutline) error {
 			out.OKFTrust, err = jsoncodec.String(val, dt, &scratch)
 		case "okf_stale_after":
 			out.OKFStaleAfter, err = jsoncodec.Int64(val, dt)
+		case "okf_has_stale_after":
+			out.OKFHasStaleAfter, err = jsoncodec.Bool(val, dt)
 		case "okf_stale_malformed":
 			out.OKFStaleMalformed, err = jsoncodec.Bool(val, dt)
 		case "okf_superseded_by":
