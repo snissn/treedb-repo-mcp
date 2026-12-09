@@ -48,6 +48,7 @@ type IndexedDocSummary struct {
 	SupersededBy        string    `json:"superseded_by,omitempty"`
 	StaleAfterRaw       string    `json:"stale_after_raw,omitempty"`
 	StaleAfterUnix      int64     `json:"stale_after_unix,omitempty"`
+	HasStaleAfter       bool      `json:"has_stale_after,omitempty"`
 	MalformedStaleAfter bool      `json:"malformed_stale_after,omitempty"`
 	OKFVersion          string    `json:"okf_version,omitempty"`
 	Findings            []Finding `json:"findings,omitempty"`
@@ -288,6 +289,7 @@ func ValidateBundleFS(bundleRootDir string, opts ValidateOptions) (*BundleSummar
 			SupersededBy:        supersededTarget,
 			StaleAfterRaw:       parsed.StaleAfterRaw,
 			StaleAfterUnix:      parsed.StaleAfterUnix,
+			HasStaleAfter:       parsed.HasStaleAfter,
 			MalformedStaleAfter: parsed.MalformedStaleAfter,
 			OKFVersion:          parsed.OKFSpecVersion,
 			Findings:            docFindings,
@@ -403,9 +405,10 @@ func SummarizeIndexedBundle(
 		summary.ByStatus[status]++
 
 		// Dynamic stale_after evaluation (§5.5).
+		hasStaleAfter := d.HasStaleAfter || d.StaleAfterUnix != 0 || strings.TrimSpace(d.StaleAfterRaw) != ""
 		if d.MalformedStaleAfter {
 			summary.StaleCount++
-		} else if d.StaleAfterUnix > 0 && now.Unix() >= d.StaleAfterUnix {
+		} else if IsStaleWithPresence(d.StaleAfterUnix, hasStaleAfter, false, now) {
 			summary.StaleCount++
 			staleLabel := strings.TrimSpace(d.StaleAfterRaw)
 			if staleLabel == "" {

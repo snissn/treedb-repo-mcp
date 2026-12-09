@@ -357,6 +357,7 @@ func TestSummarizeIndexedBundleParity(t *testing.T) {
 					SupersededBy:        parsed.SupersededBy, // intentionally raw frontmatter value to test normalization parity
 					StaleAfterRaw:       parsed.StaleAfterRaw,
 					StaleAfterUnix:      parsed.StaleAfterUnix,
+					HasStaleAfter:       parsed.HasStaleAfter,
 					MalformedStaleAfter: parsed.MalformedStaleAfter,
 					OKFVersion:          parsed.OKFSpecVersion,
 					Findings:            docFindings,
@@ -391,6 +392,88 @@ func TestSummarizeIndexedBundleParity(t *testing.T) {
 			if !reflect.DeepEqual(indexedSummary, fsSummary) {
 				t.Fatalf("SummarizeIndexedBundle diverged from ValidateBundleFS:\nindexed: %+v\n     fs: %+v",
 					indexedSummary, fsSummary)
+			}
+		})
+	}
+}
+
+func TestValidateBundle_NonPositiveEpochStaleAfter(t *testing.T) {
+	cases := []struct {
+		name       string
+		staleAfter string
+		wantUnix   int64
+	}{
+		{name: "EpochZeroDate", staleAfter: "1970-01-01", wantUnix: 0},
+		{name: "PreEpochTimestamp", staleAfter: "1969-12-31T00:00:00Z", wantUnix: -86400},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			indexMD := "---\nokf_version: \"0.3\"\ntitle: Epoch Stale Test\n---\n\n* [Legacy](legacy.md)\n"
+			conceptMD := "---\ntype: Metric\ntitle: Legacy Metric\nstale_after: \"" + tc.staleAfter + "\"\n---\n\nOld metric.\n"
+			writeTestFile(t, filepath.Join(tmp, "index.md"), indexMD)
+			writeTestFile(t, filepath.Join(tmp, "legacy.md"), conceptMD)
+
+			fsSummary, err := okf.ValidateBundleFS(tmp, okf.ValidateOptions{Now: fixedValidateNow})
+			if err != nil {
+				t.Fatalf("ValidateBundleFS(%s): %v", tc.name, err)
+			}
+			if !fsSummary.Conformant || fsSummary.ErrorCount != 0 || fsSummary.WarningCount != 0 {
+				t.Fatalf("expected conformant with 0 errors/warnings, got err=%d warn=%d findings=%+v",
+					fsSummary.ErrorCount, fsSummary.WarningCount, fsSummary.Findings)
+			}
+			if fsSummary.StaleCount != 1 {
+				t.Fatalf("expected StaleCount=1 for stale_after=%q, got %d", tc.staleAfter, fsSummary.StaleCount)
+			}
+			if fsSummary.InfoCount != 1 || !hasFinding(fsSummary.Findings, okf.LevelInfo, "I201", "legacy.md") {
+				t.Fatalf("expected I201 info finding for legacy.md, got info=%d findings=%+v",
+					fsSummary.InfoCount, fsSummary.Findings)
+			}
+
+			// Verify zero-FS SummarizeIndexedBundle matches ValidateBundleFS 1:1.
+			parsedIdx := okf.ParseDocument("index.md", "", []byte(indexMD))
+			parsedConcept := okf.ParseDocument("legacy.md", "", []byte(conceptMD))
+			if !parsedConcept.HasStaleAfter || parsedConcept.StaleAfterUnix != tc.wantUnix {
+				t.Fatalf("unexpected parsed stale_after: has=%v unix=%d want=%d",
+					parsedConcept.HasStaleAfter, parsedConcept.StaleAfterUnix, tc.wantUnix)
+			}
+			docs := []okf.IndexedDocSummary{
+				{
+					Path:       parsedIdx.RelPath,
+					Role:       parsedIdx.Role,
+					Title:      parsedIdx.EffectiveTitle,
+					OKFVersion: parsedIdx.OKFSpecVersion,
+					Findings:   parsedIdx.Findings,
+				},
+				{
+					Path:                parsedConcept.RelPath,
+					Role:                parsedConcept.Role,
+					Type:                parsedConcept.Type,
+					Title:               parsedConcept.EffectiveTitle,
+					TrustTier:           parsedConcept.TrustTier,
+					Status:              parsedConcept.Status,
+					StaleAfterRaw:       parsedConcept.StaleAfterRaw,
+					StaleAfterUnix:      parsedConcept.StaleAfterUnix,
+					HasStaleAfter:       parsedConcept.HasStaleAfter,
+					MalformedStaleAfter: parsedConcept.MalformedStaleAfter,
+					Findings:            parsedConcept.Findings,
+				},
+			}
+			edges := []okf.IndexedEdgeSummary{
+				{
+					SourcePath: "index.md",
+					TargetPath: "legacy.md",
+					Kind:       okf.EdgeKindIndexLink,
+					Line:       6,
+					RawTarget:  "legacy.md",
+				},
+			}
+
+			indexedSummary := okf.SummarizeIndexedBundle(docs, edges, okf.ValidateOptions{Now: fixedValidateNow})
+			if !reflect.DeepEqual(indexedSummary, fsSummary) {
+				t.Fatalf("SummarizeIndexedBundle diverged from ValidateBundleFS for %s:\nindexed: %+v\n     fs: %+v",
+					tc.name, indexedSummary, fsSummary)
 			}
 		})
 	}
