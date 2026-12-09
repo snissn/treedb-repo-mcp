@@ -327,8 +327,9 @@ func TestCodexRegression_MalformedStatusAndPreEpochStaleAfter(t *testing.T) {
 		t.Fatalf("non-scalar generated.at must fail closed to unverified, got %q", badGenAt.TrustTier)
 	}
 
-	// 5. CommonMark backslash-escaped punctuation, HTML entities, indented code blocks, and spaced angle-bracketed ref defs.
-	escBody := "See [report](report\\(final\\).md), [sales](sales&amp;costs.md), [ref][r], and [margin][m].\n\n    [indented-code](not-a-link-indented.md)\n\n* List item\n    [list-link](in-list.md)\n\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n[m]: <../metrics/gross margin.md>\n"
+	// 5. CommonMark backslash-escaped punctuation, HTML entities, indented code blocks, HTML comments,
+	// inline-code-wrapped ref defs, and spaced angle-bracketed ref defs (via goldmark CommonMark AST).
+	escBody := "See [report](report\\(final\\).md), [sales](sales&amp;costs.md), [ref][r], [margin][m], and [fake][codeRef].\n\n<!-- [commented](not-a-link-comment.md) -->\n\n`start\n[codeRef]: fake-code-ref.md\n`\n\n    [indented-code](not-a-link-indented.md)\n\n* List item\n    [list-link](in-list.md)\n\n`multiline\n[ignored](not-a-link.md)\n` and [after](real.md).\n\n[r]: q1&#40;rev&#41;.md\n[m]: <../metrics/gross margin.md>\n"
 	escDoc := okf.ParseDocument("bundles/adv/concepts/esc.md", "bundles/adv", []byte("---\ntype: Concept\n---\n"+escBody))
 	escEdges, _ := okf.BuildBundleEdges(escDoc, escBody, 3, okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
 	gotEsc := make([]string, 0, len(escEdges))
