@@ -67,6 +67,7 @@ type RepoFileMeta struct {
 	DocCitationsVersion      string    `json:"doc_citations_version,omitempty"`
 	DocEdgeCount             int       `json:"doc_edge_count,omitempty"`
 	OKFVersion               string    `json:"okf_version,omitempty"`
+	OKFBundleContext         string    `json:"okf_bundle_context,omitempty"`
 }
 
 // RepoSyncStats reports the delta applied by one SyncRepo or SyncRepoPaths call.
@@ -1941,10 +1942,12 @@ func syncFileList(
 		}
 		isOKFManaged := lang == "markdown" && (inBundle || okf.HasLeadingFrontmatterDelimiter(raw))
 		wantOKFVer := ""
+		wantOKFBundleCtx := ""
 		if isOKFManaged {
 			wantOKFVer = okf.ExtractVersion
+			wantOKFBundleCtx = okfBundleContextKey(inBundle, bundleInfo)
 		}
-		okfMatches := prev.OKFVersion == wantOKFVer
+		okfMatches := prev.OKFVersion == wantOKFVer && prev.OKFBundleContext == wantOKFBundleCtx
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared && okfMatches {
 			if symbolsMatch && edgesMatch && contractsMatch && docCitationsMatch {
 				return processedRepoFile{norm: norm, unchanged: true}
@@ -2249,6 +2252,7 @@ func syncFileList(
 			EmbedFingerprint: wantEmbedFP,
 			ChunkConfig:      wantChunkCfg,
 			OKFVersion:       wantOKFVer,
+			OKFBundleContext: wantOKFBundleCtx,
 		}
 		if hasSymbols {
 			meta.SymbolsVersion = symbols.SymbolsVersion
@@ -2299,13 +2303,17 @@ func syncFileList(
 				}
 				var citeEdges []DocEdgeRecord
 				selfIDs, citeEdges = ExtractDocCitations(norm, outlineTitle, []DocCitationPage{{PageNum: 1, Text: chunkText}})
-				for _, ce := range citeEdges {
-					if ce.Kind != DocEdgeKindPath {
-						docEdges = append(docEdges, ce)
-					}
+				if bodyByteOffset > 0 {
+					fmExternal := ExtractExternalDocCitations(norm, text[:bodyByteOffset], selfIDs)
+					docEdges = appendUniqueExternalDocEdges(docEdges, fmExternal)
 				}
+				docEdges = appendUniqueExternalDocEdges(docEdges, citeEdges)
 			} else {
 				selfIDs, docEdges = ExtractDocCitations(norm, outlineTitle, []DocCitationPage{{PageNum: 1, Text: chunkText}})
+				if bodyByteOffset > 0 {
+					fmExternal := ExtractExternalDocCitations(norm, text[:bodyByteOffset], selfIDs)
+					docEdges = appendUniqueExternalDocEdges(docEdges, fmExternal)
+				}
 			}
 			if len(docEdges) > MaxDocEdgesPerDocument {
 				docEdges = docEdges[:MaxDocEdgesPerDocument]
@@ -2858,6 +2866,35 @@ func extractDocumentTitle(normPath, lang, text string) string {
 		}
 	}
 	return filepath.Base(normPath)
+}
+
+func okfBundleContextKey(inBundle bool, info okf.BundleInfo) string {
+	if !inBundle {
+		return "standalone"
+	}
+	return "bundle:" + info.CanonicalBundleKey() + "|" + strings.TrimSpace(info.OKFVersion)
+}
+
+func appendUniqueExternalDocEdges(dst, extra []DocEdgeRecord) []DocEdgeRecord {
+	if len(extra) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst))
+	for _, e := range dst {
+		seen[e.Kind+"\x00"+e.TargetKey] = struct{}{}
+	}
+	for _, e := range extra {
+		if e.Kind == DocEdgeKindPath {
+			continue
+		}
+		k := e.Kind + "\x00" + e.TargetKey
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		dst = append(dst, e)
+	}
+	return dst
 }
 
 func formatOKFIndexTitle(title, typ, description string, tags []string) string {

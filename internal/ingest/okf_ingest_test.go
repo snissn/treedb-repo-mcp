@@ -553,3 +553,175 @@ func TestIngestOKFGitRepoMultiBundleLineOffsetsSyncRepoPathsAndLifecycle(t *test
 		t.Fatalf("expected OKFVersion=\"\" after removing frontmatter, got %q", gotVer)
 	}
 }
+
+func TestIngestOKFBundleContextInvalidationOnAncestorIndexChange(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start WITHOUT bundles/c/index.md so bundles/c/metrics/m.md is standalone.
+	writeTestFile(t, repoDir, "bundles/c/tables/t.md", []byte("---\ntype: Table\ntitle: T\n---\n# T\n"))
+	writeTestFile(t, repoDir, "bundles/c/metrics/m.md", []byte(strings.Join([]string{
+		"---",
+		"type: Metric",
+		"title: M",
+		"sources:",
+		"  - resource: tables/t.md", // v0.2 bare root-relative fallback target
+		"---",
+		"# M",
+		"See [T](/tables/t.md).",
+		"",
+	}, "\n")))
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "okf-ctx-db")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	chunks1 := loadChunksForPath(t, st, "bundles/c/metrics/m.md")
+	if len(chunks1) != 1 || chunks1[0].Meta.OKFBundle != "." {
+		t.Fatalf("expected standalone bundle '.', got %+v", chunks1)
+	}
+
+	// 1. Add ancestor bundles/c/index.md with okf_version: "0.2" WITHOUT touching m.md.
+	writeTestFile(t, repoDir, "bundles/c/index.md", []byte("---\nokf_version: \"0.2\"\ntitle: Bundle C\n---\n# Bundle C\n"))
+	st2, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo after adding index.md: %v", err)
+	}
+	if st2.FilesIndexed < 3 {
+		t.Fatalf("expected index.md + child concepts to re-index, got stats=%+v", st2)
+	}
+	chunks2 := loadChunksForPath(t, st, "bundles/c/metrics/m.md")
+	if len(chunks2) != 1 || chunks2[0].Meta.OKFBundle != "bundles/c" {
+		t.Fatalf("expected m.md re-indexed with OKFBundle=bundles/c, got %+v", chunks2)
+	}
+	edges2 := loadDocEdgesForSource(t, st, "bundles/c/metrics/m.md")
+	foundV02Fallback := false
+	for _, e := range edges2 {
+		if e.Kind == okf.EdgeKindSource && e.TargetKey == "bundles/c/tables/t.md" && !e.TargetMissing {
+			foundV02Fallback = true
+		}
+	}
+	if !foundV02Fallback {
+		t.Fatalf("expected v0.2 root fallback edge to bundles/c/tables/t.md, got %+v", edges2)
+	}
+
+	// 2. Bump bundles/c/index.md from okf_version: "0.2" -> "0.3" WITHOUT touching m.md.
+	writeTestFile(t, repoDir, "bundles/c/index.md", []byte("---\nokf_version: \"0.3\"\ntitle: Bundle C\n---\n# Bundle C\n"))
+	st3, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo after bumping index.md okf_version: %v", err)
+	}
+	if st3.FilesIndexed < 3 {
+		t.Fatalf("expected child concepts to re-index on okf_version bump, got stats=%+v", st3)
+	}
+	// Under v0.3, bare `tables/t.md` from `metrics/m.md` no longer falls back to bundle root.
+	edges3 := loadDocEdgesForSource(t, st, "bundles/c/metrics/m.md")
+	for _, e := range edges3 {
+		if e.Kind == okf.EdgeKindSource && e.TargetKey == "bundles/c/tables/t.md" {
+			t.Fatalf("v0.3 should not use v0.2 bare root fallback for tables/t.md: %+v", edges3)
+		}
+	}
+
+	// 3. No-op sync must re-index 0 files.
+	stNoop, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("noop SyncRepo: %v", err)
+	}
+	if stNoop.FilesIndexed != 0 {
+		t.Fatalf("expected 0 files indexed on no-op sync, got %+v", stNoop)
+	}
+
+	// 4. Remove bundles/c/index.md WITHOUT touching m.md -> m.md must revert to standalone.
+	if err := os.Remove(filepath.Join(repoDir, "bundles/c/index.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo after removing index.md: %v", err)
+	}
+	chunks4 := loadChunksForPath(t, st, "bundles/c/metrics/m.md")
+	if len(chunks4) != 1 || chunks4[0].Meta.OKFBundle != "." {
+		t.Fatalf("expected m.md reverted to standalone '.', got %+v", chunks4)
+	}
+}
+
+func TestIngestOKFPreservesFrontmatterExternalCitations(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTestFile(t, repoDir, "bundle/index.md", []byte("---\nokf_version: \"0.3\"\ntitle: Research Bundle\n---\n# Research\n"))
+	writeTestFile(t, repoDir, "bundle/tables/orders.md", []byte("---\ntype: Table\ntitle: Orders\n---\n# Orders\n"))
+	writeTestFile(t, repoDir, "bundle/metrics/model.md", []byte(strings.Join([]string{
+		"---",
+		"type: Metric",
+		"title: Attribution Model",
+		"sources:",
+		"  - resource: /tables/orders.md",
+		"  - resource: https://arxiv.org/abs/2401.12345",
+		"  - resource: https://doi.org/10.1000/fm.99",
+		"  - resource: https://arxiv.org/abs/1706.03762",
+		"---",
+		"# Attribution Model",
+		"Uses [Orders](/tables/orders.md) and cites arXiv:1706.03762 in the body too.",
+		"",
+	}, "\n")))
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(t.TempDir(), "okf-fm-ext-db")
+	cfg.DisableGitHub = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	chunks := loadChunksForPath(t, st, "bundle/metrics/model.md")
+	if len(chunks) != 1 || strings.Contains(chunks[0].Body, "2401.12345") {
+		t.Fatalf("frontmatter should remain stripped from chunk body: %+v", chunks)
+	}
+
+	edges := loadDocEdgesForSource(t, st, "bundle/metrics/model.md")
+	counts := make(map[string]int, len(edges))
+	for _, e := range edges {
+		if e.Kind == ingest.DocEdgeKindPath {
+			t.Fatalf("unexpected cites_path edge duplicating OKF edges: %+v", e)
+		}
+		counts[e.Kind+"|"+e.TargetKey]++
+	}
+	for _, want := range []string{
+		ingest.DocEdgeKindArXiv + "|arxiv:2401.12345",
+		ingest.DocEdgeKindDOI + "|doi:10.1000/fm.99",
+		ingest.DocEdgeKindArXiv + "|arxiv:1706.03762",
+		okf.EdgeKindSource + "|bundle/tables/orders.md",
+		okf.EdgeKindLink + "|bundle/tables/orders.md",
+	} {
+		if counts[want] != 1 {
+			t.Fatalf("edge %q count = %d, want 1 (all edges: %+v)", want, counts[want], edges)
+		}
+	}
+}

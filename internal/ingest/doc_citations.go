@@ -282,6 +282,88 @@ func ExtractDocCitations(sourcePath, docTitle string, pages []DocCitationPage) (
 	return selfIDs, edges
 }
 
+// ExtractExternalDocCitations extracts external identifier citations (arXiv,
+// DOI, RFC — excluding relative path citations) from a text block such as
+// stripped YAML frontmatter without treating entries in the block as self-IDs.
+func ExtractExternalDocCitations(sourcePath, rawText string, selfIDs []string) []DocEdgeRecord {
+	normSource := normalizeCorpusRelPath(sourcePath)
+	if normSource == "" {
+		return nil
+	}
+	text := sanitizeUTF8(rawText)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	selfSet := make(map[string]struct{}, len(selfIDs))
+	for _, id := range selfIDs {
+		selfSet[id] = struct{}{}
+	}
+	type edgeKey struct {
+		target string
+		kind   string
+	}
+	seen := make(map[edgeKey]DocEdgeRecord)
+	addEdge := func(targetKey, kind string, matchStart, matchEnd int) {
+		if targetKey == "" || kind == "" {
+			return
+		}
+		if _, isSelf := selfSet[targetKey]; isSelf {
+			return
+		}
+		k := edgeKey{target: targetKey, kind: kind}
+		if _, exists := seen[k]; exists {
+			return
+		}
+		seen[k] = DocEdgeRecord{
+			SourcePath: normSource,
+			TargetKey:  targetKey,
+			Kind:       kind,
+			Page:       1,
+			Excerpt:    extractCitationExcerpt(text, matchStart, matchEnd),
+		}
+	}
+	for _, m := range reArXivCite.FindAllStringSubmatchIndex(text, -1) {
+		rawID := text[m[2]:m[3]]
+		if canon, ok := canonicalizeArXivID(rawID); ok {
+			addEdge(canon, DocEdgeKindArXiv, m[0], m[1])
+		}
+	}
+	for _, m := range reDOICite.FindAllStringSubmatchIndex(text, -1) {
+		rawDOI := text[m[2]:m[3]]
+		if canon, ok := canonicalizeDOI(rawDOI); ok {
+			addEdge(canon, DocEdgeKindDOI, m[0], m[1])
+		}
+	}
+	for _, m := range reRFCCite.FindAllStringSubmatchIndex(text, -1) {
+		var rawNum string
+		if m[2] >= 0 && m[3] > m[2] {
+			rawNum = text[m[2]:m[3]]
+		} else if m[4] >= 0 && m[5] > m[4] {
+			rawNum = text[m[4]:m[5]]
+		}
+		if canon, ok := canonicalizeRFC(rawNum); ok {
+			addEdge(canon, DocEdgeKindRFC, m[0], m[1])
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	edges := make([]DocEdgeRecord, 0, len(seen))
+	for _, e := range seen {
+		edges = append(edges, e)
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].Kind != edges[j].Kind {
+			return edges[i].Kind < edges[j].Kind
+		}
+		return edges[i].TargetKey < edges[j].TargetKey
+	})
+	if len(edges) > MaxDocEdgesPerDocument {
+		edges = edges[:MaxDocEdgesPerDocument]
+	}
+	return edges
+}
+
 func buildPendingDocEdgeDocs(parentID string, edges []DocEdgeRecord) ([]pendingDocEdge, error) {
 	if len(edges) == 0 {
 		return nil, nil
