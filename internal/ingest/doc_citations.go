@@ -20,7 +20,7 @@ import (
 const (
 	// DocCitationsVersion tracks the extraction schema/logic version on RepoFileMeta
 	// so existing stores cleanly backfill doc_edges + doc_outlines.doc_ids.
-	DocCitationsVersion = "v1"
+	DocCitationsVersion = "v2"
 
 	// MaxDocEdgesPerDocument caps outgoing citation edges stored per document.
 	MaxDocEdgesPerDocument = 512
@@ -37,12 +37,13 @@ const (
 // DocEdgeRecord is persisted in TreeDB's doc_edges collection (TemplateV1)
 // with deterministic child ID chunking.ChildDocumentID(parentID, i).
 type DocEdgeRecord struct {
-	ChunkParent string `json:"chunk_parent"`
-	SourcePath  string `json:"source_path"`
-	TargetKey   string `json:"target_key"`
-	Kind        string `json:"kind"`
-	Page        int    `json:"page,omitempty"`
-	Excerpt     string `json:"excerpt,omitempty"`
+	ChunkParent   string `json:"chunk_parent"`
+	SourcePath    string `json:"source_path"`
+	TargetKey     string `json:"target_key"`
+	Kind          string `json:"kind"`
+	Page          int    `json:"page,omitempty"`
+	Excerpt       string `json:"excerpt,omitempty"`
+	TargetMissing bool   `json:"target_missing,omitempty"`
 }
 
 // DocCitationPage provides one 1-based page of text for citation extraction.
