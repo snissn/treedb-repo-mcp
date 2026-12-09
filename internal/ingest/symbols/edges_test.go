@@ -277,3 +277,21 @@ export class DecoratedService {}
 		}
 	}
 }
+
+func TestExtractWithEdges_TypeScriptSingleLineClassPrefersMethodCaller(t *testing.T) {
+	src := []byte(`export class Worker { run() { doWork(); } }
+`)
+	_, edges, err := ExtractWithEdges("typescript", "src/worker.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+	for _, e := range edges {
+		if e.Kind == "calls" && e.CalleeName == "doWork" {
+			if e.CallerQualifiedName != "Worker.run" || e.CallerKind != "method" {
+				t.Fatalf("expected single-line class call to attribute to method Worker.run, got caller=%q kind=%q", e.CallerQualifiedName, e.CallerKind)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing expected call edge Worker.run -> doWork; edges=%+v", edges)
+}

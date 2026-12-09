@@ -101,7 +101,7 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 				continue
 			}
 			span := c.endLine - c.startLine
-			if bestIdx < 0 || span < bestSpan {
+			if bestIdx < 0 || span < bestSpan || (span == bestSpan && callers[bestIdx].kind == "class" && c.kind != "class") {
 				bestIdx = i
 				bestSpan = span
 			}
