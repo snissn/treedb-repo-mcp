@@ -1,0 +1,317 @@
+package okf_test
+
+import (
+	"bytes"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/treedb-repo-mcp/internal/okf"
+)
+
+func loadFixtureTree(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		files[filepath.ToSlash(rel)] = raw
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return files
+}
+
+func TestAcmeRetailFixtureInventory(t *testing.T) {
+	files := loadFixtureTree(t, filepath.Join("testdata", "acme_retail"))
+	if len(files) != 18 {
+		t.Fatalf("expected 18 files in testdata/acme_retail (viz.html excluded), got %d", len(files))
+	}
+	if _, hasViz := files["viz.html"]; hasViz {
+		t.Fatal("viz.html must not be vendored in testdata/acme_retail")
+	}
+
+	var concepts, indexes, logs, assets int
+	types := make(map[string]int)
+	for rel, raw := range files {
+		doc := okf.ParseDocument(rel, "", raw)
+		for _, f := range doc.Findings {
+			if f.Level == okf.LevelError || f.Level == okf.LevelWarning {
+				t.Errorf("unexpected %s finding on acme_retail/%s: [%s] %s", f.Level, rel, f.Code, f.Message)
+			}
+		}
+		switch doc.Role {
+		case okf.RoleConcept:
+			concepts++
+			types[doc.Type]++
+		case okf.RoleBundleIndex, okf.RoleSubIndex:
+			indexes++
+		case okf.RoleLog:
+			logs++
+		case okf.RoleAsset:
+			assets++
+		default:
+			t.Errorf("unexpected role %q for acme_retail/%s", doc.Role, rel)
+		}
+	}
+
+	if concepts != 9 || indexes != 7 || logs != 1 || assets != 1 {
+		t.Fatalf("unexpected inventory: concepts=%d indexes=%d logs=%d assets=%d", concepts, indexes, logs, assets)
+	}
+	if types["Metric"] != 3 || types["Attested Computation"] != 2 || types["Policy"] != 2 || types["BigQuery Table"] != 1 || types["Skill"] != 1 {
+		t.Fatalf("unexpected type counts: %+v", types)
+	}
+
+	// Verify unquoted !!timestamp parsing, trust tier, and attestation on revenue-ytd.md.
+	revDoc := okf.ParseDocument("computations/revenue-ytd.md", "", files["computations/revenue-ytd.md"])
+	if !revDoc.AttestedDefined {
+		t.Fatal("expected revenue-ytd.md AttestedDefined=true")
+	}
+	if revDoc.TrustTier != okf.TrustHumanReviewed {
+		t.Fatalf("expected revenue-ytd.md TrustTier=human_reviewed, got %q", revDoc.TrustTier)
+	}
+	if !revDoc.HasInlineComputationFence {
+		t.Fatal("expected revenue-ytd.md HasInlineComputationFence=true")
+	}
+	if revDoc.IsStale(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatal("expected revenue-ytd.md to be fresh on 2026-11-01")
+	}
+	if !revDoc.IsStale(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatal("expected revenue-ytd.md to be stale on 2027-01-01")
+	}
+
+	// Verify deprecated metric & superseded_by edge.
+	legDoc := okf.ParseDocument("metrics/gross-margin-legacy.md", "", files["metrics/gross-margin-legacy.md"])
+	if legDoc.Status != "deprecated" || okf.IsCurrentKnowledge(legDoc.Status) {
+		t.Fatalf("expected deprecated status, got %q", legDoc.Status)
+	}
+	edges, ef := okf.BuildBundleEdges(legDoc, string(files["metrics/gross-margin-legacy.md"][legDoc.BodyByteOffset:]), 0, okf.BundleInfo{OKFVersion: "0.3"}, nil)
+	if len(ef) != 0 {
+		t.Fatalf("unexpected edge findings: %+v", ef)
+	}
+	hasSuperseded := false
+	for _, e := range edges {
+		if e.Kind == okf.EdgeKindSupersededBy && e.TargetPath == "metrics/gross-margin.md" {
+			hasSuperseded = true
+		}
+	}
+	if !hasSuperseded {
+		t.Fatalf("expected okf_superseded_by edge to metrics/gross-margin.md, got %+v", edges)
+	}
+}
+
+func TestParseDocument_AcmeRetailAndAdversarial(t *testing.T) {
+	files := loadFixtureTree(t, filepath.Join("testdata", "adversarial_bundle"))
+	now := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	// 1. Trust downgrade: verified before generated.at -> unverified + I202; scalar tags NOT comma-split; stale_after date-only.
+	dg := okf.ParseDocument("concepts/downgraded.md", "", files["concepts/downgraded.md"])
+	if dg.Role != okf.RoleConcept {
+		t.Fatalf("downgraded role=%q, want concept", dg.Role)
+	}
+	if dg.TrustTier != okf.TrustUnverified || !dg.SupersededVerification {
+		t.Fatalf("expected downgraded trust=unverified with supersededVerification=true, got tier=%q sup=%v", dg.TrustTier, dg.SupersededVerification)
+	}
+	if !slices.Equal(dg.Tags, []string{"a, b"}) {
+		t.Fatalf("scalar tags must not comma-split (§11.2), got %#v", dg.Tags)
+	}
+	if !dg.IsStale(now) {
+		t.Fatal("expected downgraded.md stale on 2026-11-01 (stale_after=2026-01-01)")
+	}
+
+	// 2. team: actor -> machine_confirmed; malformed stale_after -> IsStale(now) == true; unknown status -> not current.
+	tv := okf.ParseDocument("concepts/team-verified.md", "", files["concepts/team-verified.md"])
+	if tv.TrustTier != okf.TrustMachineConfirmed {
+		t.Fatalf("team: actor must yield machine_confirmed, got %q", tv.TrustTier)
+	}
+	if !tv.MalformedStaleAfter || !tv.IsStale(now) {
+		t.Fatalf("malformed stale_after must never be fresh: malformed=%v stale=%v", tv.MalformedStaleAfter, tv.IsStale(now))
+	}
+	if tv.Status != "experimental" || okf.IsCurrentKnowledge(tv.Status) {
+		t.Fatalf("unknown status must be preserved raw and excluded from current knowledge, got %q", tv.Status)
+	}
+
+	// 3. Unattested computation -> AttestedDefined=false + W113; bare parameter mapping coerced to 1-element list.
+	uc := okf.ParseDocument("concepts/unattested-comp.md", "", files["concepts/unattested-comp.md"])
+	if uc.AttestedDefined {
+		t.Fatal("expected unattested-comp AttestedDefined=false")
+	}
+	if len(uc.Parameters) != 1 || uc.Parameters[0].Name != "dt" {
+		t.Fatalf("expected single-mapping parameters coerced to 1-item list, got %+v", uc.Parameters)
+	}
+
+	// 4. Duplicate key & YAML alias bomb rejected as E001.
+	for _, bad := range []string{"concepts/duplicate-key.md", "concepts/alias-bomb.md"} {
+		d := okf.ParseDocument(bad, "", files[bad])
+		if d.Role != okf.RoleMalformedFM || d.FrontmatterErr == nil {
+			t.Fatalf("%s: expected RoleMalformedFM with error, got role=%q err=%v", bad, d.Role, d.FrontmatterErr)
+		}
+	}
+
+	// 5. Reserved files & dot-paths.
+	subIdx := okf.ParseDocument("concepts/index.md", "", files["concepts/index.md"])
+	if subIdx.Role != okf.RoleSubIndex {
+		t.Fatalf("subdir index.md must never be a concept, got %q", subIdx.Role)
+	}
+	hasE004 := false
+	for _, f := range subIdx.Findings {
+		if f.Level == okf.LevelError && f.Code == "E004" {
+			hasE004 = true
+		}
+	}
+	if !hasE004 {
+		t.Fatalf("expected E004 on subdir index.md with frontmatter, got %+v", subIdx.Findings)
+	}
+
+	logDoc := okf.ParseDocument("log.md", "", files["log.md"])
+	if logDoc.Role != okf.RoleLog {
+		t.Fatalf("expected RoleLog, got %q", logDoc.Role)
+	}
+	hasW118 := false
+	for _, f := range logDoc.Findings {
+		if f.Level == okf.LevelError {
+			t.Fatalf("out-of-order log.md dates must be W118 warning (not error), got %+v", f)
+		}
+		if f.Level == okf.LevelWarning && f.Code == "W118" {
+			hasW118 = true
+		}
+	}
+	if !hasW118 {
+		t.Fatalf("expected W118 warning on out-of-order log.md, got %+v", logDoc.Findings)
+	}
+
+	if r := okf.ParseDocument("README.md", "", files["README.md"]).Role; r != okf.RoleNonConceptMarkdown {
+		t.Fatalf("README.md role=%q, want non_concept_md", r)
+	}
+	if r := okf.ParseDocument(".hidden/secret.md", "", files[".hidden/secret.md"]).Role; r != okf.RoleExcluded {
+		t.Fatalf(".hidden/secret.md role=%q, want excluded", r)
+	}
+
+	// 6. BOM + CRLF BodyByteOffset exactness.
+	bomCRLF := append([]byte{0xEF, 0xBB, 0xBF}, []byte("---\r\ntype: Concept\r\n---\r\nLine4\r\n")...)
+	docBOM := okf.ParseDocument("bom.md", "", bomCRLF)
+	if docBOM.Role != okf.RoleConcept {
+		t.Fatalf("BOM+CRLF doc role=%q", docBOM.Role)
+	}
+	if got := string(bomCRLF[docBOM.BodyByteOffset:]); got != "Line4\r\n" {
+		t.Fatalf("BodyByteOffset sliced %q, want %q", got, "Line4\r\n")
+	}
+	// Verify 1-based line number of BodyByteOffset equals line 4.
+	lineNum := bytes.Count(bomCRLF[:docBOM.BodyByteOffset], []byte{'\n'}) + 1
+	if lineNum != 4 {
+		t.Fatalf("expected body to start on physical line 4, got %d", lineNum)
+	}
+}
+
+func TestDiscoverBundleRootsSingleFileAndMultiBundle(t *testing.T) {
+	acmeFiles := loadFixtureTree(t, filepath.Join("testdata", "acme_retail"))
+	repoIndex := make(map[string][]byte)
+	for rel, raw := range acmeFiles {
+		if path.Base(rel) == "index.md" {
+			repoIndex["bundles/acme_retail/"+rel] = raw
+		}
+	}
+	// Simulate SyncRepoPaths passing ONLY one changed file inside a nested bundle!
+	reg := okf.DiscoverBundleRoots(
+		[]string{"bundles/acme_retail/metrics/revenue.md"},
+		false,
+		func(relIndexPath string) ([]byte, bool) {
+			raw, ok := repoIndex[relIndexPath]
+			return raw, ok
+		},
+	)
+	inBundle, info := reg.BundleForPath("bundles/acme_retail/metrics/revenue.md")
+	if !inBundle || info.Root != "bundles/acme_retail" || info.OKFVersion != "0.3" {
+		t.Fatalf("single-file SyncRepoPaths discovery failed: inBundle=%v info=%+v", inBundle, info)
+	}
+	if inOther, _ := reg.BundleForPath("skills/okf-consume/SKILL.md"); inOther {
+		t.Fatal("unrelated path outside bundles/acme_retail must not match explicit bundle")
+	}
+}
+
+func TestResolveInBundleTargetAndEdges(t *testing.T) {
+	files := loadFixtureTree(t, filepath.Join("testdata", "adversarial_bundle"))
+	raw := files["concepts/downgraded.md"]
+	doc := okf.ParseDocument("bundles/adv/concepts/downgraded.md", "bundles/adv", raw)
+	body := string(raw[doc.BodyByteOffset:])
+	edges, findings := okf.BuildBundleEdges(doc, body, bytes.Count(raw[:doc.BodyByteOffset], []byte{'\n'}), okf.BundleInfo{Root: "bundles/adv", OKFVersion: "0.3"}, nil)
+
+	targets := make([]string, 0, len(edges))
+	for _, e := range edges {
+		targets = append(targets, e.TargetPath)
+	}
+	// Expect percent-decoded /metrics/gross%20margin.md#schema (deduped with [mref]) and broken does-not-exist.md.
+	// Must NOT include obsidian-wikilink, fake.md (inline code), not-a-link.md (fenced code), or ../../../etc/passwd!
+	want := []string{"bundles/adv/metrics/gross margin.md", "bundles/adv/concepts/does-not-exist.md"}
+	slices.Sort(targets)
+	slices.Sort(want)
+	if !slices.Equal(targets, want) {
+		t.Fatalf("unexpected resolved edges: got=%v want=%v (findings=%+v)", targets, want, findings)
+	}
+	hasEscapeWarn := false
+	for _, f := range findings {
+		if f.Code == "W117" && strings.Contains(f.Message, "escapes") {
+			hasEscapeWarn = true
+		}
+	}
+	if !hasEscapeWarn {
+		t.Fatalf("expected W117 escape warning for ../../../etc/passwd, got %+v", findings)
+	}
+
+	// Verify v0.2 bare root-relative fallback for §6.2 path fields.
+	v02Res := okf.ResolveInBundleTarget(
+		"bundles/legacy",
+		"bundles/legacy/metrics/rev.md",
+		"tables/orders.md",
+		true,
+		func(p string) bool { return p == "bundles/legacy/tables/orders.md" },
+	)
+	if v02Res.Kind != okf.TargetInBundle || v02Res.RepoRelPath != "bundles/legacy/tables/orders.md" {
+		t.Fatalf("expected v0.2 root fallback to resolve bundles/legacy/tables/orders.md, got %+v", v02Res)
+	}
+}
+
+func BenchmarkParseFrontmatter(b *testing.B) {
+	plainGo := []byte("package main\n\nfunc main() {}\n")
+	b.Run("NonFrontmatterEarlyExit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if okf.HasLeadingFrontmatterDelimiter(plainGo) {
+				b.Fatal("unexpected delimiter")
+			}
+		}
+	})
+
+	raw, err := os.ReadFile(filepath.Join("testdata", "acme_retail", "computations", "revenue-ytd.md"))
+	if err != nil {
+		b.Fatalf("read fixture: %v", err)
+	}
+	b.Run("AcmeRetailAttestedComputation", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			doc := okf.ParseDocument("computations/revenue-ytd.md", "", raw)
+			if doc.Role != okf.RoleConcept {
+				b.Fatalf("unexpected role %q", doc.Role)
+			}
+		}
+	})
+}

@@ -11,6 +11,7 @@ require (
 	github.com/snissn/gomap v0.6.2-0.20261208102015-1563192fcbdf
 	github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380
 	golang.org/x/sys v0.44.0
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
