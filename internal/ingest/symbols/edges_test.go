@@ -295,3 +295,37 @@ func TestExtractWithEdges_TypeScriptSingleLineClassPrefersMethodCaller(t *testin
 	}
 	t.Fatalf("missing expected call edge Worker.run -> doWork; edges=%+v", edges)
 }
+
+func TestExtractWithEdges_TypeScriptDecoratorSeparatedByComment(t *testing.T) {
+	src := []byte(`import { UseGuards } from "@nestjs/common";
+import { AuthGuard, AdminGuard } from "./guards";
+
+@UseGuards(AuthGuard)
+// guard comment between decorator and class
+export class UsersController {
+  @UseGuards(AdminGuard)
+  /* comment between decorator and method */
+  getProfile() {
+    return true;
+  }
+}
+`)
+	_, edges, err := ExtractWithEdges("typescript", "src/users.controller.ts", src)
+	if err != nil {
+		t.Fatalf("ExtractWithEdges(typescript): %v", err)
+	}
+	hasCall := func(callerQual, callerKind, calleeName string) bool {
+		for _, e := range edges {
+			if e.Kind == "calls" && e.CallerQualifiedName == callerQual && e.CallerKind == callerKind && e.CalleeName == calleeName {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasCall("UsersController", "class", "AuthGuard") {
+		t.Errorf("expected comment-separated class decorator to attribute to UsersController; edges=%+v", edges)
+	}
+	if !hasCall("UsersController.getProfile", "method", "AdminGuard") {
+		t.Errorf("expected comment-separated method decorator to attribute to UsersController.getProfile; edges=%+v", edges)
+	}
+}

@@ -280,7 +280,7 @@ func extractTreeSitterWithEdges(langName, path string, src []byte) ([]Symbol, []
 						continue
 					}
 					st := sib.Type(lang)
-					if st == "decorator" {
+					if st == "decorator" || st == "comment" {
 						continue
 					}
 					if st == "class_declaration" || st == "abstract_class_declaration" || st == "method_definition" {
