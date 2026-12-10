@@ -513,6 +513,7 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 
 	// 3. Scan active FIFO waitlist and offer eligible hosts.
 	waiters := s.loadComputeWaitersLocked(now)
+	var waitersAhead []ComputeWaiterRecord
 	for _, w := range waiters {
 		if _, skip := justRequeued[w.WaiterID]; skip {
 			continue
@@ -534,9 +535,10 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 			RequireTags: w.RequireTags,
 			TTLSec:      w.TTLSec,
 		}
-		candidates := s.evaluateHostsLocked(req, now)
+		candidates := s.evaluateHostsWithWaitersLocked(req, now, waitersAhead)
 		chosen := pickBestCandidate(candidates, normalizeHostID(w.HostID))
 		if chosen == nil {
+			waitersAhead = append(waitersAhead, w)
 			continue
 		}
 
@@ -577,9 +579,11 @@ func (s *Service) advanceWaitlistLocked(now time.Time) ([]SendMessageInput, bool
 		}
 		raw, err := jsoncodec.Marshal(rec)
 		if err != nil {
+			waitersAhead = append(waitersAhead, w)
 			continue
 		}
 		if err := s.putDoc(s.computeLeaseCol, []byte(rec.LeaseID), raw); err != nil {
+			waitersAhead = append(waitersAhead, w)
 			continue
 		}
 		_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))

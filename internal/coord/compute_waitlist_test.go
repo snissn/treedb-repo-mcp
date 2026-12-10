@@ -494,3 +494,175 @@ func TestComputeWaitlistDirectAcquireRemovesMatchingWaiter(t *testing.T) {
 		t.Fatalf("expected exactly 1 waiter (no duplicate requeued from expired offer), got waitlist=%+v", snap.Waitlist)
 	}
 }
+
+func TestComputeExclusiveWaiterBlocksNewSharedAcquire(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 10, 21, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	_, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 4, Tags: []string{"linux", "bench"},
+	})
+	if err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+	_, err = svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host185", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.185",
+		Cores: 32, MemTotalGB: 128, MaxSlots: 4, Tags: []string{"linux"},
+	})
+	if err != nil {
+		t.Fatalf("register host185: %v", err)
+	}
+
+	// Existing shared lease uses 1/4 slots on host111.
+	holder, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agent-holder", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !holder.Acquired {
+		t.Fatalf("holder acquire: err=%v res=%+v", err, holder)
+	}
+
+	// agent-excl queues exclusive=true on host111.
+	exclTrue := true
+	qExcl, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agent-excl", Workload: "bench", Exclusive: &exclTrue, WaitIfBusy: true,
+	})
+	if err != nil || qExcl.Acquired || !qExcl.Queued || qExcl.QueuePosition != 1 {
+		t.Fatalf("expected agent-excl queued at pos 1, got err=%v res=%+v", err, qExcl)
+	}
+
+	// agent-shared tries to acquire 2 shared slots on host111 -> blocked with draining reason.
+	blocked, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agent-shared", Workload: "go-test-race", Slots: 2,
+	})
+	if err != nil {
+		t.Fatalf("blocked shared acquire unexpected err: %v", err)
+	}
+	if blocked.Acquired {
+		t.Fatalf("expected shared acquire on host111 to be blocked while exclusive waiter is queued, got %+v", blocked)
+	}
+	if !strings.Contains(blocked.Reason, "draining for queued exclusive waiter agent-excl") {
+		t.Fatalf("expected draining skip reason, got %q", blocked.Reason)
+	}
+
+	// agent-shared with auto_pick=true falls back to unblocked host185.
+	autoRes, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AgentID: "agent-shared", Workload: "go-test-race", Slots: 2,
+	})
+	if err != nil || !autoRes.Acquired || autoRes.Host == nil || autoRes.Host.HostID != "host185" {
+		t.Fatalf("expected auto_pick shared acquire to fall back to host185, got err=%v res=%+v", err, autoRes)
+	}
+
+	// Force=true still overrides the exclusive-waiter drain gate.
+	forced, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agent-force", Workload: "go-build", Slots: 1, Force: true,
+	})
+	if err != nil || !forced.Acquired || forced.Host == nil || forced.Host.HostID != "host111" {
+		t.Fatalf("expected Force:true acquire on host111 to succeed, got err=%v res=%+v", err, forced)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: forced.Lease.LeaseID, AgentID: "agent-force",
+	}); err != nil {
+		t.Fatalf("release forced lease: %v", err)
+	}
+
+	// Releasing the initial 1/4 shared lease frees host111 and immediately offers pending_ack to agent-excl.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: holder.Lease.LeaseID, AgentID: "agent-holder",
+	}); err != nil {
+		t.Fatalf("release holder lease: %v", err)
+	}
+	pending, err := svc.ListComputeLeases(ctx, "host111", "agent-excl", "pending_ack")
+	if err != nil || len(pending) != 1 || !pending[0].Exclusive {
+		t.Fatalf("expected 1 exclusive pending_ack offer for agent-excl on host111, got err=%v leases=%+v", err, pending)
+	}
+}
+
+func TestComputeExclusiveWaiterBlocksLaterSharedWaiterInAdvance(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 10, 21, 15, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	_, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host111", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.111",
+		Cores: 16, MemTotalGB: 64, MaxSlots: 4, Tags: []string{"linux", "bench"},
+	})
+	if err != nil {
+		t.Fatalf("register host111: %v", err)
+	}
+
+	// Two 1-slot shared leases occupy 2/4 slots on host111.
+	h1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-1", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !h1.Acquired {
+		t.Fatalf("holder-1 acquire: err=%v res=%+v", err, h1)
+	}
+	h2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-2", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !h2.Acquired {
+		t.Fatalf("holder-2 acquire: err=%v res=%+v", err, h2)
+	}
+
+	// agent-excl queues exclusive=true on host111 at pos 1.
+	exclTrue := true
+	qExcl, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agent-excl", Workload: "bench", Exclusive: &exclTrue, WaitIfBusy: true,
+	})
+	if err != nil || !qExcl.Queued || qExcl.QueuePosition != 1 {
+		t.Fatalf("expected agent-excl queued at pos 1, got err=%v res=%+v", err, qExcl)
+	}
+
+	// agent-shared2 queues shared on host111 behind agent-excl at pos 2.
+	qShared2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agent-shared2", Workload: "go-test-race", Slots: 2, WaitIfBusy: true,
+	})
+	if err != nil || !qShared2.Queued || qShared2.QueuePosition != 2 {
+		t.Fatalf("expected agent-shared2 queued at pos 2, got err=%v res=%+v", err, qShared2)
+	}
+
+	// Release 1 of the 2 slots (1/4 used): advanceWaitlistLocked must NOT offer host111 to agent-shared2.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: h1.Lease.LeaseID, AgentID: "holder-1",
+	}); err != nil {
+		t.Fatalf("release holder-1: %v", err)
+	}
+	pendingShared2, err := svc.ListComputeLeases(ctx, "host111", "agent-shared2", "pending_ack")
+	if err != nil || len(pendingShared2) != 0 {
+		t.Fatalf("expected 0 pending_ack offers for agent-shared2 while host111 drains for agent-excl, got err=%v leases=%+v", err, pendingShared2)
+	}
+	pendingExcl, err := svc.ListComputeLeases(ctx, "host111", "agent-excl", "pending_ack")
+	if err != nil || len(pendingExcl) != 0 {
+		t.Fatalf("expected 0 pending_ack offers for agent-excl while 1/4 slot still busy, got err=%v leases=%+v", err, pendingExcl)
+	}
+	snap, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.WaitlistCount != 2 || snap.Waitlist[0].AgentID != "agent-excl" || snap.Waitlist[1].AgentID != "agent-shared2" {
+		t.Fatalf("expected both waiters still queued in FIFO order, got waitlist=%+v", snap.Waitlist)
+	}
+
+	// Release the second slot (0/4 used): agent-excl immediately gets the pending_ack offer.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: h2.Lease.LeaseID, AgentID: "holder-2",
+	}); err != nil {
+		t.Fatalf("release holder-2: %v", err)
+	}
+	pendingExcl, err = svc.ListComputeLeases(ctx, "host111", "agent-excl", "pending_ack")
+	if err != nil || len(pendingExcl) != 1 || !pendingExcl[0].Exclusive {
+		t.Fatalf("expected exclusive pending_ack offer for agent-excl once host111 drained, got err=%v leases=%+v", err, pendingExcl)
+	}
+	pendingShared2, err = svc.ListComputeLeases(ctx, "host111", "agent-shared2", "pending_ack")
+	if err != nil || len(pendingShared2) != 0 {
+		t.Fatalf("expected 0 pending_ack offers for agent-shared2 while agent-excl holds pending_ack, got err=%v leases=%+v", err, pendingShared2)
+	}
+}
