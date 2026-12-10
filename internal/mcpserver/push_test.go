@@ -898,3 +898,192 @@ func TestMCPAgentActivityCompactSubagentChildrenDefault(t *testing.T) {
 		t.Fatalf("expected error for invalid include_subagent_children, got: %s", errTxt)
 	}
 }
+
+func TestWatcherOfflineNudge(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("coord.OpenOnManager: %v", err)
+	}
+	defer coordSvc.Close()
+
+	srv := mcpserver.NewMemoryOnlyWithCoord(st, memory.NewService(st), coordSvc)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	type contentBlock struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	postMCP := func(headers map[string]string, name string, args map[string]any) []contentBlock {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var env struct {
+			Result struct {
+				Content []contentBlock `json:"content"`
+				IsError bool           `json:"isError"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		if env.Result.IsError {
+			t.Fatalf("tool %s returned error: %+v", name, env.Result.Content)
+		}
+		return env.Result.Content
+	}
+	findWatcherNudge := func(blocks []contentBlock) string {
+		for _, blk := range blocks {
+			if strings.Contains(blk.Text, "[WATCHER OFFLINE:") {
+				return blk.Text
+			}
+		}
+		return ""
+	}
+
+	const canonSess = "cccccccc-1111-2222-3333-444444444444"
+
+	// 1. register_turn(status="working") without watcher emits nudge including --session-id.
+	workBlocks := postMCP(nil, "register_turn", map[string]any{
+		"agent_id":   "agent-nudge",
+		"session_id": canonSess,
+		"status":     "working",
+		"summary":    "Starting work without watcher",
+	})
+	wantNudge := fmt.Sprintf("[WATCHER OFFLINE: arm watch_messages.py --agent-id agent-nudge --session-id %s --once --no-replay with IsDaemon=true]", canonSess)
+	if got := findWatcherNudge(workBlocks); got != wantNudge {
+		t.Fatalf("register_turn(working) nudge = %q, want %q (blocks=%+v)", got, wantNudge, workBlocks)
+	}
+
+	// 2. register_turn(status="working") with mcp_-prefixed session_id omits --session-id.
+	mcpSessBlocks := postMCP(nil, "register_turn", map[string]any{
+		"agent_id":   "agent-mcp-sess",
+		"session_id": "mcp_ephemeral123",
+		"status":     "working",
+		"summary":    "Working with mcp session",
+	})
+	wantNoSessNudge := "[WATCHER OFFLINE: arm watch_messages.py --agent-id agent-mcp-sess --once --no-replay with IsDaemon=true]"
+	if got := findWatcherNudge(mcpSessBlocks); got != wantNoSessNudge {
+		t.Fatalf("register_turn(mcp_ session) nudge = %q, want %q", got, wantNoSessNudge)
+	}
+
+	// 3. register_turn(status="done") and status="idle" do NOT emit nudge.
+	for _, stVal := range []string{"done", "idle"} {
+		blocks := postMCP(nil, "register_turn", map[string]any{
+			"agent_id":   "agent-nudge",
+			"session_id": canonSess,
+			"status":     stVal,
+			"summary":    "Finished work",
+		})
+		if got := findWatcherNudge(blocks); got != "" {
+			t.Fatalf("register_turn(status=%q) unexpectedly emitted watcher nudge: %q", stVal, got)
+		}
+	}
+
+	// 4. Passive mcp-sse connection alone STILL emits [WATCHER OFFLINE:] nudge.
+	_, unsubPassive, err := coordSvc.SubscribeSessionMessages("mcp-passive-1", "agent-nudge", "mcp-sse", canonSess, "macbook", "")
+	if err != nil {
+		t.Fatalf("SubscribeSessionMessages(mcp-sse): %v", err)
+	}
+	defer unsubPassive()
+	passiveBlocks := postMCP(nil, "register_turn", map[string]any{
+		"agent_id":   "agent-nudge",
+		"session_id": canonSess,
+		"status":     "working",
+		"summary":    "Only passive mcp-sse connected",
+	})
+	if got := findWatcherNudge(passiveBlocks); got != wantNudge {
+		t.Fatalf("expected watcher nudge with passive mcp-sse only, got %q", got)
+	}
+
+	// 5. compute_lease(action="acquire", queued=true) without watcher emits nudge.
+	postMCP(nil, "compute_host", map[string]any{
+		"action":       "register",
+		"host_id":      "host-busy",
+		"cores":        8,
+		"mem_total_gb": 32,
+		"max_slots":    1,
+	})
+	postMCP(nil, "compute_lease", map[string]any{
+		"action":   "acquire",
+		"host_id":  "host-busy",
+		"agent_id": "agent-holder",
+		"workload": "go-build",
+	})
+	queuedBlocks := postMCP(nil, "compute_lease", map[string]any{
+		"action":       "acquire",
+		"host_id":      "host-busy",
+		"agent_id":     "agent-nudge",
+		"session_id":   canonSess,
+		"workload":     "go-build",
+		"wait_if_busy": true,
+	})
+	var queuedRes coord.ComputeLeaseResult
+	if err := json.Unmarshal([]byte(queuedBlocks[0].Text), &queuedRes); err != nil {
+		t.Fatalf("decode compute_lease queued result: %v", err)
+	}
+	if !queuedRes.Queued {
+		t.Fatalf("expected queued=true on busy host, got %+v", queuedRes)
+	}
+	if got := findWatcherNudge(queuedBlocks); got != wantNudge {
+		t.Fatalf("compute_lease(queued=true) nudge = %q, want %q (blocks=%+v)", got, wantNudge, queuedBlocks)
+	}
+
+	// 6. Connecting an active transport=watch subscriber suppresses nudge on both register_turn and queued compute_lease.
+	_, unsubWatch, err := coordSvc.SubscribeMessages("agent-nudge", "watch", canonSess, "macbook", "")
+	if err != nil {
+		t.Fatalf("SubscribeMessages(watch): %v", err)
+	}
+	defer unsubWatch()
+
+	watchedTurnBlocks := postMCP(nil, "register_turn", map[string]any{
+		"agent_id":   "agent-nudge",
+		"session_id": canonSess,
+		"status":     "working",
+		"summary":    "Watcher is now connected",
+	})
+	if got := findWatcherNudge(watchedTurnBlocks); got != "" {
+		t.Fatalf("register_turn(working) with active watch subscriber unexpectedly emitted nudge: %q", got)
+	}
+
+	watchedQueueBlocks := postMCP(nil, "compute_lease", map[string]any{
+		"action":       "acquire",
+		"host_id":      "host-busy",
+		"agent_id":     "agent-nudge",
+		"session_id":   canonSess,
+		"workload":     "go-build",
+		"wait_if_busy": true,
+	})
+	if got := findWatcherNudge(watchedQueueBlocks); got != "" {
+		t.Fatalf("compute_lease(queued=true) with active watch subscriber unexpectedly emitted nudge: %q", got)
+	}
+}
