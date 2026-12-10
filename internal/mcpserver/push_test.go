@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/snissn/treedb-repo-mcp/internal/config"
 	"github.com/snissn/treedb-repo-mcp/internal/coord"
+	"github.com/snissn/treedb-repo-mcp/internal/daemon"
 	"github.com/snissn/treedb-repo-mcp/internal/mcpserver"
 	"github.com/snissn/treedb-repo-mcp/internal/memory"
 	"github.com/snissn/treedb-repo-mcp/internal/store"
@@ -901,23 +903,55 @@ func TestMCPAgentActivityCompactSubagentChildrenDefault(t *testing.T) {
 
 func TestWatcherOfflineNudge(t *testing.T) {
 	tmp := t.TempDir()
-	st, err := store.Open(config.Config{
-		DataDir:       filepath.Join(tmp, "mem-db"),
-		DisableGitHub: true,
-		DisableWatch:  true,
-	}, false)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	defer st.Close()
-
-	coordSvc, err := coord.OpenOnManager(st.Manager(), st.SyncDurable, false)
-	if err != nil {
-		t.Fatalf("coord.OpenOnManager: %v", err)
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	defer coordSvc.Close()
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		SocketPath:   filepath.Join(tmp, "multi.sock"),
+		DefaultRepo:  "snissn/demo",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		Defaults: config.RepoSettings{
+			DisableGitHub: &noGH,
+			DisableWatch:  &noWatch,
+		},
+		Repos: []config.RepoEntry{
+			{
+				Name:    "snissn/demo",
+				Path:    repoDir,
+				DataDir: filepath.Join(tmp, "data", "demo"),
+				Pinned:  true,
+			},
+		},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, sock, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, sock, httpAddr, daemon.Options{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
 
-	srv := mcpserver.NewMemoryOnlyWithCoord(st, memory.NewService(st), coordSvc)
+	coordSvc := md.ControlStore().Coord()
+	if coordSvc == nil {
+		t.Fatal("expected non-nil ControlStore.Coord()")
+	}
+
+	srv, err := mcpserver.NewMultiFromDaemon(md)
+	if err != nil {
+		t.Fatalf("NewMultiFromDaemon: %v", err)
+	}
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
