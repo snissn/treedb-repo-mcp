@@ -924,13 +924,19 @@ func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRec
 		if !w.Exclusive {
 			continue
 		}
+		if !hasAllTags(h.Tags, w.RequireTags) {
+			continue
+		}
+		if h.MemTotalGB > 0 && w.EstMemGB > 0 && h.MemTotalGB < h.MemReserveGB+w.EstMemGB {
+			continue
+		}
 		if wh := normalizeHostID(w.HostID); wh != "" {
 			if wh == h.HostID {
 				return &w
 			}
 			continue
 		}
-		if (h.Kind != "cloud" || w.AllowCloud || len(w.RequireTags) > 0) && hasAllTags(h.Tags, w.RequireTags) {
+		if h.Kind != "cloud" || w.AllowCloud || len(w.RequireTags) > 0 {
 			return &w
 		}
 	}

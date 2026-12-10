@@ -830,7 +830,7 @@ func (s *Service) DeclineComputeLease(ctx context.Context, in ComputeDeclineInpu
 }
 
 // CancelComputeWait removes a specific waiter_id (or all waiters for agent_id if waiter_id is empty).
-func (s *Service) CancelComputeWait(_ context.Context, in ComputeCancelWaitInput) (ComputeLeaseResult, error) {
+func (s *Service) CancelComputeWait(ctx context.Context, in ComputeCancelWaitInput) (ComputeLeaseResult, error) {
 	if s == nil {
 		return ComputeLeaseResult{}, errors.New("coord: compute waiter collection not initialized")
 	}
@@ -880,11 +880,16 @@ func (s *Service) CancelComputeWait(_ context.Context, in ComputeCancelWaitInput
 			}
 		}
 	}
+	var msgs []SendMessageInput
+	if len(cancelled) > 0 && !s.readOnly {
+		msgs, _ = s.advanceWaitlistLocked(s.nowFn())
+	}
 	s.mu.Unlock()
 
 	if len(cancelled) > 0 {
 		_ = s.flushUnlocked()
 	}
+	s.sendWaitlistMessages(ctx, msgs)
 	reason := fmt.Sprintf("cancelled %d compute waitlist entry(s)", len(cancelled))
 	if len(cancelled) == 0 {
 		reason = "no matching compute waitlist entries found"
