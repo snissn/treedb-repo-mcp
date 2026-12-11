@@ -843,17 +843,22 @@ func newID(prefix string, now time.Time) string {
 // messages generated before now have ID <= MessageCursorAt(now).
 func MessageCursorAt(now time.Time) string {
 	ns := now.UTC().UnixNano()
-	if ns > 0 {
-		ns--
+	if ns <= 0 {
+		return "msg_0000000000000000_00000000"
 	}
-	return fmt.Sprintf("msg_%016x_00000000", ns)
+	return fmt.Sprintf("msg_%016x_ffffffff", ns-1)
 }
 
 // MessageCursor returns a monotonic message-ID floor cursor for the service's current clock.
 func (s *Service) MessageCursor() string {
 	now := time.Now().UTC()
-	if s != nil && s.nowFn != nil {
-		now = s.nowFn().UTC()
+	if s != nil {
+		s.mu.RLock()
+		fn := s.nowFn
+		s.mu.RUnlock()
+		if fn != nil {
+			now = fn().UTC()
+		}
 	}
 	return MessageCursorAt(now)
 }
