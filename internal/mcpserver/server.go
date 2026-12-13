@@ -3835,7 +3835,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "compute_lease",
-			Description: "Capacity-aware compute slot and exclusive benchmark leasing with FIFO waitlist, 60s ack-to-accept offers, and 20-minute affirmation check-ins. If busy, pass wait_if_busy=true, arm watch_messages.py --once --no-replay, and call action=\"accept\" with lease_id within 60s of the offer message (unacked offers move active agents to the back of the queue and drop inactive agents). Default exclusive-lease policy: when taking exclusive=true on shared hosts (e.g. host111), break multi-phase work (ingest, compaction, per-engine/competitor benchmarks, pprof passes) into bounded stages (~10–15m per hold) and release + re-queue between stages so queued peers do not starve (unless indivisible for the task or explicitly overridden by directive). Leases held past 20m receive a high-priority check-in reminder and must call action=\"affirm\" with a non-empty reason (observed progress/ETA) within 5m or be marked stale.",
+			Description: "Capacity-aware compute leasing with FIFO waitlist (wait_if_busy=true + 60s action=accept), 20m action=affirm check-ins (5m grace or auto-stale), and staged exclusive default (split exclusive=true work into <=10-15m stages, release & re-queue between stages unless indivisible/overridden).",
 			Annotations: localWriteAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3850,7 +3850,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"task_ref":      map[string]any{"type": "string"},
 					"workload":      map[string]any{"type": "string"},
 					"slots":         map[string]any{"type": "integer"},
-					"exclusive":     map[string]any{"type": "boolean", "description": "Acquire the entire host exclusively. Default policy: split multi-phase exclusive runs into <=10-15m stages and release + re-queue between stages unless indivisible or overridden."},
+					"exclusive":     map[string]any{"type": "boolean"},
 					"est_mem_gb":    map[string]any{"type": "number"},
 					"allow_cloud":   map[string]any{"type": "boolean"},
 					"prefer_tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
