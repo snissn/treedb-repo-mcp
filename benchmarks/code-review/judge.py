@@ -413,10 +413,28 @@ def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str,
                     (sandbox_home / "Library").symlink_to(real_lib)
                 (cfg_dir / "mcp_config.json").write_text('{"mcpServers":{}}', encoding="utf-8")
                 env["HOME"] = str(sandbox_home)
-                cmd = ["agy", "-p", prompt, "--output-format", "json", "--disable-slash-commands", "--sandbox"]
+                cmd = [
+                    "agy",
+                    "-p",
+                    prompt,
+                    "--output-format",
+                    "json",
+                    "--disable-slash-commands",
+                    "--sandbox",
+                    "--dangerously-skip-permissions",
+                ]
                 if model:
                     cmd.extend(["--model", model])
-                proc = subprocess.run(cmd, cwd=str(empty_cwd), env=env, capture_output=True, text=True, timeout=120, check=True)
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(empty_cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=True,
+                )
                 outer = json.loads(proc.stdout)
                 if outer.get("status") != "SUCCESS":
                     raise RuntimeError(f"agy judge failed: {outer.get('error') or outer.get('status')}")
@@ -431,6 +449,8 @@ def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str,
                     prompt,
                     "--output-format",
                     "json",
+                    "--tools",
+                    "",
                     "--max-turns",
                     "1",
                     "--model",
@@ -443,7 +463,16 @@ def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str,
                     "--disallowedTools",
                     "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
                 ]
-                proc = subprocess.run(cmd, cwd=str(empty_cwd), env=env, capture_output=True, text=True, timeout=120, check=True)
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(empty_cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=True,
+                )
                 outer = json.loads(proc.stdout)
                 if outer.get("is_error"):
                     raise RuntimeError(f"claude judge failed: {outer.get('result')}")

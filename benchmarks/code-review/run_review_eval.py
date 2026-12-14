@@ -315,7 +315,14 @@ def build_review_prompt(task: dict[str, Any], arm: str, diff_text: str) -> str:
         "broken callers/contracts, data corruption, or material test gaps introduced by this PR.\n"
     )
     skill = ""
-    if arm == "arm2_treedb_base":
+    if arm == "arm0_diff_only":
+        skill = "\nReview ONLY the provided diff below. Do NOT invoke any tools or read external repository files.\n"
+    elif arm == "arm1_vanilla_agent":
+        skill = (
+            f"\nYou may inspect the checked-out repository at `{head_sha}` using read-only tools "
+            "(read files, search, git) to verify callers, types, and contracts before reporting.\n"
+        )
+    elif arm == "arm2_treedb_base":
         skill = (
             f"\nNote: The local `treedb` MCP server indexes the base commit (`{base_sha}`); "
             f'pass `ref="{head_sha}"` on `treedb` MCP tool calls so queries evaluate the PR head commit.\n'
@@ -389,6 +396,7 @@ def build_backend_invocation(
 ) -> tuple[list[str], Path, dict[str, str]]:
     """Construct isolated `(cmd, run_cwd, env)` for `agy` or `claude` CLI execution."""
     env = _scrubbed_env()
+    td_path.mkdir(parents=True, exist_ok=True)
     if arm == "arm0_diff_only":
         run_cwd = td_path / "empty_cwd"
         run_cwd.mkdir(parents=True, exist_ok=True)
@@ -403,9 +411,10 @@ def build_backend_invocation(
             "-p",
             prompt,
             "--output-format",
-            "json",
+            "stream-json",
             "--disable-slash-commands",
             "--sandbox",
+            "--dangerously-skip-permissions",
         ]
         if model:
             cmd.extend(["--model", model])
@@ -418,7 +427,8 @@ def build_backend_invocation(
             "-p",
             prompt,
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--model",
             effective_model,
             "--setting-sources",
@@ -427,14 +437,32 @@ def build_backend_invocation(
         if arm == "arm0_diff_only":
             cmd.extend(
                 [
+                    "--tools",
+                    "",
                     "--max-turns",
                     "1",
                     "--disallowedTools",
                     "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
                 ]
             )
+        elif mcp_url:
+            cmd.extend(
+                [
+                    "--allowedTools",
+                    "mcp__treedb__*,Read,Glob,Grep,Bash(git *)",
+                    "--disallowedTools",
+                    "Edit,Write,NotebookEdit,WebFetch,WebSearch",
+                ]
+            )
         else:
-            cmd.extend(["--disallowedTools", "Edit,Write,NotebookEdit,WebFetch,WebSearch"])
+            cmd.extend(
+                [
+                    "--allowedTools",
+                    "Read,Glob,Grep,Bash(git *)",
+                    "--disallowedTools",
+                    "Edit,Write,NotebookEdit,WebFetch,WebSearch",
+                ]
+            )
         if mcp_url:
             url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
             mcp_cfg: dict[str, Any] = {
@@ -454,6 +482,205 @@ def build_backend_invocation(
         return cmd, run_cwd, env
 
     raise ValueError(f"unsupported backend: {backend}")
+
+
+def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
+    """Parse `agy --output-format stream-json` (or legacy `json`) into metrics + tool trace."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "error": "agy empty stdout",
+            "raw_text": "",
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": [],
+            "mcp_tool_calls": 0,
+            "local_tool_calls": 0,
+        }
+
+    tool_calls: list[dict[str, Any]] = []
+    outer: dict[str, Any] | None = None
+    if len(lines) == 1:
+        try:
+            obj = json.loads(lines[0])
+            if isinstance(obj, dict):
+                outer = obj.get("result") if obj.get("event") == "result" and isinstance(obj.get("result"), dict) else obj
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "error": f"agy invalid JSON stdout: {exc}",
+                "raw_text": stdout,
+                "wall_seconds": round(wall, 2),
+                "total_tokens": 0,
+                "num_turns": 0,
+                "tool_calls": [],
+                "mcp_tool_calls": 0,
+                "local_tool_calls": 0,
+            }
+    else:
+        for ln in lines:
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("event")
+            if ev_type == "step_update":
+                su = ev.get("step_update") or {}
+                if su.get("step_type") == "tool" and su.get("state") == "DONE":
+                    tinfo = su.get("tool_info") or {}
+                    raw_name = str(su.get("tool_name") or tinfo.get("name") or "")
+                    params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+                    is_mcp = False
+                    resolved_name = raw_name
+                    if raw_name == "call_mcp_tool":
+                        is_mcp = True
+                        srv = str(params.get("ServerName") or "mcp")
+                        tname = str(params.get("ToolName") or "")
+                        resolved_name = f"mcp__{srv}__{tname}" if tname else raw_name
+                    elif raw_name.startswith("mcp__"):
+                        is_mcp = True
+                    tool_calls.append(
+                        {
+                            "name": resolved_name,
+                            "raw_name": raw_name,
+                            "is_mcp": is_mcp,
+                            "duration_seconds": round(float(su.get("duration_seconds") or 0.0), 4),
+                        }
+                    )
+            elif ev_type == "result" and isinstance(ev.get("result"), dict):
+                outer = ev["result"]
+
+    if not isinstance(outer, dict):
+        return {
+            "ok": False,
+            "error": "agy stream-json missing terminal result event",
+            "raw_text": stdout,
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": tool_calls,
+            "mcp_tool_calls": sum(1 for tc in tool_calls if tc.get("is_mcp")),
+            "local_tool_calls": sum(1 for tc in tool_calls if not tc.get("is_mcp")),
+        }
+
+    usage = outer.get("usage") or {}
+    mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
+    local_cnt = len(tool_calls) - mcp_cnt
+    return {
+        "ok": outer.get("status") == "SUCCESS",
+        "raw_text": str(outer.get("response") or ""),
+        "wall_seconds": round(float(outer.get("duration_seconds") or wall), 2),
+        "total_tokens": int(usage.get("total_tokens") or 0),
+        "input_tokens": int(usage.get("input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "thinking_tokens": int(usage.get("thinking_tokens") or 0),
+        "cache_read_tokens": int(usage.get("cache_read_tokens") or 0),
+        "num_turns": max(int(outer.get("num_turns") or 1), 1 + len(tool_calls)),
+        "tool_calls": tool_calls,
+        "mcp_tool_calls": mcp_cnt,
+        "local_tool_calls": local_cnt,
+    }
+
+
+def _parse_claude_output(stdout: str, wall: float) -> dict[str, Any]:
+    """Parse `claude --output-format stream-json --verbose` (or legacy `json`) into metrics + tool trace."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "error": "claude empty stdout",
+            "raw_text": "",
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": [],
+            "mcp_tool_calls": 0,
+            "local_tool_calls": 0,
+        }
+
+    tool_calls: list[dict[str, Any]] = []
+    outer: dict[str, Any] | None = None
+    if len(lines) == 1:
+        try:
+            obj = json.loads(lines[0])
+            if isinstance(obj, dict):
+                outer = obj
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "error": f"claude invalid JSON stdout: {exc}",
+                "raw_text": stdout,
+                "wall_seconds": round(wall, 2),
+                "total_tokens": 0,
+                "num_turns": 0,
+                "tool_calls": [],
+                "mcp_tool_calls": 0,
+                "local_tool_calls": 0,
+            }
+    else:
+        for ln in lines:
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            if ev_type == "assistant":
+                msg = ev.get("message") or {}
+                for block in (msg.get("content") or []):
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tname = str(block.get("name") or "")
+                        is_mcp = tname.startswith("mcp__")
+                        tool_calls.append(
+                            {
+                                "name": tname,
+                                "raw_name": tname,
+                                "is_mcp": is_mcp,
+                            }
+                        )
+            elif ev_type == "result":
+                outer = ev
+
+    if not isinstance(outer, dict):
+        return {
+            "ok": False,
+            "error": "claude stream-json missing terminal result event",
+            "raw_text": stdout,
+            "wall_seconds": round(wall, 2),
+            "total_tokens": 0,
+            "num_turns": 0,
+            "tool_calls": tool_calls,
+            "mcp_tool_calls": sum(1 for tc in tool_calls if tc.get("is_mcp")),
+            "local_tool_calls": sum(1 for tc in tool_calls if not tc.get("is_mcp")),
+        }
+
+    usage = outer.get("usage") or {}
+    in_tok = (
+        int(usage.get("input_tokens") or 0)
+        + int(usage.get("cache_creation_input_tokens") or 0)
+        + int(usage.get("cache_read_input_tokens") or 0)
+    )
+    out_tok = int(usage.get("output_tokens") or 0)
+    mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
+    local_cnt = len(tool_calls) - mcp_cnt
+    return {
+        "ok": not bool(outer.get("is_error")),
+        "raw_text": str(outer.get("result") or ""),
+        "wall_seconds": round(float(outer.get("duration_ms") or (wall * 1000.0)) / 1000.0, 2),
+        "total_tokens": in_tok + out_tok,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cost_usd": float(outer.get("total_cost_usd") or 0.0),
+        "num_turns": int(outer.get("num_turns") or 1),
+        "tool_calls": tool_calls,
+        "mcp_tool_calls": mcp_cnt,
+        "local_tool_calls": local_cnt,
+    }
 
 
 def run_backend_cli(
@@ -484,6 +711,7 @@ def run_backend_cli(
             cmd,
             cwd=str(run_cwd),
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -505,6 +733,9 @@ def run_backend_cli(
                 "wall_seconds": round(wall, 2),
                 "total_tokens": 0,
                 "num_turns": 0,
+                "tool_calls": [],
+                "mcp_tool_calls": 0,
+                "local_tool_calls": 0,
             }
         wall = time.perf_counter() - t0
         if backend == "agy":
@@ -516,30 +747,11 @@ def run_backend_cli(
                     "wall_seconds": round(wall, 2),
                     "total_tokens": 0,
                     "num_turns": 0,
+                    "tool_calls": [],
+                    "mcp_tool_calls": 0,
+                    "local_tool_calls": 0,
                 }
-            try:
-                outer = json.loads(stdout)
-            except json.JSONDecodeError as exc:
-                return {
-                    "ok": False,
-                    "error": f"agy invalid JSON stdout: {exc}",
-                    "raw_text": stdout,
-                    "wall_seconds": round(wall, 2),
-                    "total_tokens": 0,
-                    "num_turns": 0,
-                }
-            usage = outer.get("usage") or {}
-            return {
-                "ok": outer.get("status") == "SUCCESS",
-                "raw_text": str(outer.get("response") or ""),
-                "wall_seconds": round(float(outer.get("duration_seconds") or wall), 2),
-                "total_tokens": int(usage.get("total_tokens") or 0),
-                "input_tokens": int(usage.get("input_tokens") or 0),
-                "output_tokens": int(usage.get("output_tokens") or 0),
-                "thinking_tokens": int(usage.get("thinking_tokens") or 0),
-                "cache_read_tokens": int(usage.get("cache_read_tokens") or 0),
-                "num_turns": int(outer.get("num_turns") or 1),
-            }
+            return _parse_agy_output(stdout, wall)
 
         if backend == "claude":
             if proc.returncode != 0:
@@ -550,35 +762,11 @@ def run_backend_cli(
                     "wall_seconds": round(wall, 2),
                     "total_tokens": 0,
                     "num_turns": 0,
+                    "tool_calls": [],
+                    "mcp_tool_calls": 0,
+                    "local_tool_calls": 0,
                 }
-            try:
-                outer = json.loads(stdout)
-            except json.JSONDecodeError as exc:
-                return {
-                    "ok": False,
-                    "error": f"claude invalid JSON stdout: {exc}",
-                    "raw_text": stdout,
-                    "wall_seconds": round(wall, 2),
-                    "total_tokens": 0,
-                    "num_turns": 0,
-                }
-            usage = outer.get("usage") or {}
-            in_tok = (
-                int(usage.get("input_tokens") or 0)
-                + int(usage.get("cache_creation_input_tokens") or 0)
-                + int(usage.get("cache_read_input_tokens") or 0)
-            )
-            out_tok = int(usage.get("output_tokens") or 0)
-            return {
-                "ok": not bool(outer.get("is_error")),
-                "raw_text": str(outer.get("result") or ""),
-                "wall_seconds": round(float(outer.get("duration_ms") or (wall * 1000.0)) / 1000.0, 2),
-                "total_tokens": in_tok + out_tok,
-                "input_tokens": in_tok,
-                "output_tokens": out_tok,
-                "cost_usd": float(outer.get("total_cost_usd") or 0.0),
-                "num_turns": int(outer.get("num_turns") or 1),
-            }
+            return _parse_claude_output(stdout, wall)
 
         raise ValueError(f"unsupported backend: {backend}")
 
@@ -596,6 +784,49 @@ def write_atif_trajectory(
     backend_slug = str(trial.get("backend") or "unknown").replace("/", "_")
     model_slug = (str(trial.get("model") or "default").replace("/", "_").replace(" ", "_"))[:48]
     out_path = traj_dir / f"{arm}__{backend_slug}__{model_slug}__{safe_id}.atif.json"
+    tool_calls = list(trial.get("tool_calls") or [])
+    steps: list[dict[str, Any]] = [
+        {
+            "step_id": 1,
+            "source": "user",
+            "message": prompt_text,
+        },
+    ]
+    if tool_calls:
+        steps.append(
+            {
+                "step_id": 2,
+                "source": "agent",
+                "message": "",
+                "tool_calls": [
+                    {
+                        "tool_call_id": f"tc_{idx + 1}",
+                        "function_name": str(tc.get("name") or ""),
+                        "arguments": {
+                            "is_mcp": bool(tc.get("is_mcp")),
+                            **(
+                                {"duration_seconds": tc["duration_seconds"]}
+                                if "duration_seconds" in tc
+                                else {}
+                            ),
+                        },
+                    }
+                    for idx, tc in enumerate(tool_calls)
+                ],
+            }
+        )
+    steps.append(
+        {
+            "step_id": len(steps) + 1,
+            "source": "agent",
+            "message": raw_response,
+            "metrics": {
+                "prompt_tokens": int(trial.get("input_tokens") or 0),
+                "completion_tokens": int(trial.get("output_tokens") or 0),
+                "cost_usd": float(trial.get("cost_usd") or 0.0),
+            },
+        }
+    )
     atif = {
         "schema_version": "ATIF-v1.6",
         "session_id": str(uuid.uuid4()),
@@ -605,23 +836,7 @@ def write_atif_trajectory(
             "model_name": str(trial.get("model") or "default"),
             "extra": {"arm": arm, "treedb_bin": trial.get("treedb_bin", "")},
         },
-        "steps": [
-            {
-                "step_id": 1,
-                "source": "user",
-                "message": prompt_text,
-            },
-            {
-                "step_id": 2,
-                "source": "agent",
-                "message": raw_response,
-                "metrics": {
-                    "prompt_tokens": int(trial.get("input_tokens") or 0),
-                    "completion_tokens": int(trial.get("output_tokens") or 0),
-                    "cost_usd": float(trial.get("cost_usd") or 0.0),
-                },
-            },
-        ],
+        "steps": steps,
         "final_metrics": {
             "total_prompt_tokens": int(trial.get("input_tokens") or 0),
             "total_completion_tokens": int(trial.get("output_tokens") or 0),
@@ -635,6 +850,9 @@ def write_atif_trajectory(
             "arm": arm,
             "findings_count": len(trial.get("findings") or []),
             "grounded_citation_rate": (trial.get("citation_check") or {}).get("grounded_citation_rate"),
+            "mcp_tool_calls": int(trial.get("mcp_tool_calls") or 0),
+            "local_tool_calls": int(trial.get("local_tool_calls") or 0),
+            "tool_names": [str(tc.get("name") or "") for tc in tool_calls],
             "ok": trial.get("ok"),
             "error": trial.get("error", ""),
         },
@@ -852,6 +1070,9 @@ def run_single_trial(
             "output_tokens": res.get("output_tokens", 0),
             "num_turns": res.get("num_turns", 0),
             "cost_usd": res.get("cost_usd", 0.0),
+            "tool_calls": res.get("tool_calls", []),
+            "mcp_tool_calls": res.get("mcp_tool_calls", 0),
+            "local_tool_calls": res.get("local_tool_calls", 0),
         }
         trial["atif_path"] = write_atif_trajectory(
             traj_dir, arm, task["task_id"], trial, prompt_text=prompt, raw_response=raw_text

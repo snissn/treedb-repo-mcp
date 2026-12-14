@@ -483,6 +483,165 @@ class TestBackendIsolation(unittest.TestCase):
             self.assertEqual(doc["agent"]["name"], "agy")
             self.assertEqual(len(doc["steps"]), 2)
 
+    def test_stream_json_tool_parsing_and_permission_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            repo_dir = td_path / "repo"
+            repo_dir.mkdir()
+
+            cmd_agy, _, _ = rre.build_backend_invocation(
+                backend="agy",
+                model="gemini-4-carbon-medium",
+                arm="arm2_treedb_base",
+                workdir=repo_dir,
+                prompt="review",
+                td_path=td_path / "a2",
+                mcp_url="http://127.0.0.1:19880/mcp",
+                mcp_profile="code",
+            )
+            self.assertIn("--dangerously-skip-permissions", cmd_agy)
+            self.assertIn("--sandbox", cmd_agy)
+            self.assertEqual(cmd_agy[cmd_agy.index("--output-format") + 1], "stream-json")
+
+            cmd_c0, _, _ = rre.build_backend_invocation(
+                backend="claude",
+                model="claude-sonnet-5-5",
+                arm="arm0_diff_only",
+                workdir=repo_dir,
+                prompt="review",
+                td_path=td_path / "c0",
+            )
+            self.assertEqual(cmd_c0[cmd_c0.index("--tools") + 1], "")
+            self.assertNotIn("--allowedTools", cmd_c0)
+
+            cmd_c1, _, _ = rre.build_backend_invocation(
+                backend="claude",
+                model="claude-sonnet-5-5",
+                arm="arm1_vanilla_agent",
+                workdir=repo_dir,
+                prompt="review",
+                td_path=td_path / "c1",
+            )
+            self.assertNotIn("mcp__treedb__*", cmd_c1[cmd_c1.index("--allowedTools") + 1])
+
+            cmd_c2, _, _ = rre.build_backend_invocation(
+                backend="claude",
+                model="claude-sonnet-5-5",
+                arm="arm2_treedb_base",
+                workdir=repo_dir,
+                prompt="review",
+                td_path=td_path / "c2",
+                mcp_url="http://127.0.0.1:19881/mcp",
+                mcp_profile="code",
+            )
+            self.assertIn("mcp__treedb__*", cmd_c2[cmd_c2.index("--allowedTools") + 1])
+            self.assertEqual(cmd_c2[cmd_c2.index("--output-format") + 1], "stream-json")
+            self.assertIn("--verbose", cmd_c2)
+
+        agy_stream = "\n".join(
+            [
+                json.dumps({"event": "init"}),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "read_file",
+                            "duration_seconds": 0.12,
+                            "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/a.go"}},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "DONE",
+                            "tool_name": "call_mcp_tool",
+                            "duration_seconds": 0.05,
+                            "tool_info": {
+                                "name": "call_mcp_tool",
+                                "parameters": {"ServerName": "treedb", "ToolName": "find_symbol"},
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "response": '{"summary":"ok","findings":[]}',
+                            "duration_seconds": 4.2,
+                            "num_turns": 1,
+                            "usage": {"total_tokens": 5000, "input_tokens": 4500, "output_tokens": 500},
+                        },
+                    }
+                ),
+            ]
+        )
+        parsed_agy = rre._parse_agy_output(agy_stream, wall=4.5)
+        self.assertTrue(parsed_agy["ok"])
+        self.assertEqual(parsed_agy["mcp_tool_calls"], 1)
+        self.assertEqual(parsed_agy["local_tool_calls"], 1)
+        self.assertEqual([t["name"] for t in parsed_agy["tool_calls"]], ["read_file", "mcp__treedb__find_symbol"])
+
+        claude_stream = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {"type": "tool_use", "name": "mcp__treedb__code_graph", "input": {"symbol": "Foo"}},
+                                {"type": "tool_use", "name": "Read", "input": {"file_path": "a.go"}},
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "result",
+                        "is_error": False,
+                        "result": '{"summary":"ok","findings":[]}',
+                        "duration_ms": 3100,
+                        "num_turns": 3,
+                        "total_cost_usd": 0.05,
+                        "usage": {"input_tokens": 1000, "cache_read_input_tokens": 2000, "output_tokens": 300},
+                    }
+                ),
+            ]
+        )
+        parsed_c = rre._parse_claude_output(claude_stream, wall=3.2)
+        self.assertTrue(parsed_c["ok"])
+        self.assertEqual(parsed_c["mcp_tool_calls"], 1)
+        self.assertEqual(parsed_c["local_tool_calls"], 1)
+        self.assertEqual(parsed_c["total_tokens"], 3300)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = rre.write_atif_trajectory(
+                Path(td),
+                "arm2_treedb_base",
+                "task#2",
+                {
+                    "backend": "claude",
+                    "model": "claude-sonnet-5-5",
+                    "ok": True,
+                    "findings": [],
+                    "tool_calls": parsed_c["tool_calls"],
+                    "mcp_tool_calls": parsed_c["mcp_tool_calls"],
+                    "local_tool_calls": parsed_c["local_tool_calls"],
+                },
+                prompt_text="prompt",
+                raw_response="{}",
+            )
+            doc = json.loads(Path(p).read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["steps"]), 3)
+            self.assertEqual(doc["extra"]["mcp_tool_calls"], 1)
+            self.assertEqual(doc["steps"][1]["tool_calls"][0]["function_name"], "mcp__treedb__code_graph")
+
 
 if __name__ == "__main__":
     unittest.main()
