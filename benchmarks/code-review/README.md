@@ -1,0 +1,62 @@
+# TreeDB Code Review Benchmark Suite (`benchmarks/code-review/`)
+
+Reproducible, 3-track evaluation framework measuring how `treedb-repo-mcp` improves agentic PR code review precision, recall, cross-file bug detection, false-positive control, token cost, and infrastructure latency.
+
+## 3 Complementary Tracks
+
+1. **Track 1 — Real-World PR Corpora (Zero-Leakage Pinned, `prepare_corpus.py`):**
+   - **Martian Code Review Bench Offline (`withmartian/code-review-benchmark`, MIT):** `50` real PRs (`173` human-verified golden comments with `severity` and `category`) across **Grafana (Go)**, **Sentry (Python)**, **Cal.com (TypeScript)**, **Keycloak (Java)**, and **Discourse (Ruby)** — stratified `N=20` pilot (`manifests/martian_n20_pilot.json`) and full `N=50` (`manifests/martian_n50_full.json`).
+   - **Fresh Post-Cutoff + Clean Controls (`manifests/fresh_and_clean_n20.json`):** `10` recent real PRs with verified cross-file/concurrency/contract bugs + `10` verified clean/benign control PRs to measure **Clean-PR False-Positive Rate**.
+   - **Memory & `[STALE CODE]` Drift Suite (`manifests/memory_drift_n15.json`):** `15` PRs seeded with genuine pre-PR architectural invariants plus `10` intentionally outdated rules whose `linked_paths` changed prior to `head_sha` to measure stale-rule false-positive resistance against static `CLAUDE.md` rules.
+   - **Zero-leakage enforcement:** Every trial checkout strips branch/tag refs postdating `head_sha`, excludes target-PR GitHub review threads, and runs `validate_zero_leakage`.
+
+2. **Track 2 — Controlled Factorial Arms & Dual-Model Judging (`run_review_eval.py`, `judge.py`):**
+   - **`arm0_diff_only`:** PR diff + title only (no repo tools).
+   - **`arm1_vanilla_agent`:** Read-only coding agent with `git`/`grep`/`read_file` only.
+   - **`arm2_treedb_base`:** Pre-Wave-3 `treedb-repo-mcp` (`--profile=code`, `ref=<head_sha>`), no review skill.
+   - **`arm3_treedb_skill`:** Pre-Wave-3 `treedb-repo-mcp` + concise code-review skill.
+   - **`arm4_treedb_review_v2`:** Upgraded `treedb-repo-mcp` (`--profile=review` + `review_context` + `changed_paths` `memory_pack`) + `treedb-code-review` skill.
+   - **`arm5_review_memory` vs `arm5_static_claude_md`:** Compares TreeDB code-linked `[STALE CODE]` memory against static `CLAUDE.md` guidelines.
+   - Scored with Martian-compatible candidate deduplication, deterministic citation verification at `head_sha`, and dual-model LLM judging (`agy` + `claude`) across `Strict`, `Core`, and `All` profiles with Cohen's kappa agreement.
+
+3. **Track 3 — Deterministic PR-Review Systems Benchmark (`run_systems_bench.py`):**
+   - Zero-variance latency (`p50`/`p95` ms), review-context byte/token-diet vs. naive `git diff`/`git grep` + full-file caller reads, fail-closed `drift == false` assertions, and 10-concurrent-PR single-daemon RSS stress.
+
+## Reproduction
+
+```sh
+# 1. Validate manifests offline and run all unit tests
+python3 -m unittest discover -s benchmarks/code-review -p 'test_*.py' -v
+python3 benchmarks/code-review/prepare_corpus.py --validate-manifests
+
+# 2. Provision pinned base/head checkouts locally
+python3 benchmarks/code-review/prepare_corpus.py \
+  --prepare-repos \
+  --manifest benchmarks/code-review/manifests/martian_n20_pilot.json \
+  --repos-dir /tmp/treedb_code_review_repos
+
+# 3. Run deterministic PR-review systems benchmark
+python3 benchmarks/code-review/run_systems_bench.py \
+  --self-test \
+  --treedb-bin /path/to/treedb-repo-mcp
+
+# 4. Run multi-arm LLM evaluation and dual-model scoring
+python3 benchmarks/code-review/run_review_eval.py \
+  --manifest benchmarks/code-review/manifests/martian_n20_pilot.json \
+  --repos-dir /tmp/treedb_code_review_repos \
+  --treedb-bin /path/to/treedb-repo-mcp \
+  --backend agy \
+  --arms arm0_diff_only,arm1_vanilla_agent,arm2_treedb_base,arm3_treedb_skill \
+  --concurrency 2 --resume \
+  --out /tmp/code_review_pilot_raw.json
+
+python3 benchmarks/code-review/judge.py \
+  --input /tmp/code_review_pilot_raw.json \
+  --judge-backends agy,claude \
+  --out /tmp/code_review_pilot_scored.json
+```
+
+## Honest Methodology Caveats
+- Static public benchmarks (Martian offline) can overlap model training corpora; we pair them with `fresh_and_clean_n20.json` (post-cutoff PRs + clean controls) to prevent memorization and comment-spam gaming.
+- Clean control PRs are scored separately in **Clean-PR False-Positive Rate** so bug-PR precision does not shift artificially with control-PR ratio.
+- Ruby (Discourse) relies primarily on TreeDB lexical/phrase search rather than full AST call graphs; language breakdowns are always reported alongside aggregate scores.
