@@ -465,24 +465,36 @@ def run_treedb_review_query(
                 drift_failures += 1
                 drift_errors.append(f"find_symbol: {err}")
             changed_code_spans: list[dict[str, Any]] = []
+            covered_by_body: dict[str, list[tuple[int, int]]] = {}
             for hit in outlines.get("hits") or outlines.get("symbols") or []:
                 kind = str(hit.get("kind") or "").lower()
                 name = str(hit.get("name") or "")
                 path = str(hit.get("path") or "")
                 sline = int(hit.get("start_line") or hit.get("line") or 0)
                 eline = int(hit.get("end_line") or sline)
+                body = str(hit.get("body") or "")
+                if body and path and sline > 0:
+                    body_end = sline + max(1, len(body.splitlines())) - 1
+                    covered_by_body.setdefault(path, []).append((sline, body_end))
                 if not name or (kind and kind not in {"function", "method", "func"}):
                     continue
                 ranges = hunks.get(path) or []
                 if not ranges or any(not (eline < rs or sline > re_) for rs, re_ in ranges):
                     if name not in symbols_used:
                         symbols_used.append(name)
-                    if not hit.get("body") and path and sline > 0 and len(changed_code_spans) < 6:
+
+            # Fetch tight hunk windows for any changed hunk not fully covered by a returned symbol body.
+            for path in changed_files[:8]:
+                cov = covered_by_body.get(path) or []
+                for rs, re_ in hunks.get(path) or []:
+                    if any(cs <= rs and ce >= re_ for cs, ce in cov):
+                        continue
+                    if len(changed_code_spans) < 8:
                         changed_code_spans.append(
                             {
                                 "path": path,
-                                "start_line": max(1, sline),
-                                "end_line": max(sline, min(eline, sline + 80)),
+                                "start_line": max(1, rs - 5),
+                                "end_line": re_ + 5,
                             }
                         )
 
