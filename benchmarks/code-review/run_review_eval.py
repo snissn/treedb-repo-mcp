@@ -267,6 +267,115 @@ def _scrubbed_env() -> dict[str, str]:
     return env
 
 
+def _prepare_agy_sandbox_home(td_path: Path, mcp_url: str, mcp_profile: str) -> Path:
+    """Create a per-invocation sandboxed HOME for `agy` with exact MCP server isolation.
+
+    `agy` loads MCP servers from `$HOME/.gemini/config/mcp_config.json` (NOT `--settings`).
+    Symlinking `$REAL_HOME/.gemini/antigravity-cli` (and macOS `$REAL_HOME/Library` when
+    present) preserves OAuth/Keychain auth without mutating user config or leaking global
+    `~/.gemini/GEMINI.md`, `~/.codex/skills`, or live `treedb` MCP servers into baseline arms.
+    """
+    real_home = Path(os.environ.get("HOME") or str(Path.home()))
+    sandbox_home = td_path / "agy_home"
+    gemini_dir = sandbox_home / ".gemini"
+    cfg_dir = gemini_dir / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    real_cli_dir = real_home / ".gemini" / "antigravity-cli"
+    if real_cli_dir.exists():
+        (gemini_dir / "antigravity-cli").symlink_to(real_cli_dir)
+    real_library_dir = real_home / "Library"
+    if real_library_dir.is_dir():
+        (sandbox_home / "Library").symlink_to(real_library_dir)
+
+    if mcp_url:
+        url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
+        mcp_cfg: dict[str, Any] = {"mcpServers": {"treedb": {"url": url}}}
+    else:
+        mcp_cfg = {"mcpServers": {}}
+    (cfg_dir / "mcp_config.json").write_text(json.dumps(mcp_cfg), encoding="utf-8")
+    return sandbox_home
+
+
+def build_backend_invocation(
+    backend: str,
+    model: str,
+    arm: str,
+    workdir: Path,
+    prompt: str,
+    td_path: Path,
+    mcp_url: str = "",
+    mcp_profile: str = "",
+) -> tuple[list[str], Path, dict[str, str]]:
+    """Construct isolated `(cmd, run_cwd, env)` for `agy` or `claude` CLI execution."""
+    env = _scrubbed_env()
+    if arm == "arm0_diff_only":
+        run_cwd = td_path / "empty_cwd"
+        run_cwd.mkdir(parents=True, exist_ok=True)
+    else:
+        run_cwd = workdir
+
+    if backend == "agy":
+        sandbox_home = _prepare_agy_sandbox_home(td_path, mcp_url=mcp_url, mcp_profile=mcp_profile)
+        env["HOME"] = str(sandbox_home)
+        cmd = [
+            shutil.which("agy") or "agy",
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+            "--sandbox",
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        return cmd, run_cwd, env
+
+    if backend == "claude":
+        effective_model = model or "claude-sonnet-5-5"
+        cmd = [
+            shutil.which("claude") or "claude",
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--model",
+            effective_model,
+            "--setting-sources",
+            "",
+        ]
+        if arm == "arm0_diff_only":
+            cmd.extend(
+                [
+                    "--max-turns",
+                    "1",
+                    "--disallowedTools",
+                    "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
+                ]
+            )
+        else:
+            cmd.extend(["--disallowedTools", "Edit,Write,NotebookEdit,WebFetch,WebSearch"])
+        if mcp_url:
+            url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
+            mcp_cfg: dict[str, Any] = {
+                "mcpServers": {
+                    "treedb": {
+                        "type": "http",
+                        "url": url,
+                        "headers": {"X-TreeDB-Profile": mcp_profile} if mcp_profile else {},
+                    }
+                }
+            }
+        else:
+            mcp_cfg = {"mcpServers": {}}
+        cf = td_path / "claude_mcp.json"
+        cf.write_text(json.dumps(mcp_cfg), encoding="utf-8")
+        cmd.extend(["--mcp-config", str(cf), "--strict-mcp-config"])
+        return cmd, run_cwd, env
+
+    raise ValueError(f"unsupported backend: {backend}")
+
+
 def run_backend_cli(
     backend: str,
     model: str,
@@ -279,47 +388,29 @@ def run_backend_cli(
 ) -> dict[str, Any]:
     """Invoke `agy -p` or `claude -p` (read-only) with optional isolated TreeDB MCP wiring."""
     t0 = time.perf_counter()
-    env = _scrubbed_env()
     with tempfile.TemporaryDirectory(prefix="rev_cli_") as td:
         td_path = Path(td)
+        cmd, run_cwd, env = build_backend_invocation(
+            backend=backend,
+            model=model,
+            arm=arm,
+            workdir=workdir,
+            prompt=prompt,
+            td_path=td_path,
+            mcp_url=mcp_url,
+            mcp_profile=mcp_profile,
+        )
+        proc = subprocess.run(
+            cmd,
+            cwd=str(run_cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        wall = time.perf_counter() - t0
         if backend == "agy":
-            cmd = [
-                shutil.which("agy") or "agy",
-                "-p",
-                prompt,
-                "--output-format",
-                "json",
-                "--disable-slash-commands",
-            ]
-            if model:
-                cmd.extend(["--model", model])
-            if arm == "arm0_diff_only":
-                cmd.append("--sandbox")
-            else:
-                cmd.append("--sandbox")
-            if mcp_url:
-                url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
-                settings = {
-                    "mcpServers": {
-                        "treedb": {
-                            "url": url,
-                            "headers": {"X-TreeDB-Profile": mcp_profile} if mcp_profile else {},
-                        }
-                    }
-                }
-                sf = td_path / "agy_settings.json"
-                sf.write_text(json.dumps(settings), encoding="utf-8")
-                cmd.extend(["--settings", str(sf)])
-            proc = subprocess.run(
-                cmd,
-                cwd=str(workdir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-            wall = time.perf_counter() - t0
             if proc.returncode != 0:
                 return {
                     "ok": False,
@@ -344,43 +435,6 @@ def run_backend_cli(
             }
 
         if backend == "claude":
-            cmd = [
-                shutil.which("claude") or "claude",
-                "-p",
-                prompt,
-                "--output-format",
-                "json",
-            ]
-            if model:
-                cmd.extend(["--model", model])
-            if arm == "arm0_diff_only":
-                cmd.extend(["--max-turns", "1", "--disallowedTools", "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch"])
-            else:
-                cmd.extend(["--disallowedTools", "Edit,Write,NotebookEdit,WebFetch,WebSearch"])
-            if mcp_url:
-                url = f"{mcp_url}?profile={mcp_profile}" if mcp_profile else mcp_url
-                mcp_cfg = {
-                    "mcpServers": {
-                        "treedb": {
-                            "type": "http",
-                            "url": url,
-                            "headers": {"X-TreeDB-Profile": mcp_profile} if mcp_profile else {},
-                        }
-                    }
-                }
-                cf = td_path / "claude_mcp.json"
-                cf.write_text(json.dumps(mcp_cfg), encoding="utf-8")
-                cmd.extend(["--mcp-config", str(cf), "--strict-mcp-config"])
-            proc = subprocess.run(
-                cmd,
-                cwd=str(workdir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-            wall = time.perf_counter() - t0
             if proc.returncode != 0:
                 return {
                     "ok": False,

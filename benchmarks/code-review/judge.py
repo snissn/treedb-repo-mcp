@@ -21,9 +21,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
@@ -355,22 +357,59 @@ def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str,
         if not golden_comments or not candidate_findings:
             return []
         prompt = build_judge_prompt(pr_title, golden_comments, candidate_findings)
-        if backend == "agy":
-            cmd = ["agy", "-p", prompt, "--output-format", "json", "--disable-slash-commands"]
-            if model:
-                cmd.extend(["--model", model])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
-            outer = json.loads(proc.stdout)
-            raw_reply = str(outer.get("response") or "")
-        elif backend == "claude":
-            cmd = ["claude", "-p", prompt, "--output-format", "json", "--max-turns", "1"]
-            if model:
-                cmd.extend(["--model", model])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
-            outer = json.loads(proc.stdout)
-            raw_reply = str(outer.get("result") or "")
-        else:
-            raise ValueError(f"unsupported judge backend: {backend}")
+        env = dict(os.environ)
+        for secret_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+            env.pop(secret_key, None)
+        with tempfile.TemporaryDirectory(prefix="rev_judge_") as td:
+            td_path = Path(td)
+            empty_cwd = td_path / "empty_cwd"
+            empty_cwd.mkdir(parents=True, exist_ok=True)
+            if backend == "agy":
+                real_home = Path(os.environ.get("HOME") or str(Path.home()))
+                sandbox_home = td_path / "agy_home"
+                cfg_dir = sandbox_home / ".gemini" / "config"
+                cfg_dir.mkdir(parents=True, exist_ok=True)
+                real_cli = real_home / ".gemini" / "antigravity-cli"
+                if real_cli.exists():
+                    (sandbox_home / ".gemini" / "antigravity-cli").symlink_to(real_cli)
+                real_lib = real_home / "Library"
+                if real_lib.is_dir():
+                    (sandbox_home / "Library").symlink_to(real_lib)
+                (cfg_dir / "mcp_config.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+                env["HOME"] = str(sandbox_home)
+                cmd = ["agy", "-p", prompt, "--output-format", "json", "--disable-slash-commands", "--sandbox"]
+                if model:
+                    cmd.extend(["--model", model])
+                proc = subprocess.run(cmd, cwd=str(empty_cwd), env=env, capture_output=True, text=True, timeout=120, check=True)
+                outer = json.loads(proc.stdout)
+                raw_reply = str(outer.get("response") or "")
+            elif backend == "claude":
+                empty_mcp = td_path / "empty_mcp.json"
+                empty_mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
+                effective_model = model or "claude-sonnet-5-5"
+                cmd = [
+                    "claude",
+                    "-p",
+                    prompt,
+                    "--output-format",
+                    "json",
+                    "--max-turns",
+                    "1",
+                    "--model",
+                    effective_model,
+                    "--setting-sources",
+                    "",
+                    "--mcp-config",
+                    str(empty_mcp),
+                    "--strict-mcp-config",
+                    "--disallowedTools",
+                    "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
+                ]
+                proc = subprocess.run(cmd, cwd=str(empty_cwd), env=env, capture_output=True, text=True, timeout=120, check=True)
+                outer = json.loads(proc.stdout)
+                raw_reply = str(outer.get("result") or "")
+            else:
+                raise ValueError(f"unsupported judge backend: {backend}")
 
         parsed = extract_json_object(raw_reply)
         used_g: set[int] = set()

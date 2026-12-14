@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -12,6 +14,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import judge as jg  # noqa: E402
+import run_review_eval as rre  # noqa: E402
 
 
 class TestCodeReviewJudge(unittest.TestCase):
@@ -151,6 +154,110 @@ class TestCodeReviewJudge(unittest.TestCase):
         self.assertEqual(all_p["recall"], 0.5)
         self.assertEqual(res["judge_agreement"]["strict"]["agreement"], 1.0)
         self.assertEqual(res["judge_agreement"]["strict"]["kappa"], 1.0)
+
+
+class TestBackendIsolation(unittest.TestCase):
+    def test_agy_sandbox_home_mcp_isolation_and_arm0_empty_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            repo_dir = td_path / "repo"
+            repo_dir.mkdir()
+            (repo_dir / "secret.go").write_text("package main\n", encoding="utf-8")
+
+            # arm0_diff_only: empty cwd + empty mcpServers + no --settings mcpServers hack.
+            cmd0, cwd0, env0 = rre.build_backend_invocation(
+                backend="agy",
+                model="gemini-4-carbon-low",
+                arm="arm0_diff_only",
+                workdir=repo_dir,
+                prompt="review",
+                td_path=td_path / "t0",
+                mcp_url="",
+                mcp_profile="",
+            )
+            self.assertNotEqual(cwd0.resolve(), repo_dir.resolve())
+            self.assertEqual(list(cwd0.iterdir()), [])
+            self.assertNotIn("--settings", cmd0)
+            cfg0 = json.loads((Path(env0["HOME"]) / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg0, {"mcpServers": {}})
+
+            # arm1_vanilla_agent: repo cwd + empty mcpServers (zero global treedb MCP leakage).
+            _, cwd1, env1 = rre.build_backend_invocation(
+                backend="agy",
+                model="",
+                arm="arm1_vanilla_agent",
+                workdir=repo_dir,
+                prompt="review",
+                td_path=td_path / "t1",
+                mcp_url="",
+                mcp_profile="",
+            )
+            self.assertEqual(cwd1.resolve(), repo_dir.resolve())
+            cfg1 = json.loads((Path(env1["HOME"]) / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg1, {"mcpServers": {}})
+
+            # arm4_treedb_review_v2: isolated 127.0.0.1 URL with ?profile=review.
+            _, cwd4, env4 = rre.build_backend_invocation(
+                backend="agy",
+                model="",
+                arm="arm4_treedb_review_v2",
+                workdir=repo_dir,
+                prompt="review",
+                td_path=td_path / "t4",
+                mcp_url="http://127.0.0.1:19876/mcp",
+                mcp_profile="review",
+            )
+            self.assertEqual(cwd4.resolve(), repo_dir.resolve())
+            cfg4 = json.loads((Path(env4["HOME"]) / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                cfg4,
+                {"mcpServers": {"treedb": {"url": "http://127.0.0.1:19876/mcp?profile=review"}}},
+            )
+
+    def test_claude_strict_mcp_isolation_all_arms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            repo_dir = td_path / "repo"
+            repo_dir.mkdir()
+
+            for arm, mcp_url, profile, expected_servers in [
+                ("arm0_diff_only", "", "", {}),
+                ("arm1_vanilla_agent", "", "", {}),
+                (
+                    "arm3_treedb_skill",
+                    "http://127.0.0.1:19877/mcp",
+                    "code",
+                    {
+                        "treedb": {
+                            "type": "http",
+                            "url": "http://127.0.0.1:19877/mcp?profile=code",
+                            "headers": {"X-TreeDB-Profile": "code"},
+                        }
+                    },
+                ),
+            ]:
+                sub = td_path / arm
+                sub.mkdir()
+                cmd, run_cwd, _ = rre.build_backend_invocation(
+                    backend="claude",
+                    model="",
+                    arm=arm,
+                    workdir=repo_dir,
+                    prompt="review",
+                    td_path=sub,
+                    mcp_url=mcp_url,
+                    mcp_profile=profile,
+                )
+                self.assertIn("--strict-mcp-config", cmd)
+                self.assertIn("--setting-sources", cmd)
+                idx = cmd.index("--mcp-config")
+                cfg = json.loads(Path(cmd[idx + 1]).read_text(encoding="utf-8"))
+                self.assertEqual(cfg, {"mcpServers": expected_servers})
+                if arm == "arm0_diff_only":
+                    self.assertNotEqual(run_cwd.resolve(), repo_dir.resolve())
+                    self.assertEqual(list(run_cwd.iterdir()), [])
+                else:
+                    self.assertEqual(run_cwd.resolve(), repo_dir.resolve())
 
 
 if __name__ == "__main__":
