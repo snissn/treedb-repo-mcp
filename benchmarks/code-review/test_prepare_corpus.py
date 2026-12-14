@@ -269,6 +269,16 @@ class TestCheckedInManifests(unittest.TestCase):
             md_path.write_text(json.dumps(md_nested), encoding="utf-8")
             with self.assertRaises(pc.CorpusError):
                 pc.validate_manifests(mdir)
+            md_path.write_text(json.dumps(md_orig), encoding="utf-8")
+
+            # 7. Unsafe task_id (path separator or traversal) rejected during offline manifest validation
+            for bad_tid in ("team/task", "..", "../escape"):
+                fc_bad_tid = copy.deepcopy(fc_orig)
+                fc_bad_tid["tasks"][0]["task_id"] = bad_tid
+                fc_path.write_text(json.dumps(fc_bad_tid), encoding="utf-8")
+                with self.assertRaisesRegex(pc.CorpusError, "unsafe task_id"):
+                    pc.validate_manifests(mdir)
+            fc_path.write_text(json.dumps(fc_orig), encoding="utf-8")
 
 
 class TestPrepareReposAndZeroLeakage(unittest.TestCase):
@@ -971,7 +981,50 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             assert hit_uni is not None
             self.assertEqual(hit_uni[0], "golden_comment[0]")
 
-            # 2. Non-UTF-8 (ISO-8859-1) commit message does not break _raw_commit_parents
+            # 2. _verify_no_unallowed_stored_commits raises LeakageError (not CorpusError) on rev-list failure
+            with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp2:
+                tmp2_path = Path(tmp2)
+                info2 = _create_synthetic_origin(tmp2_path)
+                t2 = self._sample_task(info2)
+                co2 = pc.prepare_task_repo(
+                    t2, tmp2_path / "repos", repo_url_overrides={"example/synth": info2["origin"]}
+                )
+                orig_git_fn = pc._git
+
+                def _fail_rev_list(repo_dir: Path, *args: str, check: bool = True):
+                    if args and args[0] == "rev-list" and any(a.startswith("^") for a in args):
+                        return subprocess.CompletedProcess(
+                            ["git", *args], 128, "", "fatal: bad object missing-parent"
+                        )
+                    return orig_git_fn(repo_dir, *args, check=check)
+
+                pc._git = _fail_rev_list  # type: ignore[assignment]
+                try:
+                    with self.assertRaisesRegex(pc.LeakageError, "failed checking stored commit ancestry"):
+                        pc._verify_no_unallowed_stored_commits(co2, {info2["c1"], info2["c2"]})
+                finally:
+                    pc._git = orig_git_fn  # type: ignore[assignment]
+
+            # 3. _resolve_pr_merge_base raises CorpusError on API failure or invalid merge_base SHA
+            orig_gh_api = pc._gh_api_json
+            try:
+                def _fail_api(_ep: str):
+                    raise pc.CorpusError("simulated gh api failure")
+
+                pc._gh_api_json = _fail_api  # type: ignore[assignment]
+                with self.assertRaisesRegex(pc.CorpusError, "failed resolving merge-base"):
+                    pc._resolve_pr_merge_base("owner/repo", "a" * 40, "b" * 40)
+
+                pc._gh_api_json = lambda _ep: {"merge_base_commit": {"sha": "not-a-sha"}}  # type: ignore[assignment]
+                with self.assertRaisesRegex(pc.CorpusError, "invalid merge_base_commit.sha"):
+                    pc._resolve_pr_merge_base("owner/repo", "a" * 40, "b" * 40)
+
+                pc._gh_api_json = lambda _ep: {"merge_base_commit": {"sha": "c" * 40}}  # type: ignore[assignment]
+                self.assertEqual(pc._resolve_pr_merge_base("owner/repo", "a" * 40, "b" * 40), "c" * 40)
+            finally:
+                pc._gh_api_json = orig_gh_api  # type: ignore[assignment]
+
+            # 4. Non-UTF-8 (ISO-8859-1) commit message does not break _raw_commit_parents
             legacy_repo = tmp_path / "legacy_repo"
             legacy_repo.mkdir()
             _git(legacy_repo, "init", "-q", "-b", "main")

@@ -1057,6 +1057,8 @@ def _validate_task_common(
     task_id = task.get("task_id")
     if not isinstance(task_id, str) or not task_id.strip():
         errors.append(f"{ctx}: missing task_id")
+    elif not SAFE_TASK_ID_RE.match(task_id) or task_id in {".", ".."}:
+        errors.append(f"{ctx}: unsafe task_id (must be a single safe path component): {task_id!r}")
     elif task_id in seen_ids:
         errors.append(f"{ctx}: duplicate task_id {task_id!r}")
     else:
@@ -1554,7 +1556,11 @@ def _verify_no_unallowed_stored_commits(
     chunk_size = 500
     for i in range(0, len(stored_commits), chunk_size):
         chunk = stored_commits[i : i + chunk_size]
-        rev_proc = _git(repo_path, "rev-list", *chunk, *exclude_args, check=True)
+        rev_proc = _git(repo_path, "rev-list", *chunk, *exclude_args, check=False)
+        if rev_proc.returncode != 0:
+            raise LeakageError(
+                f"failed checking stored commit ancestry in {repo_path}: {rev_proc.stderr.strip()}"
+            )
         for line in rev_proc.stdout.splitlines():
             sha = line.strip().lower()
             if sha:
@@ -1858,12 +1864,21 @@ def _resolve_pr_merge_base(repo_slug: str, raw_base_sha: str, head_sha: str) -> 
     """Resolve the exact PR merge-base via GitHub compare API so base..head matches the PR diff."""
     try:
         comp = _gh_api_json(f"repos/{repo_slug}/compare/{raw_base_sha}...{head_sha}")
-        mb = str(((comp.get("merge_base_commit") or {}).get("sha")) or "").strip().lower()
-        if _is_sha40(mb):
-            return mb
-    except (CorpusError, json.JSONDecodeError, TypeError, AttributeError):
-        pass
-    return raw_base_sha
+    except (CorpusError, json.JSONDecodeError) as exc:
+        raise CorpusError(
+            f"failed resolving merge-base for {repo_slug} {raw_base_sha}...{head_sha}: {exc}"
+        ) from exc
+    mb = (
+        str(((comp.get("merge_base_commit") or {}).get("sha")) or "").strip().lower()
+        if isinstance(comp, dict)
+        else ""
+    )
+    if not _is_sha40(mb):
+        raise CorpusError(
+            f"GitHub compare API returned invalid merge_base_commit.sha for "
+            f"{repo_slug} {raw_base_sha}...{head_sha}: {mb!r}"
+        )
+    return mb
 
 
 def refresh_martian_manifests(
