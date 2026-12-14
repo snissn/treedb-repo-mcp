@@ -1,0 +1,1216 @@
+#!/usr/bin/env python3
+"""Code Review Benchmark Corpus Provisioning, Manifest Validation & Zero-Leakage Guard.
+
+Stdlib-only Python 3 tooling for tree-db/treedb-repo-mcp#429 (Wave 1A).
+
+Capabilities:
+  - --validate-manifests: offline structural, count, and schema validation for
+    martian_n20_pilot.json, martian_n50_full.json, fresh_and_clean_n20.json,
+    and memory_drift_n15.json.
+  - --prepare-repos: shallow, commit-exact isolated repository checkouts pinned
+    to each task's base_sha and head_sha without post-head_sha refs or tags,
+    followed immediately by validate_zero_leakage().
+  - --validate-zero-leakage: standalone zero-leakage verification against a
+    trial repo checkout and optional TreeDB data_dir.
+  - --refresh-martian: online manifest generator pulling MIT-licensed
+    withmartian/code-review-benchmark offline golden_comments via `gh api`
+    and pinning exact base_sha / head_sha commits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+SCHEMA_VERSION = "1.0"
+UPSTREAM_MARTIAN_REPO = "withmartian/code-review-benchmark"
+UPSTREAM_MARTIAN_LICENSE = "MIT"
+
+MARTIAN_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("grafana", "grafana.json", "go"),
+    ("sentry", "sentry.json", "python"),
+    ("cal_dot_com", "cal_dot_com.json", "typescript"),
+    ("keycloak", "keycloak.json", "java"),
+    ("discourse", "discourse.json", "ruby"),
+)
+
+VALID_SEVERITIES = frozenset({"Critical", "High", "Medium", "Low"})
+VALID_CATEGORIES = frozenset(
+    {
+        "bug",
+        "security",
+        "concurrency",
+        "data",
+        "api",
+        "perf",
+        "test_gap",
+        "doc_defect",
+        "style",
+        "speculative",
+    }
+)
+STRICT_CATEGORIES = frozenset({"bug", "security", "concurrency", "data", "api"})
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+PR_URL_RE = re.compile(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)$")
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+DEFAULT_MANIFESTS_DIR = Path(__file__).resolve().parent / "manifests"
+EXPECTED_MANIFEST_FILES = {
+    "martian_n20": "martian_n20_pilot.json",
+    "martian_n50": "martian_n50_full.json",
+    "fresh_clean": "fresh_and_clean_n20.json",
+    "memory_drift": "memory_drift_n15.json",
+}
+
+PSEUDO_REF_FILES = (
+    "FETCH_HEAD",
+    "ORIG_HEAD",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_HEAD",
+)
+
+
+class CorpusError(RuntimeError):
+    """Raised when manifest validation or corpus provisioning fails."""
+
+
+class LeakageError(CorpusError):
+    """Raised (fail-closed) when any zero-leakage invariant is violated."""
+
+
+def _is_sha40(value: Any) -> bool:
+    return isinstance(value, str) and bool(SHA40_RE.match(value))
+
+
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _run_cmd(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | str | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    proc = subprocess.run(
+        list(cmd),
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if check and proc.returncode != 0:
+        raise CorpusError(
+            f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+            f"stdout: {proc.stdout.strip()}\nstderr: {proc.stderr.strip()}"
+        )
+    return proc
+
+
+def _git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return _run_cmd(["git", "-C", str(repo_dir), *args], check=check)
+
+
+def _git_is_ancestor(repo_dir: Path, ancestor: str, descendant: str) -> bool:
+    proc = _git(repo_dir, "merge-base", "--is-ancestor", ancestor, descendant, check=False)
+    return proc.returncode == 0
+
+
+def _git_commit_timestamp(repo_dir: Path, sha: str) -> int | None:
+    proc = _git(repo_dir, "show", "-s", "--format=%ct", sha, check=False)
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _git_commit_exists(repo_dir: Path, sha: str) -> bool:
+    proc = _git(repo_dir, "cat-file", "-t", sha, check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == "commit"
+
+
+def _collect_leakage_needles(task: dict[str, Any]) -> list[tuple[str, str]]:
+    """Build (label, needle) pairs that must never appear in workspace or data_dir."""
+    needles: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        key = f"{label}:{cleaned.lower()}"
+        if key in seen:
+            return
+        seen.add(key)
+        needles.append((label, cleaned))
+
+    for fix_sha in task.get("fix_commit_shas") or []:
+        if isinstance(fix_sha, str) and _is_sha40(fix_sha.lower()):
+            add("fix_commit_sha", fix_sha.lower())
+
+    for idx, gc in enumerate(task.get("golden_comments") or []):
+        comment = gc.get("comment") if isinstance(gc, dict) else None
+        if not isinstance(comment, str):
+            continue
+        norm = _normalize_ws(comment)
+        if len(norm) >= 24:
+            add(f"golden_comment[{idx}]", norm)
+        # Distinctive prefix catches partial or wrapped copies of golden prose
+        # while avoiding accidental collisions with short identifiers.
+        if len(norm) >= 64:
+            prefix = norm[:72].rsplit(" ", 1)[0]
+            if len(prefix) >= 44 and len(prefix.split()) >= 6:
+                add(f"golden_comment_prefix[{idx}]", prefix)
+
+    for idx, rc in enumerate(task.get("review_comments") or []):
+        text = rc.get("body") if isinstance(rc, dict) else rc
+        if isinstance(text, str):
+            norm = _normalize_ws(text)
+            if len(norm) >= 24:
+                add(f"review_comment[{idx}]", norm)
+
+    for idx, sub in enumerate(task.get("forbidden_substrings") or []):
+        if isinstance(sub, str) and len(sub.strip()) >= 8:
+            add(f"forbidden_substring[{idx}]", sub.strip())
+
+    return needles
+
+
+def _scan_file_for_needles(
+    path: Path,
+    byte_needles: Sequence[tuple[str, bytes]],
+    text_needles: Sequence[tuple[str, str]],
+    chunk_size: int = 1024 * 1024,
+) -> tuple[str, str] | None:
+    """Stream-scan a regular file for raw byte or whitespace-normalized leaks."""
+    if not byte_needles and not text_needles:
+        return None
+    max_needle_len = max((len(b) for _, b in byte_needles), default=0)
+    overlap = max(max_needle_len + 64, 256)
+
+    # Raw/case-insensitive byte scan (works for both text and binary TreeDB segments)
+    lower_byte_needles = [(label, b.lower()) for label, b in byte_needles]
+    prev_tail = b""
+    is_binary = False
+    try:
+        with path.open("rb") as fh:
+            first_chunk = fh.read(chunk_size)
+            if b"\x00" in first_chunk:
+                is_binary = True
+            buf = first_chunk
+            while buf:
+                window = (prev_tail + buf).lower()
+                for label, needle_bytes in lower_byte_needles:
+                    if needle_bytes in window:
+                        return label, needle_bytes.decode("utf-8", errors="replace")
+                prev_tail = buf[-overlap:] if len(buf) > overlap else buf
+                buf = fh.read(chunk_size)
+    except OSError as exc:
+        raise LeakageError(f"failed reading {path} during zero-leakage scan: {exc}") from exc
+
+    # Whitespace-normalized text scan for line-wrapped prose in text files (<= 16 MiB)
+    if not is_binary and text_needles:
+        try:
+            if path.stat().st_size <= 16 * 1024 * 1024:
+                raw_text = path.read_text(encoding="utf-8", errors="ignore")
+                norm_text = _normalize_ws(raw_text).lower()
+                for label, needle_str in text_needles:
+                    if needle_str.lower() in norm_text:
+                        return label, needle_str
+        except OSError as exc:
+            raise LeakageError(f"failed reading text file {path}: {exc}") from exc
+
+    return None
+
+
+def _scan_tree_for_needles(
+    root: Path,
+    needles: Sequence[tuple[str, str]],
+    *,
+    skip_git_dir: bool,
+    scope_name: str,
+) -> None:
+    if not needles or not root.exists():
+        return
+    byte_needles = [(label, n.encode("utf-8")) for label, n in needles]
+    text_needles = [(label, _normalize_ws(n)) for label, n in needles if label != "fix_commit_sha"]
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if skip_git_dir and ".git" in dirnames:
+            dirnames.remove(".git")
+        dirnames.sort()
+        filenames.sort()
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            hit = _scan_file_for_needles(fpath, byte_needles, text_needles)
+            if hit is not None:
+                label, matched = hit
+                rel = fpath.relative_to(root)
+                raise LeakageError(
+                    f"leaked {label} detected in {scope_name} file '{rel}': {matched[:96]!r}"
+                )
+
+
+def validate_zero_leakage(
+    repo_dir: Path | str,
+    base_sha: str,
+    head_sha: str,
+    task: dict[str, Any] | None = None,
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed zero-leakage validator for a prepared review trial checkout.
+
+    Raises LeakageError if:
+      - repo_dir is not a valid git worktree or HEAD != head_sha,
+      - base_sha is missing, invalid, or equal to head_sha,
+      - head_sha is an ancestor of base_sha (inverted SHAs),
+      - any commit newer than head_sha or outside allowed history is reachable
+        via branch/tag/remote/pseudo refs or `git rev-list --all`,
+      - any task fix_commit_shas exist in the git object database,
+      - any target-PR golden comment, review comment, or fix commit SHA appears
+        in the workspace files or optional TreeDB data_dir.
+    """
+    repo_path = Path(repo_dir).resolve()
+    task = task or {}
+
+    base_sha_norm = (base_sha or "").strip().lower()
+    head_sha_norm = (head_sha or "").strip().lower()
+
+    if not _is_sha40(base_sha_norm):
+        raise LeakageError(f"invalid base_sha: {base_sha!r}")
+    if not _is_sha40(head_sha_norm):
+        raise LeakageError(f"invalid head_sha: {head_sha!r}")
+    if base_sha_norm == head_sha_norm:
+        raise LeakageError(f"base_sha and head_sha must differ (both {head_sha_norm})")
+
+    if not repo_path.is_dir():
+        raise LeakageError(f"repo_dir does not exist: {repo_path}")
+
+    wt = _git(repo_path, "rev-parse", "--is-inside-work-tree", check=False)
+    if wt.returncode != 0 or wt.stdout.strip() != "true":
+        raise LeakageError(f"repo_dir is not a git worktree: {repo_path}")
+
+    actual_head_proc = _git(repo_path, "rev-parse", "HEAD", check=False)
+    if actual_head_proc.returncode != 0:
+        raise LeakageError(f"unable to resolve HEAD in {repo_path}: {actual_head_proc.stderr.strip()}")
+    actual_head = actual_head_proc.stdout.strip().lower()
+    if actual_head != head_sha_norm:
+        raise LeakageError(
+            f"HEAD mismatch in {repo_path}: expected {head_sha_norm}, got {actual_head}"
+        )
+
+    if not _git_commit_exists(repo_path, base_sha_norm):
+        raise LeakageError(f"base_sha commit {base_sha_norm} is missing from {repo_path}")
+
+    if _git_is_ancestor(repo_path, head_sha_norm, base_sha_norm):
+        raise LeakageError(
+            f"inverted commit range: head_sha {head_sha_norm} is an ancestor of base_sha {base_sha_norm}"
+        )
+
+    allowed_extra_commits: set[str] = {base_sha_norm, head_sha_norm}
+    for rule in task.get("memory_rules") or []:
+        if isinstance(rule, dict):
+            lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
+            if _is_sha40(lsha):
+                allowed_extra_commits.add(lsha)
+
+    head_ts = _git_commit_timestamp(repo_path, head_sha_norm)
+
+    # 1. Check all refs (branches, tags, remotes, notes, stash, etc.)
+    refs_proc = _git(
+        repo_path,
+        "for-each-ref",
+        "--format=%(refname) %(objectname) %(*objectname)",
+        check=True,
+    )
+    ref_commits: list[tuple[str, str]] = []
+    for line in refs_proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        refname = parts[0]
+        target = (parts[2] if len(parts) >= 3 and parts[2] else parts[1]).lower()
+        if _git_commit_exists(repo_path, target):
+            ref_commits.append((refname, target))
+
+    # Also check pseudo-ref files inside git-dir
+    git_dir_proc = _git(repo_path, "rev-parse", "--git-dir", check=True)
+    git_dir = Path(git_dir_proc.stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = (repo_path / git_dir).resolve()
+    for pseudo in PSEUDO_REF_FILES:
+        pfile = git_dir / pseudo
+        if pfile.is_file():
+            for line in pfile.read_text(encoding="utf-8", errors="ignore").splitlines():
+                tok = line.strip().split()[0].lower() if line.strip() else ""
+                if _is_sha40(tok) and _git_commit_exists(repo_path, tok):
+                    ref_commits.append((pseudo, tok))
+
+    for refname, commit_sha in ref_commits:
+        if commit_sha != head_sha_norm and _git_is_ancestor(repo_path, head_sha_norm, commit_sha):
+            raise LeakageError(
+                f"post-head_sha commit {commit_sha} reachable via ref {refname}"
+            )
+        if commit_sha not in allowed_extra_commits and not _git_is_ancestor(
+            repo_path, commit_sha, head_sha_norm
+        ):
+            raise LeakageError(
+                f"unallowed non-ancestor commit {commit_sha} reachable via ref {refname}"
+            )
+        if (
+            head_ts is not None
+            and commit_sha not in allowed_extra_commits
+            and (ts := _git_commit_timestamp(repo_path, commit_sha)) is not None
+            and ts > head_ts
+        ):
+            raise LeakageError(
+                f"newer commit {commit_sha} (ts={ts} > head_ts={head_ts}) reachable via ref {refname}"
+            )
+
+    # 2. Check all commits reachable via `git rev-list --all`
+    revlist_proc = _git(repo_path, "rev-list", "--all", "--format=%H %ct", check=True)
+    for line in revlist_proc.stdout.splitlines():
+        if line.startswith("commit "):
+            continue
+        parts = line.strip().split()
+        if len(parts) != 2:
+            continue
+        csha, ts_str = parts[0].lower(), parts[1]
+        if csha == head_sha_norm:
+            continue
+        if _git_is_ancestor(repo_path, head_sha_norm, csha):
+            raise LeakageError(f"post-head_sha descendant commit {csha} reachable in git history")
+        if csha not in allowed_extra_commits and not _git_is_ancestor(
+            repo_path, csha, head_sha_norm
+        ) and not _git_is_ancestor(repo_path, csha, base_sha_norm):
+            raise LeakageError(
+                f"post-head_sha or unrelated commit {csha} reachable via git rev-list --all"
+            )
+        try:
+            cts = int(ts_str)
+        except ValueError:
+            cts = None
+        if (
+            head_ts is not None
+            and cts is not None
+            and csha not in allowed_extra_commits
+            and cts > head_ts
+        ):
+            raise LeakageError(
+                f"commit {csha} newer than head_sha (ts={cts} > head_ts={head_ts}) reachable via --all"
+            )
+
+    # 3. Check forbidden fix commit SHAs do not exist in local git object DB
+    for fix_sha in task.get("fix_commit_shas") or []:
+        fsha = str(fix_sha).strip().lower()
+        if _is_sha40(fsha) and _git_commit_exists(repo_path, fsha):
+            raise LeakageError(f"post-review fix commit {fsha} exists in git object database")
+
+    # 4. Scan workspace (excluding .git) and optional TreeDB data_dir for leaked text/SHAs
+    needles = _collect_leakage_needles(task)
+    _scan_tree_for_needles(repo_path, needles, skip_git_dir=True, scope_name="workspace")
+    if data_dir is not None:
+        data_path = Path(data_dir).resolve()
+        if data_path.exists():
+            _scan_tree_for_needles(
+                data_path, needles, skip_git_dir=False, scope_name="data_dir"
+            )
+
+    return {
+        "ok": True,
+        "repo_dir": str(repo_path),
+        "base_sha": base_sha_norm,
+        "head_sha": head_sha_norm,
+        "refs_checked": len(ref_commits),
+        "needles_checked": len(needles),
+        "data_dir_checked": str(Path(data_dir).resolve()) if data_dir is not None else None,
+    }
+
+
+def _validate_golden_comments(
+    comments: Any,
+    *,
+    ctx: str,
+    is_clean: bool,
+    errors: list[str],
+) -> int:
+    if not isinstance(comments, list):
+        errors.append(f"{ctx}: golden_comments must be a list")
+        return 0
+    if is_clean:
+        if len(comments) != 0:
+            errors.append(f"{ctx}: clean task must have empty golden_comments, got {len(comments)}")
+        return 0
+    if len(comments) == 0:
+        errors.append(f"{ctx}: non-clean task must have at least 1 golden comment")
+        return 0
+    for idx, gc in enumerate(comments):
+        gctx = f"{ctx}.golden_comments[{idx}]"
+        if not isinstance(gc, dict):
+            errors.append(f"{gctx}: must be an object")
+            continue
+        comment = gc.get("comment")
+        severity = gc.get("severity")
+        category = gc.get("category")
+        if not isinstance(comment, str) or not comment.strip():
+            errors.append(f"{gctx}: missing/empty comment")
+        if severity not in VALID_SEVERITIES:
+            errors.append(f"{gctx}: invalid severity {severity!r}")
+        if category not in VALID_CATEGORIES:
+            errors.append(f"{gctx}: invalid category {category!r}")
+    return len(comments)
+
+
+def _validate_task_common(
+    task: Any,
+    *,
+    ctx: str,
+    seen_ids: set[str],
+    errors: list[str],
+) -> int:
+    if not isinstance(task, dict):
+        errors.append(f"{ctx}: task must be an object")
+        return 0
+
+    task_id = task.get("task_id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        errors.append(f"{ctx}: missing task_id")
+    elif task_id in seen_ids:
+        errors.append(f"{ctx}: duplicate task_id {task_id!r}")
+    else:
+        seen_ids.add(task_id)
+
+    repo = task.get("repo")
+    if not isinstance(repo, str) or not REPO_SLUG_RE.match(repo):
+        errors.append(f"{ctx}: invalid repo {repo!r}")
+
+    lang = task.get("lang")
+    if not isinstance(lang, str) or not lang.strip():
+        errors.append(f"{ctx}: missing lang")
+
+    pr_number = task.get("pr_number")
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number <= 0:
+        errors.append(f"{ctx}: invalid pr_number {pr_number!r}")
+
+    pr_title = task.get("pr_title")
+    if not isinstance(pr_title, str) or not pr_title.strip():
+        errors.append(f"{ctx}: missing pr_title")
+
+    pr_url = task.get("pr_url")
+    if not isinstance(pr_url, str) or not PR_URL_RE.match(pr_url):
+        errors.append(f"{ctx}: invalid pr_url {pr_url!r}")
+    elif isinstance(repo, str) and isinstance(pr_number, int):
+        m = PR_URL_RE.match(pr_url)
+        assert m is not None
+        if m.group(1) != repo or int(m.group(2)) != pr_number:
+            errors.append(
+                f"{ctx}: pr_url {pr_url!r} does not match repo={repo!r} pr_number={pr_number}"
+            )
+
+    base_sha = task.get("base_sha")
+    head_sha = task.get("head_sha")
+    if not _is_sha40(base_sha):
+        errors.append(f"{ctx}: invalid base_sha {base_sha!r}")
+    if not _is_sha40(head_sha):
+        errors.append(f"{ctx}: invalid head_sha {head_sha!r}")
+    if _is_sha40(base_sha) and _is_sha40(head_sha) and base_sha == head_sha:
+        errors.append(f"{ctx}: base_sha and head_sha must differ")
+
+    is_clean = task.get("is_clean", False)
+    if not isinstance(is_clean, bool):
+        errors.append(f"{ctx}: is_clean must be a boolean")
+        is_clean = False
+
+    for fidx, fsha in enumerate(task.get("fix_commit_shas") or []):
+        if not _is_sha40(fsha):
+            errors.append(f"{ctx}: invalid fix_commit_shas[{fidx}] {fsha!r}")
+        elif fsha in (base_sha, head_sha):
+            errors.append(f"{ctx}: fix_commit_shas[{fidx}] must not equal base_sha/head_sha")
+
+    return _validate_golden_comments(
+        task.get("golden_comments"),
+        ctx=ctx,
+        is_clean=is_clean,
+        errors=errors,
+    )
+
+
+def _load_manifest(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise CorpusError(f"manifest file not found: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CorpusError(f"invalid JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CorpusError(f"manifest root must be an object in {path}")
+    return data
+
+
+def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dict[str, Any]:
+    """Validate all four benchmark manifests offline.
+
+    Raises CorpusError if any structural, schema, count, or stratification check fails.
+    """
+    mdir = Path(manifests_dir)
+    errors: list[str] = []
+
+    loaded: dict[str, dict[str, Any]] = {}
+    for key, fname in EXPECTED_MANIFEST_FILES.items():
+        path = mdir / fname
+        try:
+            loaded[key] = _load_manifest(path)
+        except CorpusError as exc:
+            errors.append(str(exc))
+
+    if errors:
+        raise CorpusError("manifest load errors:\n  - " + "\n  - ".join(errors))
+
+    # --- 1. martian_n50_full.json ---
+    m50 = loaded["martian_n50"]
+    m50_tasks = m50.get("tasks")
+    if m50.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"martian_n50: unexpected schema_version {m50.get('schema_version')!r}")
+    if m50.get("upstream_repo") != UPSTREAM_MARTIAN_REPO:
+        errors.append(f"martian_n50: upstream_repo must be {UPSTREAM_MARTIAN_REPO!r}")
+    if not _is_sha40(m50.get("upstream_commit")):
+        errors.append(f"martian_n50: invalid upstream_commit {m50.get('upstream_commit')!r}")
+    if m50.get("license") != UPSTREAM_MARTIAN_LICENSE:
+        errors.append(f"martian_n50: license must be {UPSTREAM_MARTIAN_LICENSE!r}")
+    if not isinstance(m50_tasks, list):
+        errors.append("martian_n50: tasks must be a list")
+        m50_tasks = []
+    if m50.get("count") != 50 or len(m50_tasks) != 50:
+        errors.append(f"martian_n50: expected 50 tasks, got count={m50.get('count')} len={len(m50_tasks)}")
+
+    m50_by_id: dict[str, dict[str, Any]] = {}
+    m50_group_counts: dict[str, int] = {}
+    m50_golden_total = 0
+    seen_m50: set[str] = set()
+    for idx, t in enumerate(m50_tasks):
+        m50_golden_total += _validate_task_common(
+            t, ctx=f"martian_n50[{idx}]", seen_ids=seen_m50, errors=errors
+        )
+        if isinstance(t, dict):
+            if t.get("is_clean", False):
+                errors.append(f"martian_n50[{idx}]: martian tasks must have is_clean=false")
+            grp = t.get("repo_group")
+            if grp not in {g[0] for g in MARTIAN_GROUPS}:
+                errors.append(f"martian_n50[{idx}]: invalid repo_group {grp!r}")
+            else:
+                m50_group_counts[grp] = m50_group_counts.get(grp, 0) + 1
+            if isinstance(t.get("task_id"), str):
+                m50_by_id[t["task_id"]] = t
+
+    for grp, _, _ in MARTIAN_GROUPS:
+        if m50_group_counts.get(grp, 0) != 10:
+            errors.append(f"martian_n50: repo_group {grp!r} expected 10, got {m50_group_counts.get(grp, 0)}")
+    if m50_golden_total != 173:
+        errors.append(f"martian_n50: expected 173 golden comments, got {m50_golden_total}")
+
+    # --- 2. martian_n20_pilot.json ---
+    m20 = loaded["martian_n20"]
+    m20_tasks = m20.get("tasks")
+    if m20.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"martian_n20: unexpected schema_version {m20.get('schema_version')!r}")
+    if m20.get("upstream_repo") != UPSTREAM_MARTIAN_REPO:
+        errors.append(f"martian_n20: upstream_repo must be {UPSTREAM_MARTIAN_REPO!r}")
+    if m20.get("upstream_commit") != m50.get("upstream_commit"):
+        errors.append("martian_n20: upstream_commit does not match martian_n50")
+    if m20.get("license") != UPSTREAM_MARTIAN_LICENSE:
+        errors.append(f"martian_n20: license must be {UPSTREAM_MARTIAN_LICENSE!r}")
+    if not isinstance(m20_tasks, list):
+        errors.append("martian_n20: tasks must be a list")
+        m20_tasks = []
+    if m20.get("count") != 20 or len(m20_tasks) != 20:
+        errors.append(f"martian_n20: expected 20 tasks, got count={m20.get('count')} len={len(m20_tasks)}")
+
+    m20_group_counts: dict[str, int] = {}
+    m20_golden_total = 0
+    seen_m20: set[str] = set()
+    for idx, t in enumerate(m20_tasks):
+        m20_golden_total += _validate_task_common(
+            t, ctx=f"martian_n20[{idx}]", seen_ids=seen_m20, errors=errors
+        )
+        if isinstance(t, dict):
+            grp = t.get("repo_group")
+            if grp not in {g[0] for g in MARTIAN_GROUPS}:
+                errors.append(f"martian_n20[{idx}]: invalid repo_group {grp!r}")
+            else:
+                m20_group_counts[grp] = m20_group_counts.get(grp, 0) + 1
+            tid = t.get("task_id")
+            if tid not in m50_by_id:
+                errors.append(f"martian_n20[{idx}]: task_id {tid!r} missing from martian_n50")
+            elif m50_by_id[tid] != t:
+                errors.append(f"martian_n20[{idx}]: task {tid!r} differs from martian_n50 entry")
+
+    for grp, _, _ in MARTIAN_GROUPS:
+        if m20_group_counts.get(grp, 0) != 4:
+            errors.append(f"martian_n20: repo_group {grp!r} expected 4, got {m20_group_counts.get(grp, 0)}")
+
+    # --- 3. fresh_and_clean_n20.json ---
+    fc = loaded["fresh_clean"]
+    fc_tasks = fc.get("tasks")
+    if fc.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"fresh_clean: unexpected schema_version {fc.get('schema_version')!r}")
+    if not isinstance(fc_tasks, list):
+        errors.append("fresh_clean: tasks must be a list")
+        fc_tasks = []
+    if fc.get("count") != 20 or len(fc_tasks) != 20:
+        errors.append(f"fresh_clean: expected 20 tasks, got count={fc.get('count')} len={len(fc_tasks)}")
+
+    seen_fc: set[str] = set()
+    fc_bug_count = 0
+    fc_clean_count = 0
+    fc_golden_total = 0
+    for idx, t in enumerate(fc_tasks):
+        fc_golden_total += _validate_task_common(
+            t, ctx=f"fresh_clean[{idx}]", seen_ids=seen_fc, errors=errors
+        )
+        if not isinstance(t, dict):
+            continue
+        is_clean = t.get("is_clean")
+        if is_clean is True:
+            fc_clean_count += 1
+            changed_lines = t.get("changed_lines")
+            if not isinstance(changed_lines, int) or isinstance(changed_lines, bool) or changed_lines < 20:
+                errors.append(
+                    f"fresh_clean[{idx}]: clean control PR must have changed_lines >= 20, got {changed_lines!r}"
+                )
+        elif is_clean is False:
+            fc_bug_count += 1
+            if not t.get("fix_commit_shas"):
+                errors.append(
+                    f"fresh_clean[{idx}]: fresh bug PR must record fix_commit_shas for zero-leakage checks"
+                )
+        else:
+            errors.append(f"fresh_clean[{idx}]: is_clean must be explicitly true or false")
+
+    if fc_bug_count != 10 or fc_clean_count != 10:
+        errors.append(
+            f"fresh_clean: expected 10 bug and 10 clean tasks, got {fc_bug_count} bug and {fc_clean_count} clean"
+        )
+
+    # --- 4. memory_drift_n15.json ---
+    md = loaded["memory_drift"]
+    md_tasks = md.get("tasks")
+    if md.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"memory_drift: unexpected schema_version {md.get('schema_version')!r}")
+    if not isinstance(md_tasks, list):
+        errors.append("memory_drift: tasks must be a list")
+        md_tasks = []
+    if md.get("count") != 15 or len(md_tasks) != 15:
+        errors.append(f"memory_drift: expected 15 tasks, got count={md.get('count')} len={len(md_tasks)}")
+
+    seen_md: set[str] = set()
+    seen_rule_ids: set[str] = set()
+    active_rule_count = 0
+    stale_rule_count = 0
+    for idx, t in enumerate(md_tasks):
+        _validate_task_common(t, ctx=f"memory_drift[{idx}]", seen_ids=seen_md, errors=errors)
+        if not isinstance(t, dict):
+            continue
+        rules = t.get("memory_rules")
+        if not isinstance(rules, list) or len(rules) == 0:
+            errors.append(f"memory_drift[{idx}]: memory_rules must be a non-empty list")
+            continue
+        task_has_active = False
+        for ridx, rule in enumerate(rules):
+            rctx = f"memory_drift[{idx}].memory_rules[{ridx}]"
+            if not isinstance(rule, dict):
+                errors.append(f"{rctx}: must be an object")
+                continue
+            rid = rule.get("rule_id")
+            if not isinstance(rid, str) or not rid.strip():
+                errors.append(f"{rctx}: missing rule_id")
+            elif rid in seen_rule_ids:
+                errors.append(f"{rctx}: duplicate rule_id {rid!r}")
+            else:
+                seen_rule_ids.add(rid)
+            for field in ("title", "body", "kind"):
+                val = rule.get(field)
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{rctx}: missing/empty {field}")
+            lpaths = rule.get("linked_paths")
+            if (
+                not isinstance(lpaths, list)
+                or len(lpaths) == 0
+                or not all(isinstance(p, str) and p.strip() for p in lpaths)
+            ):
+                errors.append(f"{rctx}: linked_paths must be a non-empty list of strings")
+            lsyms = rule.get("linked_symbols")
+            if (
+                not isinstance(lsyms, list)
+                or len(lsyms) == 0
+                or not all(isinstance(s, str) and s.strip() for s in lsyms)
+            ):
+                errors.append(f"{rctx}: linked_symbols must be a non-empty list of strings")
+            lsha = rule.get("linked_commit_sha")
+            if not _is_sha40(lsha):
+                errors.append(f"{rctx}: invalid linked_commit_sha {lsha!r}")
+            elif lsha == t.get("head_sha"):
+                errors.append(f"{rctx}: linked_commit_sha must be <= base_sha (not head_sha)")
+            stale = rule.get("stale_expected")
+            if not isinstance(stale, bool):
+                errors.append(f"{rctx}: stale_expected must be a boolean")
+            elif stale:
+                stale_rule_count += 1
+                exp_changed = rule.get("expected_changed_paths")
+                if (
+                    not isinstance(exp_changed, list)
+                    or len(exp_changed) == 0
+                    or not all(isinstance(p, str) and p.strip() for p in exp_changed)
+                ):
+                    errors.append(f"{rctx}: stale rule must list expected_changed_paths")
+                elif isinstance(lpaths, list) and not set(exp_changed).intersection(set(lpaths)):
+                    errors.append(f"{rctx}: expected_changed_paths must overlap linked_paths")
+            else:
+                active_rule_count += 1
+                task_has_active = True
+        if not task_has_active:
+            errors.append(f"memory_drift[{idx}]: must include at least one active (stale_expected=false) invariant")
+
+    if active_rule_count < 15:
+        errors.append(f"memory_drift: expected >= 15 active invariants, got {active_rule_count}")
+    if stale_rule_count < 10:
+        errors.append(f"memory_drift: expected >= 10 stale rules, got {stale_rule_count}")
+
+    if errors:
+        raise CorpusError("manifest validation failed:\n  - " + "\n  - ".join(errors))
+
+    return {
+        "martian_n20": len(m20_tasks),
+        "martian_n20_golden_comments": m20_golden_total,
+        "martian_n50": len(m50_tasks),
+        "martian_n50_golden_comments": m50_golden_total,
+        "fresh_clean": len(fc_tasks),
+        "fresh_clean_bug": fc_bug_count,
+        "fresh_clean_clean": fc_clean_count,
+        "fresh_clean_golden_comments": fc_golden_total,
+        "memory_drift": len(md_tasks),
+        "memory_drift_active_rules": active_rule_count,
+        "memory_drift_stale_rules": stale_rule_count,
+    }
+
+
+def _strip_all_refs_and_remotes(repo_dir: Path) -> None:
+    """Remove all branch/tag/remote refs, pseudo-refs, and remotes from a prepared checkout."""
+    refs_proc = _git(repo_dir, "for-each-ref", "--format=%(refname)", check=True)
+    for refname in refs_proc.stdout.splitlines():
+        refname = refname.strip()
+        if refname:
+            _git(repo_dir, "update-ref", "-d", refname, check=True)
+
+    git_dir_proc = _git(repo_dir, "rev-parse", "--git-dir", check=True)
+    git_dir = Path(git_dir_proc.stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = (repo_dir / git_dir).resolve()
+    for pseudo in PSEUDO_REF_FILES:
+        pfile = git_dir / pseudo
+        if pfile.exists():
+            pfile.unlink()
+
+    remotes_proc = _git(repo_dir, "remote", check=True)
+    for rem in remotes_proc.stdout.splitlines():
+        rem = rem.strip()
+        if rem:
+            _git(repo_dir, "remote", "remove", rem, check=True)
+
+
+def prepare_task_repo(
+    task: dict[str, Any],
+    repos_dir: Path | str,
+    *,
+    repo_url_overrides: dict[str, str] | None = None,
+    force: bool = False,
+) -> Path:
+    """Create an isolated, zero-leakage checkout for a single benchmark task.
+
+    Fetches ONLY base_sha, head_sha, and any pre-PR memory_rules linked_commit_sha
+    commits with --no-tags --depth=1, checks out detached HEAD at head_sha, strips
+    all refs/remotes, and validates zero-leakage before returning.
+    """
+    task_id = str(task["task_id"])
+    repo = str(task["repo"])
+    base_sha = str(task["base_sha"]).lower()
+    head_sha = str(task["head_sha"]).lower()
+
+    target_dir = Path(repos_dir).resolve() / task_id
+    if target_dir.exists():
+        if not force:
+            try:
+                validate_zero_leakage(target_dir, base_sha, head_sha, task)
+                return target_dir
+            except LeakageError:
+                pass
+        shutil.rmtree(target_dir)
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    remote_url = (repo_url_overrides or {}).get(repo, f"https://github.com/{repo}.git")
+
+    _git(target_dir, "init", "-q")
+    _git(target_dir, "remote", "add", "origin", remote_url)
+
+    commits_to_fetch: list[str] = [base_sha, head_sha]
+    for rule in task.get("memory_rules") or []:
+        if isinstance(rule, dict):
+            lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
+            if _is_sha40(lsha) and lsha not in commits_to_fetch:
+                commits_to_fetch.append(lsha)
+
+    for sha in commits_to_fetch:
+        proc = _git(target_dir, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", sha, check=False)
+        if proc.returncode != 0:
+            pr_num = task.get("pr_number")
+            if sha == head_sha and isinstance(pr_num, int) and pr_num > 0:
+                _git(
+                    target_dir,
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--depth=1",
+                    "origin",
+                    f"refs/pull/{pr_num}/head",
+                )
+            else:
+                raise CorpusError(
+                    f"failed fetching commit {sha} from {remote_url}: {proc.stderr.strip()}"
+                )
+
+    _git(target_dir, "checkout", "--quiet", "--detach", "--force", head_sha)
+    _strip_all_refs_and_remotes(target_dir)
+
+    validate_zero_leakage(target_dir, base_sha, head_sha, task)
+    return target_dir
+
+
+def prepare_repos(
+    manifest_path: Path | str,
+    repos_dir: Path | str,
+    *,
+    task_ids: set[str] | None = None,
+    repo_url_overrides: dict[str, str] | None = None,
+    force: bool = False,
+) -> list[Path]:
+    """Prepare isolated zero-leakage checkouts for all (or selected) tasks in a manifest."""
+    manifest = _load_manifest(Path(manifest_path))
+    tasks = manifest.get("tasks")
+    if not isinstance(tasks, list):
+        raise CorpusError(f"manifest {manifest_path} has no tasks list")
+
+    Path(repos_dir).mkdir(parents=True, exist_ok=True)
+    prepared: list[Path] = []
+    for task in tasks:
+        tid = task.get("task_id")
+        if task_ids and tid not in task_ids:
+            continue
+        out_dir = prepare_task_repo(
+            task,
+            repos_dir,
+            repo_url_overrides=repo_url_overrides,
+            force=force,
+        )
+        prepared.append(out_dir)
+
+    if task_ids and len(prepared) != len(task_ids):
+        found = {p.name for p in prepared}
+        missing = sorted(task_ids - found)
+        raise CorpusError(f"requested task_id(s) not found in {manifest_path}: {missing}")
+    return prepared
+
+
+def select_martian_pilot_tasks(tasks: Sequence[dict[str, Any]], per_group: int = 4) -> list[dict[str, Any]]:
+    """Deterministically select a stratified pilot slice prioritizing Critical/High bugs."""
+    by_group: dict[str, list[dict[str, Any]]] = {g[0]: [] for g in MARTIAN_GROUPS}
+    for task in tasks:
+        grp = str(task["repo_group"])
+        by_group.setdefault(grp, []).append(task)
+
+    def priority_key(task: dict[str, Any]) -> tuple[int, int, int, int, int]:
+        comments = task.get("golden_comments") or []
+        crit = sum(1 for c in comments if c.get("severity") == "Critical")
+        high = sum(1 for c in comments if c.get("severity") == "High")
+        strict = sum(1 for c in comments if c.get("category") in STRICT_CATEGORIES)
+        return (-crit, -high, -strict, -len(comments), int(task["pr_number"]))
+
+    selected: list[dict[str, Any]] = []
+    for grp, _, _ in MARTIAN_GROUPS:
+        group_tasks = sorted(by_group.get(grp, []), key=priority_key)
+        selected.extend(group_tasks[:per_group])
+    return selected
+
+
+def _gh_api_json(endpoint: str) -> Any:
+    proc = _run_cmd(["gh", "api", endpoint], check=True)
+    return json.loads(proc.stdout)
+
+
+def refresh_martian_manifests(
+    manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR,
+    *,
+    upstream_ref: str = "main",
+) -> tuple[Path, Path]:
+    """Fetch withmartian/code-review-benchmark golden_comments and resolve pinned PR SHAs."""
+    mdir = Path(manifests_dir)
+    mdir.mkdir(parents=True, exist_ok=True)
+
+    commit_info = _gh_api_json(f"repos/{UPSTREAM_MARTIAN_REPO}/commits/{upstream_ref}")
+    upstream_commit = str(commit_info["sha"]).lower()
+
+    all_tasks: list[dict[str, Any]] = []
+    for repo_group, filename, lang in MARTIAN_GROUPS:
+        file_obj = _gh_api_json(
+            f"repos/{UPSTREAM_MARTIAN_REPO}/contents/offline/golden_comments/{filename}?ref={upstream_commit}"
+        )
+        raw_bytes = base64.b64decode(file_obj["content"])
+        entries = json.loads(raw_bytes.decode("utf-8"))
+        for entry in entries:
+            pr_url = str(entry["url"]).strip()
+            m = PR_URL_RE.match(pr_url)
+            if not m:
+                raise CorpusError(f"unsupported Martian PR URL in {filename}: {pr_url!r}")
+            repo_slug = m.group(1)
+            pr_number = int(m.group(2))
+            pr_meta = _gh_api_json(f"repos/{repo_slug}/pulls/{pr_number}")
+            base_sha = str(pr_meta["base"]["sha"]).lower()
+            head_sha = str(pr_meta["head"]["sha"]).lower()
+            repo_short = repo_slug.split("/", 1)[1].replace(".", "_")
+            task_id = f"martian__{repo_group}__{repo_short}__{pr_number}"
+
+            golden_comments = [
+                {
+                    "comment": str(c["comment"]).strip(),
+                    "severity": str(c["severity"]).strip(),
+                    "category": str(c["category"]).strip(),
+                }
+                for c in entry.get("comments", [])
+            ]
+            task_obj: dict[str, Any] = {
+                "task_id": task_id,
+                "repo": repo_slug,
+                "repo_group": repo_group,
+                "lang": lang,
+                "pr_number": pr_number,
+                "pr_title": str(entry.get("pr_title") or pr_meta.get("title") or "").strip(),
+                "pr_url": pr_url,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "is_clean": False,
+                "golden_comments": golden_comments,
+            }
+            if entry.get("original_url"):
+                task_obj["original_url"] = str(entry["original_url"]).strip()
+            all_tasks.append(task_obj)
+
+    pilot_tasks = select_martian_pilot_tasks(all_tasks, per_group=4)
+
+    n50_manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "manifest_name": "martian_n50_full",
+        "description": "Full N=50 MIT-licensed withmartian/code-review-benchmark offline corpus with GitHub-resolved pinned base_sha/head_sha commits.",
+        "upstream_repo": UPSTREAM_MARTIAN_REPO,
+        "upstream_commit": upstream_commit,
+        "license": UPSTREAM_MARTIAN_LICENSE,
+        "count": len(all_tasks),
+        "golden_comments_count": sum(len(t["golden_comments"]) for t in all_tasks),
+        "repo_groups": {g[0]: g[2] for g in MARTIAN_GROUPS},
+        "tasks": all_tasks,
+    }
+    n20_manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "manifest_name": "martian_n20_pilot",
+        "description": "Deterministic stratified N=20 pilot slice (4 PRs per repo group) of martian_n50_full prioritizing Critical/High severity bugs.",
+        "upstream_repo": UPSTREAM_MARTIAN_REPO,
+        "upstream_commit": upstream_commit,
+        "license": UPSTREAM_MARTIAN_LICENSE,
+        "stratification": "4 per repo group (grafana/go, sentry/python, cal_dot_com/typescript, keycloak/java, discourse/ruby) ranked by (-critical, -high, -strict_bugs, -total_comments, pr_number)",
+        "count": len(pilot_tasks),
+        "golden_comments_count": sum(len(t["golden_comments"]) for t in pilot_tasks),
+        "repo_groups": {g[0]: g[2] for g in MARTIAN_GROUPS},
+        "tasks": pilot_tasks,
+    }
+
+    n50_path = mdir / EXPECTED_MANIFEST_FILES["martian_n50"]
+    n20_path = mdir / EXPECTED_MANIFEST_FILES["martian_n20"]
+    n50_path.write_text(json.dumps(n50_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    n20_path.write_text(json.dumps(n20_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return n50_path, n20_path
+
+
+def _parse_overrides(raw: Sequence[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in raw or []:
+        if "=" not in item:
+            raise CorpusError(f"invalid --repo-url-override (expected owner/repo=url): {item!r}")
+        k, v = item.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Code review benchmark corpus provisioning, manifest validation, and zero-leakage verification."
+    )
+    p.add_argument(
+        "--manifests-dir",
+        type=Path,
+        default=DEFAULT_MANIFESTS_DIR,
+        help="Directory containing pinned benchmark manifests (default: %(default)s)",
+    )
+    p.add_argument(
+        "--validate-manifests",
+        action="store_true",
+        help="Run offline structural, count, and schema validation across all 4 manifests.",
+    )
+    p.add_argument(
+        "--prepare-repos",
+        action="store_true",
+        help="Create shallow commit-exact zero-leakage checkouts for tasks in --manifest.",
+    )
+    p.add_argument(
+        "--manifest",
+        type=Path,
+        help="Path to a specific manifest JSON (used with --prepare-repos or --validate-zero-leakage).",
+    )
+    p.add_argument(
+        "--repos-dir",
+        type=Path,
+        default=Path("/tmp/treedb_code_review_repos"),
+        help="Destination directory for isolated per-task checkouts (default: %(default)s)",
+    )
+    p.add_argument(
+        "--task-id",
+        action="append",
+        help="Optional task_id filter (repeatable) for --prepare-repos or --validate-zero-leakage.",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Recreate existing task checkouts in --prepare-repos.",
+    )
+    p.add_argument(
+        "--repo-url-override",
+        action="append",
+        help="Override git remote URL for a repo slug as owner/repo=/path/or/url (repeatable).",
+    )
+    p.add_argument(
+        "--validate-zero-leakage",
+        action="store_true",
+        help="Verify zero-leakage invariants on --repo-dir (fail-closed).",
+    )
+    p.add_argument("--repo-dir", type=Path, help="Trial git worktree path for --validate-zero-leakage.")
+    p.add_argument("--base-sha", help="Expected base commit SHA for --validate-zero-leakage.")
+    p.add_argument("--head-sha", help="Expected HEAD commit SHA for --validate-zero-leakage.")
+    p.add_argument("--data-dir", type=Path, help="Optional TreeDB data_dir to scan for leakage.")
+    p.add_argument(
+        "--refresh-martian",
+        action="store_true",
+        help="Online refresh: fetch withmartian/code-review-benchmark golden_comments via gh api.",
+    )
+    p.add_argument(
+        "--upstream-ref",
+        default="main",
+        help="Git ref/SHA in withmartian/code-review-benchmark for --refresh-martian (default: main).",
+    )
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if not any(
+        (
+            args.validate_manifests,
+            args.prepare_repos,
+            args.validate_zero_leakage,
+            args.refresh_martian,
+        )
+    ):
+        parser.print_help()
+        return 2
+
+    try:
+        if args.refresh_martian:
+            n50_path, n20_path = refresh_martian_manifests(
+                args.manifests_dir, upstream_ref=args.upstream_ref
+            )
+            print(f"Refreshed Martian manifests: {n50_path}, {n20_path}")
+
+        if args.validate_manifests:
+            summary = validate_manifests(args.manifests_dir)
+            print(
+                f"martian_n20={summary['martian_n20']}, "
+                f"martian_n50={summary['martian_n50']} ({summary['martian_n50_golden_comments']} golden comments), "
+                f"fresh_clean={summary['fresh_clean']} ({summary['fresh_clean_bug']} bug, {summary['fresh_clean_clean']} clean), "
+                f"memory_drift={summary['memory_drift']} ({summary['memory_drift_active_rules']} active rules, {summary['memory_drift_stale_rules']} stale rules)"
+            )
+
+        if args.prepare_repos:
+            if not args.manifest:
+                raise CorpusError("--prepare-repos requires --manifest <path>")
+            overrides = _parse_overrides(args.repo_url_override)
+            tids = set(args.task_id) if args.task_id else None
+            prepared = prepare_repos(
+                args.manifest,
+                args.repos_dir,
+                task_ids=tids,
+                repo_url_overrides=overrides,
+                force=args.force,
+            )
+            print(f"Prepared and verified {len(prepared)} task checkout(s) under {args.repos_dir}")
+
+        if args.validate_zero_leakage:
+            if not args.repo_dir:
+                raise CorpusError("--validate-zero-leakage requires --repo-dir <path>")
+            task_obj: dict[str, Any] = {}
+            base_sha = args.base_sha
+            head_sha = args.head_sha
+            if args.manifest:
+                manifest = _load_manifest(args.manifest)
+                tasks = manifest.get("tasks") or []
+                if not args.task_id or len(args.task_id) != 1:
+                    raise CorpusError("--validate-zero-leakage with --manifest requires a single --task-id")
+                target_tid = args.task_id[0]
+                matches = [t for t in tasks if t.get("task_id") == target_tid]
+                if not matches:
+                    raise CorpusError(f"task_id {target_tid!r} not found in {args.manifest}")
+                task_obj = matches[0]
+                base_sha = base_sha or task_obj.get("base_sha")
+                head_sha = head_sha or task_obj.get("head_sha")
+            res = validate_zero_leakage(
+                args.repo_dir,
+                base_sha or "",
+                head_sha or "",
+                task_obj,
+                data_dir=args.data_dir,
+            )
+            print(json.dumps(res, sort_keys=True))
+
+    except CorpusError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

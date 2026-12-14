@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""Offline unit tests for benchmarks/code-review/prepare_corpus.py and pinned manifests.
+
+Zero network access required: all git repository preparation and zero-leakage
+tests run against synthetic temporary git repositories in TemporaryDirectory.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+CODE_REVIEW_DIR = Path(__file__).resolve().parent
+if str(CODE_REVIEW_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_REVIEW_DIR))
+
+import prepare_corpus as pc  # noqa: E402
+
+
+def _git(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
+    env = dict(os.environ)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env["GIT_AUTHOR_NAME"] = "Test Author"
+    env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+    env["GIT_COMMITTER_NAME"] = "Test Committer"
+    env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _create_synthetic_origin(root: Path) -> dict[str, str]:
+    """Create a synthetic local git repo with pre-PR, base, head, fix, and squash commits.
+
+    Timeline:
+      c0 (linked_commit_sha, ts=1700000000): stable.go + drifted.go v1
+      c1 (base_sha,          ts=1700000100): modifies drifted.go -> v2
+      c2 (head_sha,          ts=1700000200): adds feature.go with bug
+      c3 (fix_sha,           ts=1700000300): fixes bug in feature.go + tag v-fix + branch post-fix
+      c4 (squash_main_sha,   ts=1700000400): child of c1 (not c2) simulating squash-merge on main
+    """
+    origin = root / "origin.git"
+    origin.mkdir(parents=True, exist_ok=True)
+    _git(origin, "init", "-q", "-b", "main")
+    # Allow fetching arbitrary commit SHAs from local file:// / path remote
+    _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+    (origin / "stable.go").write_text("package demo\nfunc StableInvariant() int { return 1 }\n", encoding="utf-8")
+    (origin / "drifted.go").write_text("package demo\nfunc LegacyFlow() int { return 1 }\n", encoding="utf-8")
+    _git(origin, "add", ".")
+    _git(
+        origin,
+        "commit",
+        "-q",
+        "-m",
+        "c0: initial",
+        env_extra={"GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000"},
+    )
+    c0 = _git(origin, "rev-parse", "HEAD")
+
+    (origin / "drifted.go").write_text("package demo\nfunc ModernFlow() int { return 2 }\n", encoding="utf-8")
+    _git(origin, "add", "drifted.go")
+    _git(
+        origin,
+        "commit",
+        "-q",
+        "-m",
+        "c1: refactor drifted.go",
+        env_extra={"GIT_AUTHOR_DATE": "1700000100 +0000", "GIT_COMMITTER_DATE": "1700000100 +0000"},
+    )
+    c1 = _git(origin, "rev-parse", "HEAD")
+
+    _git(origin, "checkout", "-q", "-b", "pr-branch")
+    (origin / "feature.go").write_text("package demo\nfunc BuggyFeature(n int) int { return n - 1 }\n", encoding="utf-8")
+    _git(origin, "add", "feature.go")
+    _git(
+        origin,
+        "commit",
+        "-q",
+        "-m",
+        "c2: add feature (pre-fix)",
+        env_extra={"GIT_AUTHOR_DATE": "1700000200 +0000", "GIT_COMMITTER_DATE": "1700000200 +0000"},
+    )
+    c2 = _git(origin, "rev-parse", "HEAD")
+
+    (origin / "feature.go").write_text("package demo\nfunc BuggyFeature(n int) int { return n + 1 }\n", encoding="utf-8")
+    _git(origin, "add", "feature.go")
+    _git(
+        origin,
+        "commit",
+        "-q",
+        "-m",
+        "c3: fix off-by-one bug after review",
+        env_extra={"GIT_AUTHOR_DATE": "1700000300 +0000", "GIT_COMMITTER_DATE": "1700000300 +0000"},
+    )
+    c3 = _git(origin, "rev-parse", "HEAD")
+    _git(
+        origin,
+        "tag",
+        "-a",
+        "v-fix",
+        "-m",
+        "release after fix",
+        c3,
+        env_extra={"GIT_COMMITTER_DATE": "1700000301 +0000"},
+    )
+
+    _git(origin, "checkout", "-q", "main")
+    (origin / "feature.go").write_text("package demo\nfunc BuggyFeature(n int) int { return n + 1 }\n", encoding="utf-8")
+    _git(origin, "add", "feature.go")
+    _git(
+        origin,
+        "commit",
+        "-q",
+        "-m",
+        "c4: squash-merged PR with fix",
+        env_extra={"GIT_AUTHOR_DATE": "1700000400 +0000", "GIT_COMMITTER_DATE": "1700000400 +0000"},
+    )
+    c4 = _git(origin, "rev-parse", "HEAD")
+
+    return {
+        "origin": str(origin),
+        "c0": c0,
+        "c1": c1,
+        "c2": c2,
+        "c3": c3,
+        "c4": c4,
+    }
+
+
+class TestCheckedInManifests(unittest.TestCase):
+    def test_validate_manifests_passes_with_exact_counts(self) -> None:
+        summary = pc.validate_manifests(pc.DEFAULT_MANIFESTS_DIR)
+        self.assertEqual(summary["martian_n20"], 20)
+        self.assertEqual(summary["martian_n50"], 50)
+        self.assertEqual(summary["martian_n50_golden_comments"], 173)
+        self.assertEqual(summary["fresh_clean"], 20)
+        self.assertEqual(summary["fresh_clean_bug"], 10)
+        self.assertEqual(summary["fresh_clean_clean"], 10)
+        self.assertEqual(summary["memory_drift"], 15)
+        self.assertGreaterEqual(summary["memory_drift_active_rules"], 15)
+        self.assertGreaterEqual(summary["memory_drift_stale_rules"], 10)
+
+    def test_martian_n20_pilot_matches_deterministic_stratification(self) -> None:
+        m50 = json.loads((pc.DEFAULT_MANIFESTS_DIR / "martian_n50_full.json").read_text(encoding="utf-8"))
+        m20 = json.loads((pc.DEFAULT_MANIFESTS_DIR / "martian_n20_pilot.json").read_text(encoding="utf-8"))
+        expected_pilot = pc.select_martian_pilot_tasks(m50["tasks"], per_group=4)
+        self.assertEqual(m20["tasks"], expected_pilot)
+
+        per_group: dict[str, int] = {}
+        for t in m20["tasks"]:
+            per_group[t["repo_group"]] = per_group.get(t["repo_group"], 0) + 1
+        self.assertEqual(
+            per_group,
+            {"grafana": 4, "sentry": 4, "cal_dot_com": 4, "keycloak": 4, "discourse": 4},
+        )
+
+    def test_cli_validate_manifests_exit_zero(self) -> None:
+        rc = pc.main(["--validate-manifests"])
+        self.assertEqual(rc, 0)
+
+    def test_mutated_manifests_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_dir = Path(tmp)
+            shutil.copytree(pc.DEFAULT_MANIFESTS_DIR, tmp_dir / "manifests")
+            mdir = tmp_dir / "manifests"
+
+            # 1. Corrupt clean PR golden_comments (must be empty)
+            fc_path = mdir / "fresh_and_clean_n20.json"
+            fc_orig = json.loads(fc_path.read_text(encoding="utf-8"))
+            fc_bad = copy.deepcopy(fc_orig)
+            for t in fc_bad["tasks"]:
+                if t["is_clean"]:
+                    t["golden_comments"] = [{"comment": "Should not exist", "severity": "Low", "category": "bug"}]
+                    break
+            fc_path.write_text(json.dumps(fc_bad), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+
+            # 2. Clean PR with changed_lines < 20 fails
+            fc_bad2 = copy.deepcopy(fc_orig)
+            for t in fc_bad2["tasks"]:
+                if t["is_clean"]:
+                    t["changed_lines"] = 12
+                    break
+            fc_path.write_text(json.dumps(fc_bad2), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+            fc_path.write_text(json.dumps(fc_orig), encoding="utf-8")
+
+            # 3. memory_drift with < 10 stale rules fails
+            md_path = mdir / "memory_drift_n15.json"
+            md_orig = json.loads(md_path.read_text(encoding="utf-8"))
+            md_bad = copy.deepcopy(md_orig)
+            for t in md_bad["tasks"]:
+                t["memory_rules"] = [r for r in t["memory_rules"] if not r["stale_expected"]]
+            md_path.write_text(json.dumps(md_bad), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+            md_path.write_text(json.dumps(md_orig), encoding="utf-8")
+
+            # 4. martian_n20 task diverged from martian_n50 fails
+            m20_path = mdir / "martian_n20_pilot.json"
+            m20_bad = json.loads(m20_path.read_text(encoding="utf-8"))
+            m20_bad["tasks"][0]["pr_title"] = "Tampered title"
+            m20_path.write_text(json.dumps(m20_bad), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+
+
+class TestPrepareReposAndZeroLeakage(unittest.TestCase):
+    def _sample_task(self, repo_info: dict[str, str]) -> dict:
+        return {
+            "task_id": "synth__demo__1",
+            "repo": "example/synth",
+            "lang": "go",
+            "pr_number": 1,
+            "pr_title": "Add demo feature",
+            "pr_url": "https://github.com/example/synth/pull/1",
+            "base_sha": repo_info["c1"],
+            "head_sha": repo_info["c2"],
+            "fix_commit_shas": [repo_info["c3"], repo_info["c4"]],
+            "is_clean": False,
+            "golden_comments": [
+                {
+                    "comment": "BuggyFeature subtracts one instead of adding one, producing an off-by-one return value across callers in feature.go.",
+                    "severity": "High",
+                    "category": "bug",
+                }
+            ],
+            "memory_rules": [
+                {
+                    "rule_id": "r_active",
+                    "kind": "invariant",
+                    "title": "Keep StableInvariant constant",
+                    "body": "StableInvariant must always return 1.",
+                    "linked_paths": ["stable.go"],
+                    "linked_symbols": ["StableInvariant"],
+                    "linked_commit_sha": repo_info["c1"],
+                    "stale_expected": False,
+                },
+                {
+                    "rule_id": "r_stale",
+                    "kind": "decision",
+                    "title": "LegacyFlow rule",
+                    "body": "LegacyFlow must return 1.",
+                    "linked_paths": ["drifted.go"],
+                    "linked_symbols": ["LegacyFlow"],
+                    "linked_commit_sha": repo_info["c0"],
+                    "expected_changed_paths": ["drifted.go"],
+                    "stale_expected": True,
+                },
+            ],
+        }
+
+    def test_prepare_repos_shallow_isolated_zero_leakage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            task = self._sample_task(info)
+
+            manifest_path = tmp_path / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"schema_version": "1.0", "count": 1, "tasks": [task]}),
+                encoding="utf-8",
+            )
+            repos_dir = tmp_path / "repos"
+
+            prepared = pc.prepare_repos(
+                manifest_path,
+                repos_dir,
+                repo_url_overrides={"example/synth": info["origin"]},
+            )
+            self.assertEqual(len(prepared), 1)
+            checkout = prepared[0]
+
+            # Exact HEAD == head_sha
+            self.assertEqual(_git(checkout, "rev-parse", "HEAD"), info["c2"])
+            # Zero refs, zero remotes
+            self.assertEqual(_git(checkout, "for-each-ref"), "")
+            self.assertEqual(_git(checkout, "remote"), "")
+            # Diff base_sha..head_sha works
+            diff_files = _git(checkout, "diff", "--name-only", f"{info['c1']}..{info['c2']}").splitlines()
+            self.assertEqual(diff_files, ["feature.go"])
+            # Stale drift diff linked_commit_sha..head_sha works
+            drift_files = set(_git(checkout, "diff", "--name-only", f"{info['c0']}..{info['c2']}").splitlines())
+            self.assertIn("drifted.go", drift_files)
+            self.assertNotIn("stable.go", drift_files)
+            # Post-head_sha fix commits are absent from git object DB
+            self.assertFalse(pc._git_commit_exists(checkout, info["c3"]))
+            self.assertFalse(pc._git_commit_exists(checkout, info["c4"]))
+
+            # Validate passes with clean data_dir
+            clean_data = tmp_path / "treedb_data"
+            clean_data.mkdir()
+            (clean_data / "index.bin").write_bytes(b"\x00\x01clean treedb index bytes\x00")
+            res = pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task, data_dir=clean_data)
+            self.assertTrue(res["ok"])
+
+            # Idempotent re-run without --force reuses valid checkout
+            prepared_again = pc.prepare_repos(
+                manifest_path,
+                repos_dir,
+                repo_url_overrides={"example/synth": info["origin"]},
+                force=False,
+            )
+            self.assertEqual(prepared_again, [checkout])
+
+    def test_validate_zero_leakage_fails_on_wrong_head(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            task = self._sample_task(info)
+            checkout = pc.prepare_task_repo(
+                task, tmp_path / "repos", repo_url_overrides={"example/synth": info["origin"]}
+            )
+            _git(checkout, "checkout", "--quiet", "--detach", info["c1"])
+            with self.assertRaisesRegex(pc.LeakageError, "HEAD mismatch"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task)
+
+    def test_validate_zero_leakage_fails_on_post_head_branch_and_tag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            task = self._sample_task(info)
+            # Task without fix_commit_shas so ref/history checks catch post-head commits directly
+            task_no_fix_list = copy.deepcopy(task)
+            task_no_fix_list["fix_commit_shas"] = []
+
+            # Case A: descendant branch ref
+            clone_a = tmp_path / "clone_a"
+            _git(tmp_path, "clone", "-q", info["origin"], str(clone_a))
+            _git(clone_a, "checkout", "--quiet", "--detach", info["c2"])
+            with self.assertRaisesRegex(pc.LeakageError, "post-head_sha|non-ancestor|newer"):
+                pc.validate_zero_leakage(clone_a, info["c1"], info["c2"], task_no_fix_list)
+
+            # Case B: post-head annotated tag only
+            clone_b = tmp_path / "clone_b"
+            _git(tmp_path, "clone", "-q", info["origin"], str(clone_b))
+            _git(clone_b, "checkout", "--quiet", "--detach", info["c2"])
+            for ref in _git(clone_b, "for-each-ref", "--format=%(refname)").splitlines():
+                if not ref.startswith("refs/tags/"):
+                    _git(clone_b, "update-ref", "-d", ref)
+            with self.assertRaisesRegex(pc.LeakageError, "refs/tags/v-fix"):
+                pc.validate_zero_leakage(clone_b, info["c1"], info["c2"], task_no_fix_list)
+
+            # Case C: unrelated newer commit (squash-merge on main)
+            clone_c = tmp_path / "clone_c"
+            _git(tmp_path, "clone", "-q", info["origin"], str(clone_c))
+            _git(clone_c, "checkout", "--quiet", "--detach", info["c2"])
+            for ref in _git(clone_c, "for-each-ref", "--format=%(refname)").splitlines():
+                if ref != "refs/heads/main":
+                    _git(clone_c, "update-ref", "-d", ref)
+            with self.assertRaisesRegex(pc.LeakageError, "non-ancestor|newer"):
+                pc.validate_zero_leakage(clone_c, info["c1"], info["c2"], task_no_fix_list)
+
+    def test_validate_zero_leakage_fails_on_unreferenced_fix_commit_object(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            task = self._sample_task(info)
+            checkout = pc.prepare_task_repo(
+                task, tmp_path / "repos", repo_url_overrides={"example/synth": info["origin"]}
+            )
+            # Fetch fix commit c3 then strip all refs so c3 is only in .git/objects
+            _git(checkout, "remote", "add", "tmp_origin", info["origin"])
+            _git(checkout, "fetch", "--quiet", "--no-tags", "--depth=1", "tmp_origin", info["c3"])
+            pc._strip_all_refs_and_remotes(checkout)
+            with self.assertRaisesRegex(pc.LeakageError, "post-review fix commit"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task)
+
+    def test_validate_zero_leakage_fails_on_leaked_golden_text_and_fix_sha(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            task = self._sample_task(info)
+            checkout = pc.prepare_task_repo(
+                task, tmp_path / "repos", repo_url_overrides={"example/synth": info["origin"]}
+            )
+
+            # 1. Line-wrapped golden comment leaked into workspace file
+            leak_file = checkout / "NOTES.md"
+            leak_file.write_text(
+                "Review note:\nBuggyFeature subtracts one instead of\nadding one, producing an off-by-one return value across callers in feature.go.\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(pc.LeakageError, "leaked golden_comment"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task)
+            leak_file.unlink()
+
+            # 2. Golden comment leaked into binary TreeDB data_dir segment
+            data_dir = tmp_path / "treedb_data"
+            data_dir.mkdir()
+            vlog = data_dir / "value-0001.vlog"
+            vlog.write_bytes(
+                b"\x00\x01\x02"
+                + b"BuggyFeature subtracts one instead of adding one, producing an off-by-one"
+                + b"\x00\xff"
+            )
+            with self.assertRaisesRegex(pc.LeakageError, "data_dir"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task, data_dir=data_dir)
+            vlog.unlink()
+
+            # 3. Fix commit SHA leaked into data_dir
+            meta = data_dir / "github_pr.json"
+            meta.write_text(json.dumps({"fix": info["c3"]}), encoding="utf-8")
+            with self.assertRaisesRegex(pc.LeakageError, "fix_commit_sha"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task, data_dir=data_dir)
+
+            # 4. CLI --validate-zero-leakage returns non-zero on leakage
+            manifest_path = tmp_path / "m.json"
+            manifest_path.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+            rc = pc.main(
+                [
+                    "--validate-zero-leakage",
+                    "--repo-dir",
+                    str(checkout),
+                    "--manifest",
+                    str(manifest_path),
+                    "--task-id",
+                    task["task_id"],
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(rc, 1)
+
+            # Removing leaked file makes CLI pass with rc=0
+            meta.unlink()
+            rc_ok = pc.main(
+                [
+                    "--validate-zero-leakage",
+                    "--repo-dir",
+                    str(checkout),
+                    "--manifest",
+                    str(manifest_path),
+                    "--task-id",
+                    task["task_id"],
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+
+    def test_validate_zero_leakage_fails_on_inverted_shas(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            clone = tmp_path / "clone"
+            _git(tmp_path, "clone", "-q", info["origin"], str(clone))
+            _git(clone, "checkout", "--quiet", "--detach", info["c1"])
+            pc._strip_all_refs_and_remotes(clone)
+            # base=c2, head=c1 -> head is ancestor of base (inverted)
+            with self.assertRaisesRegex(pc.LeakageError, "inverted commit range"):
+                pc.validate_zero_leakage(clone, info["c2"], info["c1"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
