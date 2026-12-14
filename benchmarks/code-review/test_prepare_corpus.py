@@ -846,6 +846,30 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
                 pc._verify_isolated_checkout_for_reuse(clean_co, info["c1"], info["c2"], task)
             alt_file.unlink()
 
+            # 6g. Symlinked directory, symlinked file, or symlinked data_dir rejected fail-closed
+            shared_db = tmp_path / "shared_db"
+            shared_db.mkdir()
+            (shared_db / "review.json").write_text(
+                json.dumps({"comment": task["golden_comments"][0]["comment"]}), encoding="utf-8"
+            )
+            sym_data_dir = tmp_path / "sym_data_dir"
+            sym_data_dir.mkdir()
+            os.symlink(shared_db, sym_data_dir / "linked_db")
+            with self.assertRaisesRegex(pc.LeakageError, "symlink not permitted"):
+                pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=sym_data_dir)
+            (sym_data_dir / "linked_db").unlink()
+
+            os.symlink(shared_db / "review.json", sym_data_dir / "linked_file.json")
+            with self.assertRaisesRegex(pc.LeakageError, "symlink not permitted"):
+                pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=sym_data_dir)
+            (sym_data_dir / "linked_file.json").unlink()
+
+            sym_root = tmp_path / "sym_root_data_dir"
+            os.symlink(shared_db, sym_root)
+            with self.assertRaisesRegex(pc.LeakageError, "symlink not permitted"):
+                pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=sym_root)
+            sym_root.unlink()
+
             # 7. Reuse rejects checkouts with leftover refs/remotes or unreferenced loose commits in .git/objects
             _git(clean_co, "branch", "stray-at-head", info["c2"])
             _git(clean_co, "remote", "add", "stray_origin", info["origin"])

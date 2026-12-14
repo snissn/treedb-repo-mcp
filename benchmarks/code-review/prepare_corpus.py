@@ -495,12 +495,13 @@ def _scan_tree_for_needles(
     skip_git_dir: bool,
     scope_name: str,
     check_opaque_compressed: bool = False,
+    reject_symlinks: bool = False,
 ) -> list[str]:
     """Scan all regular files under root for leakage needles; return opaque compressed relpaths."""
-    if not needles:
-        return []
     if not root.exists() or not root.is_dir():
         raise LeakageError(f"{scope_name} does not exist or is not a directory: {root}")
+    if not needles and not reject_symlinks:
+        return []
     byte_needles = [(label, n.encode("utf-8")) for label, n in needles]
     text_needles = [(label, _normalize_ws(n)) for label, n in needles if label != "fix_commit_sha"]
     opaque_files: list[str] = []
@@ -513,9 +514,18 @@ def _scan_tree_for_needles(
             dirnames.remove(".git")
         dirnames.sort()
         filenames.sort()
+        if reject_symlinks:
+            for dname in dirnames:
+                dpath = Path(dirpath) / dname
+                if dpath.is_symlink():
+                    raise LeakageError(f"symlink not permitted in trial {scope_name}: {dpath}")
         for fname in filenames:
             fpath = Path(dirpath) / fname
-            if fpath.is_symlink() or not fpath.is_file():
+            if fpath.is_symlink():
+                if reject_symlinks:
+                    raise LeakageError(f"symlink not permitted in trial {scope_name}: {fpath}")
+                continue
+            if not fpath.is_file() or not needles:
                 continue
             hit, is_opaque = _scan_file_for_needles(
                 fpath,
@@ -924,7 +934,10 @@ def validate_zero_leakage(
     _scan_tree_for_needles(repo_path, needles, skip_git_dir=True, scope_name="workspace")
     checked_data_dir: str | None = None
     if data_dir is not None:
-        data_path = Path(data_dir).resolve()
+        raw_data_path = Path(data_dir)
+        if raw_data_path.is_symlink():
+            raise LeakageError(f"symlink not permitted as trial data_dir: {raw_data_path}")
+        data_path = raw_data_path.resolve()
         if not data_path.exists() or not data_path.is_dir():
             raise LeakageError(f"data_dir does not exist or is not a directory: {data_path}")
         opaque_files = _scan_tree_for_needles(
@@ -933,6 +946,7 @@ def validate_zero_leakage(
             skip_git_dir=False,
             scope_name="data_dir",
             check_opaque_compressed=True,
+            reject_symlinks=True,
         )
         if opaque_files and needles:
             if treedb_bin is None:
