@@ -259,6 +259,98 @@ class TestBackendIsolation(unittest.TestCase):
                 else:
                     self.assertEqual(run_cwd.resolve(), repo_dir.resolve())
 
+    def test_cutoff_repo_excludes_future_objects_and_resume_identity(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src = td_path / "src_repo"
+            src.mkdir()
+            rre.run_git(src, "init", "-b", "main")
+            rre.run_git(src, "config", "user.email", "t@treedb.dev")
+            rre.run_git(src, "config", "user.name", "T")
+            rre.run_git(src, "config", "commit.gpgsign", "false")
+            (src / "a.go").write_text("package a\nfunc F() int { return 1 }\n", encoding="utf-8")
+            rre.run_git(src, "add", ".")
+            rre.run_git(src, "commit", "-m", "base")
+            base_sha = rre.run_git(src, "rev-parse", "HEAD").strip()
+
+            (src / "a.go").write_text("package a\nfunc F() int { return 2 }\n", encoding="utf-8")
+            rre.run_git(src, "add", ".")
+            rre.run_git(src, "commit", "-m", "head")
+            head_sha = rre.run_git(src, "rev-parse", "HEAD").strip()
+
+            (src / "a.go").write_text("package a\nfunc F() int { return 3 } // FUTURE_FIX_SECRET\n", encoding="utf-8")
+            rre.run_git(src, "add", ".")
+            rre.run_git(src, "commit", "-m", "future fix")
+            future_sha = rre.run_git(src, "rev-parse", "HEAD").strip()
+
+            dest = td_path / "head_wt"
+            rre.create_cutoff_repo(src, dest, [base_sha, head_sha], checkout_sha=head_sha)
+            self.assertEqual(rre.run_git(dest, "rev-parse", "HEAD").strip(), head_sha)
+            diff = rre.get_bounded_diff(dest, base_sha, head_sha)
+            self.assertIn("return 2", diff)
+            self.assertNotIn("FUTURE_FIX_SECRET", diff)
+            cat_future = subprocess.run(
+                ["git", "-C", str(dest), "cat-file", "-e", future_sha],
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(cat_future.returncode, 0, "future commit object must not exist in trial repo")
+
+        # Resume identity must reject mismatched backend/model/head_sha/failed status.
+        task = {"task_id": "t1", "repo": "o/r", "base_sha": "aaa", "head_sha": "bbb"}
+        cached = {"ok": True, "arm": "arm1_vanilla_agent", "backend": "agy", "model": "m1", "task": task}
+        self.assertTrue(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="agy", model="m1"))
+        self.assertFalse(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="claude", model="m1"))
+        self.assertFalse(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task=task, backend="agy", model="m2"))
+        self.assertFalse(rre.trial_matches_resume_identity({**cached, "ok": False}, arm="arm1_vanilla_agent", task=task, backend="agy", model="m1"))
+        self.assertFalse(rre.trial_matches_resume_identity(cached, arm="arm1_vanilla_agent", task={**task, "head_sha": "ccc"}, backend="agy", model="m1"))
+
+    def test_profile_filters_candidates_excludes_failed_trials_and_rejects_bad_judge(self) -> None:
+        trials = [
+            {
+                "ok": True,
+                "task": {
+                    "task_id": "pr-1",
+                    "is_clean": False,
+                    "golden_comments": [{"comment": "Nil deref crash in handler", "severity": "High", "category": "bug"}],
+                },
+                "findings": [
+                    {"file": "a.go", "line": 10, "severity": "high", "category": "bug", "title": "Nil deref crash", "explanation": "Nil deref in handler"},
+                    {"file": "README.md", "line": 3, "severity": "low", "category": "doc_defect", "title": "Typo", "explanation": "Typo in docs"},
+                ],
+                "citation_check": {"total_findings": 2, "grounded_count": 2},
+                "total_tokens": 5000,
+                "num_turns": 2,
+                "wall_seconds": 10.0,
+            },
+            {
+                "ok": False,
+                "error": "timeout",
+                "task": {"task_id": "pr-clean-failed", "is_clean": True, "golden_comments": []},
+                "findings": [],
+                "total_tokens": 0,
+                "num_turns": 0,
+                "wall_seconds": 240.0,
+            },
+        ]
+        strict = jg.score_arm_trials(trials, lambda _t, g, c: jg.lexical_fallback_matcher(g, c), profile="strict")
+        # doc_defect candidate is excluded under strict -> precision remains 1.0, not 0.5.
+        self.assertEqual(strict["precision"], 1.0)
+        self.assertEqual(strict["recall"], 1.0)
+        # Failed clean trial is excluded from clean_prs_total and averages.
+        self.assertEqual(strict["valid_trials"], 1)
+        self.assertEqual(strict["failed_trials"], 1)
+        self.assertEqual(strict["clean_prs_total"], 0)
+        self.assertEqual(strict["mean_tokens_per_pr"], 5000.0)
+
+        # Malformed judge JSON raises instead of returning [].
+        with self.assertRaises(ValueError):
+            jg.parse_judge_matches("not valid json at all", 1, 1)
+        with self.assertRaises(ValueError):
+            jg.parse_judge_matches('{"unexpected": true}', 1, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

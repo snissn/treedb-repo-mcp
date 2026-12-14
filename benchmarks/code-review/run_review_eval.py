@@ -488,6 +488,86 @@ def write_atif_trajectory(traj_dir: Path, arm: str, task_id: str, trial: dict[st
     return str(out_path)
 
 
+def create_cutoff_repo(
+    src_repo: Path,
+    dest_dir: Path,
+    commits: list[str],
+    checkout_sha: str,
+) -> None:
+    """Create a fresh isolated git repo containing ONLY the specified cutoff commits.
+
+    Unlike `git clone` + ref deletion (which leaves future/fix commits reachable in
+    `.git/objects` and reflogs), fetching exact commit SHAs at `--depth=1` ensures
+    post-cutoff commits physically do not exist in the trial repository's object store.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    run_git(dest_dir, "init", "--quiet")
+    src_uri = src_repo.resolve().as_uri()
+    upload_pack = (
+        "git -c uploadpack.allowAnySHA1InWant=true "
+        "-c uploadpack.allowReachableSHA1InWant=true upload-pack"
+    )
+    seen: set[str] = set()
+    for sha in commits:
+        sha = sha.strip()
+        if not sha or sha in seen:
+            continue
+        seen.add(sha)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(dest_dir),
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+                f"--upload-pack={upload_pack}",
+                src_uri,
+                sha,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    run_git(dest_dir, "checkout", "--detach", "--quiet", checkout_sha)
+    # Clear FETCH_HEAD and any reflogs so only the detached cutoff commit is visible.
+    fetch_head = dest_dir / ".git" / "FETCH_HEAD"
+    if fetch_head.exists():
+        fetch_head.unlink()
+    subprocess.run(
+        ["git", "-C", str(dest_dir), "reflog", "expire", "--expire=now", "--all"],
+        check=False,
+        capture_output=True,
+    )
+
+
+def trial_matches_resume_identity(
+    cached_trial: dict[str, Any],
+    *,
+    arm: str,
+    task: dict[str, Any],
+    backend: str,
+    model: str,
+) -> bool:
+    """Return True only if a cached trial succeeded under the exact same experiment identity."""
+    if not cached_trial.get("ok"):
+        return False
+    if cached_trial.get("arm") != arm:
+        return False
+    if cached_trial.get("backend") != backend:
+        return False
+    if (cached_trial.get("model") or "") != (model or ""):
+        return False
+    ct = cached_trial.get("task") or {}
+    return (
+        ct.get("task_id") == task.get("task_id")
+        and ct.get("repo") == task.get("repo")
+        and ct.get("base_sha") == task.get("base_sha")
+        and ct.get("head_sha") == task.get("head_sha")
+    )
+
+
 def run_single_trial(
     task: dict[str, Any],
     arm: str,
@@ -508,19 +588,9 @@ def run_single_trial(
 
     with tempfile.TemporaryDirectory(prefix="rev_trial_") as td:
         td_path = Path(td)
-        # Create isolated clean worktree at head_sha (for vanilla/diff) and base checkout for TreeDB base index.
+        # Create isolated zero-leakage trial checkout containing ONLY base_sha & head_sha.
         head_wt = td_path / "head_wt"
-        subprocess.run(
-            ["git", "-C", str(src_repo), "clone", "--no-hardlinks", "--quiet", str(src_repo), str(head_wt)],
-            check=True,
-        )
-        run_git(head_wt, "checkout", "--quiet", head_sha)
-
-        # Strip any remote/branch refs pointing past head_sha to enforce zero-leakage.
-        for ref_line in run_git(head_wt, "for-each-ref", "--format=%(refname)").splitlines():
-            r = ref_line.strip()
-            if r and r != "HEAD":
-                subprocess.run(["git", "-C", str(head_wt), "update-ref", "-d", r], check=False)
+        create_cutoff_repo(src_repo, head_wt, [base_sha, head_sha], checkout_sha=head_sha)
 
         diff_text = get_bounded_diff(head_wt, base_sha, head_sha)
         prompt = build_review_prompt(task, arm, diff_text)
@@ -531,11 +601,7 @@ def run_single_trial(
         try:
             if arm in {"arm2_treedb_base", "arm3_treedb_skill", "arm4_treedb_review_v2", "arm5_review_memory"}:
                 base_wt = td_path / "base_wt"
-                subprocess.run(
-                    ["git", "-C", str(src_repo), "clone", "--no-hardlinks", "--quiet", str(src_repo), str(base_wt)],
-                    check=True,
-                )
-                run_git(base_wt, "checkout", "--quiet", base_sha)
+                create_cutoff_repo(src_repo, base_wt, [base_sha, head_sha], checkout_sha=base_sha)
                 idx_dir = td_path / "treedb-idx"
                 # Keep full profile on daemon when seeding memories (arm5), then request profile via header/query.
                 want_profile = "review" if arm in {"arm4_treedb_review_v2", "arm5_review_memory"} else "code"
@@ -563,18 +629,27 @@ def run_single_trial(
             if daemon is not None:
                 daemon.stop()
 
-        parsed = jg.extract_json_object(res.get("raw_text") or "")
-        findings = jg.normalize_findings(parsed)
-        citation_check = jg.verify_citations_at_commit(head_wt, head_sha, findings)
+        raw_text = res.get("raw_text") or ""
+        parsed = jg.extract_json_object(raw_text)
+        trial_ok = bool(res.get("ok", False))
+        trial_err = str(res.get("error") or "")
+        if trial_ok and (parsed.get("_parse_error") or not isinstance(parsed.get("findings"), list)):
+            trial_ok = False
+            trial_err = "malformed review JSON response"
+            findings: list[dict[str, Any]] = []
+            citation_check = {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0}
+        else:
+            findings = jg.normalize_findings(parsed)
+            citation_check = jg.verify_citations_at_commit(head_wt, head_sha, findings)
 
         trial = {
             "task": task,
             "arm": arm,
             "backend": backend,
             "model": model,
-            "ok": res.get("ok", False),
-            "error": res.get("error", ""),
-            "summary": parsed.get("summary", ""),
+            "ok": trial_ok,
+            "error": trial_err,
+            "summary": str(parsed.get("summary") or "") if trial_ok else "",
             "findings": findings,
             "citation_check": citation_check,
             "wall_seconds": res.get("wall_seconds", 0.0),
@@ -623,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
         prev = json.loads(out_path.read_text(encoding="utf-8"))
         for arm_name, tlist in (prev.get("arms") or {}).items():
             existing[arm_name] = {
-                str((t.get("task") or {}).get("task_id")): t for t in tlist if t.get("ok")
+                str((t.get("task") or {}).get("task_id")): t for t in tlist if isinstance(t, dict)
             }
 
     results_by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
@@ -643,8 +718,11 @@ def main(argv: list[str] | None = None) -> int:
     for arm in arms:
         for task in tasks:
             tid = task["task_id"]
-            if tid in existing.get(arm, {}):
-                results_by_arm[arm].append(existing[arm][tid])
+            cached = existing.get(arm, {}).get(tid)
+            if cached is not None and trial_matches_resume_identity(
+                cached, arm=arm, task=task, backend=args.backend, model=args.model
+            ):
+                results_by_arm[arm].append(cached)
             else:
                 work_items.append((arm, task))
 

@@ -382,6 +382,8 @@ def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str,
                     cmd.extend(["--model", model])
                 proc = subprocess.run(cmd, cwd=str(empty_cwd), env=env, capture_output=True, text=True, timeout=120, check=True)
                 outer = json.loads(proc.stdout)
+                if outer.get("status") != "SUCCESS":
+                    raise RuntimeError(f"agy judge failed: {outer.get('error') or outer.get('status')}")
                 raw_reply = str(outer.get("response") or "")
             elif backend == "claude":
                 empty_mcp = td_path / "empty_mcp.json"
@@ -407,34 +409,42 @@ def cli_judge_fn(backend: str, model: str = "") -> Callable[[str, list[dict[str,
                 ]
                 proc = subprocess.run(cmd, cwd=str(empty_cwd), env=env, capture_output=True, text=True, timeout=120, check=True)
                 outer = json.loads(proc.stdout)
+                if outer.get("is_error"):
+                    raise RuntimeError(f"claude judge failed: {outer.get('result')}")
                 raw_reply = str(outer.get("result") or "")
             else:
                 raise ValueError(f"unsupported judge backend: {backend}")
 
-        parsed = extract_json_object(raw_reply)
-        used_g: set[int] = set()
-        used_c: set[int] = set()
-        matches: list[tuple[int, int]] = []
-        for m in parsed.get("matches") or []:
-            if not isinstance(m, dict):
-                continue
-            try:
-                gi = int(m["golden_idx"])
-                ci = int(m["candidate_idx"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if (
-                0 <= gi < len(golden_comments)
-                and 0 <= ci < len(candidate_findings)
-                and gi not in used_g
-                and ci not in used_c
-            ):
-                used_g.add(gi)
-                used_c.add(ci)
-                matches.append((gi, ci))
-        return matches
+        return parse_judge_matches(raw_reply, len(golden_comments), len(candidate_findings))
 
     return _judge
+
+
+def parse_judge_matches(
+    raw_reply: str,
+    n_goldens: int,
+    n_candidates: int,
+) -> list[tuple[int, int]]:
+    """Parse and strictly validate a judge JSON reply; raises ValueError on malformed output."""
+    parsed = extract_json_object(raw_reply)
+    if parsed.get("_parse_error") or not isinstance(parsed.get("matches"), list):
+        raise ValueError(f"malformed judge response (expected JSON with 'matches' list): {raw_reply[:240]!r}")
+    used_g: set[int] = set()
+    used_c: set[int] = set()
+    matches: list[tuple[int, int]] = []
+    for m in parsed["matches"]:
+        if not isinstance(m, dict):
+            raise ValueError(f"malformed judge match entry: {m!r}")
+        try:
+            gi = int(m["golden_idx"])
+            ci = int(m["candidate_idx"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid judge match indices: {m!r}") from exc
+        if 0 <= gi < n_goldens and 0 <= ci < n_candidates and gi not in used_g and ci not in used_c:
+            used_g.add(gi)
+            used_c.add(ci)
+            matches.append((gi, ci))
+    return matches
 
 
 def cohens_kappa(labels_a: list[bool], labels_b: list[bool]) -> dict[str, float]:
@@ -479,6 +489,8 @@ def score_arm_trials(
     clean_prs_with_fp = 0
     stale_rules_total = 0
     stale_rules_triggered = 0
+    valid_trials = 0
+    failed_trials = 0
 
     total_tokens = 0
     total_turns = 0
@@ -490,12 +502,28 @@ def score_arm_trials(
 
     for tr in trials:
         task = tr.get("task") or {}
+        if tr.get("ok") is False:
+            failed_trials += 1
+            per_task.append(
+                {
+                    "task_id": task.get("task_id"),
+                    "ok": False,
+                    "error": tr.get("error", "backend trial failed"),
+                }
+            )
+            continue
+        valid_trials += 1
         is_clean = bool(task.get("is_clean", False))
         goldens_all = task.get("golden_comments") or []
         goldens = [
             g for g in goldens_all if normalize_category(str(g.get("category") or "bug")) in allowed
         ]
-        cands = dedup_findings(tr.get("findings") or [])
+        raw_cands = [
+            c
+            for c in (tr.get("findings") or [])
+            if normalize_category(str(c.get("category") or "bug")) in allowed
+        ]
+        cands = dedup_findings(raw_cands)
         total_tokens += int(tr.get("total_tokens") or 0)
         total_turns += int(tr.get("num_turns") or 0)
         total_wall_s += float(tr.get("wall_seconds") or 0.0)
@@ -574,13 +602,15 @@ def score_arm_trials(
         if total_findings_for_grounding
         else 1.0
     )
-    n_trials = max(1, len(trials))
-    mean_tokens = round(total_tokens / n_trials, 1)
+    n_trials = valid_trials
+    mean_tokens = round(total_tokens / n_trials, 1) if n_trials else 0.0
     tokens_per_tp = round(total_tokens / matched_goldens, 1) if matched_goldens > 0 else 0.0
 
     return {
         "profile": profile,
         "trials": len(trials),
+        "valid_trials": valid_trials,
+        "failed_trials": failed_trials,
         "bug_pr_goldens": total_goldens,
         "matched_goldens": matched_goldens,
         "bug_pr_candidates": total_bug_pr_candidates,
@@ -599,8 +629,8 @@ def score_arm_trials(
         "grounded_citation_rate": grounded_rate,
         "mean_tokens_per_pr": mean_tokens,
         "tokens_per_tp_caught": tokens_per_tp,
-        "mean_turns": round(total_turns / n_trials, 2),
-        "mean_wall_seconds": round(total_wall_s / n_trials, 2),
+        "mean_turns": round(total_turns / n_trials, 2) if n_trials else 0.0,
+        "mean_wall_seconds": round(total_wall_s / n_trials, 2) if n_trials else 0.0,
         "golden_hit_vector": golden_hit_vector,
         "per_task": per_task,
     }
