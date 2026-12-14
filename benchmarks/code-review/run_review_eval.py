@@ -186,21 +186,60 @@ class LocalReviewMCPDaemon:
                 time.sleep(0.1)
         raise RuntimeError(f"timed out starting treedb daemon on {self.url}")
 
-    def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _rpc(self, method: str, params: dict[str, Any], profile: str = "") -> dict[str, Any]:
         self._req_id += 1
         body = json.dumps({"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if profile:
+            headers["X-TreeDB-Profile"] = profile
         req = urllib.request.Request(
             self.url,
             data=body,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=headers,
         )
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def assert_review_v2_capabilities(self) -> None:
+        """Fail fast with an actionable error if the treedb-repo-mcp binary lacks Wave 3 v2 review support."""
+        full_resp = self._rpc("tools/list", {})
+        full_tools = [
+            str(t.get("name") or "")
+            for t in ((full_resp.get("result") or {}).get("tools") or [])
+            if isinstance(t, dict)
+        ]
+        if "review_context" not in full_tools:
+            raise RuntimeError(
+                "arm4_treedb_review_v2 / arm5_review_memory require a treedb-repo-mcp binary with "
+                "`review_context` and `--profile=review` (Wave 3A/3B, issues #433/#434); "
+                "run `arm0..arm3` on pre-Wave-3 binaries or pass `--treedb-bin` pointing to a Wave 3+ build."
+            )
+        try:
+            rev_resp = self._rpc("tools/list", {}, profile="review")
+        except Exception as exc:
+            raise RuntimeError(
+                f"treedb-repo-mcp binary rejected X-TreeDB-Profile: review ({exc}); "
+                "arm4_treedb_review_v2 / arm5_review_memory require Wave 3B (#434)."
+            ) from exc
+        if rev_resp.get("error"):
+            raise RuntimeError(
+                f"treedb-repo-mcp binary rejected X-TreeDB-Profile: review: {rev_resp['error']}"
+            )
+        rev_tools = [
+            str(t.get("name") or "")
+            for t in ((rev_resp.get("result") or {}).get("tools") or [])
+            if isinstance(t, dict)
+        ]
+        if "review_context" not in rev_tools or set(rev_tools) == set(full_tools):
+            raise RuntimeError(
+                "treedb-repo-mcp binary did not activate narrowed `--profile=review` tool surface; "
+                "arm4_treedb_review_v2 / arm5_review_memory require Wave 3B (#434)."
+            )
+
     def seed_memories(self, memories: list[dict[str, Any]]) -> None:
-        """Seed pre-PR invariants/stale rules via memory_retain on full profile."""
+        """Seed pre-PR invariants/stale rules via memory_retain on full profile; fail closed on errors."""
         for m in memories:
-            self._rpc(
+            resp = self._rpc(
                 "tools/call",
                 {
                     "name": "memory_retain",
@@ -214,6 +253,16 @@ class LocalReviewMCPDaemon:
                     },
                 },
             )
+            if resp.get("error"):
+                raise RuntimeError(f"memory_retain RPC failed for {m.get('title')!r}: {resp['error']}")
+            result = resp.get("result") or {}
+            if result.get("isError"):
+                err_txt = " ".join(
+                    str(c.get("text") or "")
+                    for c in (result.get("content") or [])
+                    if isinstance(c, dict)
+                )
+                raise RuntimeError(f"memory_retain tool error for {m.get('title')!r}: {err_txt}")
 
     def stop(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
@@ -626,13 +675,22 @@ def run_single_trial(
         try:
             if arm in {"arm2_treedb_base", "arm3_treedb_skill", "arm4_treedb_review_v2", "arm5_review_memory"}:
                 base_wt = td_path / "base_wt"
-                create_cutoff_repo(src_repo, base_wt, [base_sha, head_sha], checkout_sha=base_sha)
+                base_commits = [base_sha, head_sha]
+                if arm == "arm5_review_memory":
+                    for mem in task.get("memories") or []:
+                        lsha = str(mem.get("linked_commit_sha") or "").strip()
+                        if lsha and lsha not in base_commits:
+                            base_commits.append(lsha)
+                create_cutoff_repo(src_repo, base_wt, base_commits, checkout_sha=base_sha)
                 idx_dir = td_path / "treedb-idx"
-                # Keep full profile on daemon when seeding memories (arm5), then request profile via header/query.
                 want_profile = "review" if arm in {"arm4_treedb_review_v2", "arm5_review_memory"} else "code"
-                server_profile = "" if arm == "arm5_review_memory" else want_profile
+                # Start on full profile for v2/memory arms so we can probe capabilities and seed memories
+                # via memory_retain, then restrict agent requests via ?profile=review / X-TreeDB-Profile.
+                server_profile = "" if arm in {"arm4_treedb_review_v2", "arm5_review_memory"} else want_profile
                 daemon = LocalReviewMCPDaemon(treedb_bin, base_wt, idx_dir, profile=want_profile)
                 daemon.start(server_profile=server_profile)
+                if arm in {"arm4_treedb_review_v2", "arm5_review_memory"}:
+                    daemon.assert_review_v2_capabilities()
                 if arm == "arm5_review_memory" and task.get("memories"):
                     daemon.seed_memories(task["memories"])
                 mcp_url = daemon.url

@@ -22,30 +22,35 @@ Reproducible, 3-track evaluation framework measuring how `treedb-repo-mcp` impro
 3. **Track 3 — Deterministic PR-Review Systems Benchmark (`run_systems_bench.py`):**
    - Zero-variance latency (`p50`/`p95` ms), review-context byte/token-diet vs. naive `git diff`/`git grep` + full-file caller reads, fail-closed `drift == false` assertions, and 10-concurrent-PR single-daemon RSS stress.
 
+## Prerequisites & Capability Gates
+- **Corpus manifests & systems benchmark:** Full reproduction requires `prepare_corpus.py`, `manifests/*.json` (Wave 1A, `#429`), and `run_systems_bench.py` (Wave 1B, `#430`) alongside `run_review_eval.py` and `judge.py` (Wave 1C, `#431`).
+- **Pre-Wave-3 vs Wave 3+ server arms:** `arm0_diff_only`, `arm1_vanilla_agent`, `arm2_treedb_base`, and `arm3_treedb_skill` run against the current `treedb-repo-mcp` binary (`--profile=code`). `arm4_treedb_review_v2` and `arm5_review_memory` require a Wave 3A/3B (`#433`/`#434`) binary exposing `review_context` and `--profile=review` — `run_review_eval.py` probes the daemon at startup and fails fast with an actionable error if those capabilities are absent.
+
 ## Reproduction
 
 ```sh
-# 1. Validate manifests offline and run all unit tests
+# 1. Run unit tests (and validate manifests once Wave 1A #429 is present)
 python3 -m unittest discover -s benchmarks/code-review -p 'test_*.py' -v
 python3 benchmarks/code-review/prepare_corpus.py --validate-manifests
 
-# 2. Provision pinned base/head checkouts locally
+# 2. Provision pinned base/head checkouts locally (requires Wave 1A #429)
 python3 benchmarks/code-review/prepare_corpus.py \
   --prepare-repos \
   --manifest benchmarks/code-review/manifests/martian_n20_pilot.json \
   --repos-dir /tmp/treedb_code_review_repos
 
-# 3. Run deterministic PR-review systems benchmark
+# 3. Run deterministic PR-review systems benchmark (requires Wave 1B #430)
 python3 benchmarks/code-review/run_systems_bench.py \
   --self-test \
   --treedb-bin /path/to/treedb-repo-mcp
 
-# 4. Run multi-arm LLM evaluation and dual-model scoring
+# 4. Run multi-arm LLM evaluation (arm0..arm3 on current binary; arm4..arm5 on Wave 3+ binary) and dual-model scoring
 python3 benchmarks/code-review/run_review_eval.py \
   --manifest benchmarks/code-review/manifests/martian_n20_pilot.json \
   --repos-dir /tmp/treedb_code_review_repos \
   --treedb-bin /path/to/treedb-repo-mcp \
   --backend agy \
+  --model gemini-4-carbon-medium \
   --arms arm0_diff_only,arm1_vanilla_agent,arm2_treedb_base,arm3_treedb_skill \
   --concurrency 2 --resume \
   --out /tmp/code_review_pilot_raw.json
@@ -53,6 +58,7 @@ python3 benchmarks/code-review/run_review_eval.py \
 python3 benchmarks/code-review/judge.py \
   --input /tmp/code_review_pilot_raw.json \
   --judge-backends agy,claude \
+  --judge-models agy=gemini-4-carbon-medium,claude=claude-sonnet-5-5 \
   --out /tmp/code_review_pilot_scored.json
 ```
 

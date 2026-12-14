@@ -122,6 +122,16 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     return {"summary": text[:500], "findings": [], "_parse_error": True}
 
 
+def normalize_rel_path(raw: str) -> str:
+    """Normalize a repo-relative path without stripping leading dots on dotfiles (e.g. `.github/...`)."""
+    p = (raw or "").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    while p.startswith("/"):
+        p = p[1:]
+    return p
+
+
 def normalize_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
     raw_list = payload.get("findings")
     if not isinstance(raw_list, list):
@@ -130,7 +140,7 @@ def normalize_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
     for item in raw_list:
         if not isinstance(item, dict):
             continue
-        fpath = str(item.get("file") or item.get("path") or "").strip().lstrip("./")
+        fpath = normalize_rel_path(str(item.get("file") or item.get("path") or ""))
         try:
             line = int(item.get("line") or 0)
         except (TypeError, ValueError):
@@ -176,10 +186,10 @@ def verify_citations_at_commit(
     cache: dict[str, int | None] = {}
     if file_line_counts is not None:
         for k, v in file_line_counts.items():
-            cache[k.lstrip("./")] = v
+            cache[normalize_rel_path(k)] = v
 
     def get_line_count(path: str) -> int | None:
-        norm = path.lstrip("./")
+        norm = normalize_rel_path(path)
         if norm in cache:
             return cache[norm]
         if repo_dir is None or not head_sha:

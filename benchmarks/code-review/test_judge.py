@@ -387,6 +387,43 @@ class TestBackendIsolation(unittest.TestCase):
         models = jg.parse_judge_models("agy=gemini-4-carbon-medium, claude=claude-sonnet-5-5")
         self.assertEqual(models, {"agy": "gemini-4-carbon-medium", "claude": "claude-sonnet-5-5"})
 
+    def test_dotfiles_preserved_in_findings_and_citations(self) -> None:
+        findings = jg.normalize_findings(
+            {
+                "findings": [
+                    {"file": ".github/workflows/ci.yml", "line": 12, "title": "CI bug", "explanation": "bad"},
+                    {"file": "./.gitignore", "line": 3, "title": "Ignore bug", "explanation": "bad"},
+                ]
+            }
+        )
+        self.assertEqual([f["file"] for f in findings], [".github/workflows/ci.yml", ".gitignore"])
+        res = jg.verify_citations_at_commit(
+            repo_dir=None,
+            head_sha="abc",
+            findings=findings,
+            file_line_counts={".github/workflows/ci.yml": 50, ".gitignore": 10},
+        )
+        self.assertEqual(res["grounded_count"], 2)
+        self.assertEqual(res["hallucinated_path_count"], 0)
+
+    def test_v2_capability_gate_and_seed_memories_fail_closed(self) -> None:
+        from unittest import mock
+
+        d = rre.LocalReviewMCPDaemon("treedb-repo-mcp", Path("/tmp"), Path("/tmp"))
+        with mock.patch.object(d, "_rpc", return_value={"result": {"tools": [{"name": "find_symbol"}]}}):
+            with self.assertRaises(RuntimeError) as ctx:
+                d.assert_review_v2_capabilities()
+            self.assertIn("review_context", str(ctx.exception))
+
+        with mock.patch.object(
+            d,
+            "_rpc",
+            return_value={"result": {"isError": True, "content": [{"type": "text", "text": "unknown commit"}]}},
+        ):
+            with self.assertRaises(RuntimeError) as ctx2:
+                d.seed_memories([{"title": "rule1", "body": "desc", "linked_commit_sha": "deadbeef"}])
+            self.assertIn("memory_retain tool error", str(ctx2.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
