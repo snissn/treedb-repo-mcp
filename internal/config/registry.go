@@ -729,6 +729,7 @@ func ResolveSingleRepoEntry(reg RegistryConfig, entry RepoEntry) (NamedRepoConfi
 		}
 	}
 	aliases := normalizeRepoAliases(rawAliases, name)
+	cfg.Aliases = append([]string(nil), aliases...)
 	return NamedRepoConfig{
 		Name:        name,
 		Aliases:     aliases,
