@@ -58,7 +58,7 @@ If there are no genuine bugs or material defects in this PR, return `"findings":
 
 SKILL_REVIEW_LEGACY = """## TreeDB Code Review Playbook (Pre-Wave-3)
 You have a pre-indexed local `treedb` MCP server for this repository.
-Always follow this disciplined, high-precision review loop BEFORE broad shell greps:
+Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__find_symbol`, `mcp__treedb__code_graph`, `mcp__treedb__get_file_context` — load deferred MCP tools via `ToolSearch` if needed, or via `call_mcp_tool(ServerName="treedb", ...)` on `agy`) BEFORE falling back to local shell grep/read tools:
 1. Identify the modified functions/methods in the PR diff and call `find_symbol(names=[...], defs_only=true, include_body=true, ref="<HEAD_SHA>")`.
 2. Call `code_graph(symbols=[...], mode="call_tree", include_tests=false, ref="<HEAD_SHA>")` or `code_graph(symbol=..., mode="blast_radius", depth=2, ref="<HEAD_SHA>")` to inspect untouched downstream callers and cross-file contracts.
 3. Read only targeted 40-line windows around suspect callers/callees via batched `get_file_context(paths=[...], ref="<HEAD_SHA>")`.
@@ -66,7 +66,7 @@ Always follow this disciplined, high-precision review loop BEFORE broad shell gr
 
 SKILL_REVIEW_V2 = """## TreeDB Code Review Playbook (treedb-code-review)
 You have a pre-indexed local `treedb` MCP server running `--profile=review` for this repository.
-Follow this high-SNR, commit-exact review workflow:
+Always invoke the connected `treedb` MCP tools FIRST (`mcp__treedb__review_context`, `mcp__treedb__get_file_context`, `mcp__treedb__code_graph`, `mcp__treedb__find_symbol` — load deferred MCP tools via `ToolSearch` if needed, or via `call_mcp_tool(ServerName="treedb", ...)` on `agy`) BEFORE falling back to local shell grep/read tools:
 1. **Single-Call PR Context:** Start with ONE call to `review_context(base_ref="<BASE_SHA>", ref="<HEAD_SHA>", depth=2, include_tests=true, include_memory=true)`.
 2. **Trace High-Risk Deltas:** Prioritize `changed_symbols` with `signature_changed=true` or changed callees, and inspect `impact.untouched_callers` and `impact.untouched_test_files` via ONE batched `get_file_context(paths=[...], ref="<HEAD_SHA>")` call (tight ~40-line windows).
 3. **Verify Drift-Checked Memories:** Inspect `memories` returned for `changed_paths`. Whenever `stale_code_warning=true`, verify whether the invariant still holds at `<HEAD_SHA>` before citing it — NEVER raise false-positive comments from outdated rules!
