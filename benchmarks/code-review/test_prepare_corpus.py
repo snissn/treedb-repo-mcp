@@ -8,9 +8,11 @@ tests run against synthetic temporary git repositories in TemporaryDirectory.
 from __future__ import annotations
 
 import copy
+import gzip
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,7 +36,16 @@ def _git(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
+        [
+            "git",
+            "-C",
+            str(cwd),
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgSign=false",
+            *args,
+        ],
         capture_output=True,
         text=True,
         env=env,
@@ -311,14 +322,16 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             res = pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task, data_dir=clean_data)
             self.assertTrue(res["ok"])
 
-            # Idempotent re-run without --force reuses valid checkout
+            # Idempotent re-run without --force reuses valid checkout without contacting origin
+            orig_inode = checkout.stat().st_ino
             prepared_again = pc.prepare_repos(
                 manifest_path,
                 repos_dir,
-                repo_url_overrides={"example/synth": info["origin"]},
+                repo_url_overrides={"example/synth": str(tmp_path / "unavailable_origin.git")},
                 force=False,
             )
             self.assertEqual(prepared_again, [checkout])
+            self.assertEqual(prepared_again[0].stat().st_ino, orig_inode)
 
     def test_validate_zero_leakage_fails_on_wrong_head(self) -> None:
         with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
@@ -625,6 +638,199 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             }
             with self.assertRaisesRegex(pc.LeakageError, "not a verified ancestor of base_sha"):
                 pc.validate_zero_leakage(severed, info["c2"], info["c3"], severed_task)
+
+    def test_hardening_checks_reflog_toplevel_ignored_traversal_and_compressed_data_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            task = self._sample_task(info)
+            repos_dir = tmp_path / "repos"
+
+            checkout = pc.prepare_task_repo(
+                task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+            )
+
+            # 1. Subdirectory of a git repo must be rejected by --show-toplevel check
+            subdir = checkout / "sub"
+            subdir.mkdir()
+            with self.assertRaisesRegex(pc.LeakageError, "git worktree root"):
+                pc.validate_zero_leakage(subdir, info["c1"], info["c2"], task)
+            subdir.rmdir()
+
+            # 2. Ignored generated artifact must fail cleanliness check and be wiped on reuse
+            (checkout / ".gitignore").write_text("*.generated\n", encoding="utf-8")
+            _git(checkout, "add", ".gitignore")
+            # Test clean ignored artifact by committing nothing: instead use .git/info/exclude
+            _git(checkout, "reset", "--hard", "-q", info["c2"])
+            (checkout / ".git" / "info" / "exclude").write_text("*.generated\n", encoding="utf-8")
+            (checkout / "trial.generated").write_text("leftover build output\n", encoding="utf-8")
+            with self.assertRaisesRegex(pc.LeakageError, "dirty working tree or index"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task)
+            recreated = pc.prepare_task_repo(
+                task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}, force=False
+            )
+            self.assertFalse((recreated / "trial.generated").exists())
+
+            # 3. Detached HEAD reflog commit left behind after switching back to head_sha is caught
+            (recreated / "feature.go").write_text(
+                "package demo\nfunc BuggyFeature(n int) int { return n + 2 }\n", encoding="utf-8"
+            )
+            _git(recreated, "add", "feature.go")
+            _git(recreated, "commit", "-q", "-m", "trial stray commit")
+            _git(recreated, "checkout", "--quiet", "--detach", info["c2"])
+            task_no_fixes = copy.deepcopy(task)
+            task_no_fixes["fix_commit_shas"] = []
+            with self.assertRaisesRegex(pc.LeakageError, "reflog|descendant|unrelated"):
+                pc.validate_zero_leakage(recreated, info["c1"], info["c2"], task_no_fixes)
+
+            # Recreate clean checkout for remaining assertions
+            clean_co = pc.prepare_task_repo(
+                task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}, force=True
+            )
+
+            # 4. Missing or non-directory --data-dir fails closed
+            with self.assertRaisesRegex(pc.LeakageError, "does not exist or is not a directory"):
+                pc.validate_zero_leakage(
+                    clean_co, info["c1"], info["c2"], task, data_dir=tmp_path / "missing_data_dir"
+                )
+            not_a_dir = tmp_path / "regular_file.txt"
+            not_a_dir.write_text("hi\n", encoding="utf-8")
+            with self.assertRaisesRegex(pc.LeakageError, "does not exist or is not a directory"):
+                pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=not_a_dir)
+
+            # 5. Gzip-compressed leak in data_dir is detected transparently
+            gz_dir = tmp_path / "gz_data"
+            gz_dir.mkdir()
+            with gzip.open(gz_dir / "dump.txt.gz", "wb") as gz:
+                gz.write(
+                    b"BuggyFeature subtracts one instead of\nadding one, producing an off-by-one return value across callers in feature.go.\n"
+                )
+            with self.assertRaisesRegex(pc.LeakageError, "leaked golden_comment"):
+                pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=gz_dir)
+
+            # 6. Zstd / opaque TreeDB data_dir fails closed without treedb_bin, and verifies via treedb_bin
+            zst_dir = tmp_path / "zst_data"
+            zst_dir.mkdir()
+            (zst_dir / "value-0001.log").write_bytes(b"\x28\xb5\x2f\xfd\x00\x58\x00\x00opaque")
+            with self.assertRaisesRegex(pc.LeakageError, "compressed or opaque TreeDB"):
+                pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=zst_dir)
+
+            mock_ok = tmp_path / "mock_treedb_ok.py"
+            mock_ok.write_text("#!/usr/bin/env python3\nimport sys\nprint('{\"hits\": []}')\n", encoding="utf-8")
+            mock_ok.chmod(mock_ok.stat().st_mode | stat.S_IXUSR)
+            res_ok = pc.validate_zero_leakage(
+                clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_ok
+            )
+            self.assertTrue(res_ok["ok"])
+
+            mock_hit = tmp_path / "mock_treedb_hit.py"
+            mock_hit.write_text(
+                "#!/usr/bin/env python3\nprint('{\"hits\": [{\"path\": \"pr/1\"}]}')\n", encoding="utf-8"
+            )
+            mock_hit.chmod(mock_hit.stat().st_mode | stat.S_IXUSR)
+            with self.assertRaisesRegex(pc.LeakageError, "decoded TreeDB query"):
+                pc.validate_zero_leakage(
+                    clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_hit
+                )
+
+            # 7. Path traversal task_id is rejected before any filesystem mutation
+            victim = tmp_path / "victim_dir"
+            victim.mkdir()
+            (victim / "keep.txt").write_text("important\n", encoding="utf-8")
+            for bad_id in ("../victim_dir", "/tmp/abs_escape", "a/b", "..", "."):
+                bad_task = copy.deepcopy(task)
+                bad_task["task_id"] = bad_id
+                with self.assertRaisesRegex(pc.CorpusError, "unsafe task_id"):
+                    pc.prepare_task_repo(
+                        bad_task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}, force=True
+                    )
+            self.assertTrue((victim / "keep.txt").is_file())
+
+    def test_streaming_normalized_scan_and_non_utf8_commit_header_and_pr_fallback_pin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Streaming whitespace-normalized match across chunk boundaries (small chunk_size)
+            big_txt = tmp_path / "wrapped.txt"
+            padding = ("alpha beta gamma " * 40) + "\n"
+            wrapped_leak = "BuggyFeature   subtracts\n\tone instead\nof adding one, producing an off-by-one"
+            big_txt.write_text(padding + wrapped_leak + "\n" + padding, encoding="utf-8")
+            needles_text = [
+                ("golden_comment[0]", "BuggyFeature subtracts one instead of adding one, producing an off-by-one")
+            ]
+            hit, _ = pc._scan_file_for_needles(big_txt, [], needles_text, chunk_size=96)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertEqual(hit[0], "golden_comment[0]")
+
+            # 2. Non-UTF-8 (ISO-8859-1) commit message does not break _raw_commit_parents
+            legacy_repo = tmp_path / "legacy_repo"
+            legacy_repo.mkdir()
+            _git(legacy_repo, "init", "-q", "-b", "main")
+            (legacy_repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git(legacy_repo, "add", "a.txt")
+            _git(legacy_repo, "commit", "-q", "-m", "initial")
+            p1 = _git(legacy_repo, "rev-parse", "HEAD")
+
+            (legacy_repo / "a.txt").write_text("v2\n", encoding="utf-8")
+            _git(legacy_repo, "add", "a.txt")
+            msg_file = tmp_path / "latin1_msg.txt"
+            msg_file.write_bytes(b"fix caf\xe9 encoding\n")
+            _git(legacy_repo, "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "-F", str(msg_file))
+            p2 = _git(legacy_repo, "rev-parse", "HEAD")
+            self.assertEqual(pc._raw_commit_parents(legacy_repo, p2), [p1])
+
+            # 3. PR ref fallback resolving to a different (newer) tip fails closed
+            origin_pr = tmp_path / "origin_pr.git"
+            origin_pr.mkdir()
+            _git(origin_pr, "init", "-q", "-b", "main")
+            _git(origin_pr, "config", "uploadpack.allowAnySHA1InWant", "true")
+            (origin_pr / "f.go").write_text("package p\n", encoding="utf-8")
+            _git(origin_pr, "add", "f.go")
+            _git(origin_pr, "commit", "-q", "-m", "base")
+            base = _git(origin_pr, "rev-parse", "HEAD")
+
+            (origin_pr / "f.go").write_text("package p\n// buggy\n", encoding="utf-8")
+            _git(origin_pr, "add", "f.go")
+            _git(origin_pr, "commit", "-q", "-m", "pinned head")
+            pinned_head = _git(origin_pr, "rev-parse", "HEAD")
+
+            (origin_pr / "f.go").write_text("package p\n// fixed\n", encoding="utf-8")
+            _git(origin_pr, "add", "f.go")
+            _git(origin_pr, "commit", "-q", "-m", "newer moved PR tip")
+            moved_tip = _git(origin_pr, "rev-parse", "HEAD")
+            _git(origin_pr, "update-ref", "refs/pull/7/head", moved_tip)
+
+            pr_task = {
+                "task_id": "synth__moved_pr_tip",
+                "repo": "example/pr",
+                "lang": "go",
+                "pr_number": 7,
+                "pr_title": "Moved PR",
+                "pr_url": "https://github.com/example/pr/pull/7",
+                "base_sha": base,
+                "head_sha": pinned_head,
+                "is_clean": True,
+                "golden_comments": [],
+            }
+            orig_git = pc._git
+
+            def _reject_direct_head_fetch(repo_dir: Path, *args: str, check: bool = True):
+                if len(args) >= 2 and args[0] == "fetch" and args[-1] == pinned_head:
+                    return subprocess.CompletedProcess(
+                        ["git", *args], 128, "", "error: Server does not allow request for unadvertised object"
+                    )
+                return orig_git(repo_dir, *args, check=check)
+
+            pc._git = _reject_direct_head_fetch  # type: ignore[assignment]
+            try:
+                with self.assertRaisesRegex(pc.LeakageError, "PR ref fallback"):
+                    pc.prepare_task_repo(
+                        pr_task, tmp_path / "repos_pr", repo_url_overrides={"example/pr": str(origin_pr)}
+                    )
+            finally:
+                pc._git = orig_git  # type: ignore[assignment]
+            self.assertFalse((tmp_path / "repos_pr" / "synth__moved_pr_tip").exists())
 
 
 if __name__ == "__main__":

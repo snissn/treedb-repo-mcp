@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import json
 import os
 import re
@@ -62,6 +63,14 @@ STRICT_CATEGORIES = frozenset({"bug", "security", "concurrency", "data", "api"})
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 PR_URL_RE = re.compile(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)$")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+WS_RUN_RE = re.compile(r"\s+")
+
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+GZIP_MAGIC = b"\x1f\x8b"
+COMPRESSED_SUFFIXES = frozenset({".zst", ".zstd", ".s2", ".snappy", ".lz4", ".xz", ".bz2", ".zip"})
+TREEDB_OPAQUE_STORE_FILES = frozenset({"index.db"})
+TREEDB_VALUE_LOG_RE = re.compile(r"^value-[0-9A-Za-z_.-]+\.log$")
 
 DEFAULT_MANIFESTS_DIR = Path(__file__).resolve().parent / "manifests"
 EXPECTED_MANIFEST_FILES = {
@@ -146,14 +155,24 @@ def _git_commit_exists(repo_dir: Path, sha: str) -> bool:
 
 
 def _raw_commit_parents(repo_dir: Path, sha: str) -> list[str]:
-    """Read raw parent SHAs directly from a commit object (ignoring .git/shallow grafts)."""
-    proc = _git(repo_dir, "cat-file", "commit", sha, check=False)
+    """Read raw parent SHAs directly from a commit object (ignoring .git/shallow grafts).
+
+    Reads stdout as raw bytes and decodes only the ASCII header section before the first
+    blank line so legacy-encoded (e.g. ISO-8859-1) commit messages cannot cause decode errors.
+    """
+    env = dict(os.environ)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "cat-file", "commit", sha],
+        capture_output=True,
+        text=False,
+        env=env,
+    )
     if proc.returncode != 0:
         return []
+    header_bytes = proc.stdout.split(b"\n\n", 1)[0]
     parents: list[str] = []
-    for line in proc.stdout.splitlines():
-        if not line:
-            break
+    for line in header_bytes.decode("ascii", errors="ignore").splitlines():
         if line.startswith("parent "):
             psha = line.split(" ", 1)[1].strip().lower()
             if _is_sha40(psha):
@@ -245,51 +264,131 @@ def _collect_leakage_needles(task: dict[str, Any]) -> list[tuple[str, str]]:
     return needles
 
 
+def _scan_stream_for_needles(
+    fh: Any,
+    byte_needles: Sequence[tuple[str, bytes]],
+    text_needles: Sequence[tuple[str, str]],
+    *,
+    chunk_size: int = 1024 * 1024,
+    detect_zstd: bool = False,
+) -> tuple[tuple[str, str] | None, bool]:
+    """Stream-scan a binary file-like object for raw byte and whitespace-normalized text leaks.
+
+    Returns ((label, matched) | None, saw_zstd_magic).
+    Uses O(chunk_size) memory for arbitrarily large text or binary files.
+    """
+    max_byte_len = max((len(b) for _, b in byte_needles), default=0)
+    byte_overlap = max(max_byte_len + 64, 256)
+    lower_byte_needles = [(label, b.lower()) for label, b in byte_needles]
+
+    max_text_len = max((len(s) for _, s in text_needles), default=0)
+    text_overlap = max(max_text_len + 64, 256)
+    lower_text_needles = [(label, s.lower()) for label, s in text_needles]
+
+    prev_bytes = b""
+    prev_norm_text = ""
+    is_binary = False
+    saw_zstd = False
+
+    first_chunk = fh.read(chunk_size)
+    if b"\x00" in first_chunk:
+        is_binary = True
+
+    buf = first_chunk
+    while buf:
+        raw_window = prev_bytes + buf
+        if detect_zstd and not saw_zstd and ZSTD_MAGIC in raw_window:
+            saw_zstd = True
+
+        if lower_byte_needles:
+            lower_window = raw_window.lower()
+            for label, needle_bytes in lower_byte_needles:
+                if needle_bytes in lower_window:
+                    return (label, needle_bytes.decode("utf-8", errors="replace")), saw_zstd
+
+        if not is_binary and lower_text_needles:
+            if b"\x00" in buf:
+                is_binary = True
+            else:
+                decoded = buf.decode("utf-8", errors="ignore")
+                chunk_norm = WS_RUN_RE.sub(" ", decoded).lower()
+                if prev_norm_text.endswith(" ") and chunk_norm.startswith(" "):
+                    chunk_norm = chunk_norm[1:]
+                text_window = prev_norm_text + chunk_norm
+                for label, needle_str in lower_text_needles:
+                    if needle_str in text_window:
+                        return (label, needle_str), saw_zstd
+                prev_norm_text = (
+                    text_window[-text_overlap:] if len(text_window) > text_overlap else text_window
+                )
+
+        prev_bytes = buf[-byte_overlap:] if len(buf) > byte_overlap else buf
+        buf = fh.read(chunk_size)
+
+    return None, saw_zstd
+
+
+def _is_opaque_compressed_data_file(path: Path, saw_zstd: bool) -> bool:
+    if saw_zstd:
+        return True
+    suffix = path.suffix.lower()
+    if suffix in COMPRESSED_SUFFIXES:
+        return True
+    name = path.name
+    if name in TREEDB_OPAQUE_STORE_FILES or TREEDB_VALUE_LOG_RE.match(name):
+        return True
+    return False
+
+
 def _scan_file_for_needles(
     path: Path,
     byte_needles: Sequence[tuple[str, bytes]],
     text_needles: Sequence[tuple[str, str]],
     chunk_size: int = 1024 * 1024,
-) -> tuple[str, str] | None:
-    """Stream-scan a regular file for raw byte or whitespace-normalized leaks."""
-    if not byte_needles and not text_needles:
-        return None
-    max_needle_len = max((len(b) for _, b in byte_needles), default=0)
-    overlap = max(max_needle_len + 64, 256)
+    *,
+    check_opaque_compressed: bool = False,
+) -> tuple[tuple[str, str] | None, bool]:
+    """Stream-scan a regular file for raw byte or whitespace-normalized leaks.
 
-    # Raw/case-insensitive byte scan (works for both text and binary TreeDB segments)
-    lower_byte_needles = [(label, b.lower()) for label, b in byte_needles]
-    prev_tail = b""
-    is_binary = False
+    Transparently decompresses gzip streams; when check_opaque_compressed is True,
+    reports whether the file contains zstd/TreeDB compressed storage that raw byte
+    scanning alone cannot inspect.
+    """
+    if not byte_needles and not text_needles:
+        return None, False
+
     try:
         with path.open("rb") as fh:
-            first_chunk = fh.read(chunk_size)
-            if b"\x00" in first_chunk:
-                is_binary = True
-            buf = first_chunk
-            while buf:
-                window = (prev_tail + buf).lower()
-                for label, needle_bytes in lower_byte_needles:
-                    if needle_bytes in window:
-                        return label, needle_bytes.decode("utf-8", errors="replace")
-                prev_tail = buf[-overlap:] if len(buf) > overlap else buf
-                buf = fh.read(chunk_size)
+            magic = fh.read(4)
+            fh.seek(0)
+            if magic.startswith(GZIP_MAGIC) or path.suffix.lower() == ".gz":
+                try:
+                    with gzip.open(fh, "rb") as gz:
+                        hit, saw_zstd = _scan_stream_for_needles(
+                            gz,
+                            byte_needles,
+                            text_needles,
+                            chunk_size=chunk_size,
+                            detect_zstd=check_opaque_compressed,
+                        )
+                    return hit, (check_opaque_compressed and saw_zstd)
+                except (OSError, EOFError, gzip.BadGzipFile) as exc:
+                    raise LeakageError(
+                        f"failed decompressing gzip file {path} during zero-leakage scan: {exc}"
+                    ) from exc
+
+            hit, saw_zstd = _scan_stream_for_needles(
+                fh,
+                byte_needles,
+                text_needles,
+                chunk_size=chunk_size,
+                detect_zstd=check_opaque_compressed,
+            )
     except OSError as exc:
         raise LeakageError(f"failed reading {path} during zero-leakage scan: {exc}") from exc
 
-    # Whitespace-normalized text scan for line-wrapped prose in text files (<= 16 MiB)
-    if not is_binary and text_needles:
-        try:
-            if path.stat().st_size <= 16 * 1024 * 1024:
-                raw_text = path.read_text(encoding="utf-8", errors="ignore")
-                norm_text = _normalize_ws(raw_text).lower()
-                for label, needle_str in text_needles:
-                    if needle_str.lower() in norm_text:
-                        return label, needle_str
-        except OSError as exc:
-            raise LeakageError(f"failed reading text file {path}: {exc}") from exc
-
-    return None
+    opaque = check_opaque_compressed and _is_opaque_compressed_data_file(path, saw_zstd)
+    return hit, opaque
 
 
 def _scan_tree_for_needles(
@@ -298,13 +397,21 @@ def _scan_tree_for_needles(
     *,
     skip_git_dir: bool,
     scope_name: str,
-) -> None:
-    if not needles or not root.exists():
-        return
+    check_opaque_compressed: bool = False,
+) -> list[str]:
+    """Scan all regular files under root for leakage needles; return opaque compressed relpaths."""
+    if not needles:
+        return []
+    if not root.exists() or not root.is_dir():
+        raise LeakageError(f"{scope_name} does not exist or is not a directory: {root}")
     byte_needles = [(label, n.encode("utf-8")) for label, n in needles]
     text_needles = [(label, _normalize_ws(n)) for label, n in needles if label != "fix_commit_sha"]
+    opaque_files: list[str] = []
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def _on_walk_error(exc: OSError) -> None:
+        raise LeakageError(f"failed traversing {scope_name} under {root}: {exc}") from exc
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
         if skip_git_dir and ".git" in dirnames:
             dirnames.remove(".git")
         dirnames.sort()
@@ -313,13 +420,69 @@ def _scan_tree_for_needles(
             fpath = Path(dirpath) / fname
             if fpath.is_symlink() or not fpath.is_file():
                 continue
-            hit = _scan_file_for_needles(fpath, byte_needles, text_needles)
+            hit, is_opaque = _scan_file_for_needles(
+                fpath,
+                byte_needles,
+                text_needles,
+                check_opaque_compressed=check_opaque_compressed,
+            )
+            rel = str(fpath.relative_to(root))
             if hit is not None:
                 label, matched = hit
-                rel = fpath.relative_to(root)
                 raise LeakageError(
                     f"leaked {label} detected in {scope_name} file '{rel}': {matched[:96]!r}"
                 )
+            if is_opaque:
+                opaque_files.append(rel)
+    return opaque_files
+
+
+def _verify_treedb_data_dir_decoded(
+    treedb_bin: Path | str,
+    repo_path: Path,
+    data_path: Path,
+    needles: Sequence[tuple[str, str]],
+) -> None:
+    """Verify decoded TreeDB data_dir contents via treedb-repo-mcp CLI (fail-closed)."""
+    bin_path = str(treedb_bin)
+    for label, needle in needles:
+        query_text = needle[:120]
+        proc = _run_cmd(
+            [
+                bin_path,
+                "query",
+                "--repo",
+                str(repo_path),
+                "--data-dir",
+                str(data_path),
+                "--no-github",
+                "--target",
+                "all",
+                "--top-k",
+                "1",
+                query_text,
+            ],
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise LeakageError(
+                f"treedb decoded verification failed (rc={proc.returncode}) for {data_path}: "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        out = proc.stdout.strip()
+        if not out:
+            continue
+        try:
+            payload = json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise LeakageError(
+                f"treedb decoded verification returned invalid JSON for {data_path}: {exc}"
+            ) from exc
+        hits = payload.get("hits") if isinstance(payload, dict) else None
+        if isinstance(hits, list) and len(hits) > 0:
+            raise LeakageError(
+                f"leaked {label} detected via decoded TreeDB query in data_dir {data_path}: {query_text[:96]!r}"
+            )
 
 
 def validate_zero_leakage(
@@ -328,18 +491,26 @@ def validate_zero_leakage(
     head_sha: str,
     task: dict[str, Any] | None = None,
     data_dir: Path | str | None = None,
+    *,
+    treedb_bin: Path | str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed zero-leakage validator for a prepared review trial checkout.
 
     Raises LeakageError if:
-      - repo_dir is not a valid git worktree or HEAD != head_sha,
+      - repo_dir is not a valid git worktree root or HEAD != head_sha,
       - base_sha is missing, invalid, or equal to head_sha,
-      - head_sha is an ancestor of base_sha (inverted SHAs),
+      - head_sha is an ancestor of base_sha (inverted SHAs) or commit ordering
+        cannot be verified via ancestry or a common merge-base,
+      - any memory_rules[*].linked_commit_sha is not a verified ancestor of base_sha,
       - any commit newer than head_sha or outside allowed history is reachable
-        via branch/tag/remote/pseudo refs or `git rev-list --all`,
+        via branch/tag/remote/pseudo refs or `git rev-list --all --reflog`,
       - any task fix_commit_shas exist in the git object database,
       - any target-PR golden comment, review comment, or fix commit SHA appears
-        in the workspace files or optional TreeDB data_dir.
+        in the workspace files or optional TreeDB data_dir (failing closed on
+        missing/non-directory data_dir or compressed TreeDB segments when no
+        treedb_bin is provided to inspect decoded values),
+      - the git working tree or index contains modified, staged, untracked, or
+        ignored artifacts.
     """
     repo_path = Path(repo_dir).resolve()
     task = task or {}
@@ -360,6 +531,15 @@ def validate_zero_leakage(
     wt = _git(repo_path, "rev-parse", "--is-inside-work-tree", check=False)
     if wt.returncode != 0 or wt.stdout.strip() != "true":
         raise LeakageError(f"repo_dir is not a git worktree: {repo_path}")
+
+    top_proc = _git(repo_path, "rev-parse", "--show-toplevel", check=False)
+    if top_proc.returncode != 0:
+        raise LeakageError(f"unable to resolve git worktree root for {repo_path}: {top_proc.stderr.strip()}")
+    toplevel_path = Path(top_proc.stdout.strip()).resolve()
+    if toplevel_path != repo_path:
+        raise LeakageError(
+            f"repo_dir must be a git worktree root (got {repo_path}, toplevel is {toplevel_path})"
+        )
 
     actual_head_proc = _git(repo_path, "rev-parse", "HEAD", check=False)
     if actual_head_proc.returncode != 0:
@@ -388,12 +568,11 @@ def validate_zero_leakage(
         or _raw_commit_is_ancestor(repo_path, base_sha_norm, head_sha_norm)
         or _git_has_merge_base(repo_path, base_sha_norm, head_sha_norm)
     )
-    if not ordering_verified and _git_is_shallow(repo_path):
-        if base_ts is None or head_ts is None or base_ts >= head_ts:
-            raise LeakageError(
-                f"unverifiable commit ordering in shallow checkout: no ancestry/merge-base between "
-                f"base_sha {base_sha_norm} (ts={base_ts}) and head_sha {head_sha_norm} (ts={head_ts})"
-            )
+    if not ordering_verified:
+        raise LeakageError(
+            f"unverifiable commit ordering: no ancestry or common merge-base between "
+            f"base_sha {base_sha_norm} (ts={base_ts}) and head_sha {head_sha_norm} (ts={head_ts})"
+        )
 
     allowed_extra_commits: set[str] = {base_sha_norm, head_sha_norm}
     for ridx, rule in enumerate(task.get("memory_rules") or []):
@@ -422,7 +601,7 @@ def validate_zero_leakage(
             )
         allowed_extra_commits.add(lsha)
 
-    # 1. Check all refs (branches, tags, remotes, notes, stash, etc.)
+    # 1. Check all refs (branches, tags, remotes, notes, stash, etc.) and pseudo-refs
     refs_proc = _git(
         repo_path,
         "for-each-ref",
@@ -439,11 +618,11 @@ def validate_zero_leakage(
         if _git_commit_exists(repo_path, target):
             ref_commits.append((refname, target))
 
-    # Also check pseudo-ref files inside git-dir
     git_dir_proc = _git(repo_path, "rev-parse", "--git-dir", check=True)
     git_dir = Path(git_dir_proc.stdout.strip())
     if not git_dir.is_absolute():
         git_dir = (repo_path / git_dir).resolve()
+    pseudo_commits: list[str] = []
     for pseudo in PSEUDO_REF_FILES:
         pfile = git_dir / pseudo
         if pfile.is_file():
@@ -451,6 +630,7 @@ def validate_zero_leakage(
                 tok = line.strip().split()[0].lower() if line.strip() else ""
                 if _is_sha40(tok) and _git_commit_exists(repo_path, tok):
                     ref_commits.append((pseudo, tok))
+                    pseudo_commits.append(tok)
 
     for refname, commit_sha in ref_commits:
         if commit_sha != head_sha_norm and (
@@ -460,8 +640,9 @@ def validate_zero_leakage(
             raise LeakageError(
                 f"post-head_sha commit {commit_sha} reachable via ref {refname}"
             )
-        if commit_sha not in allowed_extra_commits and not _git_is_ancestor(
-            repo_path, commit_sha, head_sha_norm
+        if commit_sha not in allowed_extra_commits and not (
+            _git_is_ancestor(repo_path, commit_sha, head_sha_norm)
+            or _raw_commit_is_ancestor(repo_path, commit_sha, head_sha_norm)
         ):
             raise LeakageError(
                 f"unallowed non-ancestor commit {commit_sha} reachable via ref {refname}"
@@ -476,38 +657,23 @@ def validate_zero_leakage(
                 f"newer commit {commit_sha} (ts={ts} > head_ts={head_ts}) reachable via ref {refname}"
             )
 
-    # 2. Check all commits reachable via `git rev-list --all`
-    revlist_proc = _git(repo_path, "rev-list", "--all", "--format=%H %ct", check=True)
-    for line in revlist_proc.stdout.splitlines():
-        if line.startswith("commit "):
-            continue
-        parts = line.strip().split()
-        if len(parts) != 2:
-            continue
-        csha, ts_str = parts[0].lower(), parts[1]
-        if csha == head_sha_norm:
-            continue
-        if _git_is_ancestor(repo_path, head_sha_norm, csha):
-            raise LeakageError(f"post-head_sha descendant commit {csha} reachable in git history")
-        if csha not in allowed_extra_commits and not _git_is_ancestor(
-            repo_path, csha, head_sha_norm
-        ) and not _git_is_ancestor(repo_path, csha, base_sha_norm):
-            raise LeakageError(
-                f"post-head_sha or unrelated commit {csha} reachable via git rev-list --all"
-            )
-        try:
-            cts = int(ts_str)
-        except ValueError:
-            cts = None
-        if (
-            head_ts is not None
-            and cts is not None
-            and csha not in allowed_extra_commits
-            and cts > head_ts
+    # 2. Batch-check all commits reachable via refs, reflogs, and pseudo-refs in O(1) git calls
+    batch_rev_args = ["rev-list", "--all", "--reflog", *pseudo_commits]
+    for allowed_sha in sorted(allowed_extra_commits):
+        batch_rev_args.append(f"^{allowed_sha}")
+    disallowed_proc = _git(repo_path, *batch_rev_args, check=True)
+    disallowed = [line.strip().lower() for line in disallowed_proc.stdout.splitlines() if line.strip()]
+    if disallowed:
+        first_bad = disallowed[0]
+        if _git_is_ancestor(repo_path, head_sha_norm, first_bad) or _raw_commit_is_ancestor(
+            repo_path, head_sha_norm, first_bad
         ):
             raise LeakageError(
-                f"commit {csha} newer than head_sha (ts={cts} > head_ts={head_ts}) reachable via --all"
+                f"post-head_sha descendant commit {first_bad} reachable in git history/reflog"
             )
+        raise LeakageError(
+            f"post-head_sha or unrelated commit {first_bad} reachable via git rev-list --all --reflog"
+        )
 
     # 3. Check forbidden fix commit SHAs do not exist in local git object DB
     for fix_sha in task.get("fix_commit_shas") or []:
@@ -518,15 +684,37 @@ def validate_zero_leakage(
     # 4. Scan workspace (excluding .git) and optional TreeDB data_dir for leaked text/SHAs
     needles = _collect_leakage_needles(task)
     _scan_tree_for_needles(repo_path, needles, skip_git_dir=True, scope_name="workspace")
+    checked_data_dir: str | None = None
     if data_dir is not None:
         data_path = Path(data_dir).resolve()
-        if data_path.exists():
-            _scan_tree_for_needles(
-                data_path, needles, skip_git_dir=False, scope_name="data_dir"
-            )
+        if not data_path.exists() or not data_path.is_dir():
+            raise LeakageError(f"data_dir does not exist or is not a directory: {data_path}")
+        opaque_files = _scan_tree_for_needles(
+            data_path,
+            needles,
+            skip_git_dir=False,
+            scope_name="data_dir",
+            check_opaque_compressed=True,
+        )
+        if opaque_files and needles:
+            if treedb_bin is None:
+                preview = ", ".join(opaque_files[:3])
+                raise LeakageError(
+                    f"compressed or opaque TreeDB data files detected in data_dir ({preview}); "
+                    f"raw byte scan cannot verify zero-leakage without treedb_bin decoded verification"
+                )
+            _verify_treedb_data_dir_decoded(treedb_bin, repo_path, data_path, needles)
+        checked_data_dir = str(data_path)
 
-    # 5. Verify working tree and git index match pinned HEAD cleanly (no modified/staged/untracked files)
-    status_proc = _git(repo_path, "status", "--porcelain=v1", "--untracked-files=all", check=True)
+    # 5. Verify working tree and git index match pinned HEAD cleanly (no modified/staged/untracked/ignored files)
+    status_proc = _git(
+        repo_path,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+        check=True,
+    )
     dirty_lines = [line for line in status_proc.stdout.splitlines() if line.strip()]
     if dirty_lines:
         preview = "; ".join(dirty_lines[:5])
@@ -543,7 +731,7 @@ def validate_zero_leakage(
         "head_sha": head_sha_norm,
         "refs_checked": len(ref_commits),
         "needles_checked": len(needles),
-        "data_dir_checked": str(Path(data_dir).resolve()) if data_dir is not None else None,
+        "data_dir_checked": checked_data_dir,
     }
 
 
@@ -914,12 +1102,22 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
 
 
 def _strip_all_refs_and_remotes(repo_dir: Path) -> None:
-    """Remove all branch/tag/remote refs, pseudo-refs, and remotes from a prepared checkout."""
+    """Remove all branch/tag/remote refs, reflogs, pseudo-refs, and remotes from a checkout."""
     refs_proc = _git(repo_dir, "for-each-ref", "--format=%(refname)", check=True)
     for refname in refs_proc.stdout.splitlines():
         refname = refname.strip()
         if refname:
             _git(repo_dir, "update-ref", "-d", refname, check=True)
+
+    _git(
+        repo_dir,
+        "reflog",
+        "expire",
+        "--expire=now",
+        "--expire-unreachable=now",
+        "--all",
+        check=False,
+    )
 
     git_dir_proc = _git(repo_dir, "rev-parse", "--git-dir", check=True)
     git_dir = Path(git_dir_proc.stdout.strip())
@@ -929,12 +1127,30 @@ def _strip_all_refs_and_remotes(repo_dir: Path) -> None:
         pfile = git_dir / pseudo
         if pfile.exists():
             pfile.unlink()
+    logs_dir = git_dir / "logs"
+    if logs_dir.exists():
+        shutil.rmtree(logs_dir, ignore_errors=True)
 
     remotes_proc = _git(repo_dir, "remote", check=True)
     for rem in remotes_proc.stdout.splitlines():
         rem = rem.strip()
         if rem:
             _git(repo_dir, "remote", "remove", rem, check=True)
+
+
+def _resolve_safe_task_dir(repos_dir: Path | str, task_id: str) -> Path:
+    """Validate task_id is a single safe path component confined strictly inside repos_dir."""
+    if not isinstance(task_id, str) or not SAFE_TASK_ID_RE.match(task_id) or task_id in {".", ".."}:
+        raise CorpusError(f"unsafe task_id (must be a single safe path component): {task_id!r}")
+    repos_root = Path(repos_dir).resolve()
+    target_dir = (repos_root / task_id).resolve()
+    try:
+        rel = target_dir.relative_to(repos_root)
+    except ValueError as exc:
+        raise CorpusError(f"task_id {task_id!r} escapes repos_dir {repos_root}") from exc
+    if len(rel.parts) != 1 or rel.parts[0] != task_id:
+        raise CorpusError(f"task_id {task_id!r} does not resolve to a direct child of {repos_root}")
+    return target_dir
 
 
 def prepare_task_repo(
@@ -946,16 +1162,16 @@ def prepare_task_repo(
 ) -> Path:
     """Create an isolated, zero-leakage checkout for a single benchmark task.
 
-    Fetches ONLY base_sha, head_sha, and any pre-PR memory_rules linked_commit_sha
-    commits with --no-tags --depth=1, checks out detached HEAD at head_sha, strips
-    all refs/remotes, and validates zero-leakage before returning.
+    Fetches ONLY base_sha, head_sha, and backward ancestors needed to prove commit
+    ordering and pre-PR memory_rules linked_commit_sha commits, checks out detached
+    HEAD at head_sha, strips all refs/reflogs/remotes, and validates zero-leakage.
     """
-    task_id = str(task["task_id"])
+    task_id = str(task.get("task_id") or "")
     repo = str(task["repo"])
     base_sha = str(task["base_sha"]).lower()
     head_sha = str(task["head_sha"]).lower()
 
-    target_dir = Path(repos_dir).resolve() / task_id
+    target_dir = _resolve_safe_task_dir(repos_dir, task_id)
     if target_dir.exists():
         if not force:
             try:
@@ -1012,6 +1228,12 @@ def prepare_task_repo(
                         "origin",
                         f"refs/pull/{pr_num}/head",
                     )
+                    fetched_tip = _git(target_dir, "rev-parse", "FETCH_HEAD", check=True).stdout.strip().lower()
+                    if fetched_tip != head_sha:
+                        raise LeakageError(
+                            f"PR ref fallback refs/pull/{pr_num}/head resolved to {fetched_tip}, "
+                            f"expected pinned head_sha {head_sha}"
+                        )
                 else:
                     raise CorpusError(
                         f"failed fetching commit {sha} from {remote_url}: {proc.stderr.strip()}"
@@ -1026,9 +1248,15 @@ def prepare_task_repo(
             raise LeakageError(
                 f"inverted commit range: head_sha {head_sha} is an ancestor of base_sha {base_sha}"
             )
-        if not _raw_commit_is_ancestor(target_dir, base_sha, head_sha):
-            _fetch_commit(head_sha, depth=64)
-            _fetch_commit(base_sha, depth=64)
+        for depth in (64, 256):
+            if (
+                _raw_commit_is_ancestor(target_dir, base_sha, head_sha)
+                or _git_is_ancestor(target_dir, base_sha, head_sha)
+                or _git_has_merge_base(target_dir, base_sha, head_sha)
+            ):
+                break
+            _fetch_commit(head_sha, depth=depth)
+            _fetch_commit(base_sha, depth=depth)
             if _raw_commit_is_ancestor(target_dir, head_sha, base_sha) or _git_is_ancestor(
                 target_dir, head_sha, base_sha
             ):
@@ -1138,10 +1366,31 @@ def refresh_martian_manifests(
     manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR,
     *,
     upstream_ref: str = "main",
+    update_pr_pins: bool = False,
 ) -> tuple[Path, Path]:
-    """Fetch withmartian/code-review-benchmark golden_comments and resolve pinned PR SHAs."""
+    """Fetch withmartian/code-review-benchmark golden_comments and resolve pinned PR SHAs.
+
+    By default (update_pr_pins=False), preserves existing pinned (base_sha, head_sha) pairs
+    from martian_n50_full.json so regenerating from an upstream_ref stays deterministic even
+    if an upstream PR branch moves; pass update_pr_pins=True to deliberately re-query live
+    PR base/head SHAs via GitHub API.
+    """
     mdir = Path(manifests_dir)
     mdir.mkdir(parents=True, exist_ok=True)
+    n50_path = mdir / EXPECTED_MANIFEST_FILES["martian_n50"]
+    n20_path = mdir / EXPECTED_MANIFEST_FILES["martian_n20"]
+
+    existing_pins: dict[str, tuple[str, str, str]] = {}
+    if not update_pr_pins and n50_path.is_file():
+        prev = _load_manifest(n50_path)
+        for t in prev.get("tasks") or []:
+            if isinstance(t, dict):
+                purl = str(t.get("pr_url") or "").strip()
+                bsha = str(t.get("base_sha") or "").strip().lower()
+                hsha = str(t.get("head_sha") or "").strip().lower()
+                ptitle = str(t.get("pr_title") or "").strip()
+                if purl and _is_sha40(bsha) and _is_sha40(hsha):
+                    existing_pins[purl] = (bsha, hsha, ptitle)
 
     commit_info = _gh_api_json(f"repos/{UPSTREAM_MARTIAN_REPO}/commits/{upstream_ref}")
     upstream_commit = str(commit_info["sha"]).lower()
@@ -1160,9 +1409,13 @@ def refresh_martian_manifests(
                 raise CorpusError(f"unsupported Martian PR URL in {filename}: {pr_url!r}")
             repo_slug = m.group(1)
             pr_number = int(m.group(2))
-            pr_meta = _gh_api_json(f"repos/{repo_slug}/pulls/{pr_number}")
-            base_sha = str(pr_meta["base"]["sha"]).lower()
-            head_sha = str(pr_meta["head"]["sha"]).lower()
+            if pr_url in existing_pins:
+                base_sha, head_sha, fallback_title = existing_pins[pr_url]
+            else:
+                pr_meta = _gh_api_json(f"repos/{repo_slug}/pulls/{pr_number}")
+                base_sha = str(pr_meta["base"]["sha"]).lower()
+                head_sha = str(pr_meta["head"]["sha"]).lower()
+                fallback_title = str(pr_meta.get("title") or "").strip()
             repo_short = repo_slug.split("/", 1)[1].replace(".", "_")
             task_id = f"martian__{repo_group}__{repo_short}__{pr_number}"
 
@@ -1180,7 +1433,7 @@ def refresh_martian_manifests(
                 "repo_group": repo_group,
                 "lang": lang,
                 "pr_number": pr_number,
-                "pr_title": str(entry.get("pr_title") or pr_meta.get("title") or "").strip(),
+                "pr_title": str(entry.get("pr_title") or fallback_title).strip(),
                 "pr_url": pr_url,
                 "base_sha": base_sha,
                 "head_sha": head_sha,
@@ -1219,8 +1472,6 @@ def refresh_martian_manifests(
         "tasks": pilot_tasks,
     }
 
-    n50_path = mdir / EXPECTED_MANIFEST_FILES["martian_n50"]
-    n20_path = mdir / EXPECTED_MANIFEST_FILES["martian_n20"]
     n50_path.write_text(json.dumps(n50_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     n20_path.write_text(json.dumps(n20_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return n50_path, n20_path
@@ -1292,6 +1543,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--head-sha", help="Expected HEAD commit SHA for --validate-zero-leakage.")
     p.add_argument("--data-dir", type=Path, help="Optional TreeDB data_dir to scan for leakage.")
     p.add_argument(
+        "--treedb-bin",
+        type=Path,
+        help="Optional treedb-repo-mcp binary path for decoded verification of compressed TreeDB data_dir.",
+    )
+    p.add_argument(
         "--refresh-martian",
         action="store_true",
         help="Online refresh: fetch withmartian/code-review-benchmark golden_comments via gh api.",
@@ -1300,6 +1556,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--upstream-ref",
         default="main",
         help="Git ref/SHA in withmartian/code-review-benchmark for --refresh-martian (default: main).",
+    )
+    p.add_argument(
+        "--update-pr-pins",
+        action="store_true",
+        help="Deliberately re-resolve live PR base/head SHAs via GitHub API during --refresh-martian.",
     )
     return p
 
@@ -1322,7 +1583,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.refresh_martian:
             n50_path, n20_path = refresh_martian_manifests(
-                args.manifests_dir, upstream_ref=args.upstream_ref
+                args.manifests_dir,
+                upstream_ref=args.upstream_ref,
+                update_pr_pins=args.update_pr_pins,
             )
             print(f"Refreshed Martian manifests: {n50_path}, {n20_path}")
 
@@ -1373,6 +1636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 head_sha or "",
                 task_obj,
                 data_dir=args.data_dir,
+                treedb_bin=args.treedb_bin,
             )
             print(json.dumps(res, sort_keys=True))
 
