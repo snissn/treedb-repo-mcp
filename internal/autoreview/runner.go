@@ -89,12 +89,15 @@ type CLIRunner struct {
 	SkillPrompt   string
 	Timeout       time.Duration
 	Env           []string // optional override for tests; defaults to os.Environ()
+	AllowedEnv    []string // optional extra env var names to forward for custom runners (credentials remain blocked)
 	RealHome      string   // optional override for tests; defaults to os.UserHomeDir()
 	GOOS          string   // optional override for tests; defaults to runtime.GOOS
 	Logf          func(string, ...any)
 }
 
-var scrubbedEnvKeys = map[string]struct{}{
+// neverForwardEnvKeys are unconditionally blocked from every LLM review subprocess,
+// even if listed in AllowedEnv.
+var neverForwardEnvKeys = map[string]struct{}{
 	"GITHUB_TOKEN":          {},
 	"GH_TOKEN":              {},
 	"GH_ENTERPRISE_TOKEN":   {},
@@ -102,23 +105,118 @@ var scrubbedEnvKeys = map[string]struct{}{
 	"GIT_ASKPASS":           {},
 	"GIT_CONFIG_PARAMETERS": {},
 	"SSH_AUTH_SOCK":         {},
+	"SSH_AGENT_PID":         {},
+	"GIT_CREDENTIAL_HELPER": {},
 }
 
-// ScrubSubprocessEnv removes GitHub/git write credentials and authentication
-// sockets from env before launching an LLM review subprocess, and enforces
-// GIT_TERMINAL_PROMPT=0.
+// baselineAllowedEnvKeys are non-credential OS/runtime variables required by
+// sandboxed CLI subprocesses.
+var baselineAllowedEnvKeys = map[string]struct{}{
+	"PATH":            {},
+	"HOME":            {},
+	"USER":            {},
+	"LOGNAME":         {},
+	"SHELL":           {},
+	"TERM":            {},
+	"COLORTERM":       {},
+	"NO_COLOR":        {},
+	"CI":              {},
+	"LANG":            {},
+	"LC_ALL":          {},
+	"LC_CTYPE":        {},
+	"TZ":              {},
+	"TMPDIR":          {},
+	"TMP":             {},
+	"TEMP":            {},
+	"XDG_CONFIG_HOME": {},
+	"XDG_CACHE_HOME":  {},
+	"XDG_DATA_HOME":   {},
+	"XDG_STATE_HOME":  {},
+	"XDG_RUNTIME_DIR": {},
+	"SSL_CERT_FILE":   {},
+	"SSL_CERT_DIR":    {},
+	"HTTP_PROXY":      {},
+	"HTTPS_PROXY":     {},
+	"NO_PROXY":        {},
+}
+
+var runnerAllowedEnvKeys = map[string]map[string]struct{}{
+	config.AutoReviewRunnerAgy: {
+		"GEMINI_API_KEY":                 {},
+		"GOOGLE_API_KEY":                 {},
+		"GOOGLE_CLOUD_PROJECT":           {},
+		"GOOGLE_CLOUD_LOCATION":          {},
+		"GOOGLE_APPLICATION_CREDENTIALS": {},
+		"GOOGLE_GENAI_USE_VERTEXAI":      {},
+	},
+	config.AutoReviewRunnerClaude: {
+		"ANTHROPIC_API_KEY":       {},
+		"ANTHROPIC_BASE_URL":      {},
+		"ANTHROPIC_MODEL":         {},
+		"ANTHROPIC_AUTH_TOKEN":    {},
+		"CLAUDE_CODE_OAUTH_TOKEN": {},
+		"CLAUDE_CONFIG_DIR":       {},
+	},
+	config.AutoReviewRunnerCodex: {
+		"OPENAI_API_KEY":  {},
+		"OPENAI_BASE_URL": {},
+		"OPENAI_ORG_ID":   {},
+		"OPENAI_PROJECT":  {},
+		"CODEX_API_KEY":   {},
+		"CODEX_HOME":      {},
+	},
+	config.AutoReviewRunnerCommand: {},
+}
+
+// ScrubSubprocessEnv filters env using the strict baseline non-credential
+// allowlist and enforces GIT_TERMINAL_PROMPT=0.
 func ScrubSubprocessEnv(env []string) []string {
-	out := make([]string, 0, len(env)+1)
+	return BuildSubprocessEnv("", env, nil)
+}
+
+// BuildSubprocessEnv constructs a minimal allowlisted environment tailored to
+// runnerKind so unrelated host credentials (AWS, GitHub, cross-provider API
+// keys, SSH agent sockets) are never inherited by the review subprocess.
+func BuildSubprocessEnv(runnerKind string, env []string, extraAllowed []string) []string {
+	kind := strings.ToLower(strings.TrimSpace(runnerKind))
+	perRunner := runnerAllowedEnvKeys[kind]
+	var extra map[string]struct{}
+	if len(extraAllowed) > 0 {
+		extra = make(map[string]struct{}, len(extraAllowed))
+		for _, k := range extraAllowed {
+			up := strings.ToUpper(strings.TrimSpace(k))
+			if up == "" {
+				continue
+			}
+			if _, blocked := neverForwardEnvKeys[up]; blocked {
+				continue
+			}
+			extra[up] = struct{}{}
+		}
+	}
+
+	out := make([]string, 0, len(baselineAllowedEnvKeys)+len(perRunner)+2)
 	for _, kv := range env {
 		key, _, hasEq := strings.Cut(kv, "=")
 		if !hasEq {
 			continue
 		}
 		upper := strings.ToUpper(strings.TrimSpace(key))
-		if _, drop := scrubbedEnvKeys[upper]; drop {
+		if _, blocked := neverForwardEnvKeys[upper]; blocked {
 			continue
 		}
 		if upper == "GIT_TERMINAL_PROMPT" {
+			continue
+		}
+		allowed := false
+		if _, ok := baselineAllowedEnvKeys[upper]; ok {
+			allowed = true
+		} else if _, ok := perRunner[upper]; ok {
+			allowed = true
+		} else if extra != nil {
+			_, allowed = extra[upper]
+		}
+		if !allowed {
 			continue
 		}
 		out = append(out, kv)
@@ -294,7 +392,7 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
-	env := ScrubSubprocessEnv(baseEnv)
+	env := BuildSubprocessEnv(kind, baseEnv, r.AllowedEnv)
 	if mcpURL != "" {
 		env = setEnvKey(env, "TREEDB_MCP_URL", mcpURL)
 	}
@@ -352,7 +450,7 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 			"--setting-sources", "",
 			"--mcp-config", mcpCfgPath,
 			"--strict-mcp-config",
-			"--allowedTools", "mcp__treedb__*,Read,Glob,Grep,Bash(git *)",
+			"--allowedTools", "mcp__treedb__*,Read,Glob,Grep,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(git status*),Bash(git grep *),Bash(git ls-files*),Bash(git blame *),Bash(git rev-parse *),Bash(git cat-file *)",
 			"--disallowedTools", "Edit,Write,NotebookEdit,WebFetch,WebSearch",
 		}
 		if m := strings.TrimSpace(r.Model); m != "" {
@@ -366,6 +464,9 @@ func (r *CLIRunner) Review(ctx context.Context, req ReviewRequest) (ReviewOutput
 			bin = "codex"
 		}
 		args = []string{"exec", "-s", "read-only"}
+		if mcpURL != "" {
+			args = append(args, "-c", fmt.Sprintf("mcp_servers.treedb.url=%s", strconv.Quote(mcpURL)))
+		}
 		if m := strings.TrimSpace(r.Model); m != "" {
 			args = append(args, "-m", m)
 		}
@@ -918,26 +1019,25 @@ func decodeReviewPayload(data []byte) (ReviewOutput, error) {
 		return ReviewOutput{}, errors.New("review payload is not a valid JSON object")
 	}
 	var (
-		out         ReviewOutput
-		scratch     []byte
-		hasSummary  bool
-		hasFindings bool
+		out              ReviewOutput
+		scratch          []byte
+		hasSummary       bool
+		hasFindingsArray bool
 	)
 	err := jsoncodec.DecodeObject(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
 		var fErr error
 		switch string(key) {
 		case "summary":
+			if dt != jsonparser.String {
+				return fmt.Errorf("expected summary string, got %s", dt)
+			}
 			hasSummary = true
 			out.Summary, fErr = jsoncodec.String(val, dt, &scratch)
 		case "findings":
-			hasFindings = true
-			if dt == jsonparser.Null {
-				out.Findings = nil
-				return nil
-			}
 			if dt != jsonparser.Array {
 				return fmt.Errorf("expected findings array, got %s", dt)
 			}
+			hasFindingsArray = true
 			var findings []ReviewFinding
 			fErr = jsoncodec.DecodeArray(val, func(elem []byte, edt jsonparser.ValueType) error {
 				if edt != jsonparser.Object {
@@ -960,15 +1060,21 @@ func decodeReviewPayload(data []byte) (ReviewOutput, error) {
 	if err != nil {
 		return ReviewOutput{}, err
 	}
-	if !hasSummary && !hasFindings {
-		return ReviewOutput{}, errors.New("review JSON object missing both \"summary\" and \"findings\"")
+	if !hasSummary || !hasFindingsArray {
+		return ReviewOutput{}, errors.New(`review JSON object must include both "summary" (string) and "findings" (array)`)
 	}
 	out.Summary = strings.TrimSpace(out.Summary)
 	return out, nil
 }
 
+const (
+	maxJSONExtractCandidates      = 32
+	maxJSONExtractValidationBytes = 2 * 1024 * 1024
+)
+
 // extractJSONObjectFromText extracts a valid JSON object from direct JSON,
-// markdown ```json fences, or balanced `{...}` spans inside surrounding prose.
+// markdown ```json fences, or balanced `{...}` spans inside surrounding prose
+// in strictly bounded O(n) time (resistant to pathological unmatched `{` runs).
 func extractJSONObjectFromText(raw []byte) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -1002,38 +1108,26 @@ func extractJSONObjectFromText(raw []byte) ([]byte, bool) {
 		searchFrom = bodyStart + closeRel + 3
 	}
 
-	// Scan balanced JSON objects from the end (final JSON answer is usually last).
-	var candidates [][]byte
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] != '{' {
-			continue
-		}
-		end := findBalancedJSONObjectEnd(trimmed, i)
-		if end > i {
-			cand := trimmed[i:end]
-			if jsoncodec.Valid(cand) {
-				candidates = append(candidates, cand)
-				i = end - 1
-			}
-		}
-	}
-	for i := len(candidates) - 1; i >= 0; i-- {
-		if bytes.Contains(candidates[i], []byte(`"findings"`)) || bytes.Contains(candidates[i], []byte(`"summary"`)) {
-			return candidates[i], true
-		}
-	}
-	if len(candidates) > 0 {
-		return candidates[len(candidates)-1], true
-	}
-	return nil, false
-}
+	// Pre-index `"findings"` byte offsets in a single O(n) pass so checking
+	// whether any closed `{...}` span contains `"findings"` is O(1) without rescanning.
+	findingsOffsets := findAllSubsliceOffsets(trimmed, []byte(`"findings"`), 128)
 
-func findBalancedJSONObjectEnd(b []byte, start int) int {
-	depth := 0
-	inString := false
-	escaped := false
-	for i := start; i < len(b); i++ {
-		c := b[i]
+	// Single-pass stack-based balanced `{...}` scan: strictly O(n) even on
+	// pathological unmatched `{` or deeply nested `{...}` inputs.
+	const maxBraceDepth = 512
+	openStack := make([]int, 0, 32)
+	type span struct {
+		start int
+		end   int
+	}
+	var (
+		withFindings []span
+		otherTop     []span
+		inString     bool
+		escaped      bool
+	)
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
 		if escaped {
 			escaped = false
 			continue
@@ -1050,15 +1144,93 @@ func findBalancedJSONObjectEnd(b []byte, start int) int {
 		case '"':
 			inString = true
 		case '{':
-			depth++
+			if len(openStack) < maxBraceDepth {
+				openStack = append(openStack, i)
+			}
 		case '}':
-			depth--
-			if depth == 0 {
-				return i + 1
+			if len(openStack) == 0 {
+				continue
+			}
+			start := openStack[len(openStack)-1]
+			openStack = openStack[:len(openStack)-1]
+			if hasOffsetInRange(findingsOffsets, start, i+1) {
+				if len(withFindings) >= maxJSONExtractCandidates {
+					copy(withFindings, withFindings[1:])
+					withFindings[len(withFindings)-1] = span{start: start, end: i + 1}
+				} else {
+					withFindings = append(withFindings, span{start: start, end: i + 1})
+				}
+			} else if len(openStack) == 0 {
+				if len(otherTop) >= maxJSONExtractCandidates {
+					copy(otherTop, otherTop[1:])
+					otherTop[len(otherTop)-1] = span{start: start, end: i + 1}
+				} else {
+					otherTop = append(otherTop, span{start: start, end: i + 1})
+				}
 			}
 		}
 	}
-	return -1
+
+	validatedBytes := 0
+	for i := len(withFindings) - 1; i >= 0; i-- {
+		s := withFindings[i]
+		if validatedBytes+(s.end-s.start) > maxJSONExtractValidationBytes {
+			continue
+		}
+		cand := trimmed[s.start:s.end]
+		validatedBytes += len(cand)
+		if jsoncodec.Valid(cand) {
+			return cand, true
+		}
+	}
+	for i := len(otherTop) - 1; i >= 0; i-- {
+		s := otherTop[i]
+		if validatedBytes+(s.end-s.start) > maxJSONExtractValidationBytes {
+			continue
+		}
+		cand := trimmed[s.start:s.end]
+		validatedBytes += len(cand)
+		if jsoncodec.Valid(cand) {
+			return cand, true
+		}
+	}
+	return nil, false
+}
+
+func findAllSubsliceOffsets(haystack, needle []byte, maxOffsets int) []int {
+	if len(needle) == 0 || len(haystack) < len(needle) || maxOffsets <= 0 {
+		return nil
+	}
+	var out []int
+	pos := 0
+	for pos <= len(haystack)-len(needle) {
+		idx := bytes.Index(haystack[pos:], needle)
+		if idx < 0 {
+			break
+		}
+		abs := pos + idx
+		if len(out) >= maxOffsets {
+			copy(out, out[1:])
+			out[len(out)-1] = abs
+		} else {
+			out = append(out, abs)
+		}
+		pos = abs + len(needle)
+	}
+	return out
+}
+
+func hasOffsetInRange(sortedOffsets []int, start, end int) bool {
+	lo, hi := 0, len(sortedOffsets)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if sortedOffsets[mid] < start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(sortedOffsets) && sortedOffsets[lo] < end
 }
 
 func normalizeFindingSeverity(raw string) string {

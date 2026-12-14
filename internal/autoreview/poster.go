@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -98,11 +99,16 @@ type Poster interface {
 
 // GitHubPoster implements Poster against the GitHub REST API.
 type GitHubPoster struct {
-	Token      string
-	APIBase    string
-	HTTPClient *http.Client
-	MaxPages   int
-	UserAgent  string
+	Token          string
+	APIBase        string
+	HTTPClient     *http.Client
+	MaxPages       int
+	UserAgent      string
+	TrustedAuthors []string // optional configured GitHub login(s) trusted to own dedup markers; defaults to GET /user login for Token
+
+	mu            sync.Mutex
+	resolvedLogin string
+	loginResolved bool
 }
 
 type reviewMarkerPayload struct {
@@ -423,6 +429,9 @@ func (p *GitHubPoster) newRequest(ctx context.Context, method, rawURL string, bo
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if tok := strings.TrimSpace(p.Token); tok != "" {
+		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+			return nil, fmt.Errorf("autoreview: refusing to transmit GitHub token over non-HTTPS URL %q", sanitizeURLForErr(rawURL))
+		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	return req, nil
@@ -538,10 +547,66 @@ func parseLinkNext(linkHeader, baseOrigin string) string {
 	return ""
 }
 
+func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin string) (map[string]struct{}, error) {
+	if len(p.TrustedAuthors) > 0 {
+		set := make(map[string]struct{}, len(p.TrustedAuthors))
+		for _, a := range p.TrustedAuthors {
+			if norm := strings.ToLower(strings.TrimSpace(a)); norm != "" {
+				set[norm] = struct{}{}
+			}
+		}
+		return set, nil
+	}
+	if strings.TrimSpace(p.Token) == "" {
+		return nil, nil
+	}
+
+	p.mu.Lock()
+	if p.loginResolved {
+		login := p.resolvedLogin
+		p.mu.Unlock()
+		if login == "" {
+			return nil, nil
+		}
+		return map[string]struct{}{login: {}}, nil
+	}
+	p.mu.Unlock()
+
+	raw, _, statusCode, err := p.doJSON(ctx, http.MethodGet, baseOrigin+"/user", nil)
+	if err != nil {
+		// GitHub App installation tokens cannot call GET /user (HTTP 403);
+		// fail closed by returning an empty trusted set unless TrustedAuthors is configured.
+		if statusCode == http.StatusForbidden {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var login string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if string(key) == "login" && dt == jsonparser.String {
+			login, _ = jsoncodec.String(val, dt, &scratch)
+		}
+		return nil
+	})
+	norm := strings.ToLower(strings.TrimSpace(login))
+
+	p.mu.Lock()
+	p.resolvedLogin = norm
+	p.loginResolved = true
+	p.mu.Unlock()
+
+	if norm == "" {
+		return nil, nil
+	}
+	return map[string]struct{}{norm: {}}, nil
+}
+
 // HasPostedReview paginates both GET /issues/{pr}/comments?per_page=100 AND
 // GET /pulls/{pr}/reviews?per_page=100 (following Link: rel="next" up to
-// MaxPages, default 20) and returns true if any item carries the exact headSHA
-// treedb-code-review:v1 marker.
+// MaxPages, default 20) and returns true ONLY if an item authored by a trusted
+// reviewing identity carries the exact headSHA treedb-code-review:v1 marker.
 func (p *GitHubPoster) HasPostedReview(ctx context.Context, repo string, prNumber int, headSHA string) (bool, error) {
 	if p == nil {
 		return false, errors.New("autoreview: nil GitHubPoster")
@@ -559,13 +624,22 @@ func (p *GitHubPoster) HasPostedReview(ctx context.Context, repo string, prNumbe
 	}
 
 	base := p.apiBase()
+	trustedAuthors, err := p.resolveTrustedAuthors(ctx, base)
+	if err != nil {
+		return false, err
+	}
+	if len(trustedAuthors) == 0 {
+		// Fail closed: never trust markers when no trusted author identity is known.
+		return false, nil
+	}
+
 	endpoints := []string{
 		fmt.Sprintf("%s/repos/%s/issues/%d/comments?per_page=100", base, slug, prNumber),
 		fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", base, slug, prNumber),
 	}
 
 	for _, startURL := range endpoints {
-		found, err := p.scanPaginatedEndpointForMarker(ctx, startURL, base, headNorm)
+		found, err := p.scanPaginatedEndpointForMarker(ctx, startURL, base, headNorm, trustedAuthors)
 		if err != nil {
 			return false, err
 		}
@@ -576,7 +650,7 @@ func (p *GitHubPoster) HasPostedReview(ctx context.Context, repo string, prNumbe
 	return false, nil
 }
 
-func (p *GitHubPoster) scanPaginatedEndpointForMarker(ctx context.Context, startURL, baseOrigin, headNorm string) (bool, error) {
+func (p *GitHubPoster) scanPaginatedEndpointForMarker(ctx context.Context, startURL, baseOrigin, headNorm string, trustedAuthors map[string]struct{}) (bool, error) {
 	nextURL := startURL
 	maxPages := p.maxPages()
 	for page := 0; page < maxPages && nextURL != ""; page++ {
@@ -590,14 +664,27 @@ func (p *GitHubPoster) scanPaginatedEndpointForMarker(ctx context.Context, start
 			if matched || dt != jsonparser.Object {
 				return nil
 			}
-			var body string
+			var body, authorLogin string
 			_ = jsoncodec.DecodeObject(elem, func(k, v []byte, vdt jsonparser.ValueType) error {
-				if string(k) == "body" && vdt == jsonparser.String {
-					body, _ = jsoncodec.String(v, vdt, &scratch)
+				switch string(k) {
+				case "body":
+					if vdt == jsonparser.String {
+						body, _ = jsoncodec.String(v, vdt, &scratch)
+					}
+				case "user":
+					if vdt == jsonparser.Object {
+						_ = jsoncodec.DecodeObject(v, func(uk, uv []byte, udt jsonparser.ValueType) error {
+							if string(uk) == "login" && udt == jsonparser.String {
+								authorLogin, _ = jsoncodec.String(uv, udt, &scratch)
+							}
+							return nil
+						})
+					}
 				}
 				return nil
 			})
-			if BodyHasReviewMarkerForSHA(body, headNorm) {
+			normAuthor := strings.ToLower(strings.TrimSpace(authorLogin))
+			if _, trusted := trustedAuthors[normAuthor]; trusted && BodyHasReviewMarkerForSHA(body, headNorm) {
 				matched = true
 			}
 			return nil

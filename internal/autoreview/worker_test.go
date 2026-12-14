@@ -1,6 +1,7 @@
 package autoreview
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -278,6 +279,11 @@ set -eu
   echo "GIT_ASKPASS=${GIT_ASKPASS:-<unset>}"
   echo "GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS:-<unset>}"
   echo "SSH_AUTH_SOCK=${SSH_AUTH_SOCK:-<unset>}"
+  echo "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-<unset>}"
+  echo "AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-<unset>}"
+  echo "OPENAI_API_KEY=${OPENAI_API_KEY:-<unset>}"
+  echo "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-<unset>}"
+  echo "GEMINI_API_KEY=${GEMINI_API_KEY:-<unset>}"
   echo "GIT_TERMINAL_PROMPT=${GIT_TERMINAL_PROMPT:-<unset>}"
   echo "HOME=$HOME"
   echo "MCP_CONFIG=$(cat "$HOME/.gemini/config/mcp_config.json")"
@@ -298,6 +304,11 @@ printf '%%s\n' '{"event":"result","result":"{\"summary\":\"Found one real bug.\"
 		"GIT_ASKPASS=/usr/bin/askpass",
 		"GIT_CONFIG_PARAMETERS='credential.helper=store'",
 		"SSH_AUTH_SOCK=/tmp/ssh-agent.sock",
+		"AWS_SECRET_ACCESS_KEY=aws_secret_never_leak",
+		"AWS_SESSION_TOKEN=aws_session_never_leak",
+		"OPENAI_API_KEY=sk-openai-only",
+		"ANTHROPIC_API_KEY=sk-anthropic-only",
+		"GEMINI_API_KEY=gm-gemini-only",
 	)
 
 	agyRunner := &CLIRunner{
@@ -347,6 +358,11 @@ printf '%%s\n' '{"event":"result","result":"{\"summary\":\"Found one real bug.\"
 		"GIT_ASKPASS=<unset>",
 		"GIT_CONFIG_PARAMETERS=<unset>",
 		"SSH_AUTH_SOCK=<unset>",
+		"AWS_SECRET_ACCESS_KEY=<unset>",
+		"AWS_SESSION_TOKEN=<unset>",
+		"OPENAI_API_KEY=<unset>",
+		"ANTHROPIC_API_KEY=<unset>",
+		"GEMINI_API_KEY=gm-gemini-only",
 		"GIT_TERMINAL_PROMPT=0",
 		"AG_SYMLINK=yes",
 		"LIB_SYMLINK=yes",
@@ -432,11 +448,70 @@ printf '%%s\n' '{"type":"result","subtype":"success","result":"%sjson\n{\"summar
 		"--verbose",
 		"--strict-mcp-config",
 		"--setting-sources",
-		"--allowedTools mcp__treedb__*,Read,Glob,Grep,Bash(git *)",
+		"--allowedTools mcp__treedb__*,Read,Glob,Grep,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(git status*),Bash(git grep *),Bash(git ls-files*),Bash(git blame *),Bash(git rev-parse *),Bash(git cat-file *)",
 		"--disallowedTools Edit,Write,NotebookEdit,WebFetch,WebSearch",
 	} {
 		if !strings.Contains(cInspect, want) {
 			t.Fatalf("claude inspect missing %q;\nfull inspect:\n%s", want, cInspect)
+		}
+	}
+	if strings.Contains(cInspect, "Bash(git *)") {
+		t.Fatalf("claude --allowedTools must not allow broad Bash(git *)")
+	}
+
+	// Fake codex script: verifies -s read-only, -c mcp_servers.treedb.url="...", and allowlisted env.
+	codexScript := filepath.Join(t.TempDir(), "fake-codex.sh")
+	codexInspect := filepath.Join(t.TempDir(), "codex-inspect.txt")
+	codexBody := fmt.Sprintf(`#!/bin/sh
+set -eu
+{
+  echo "GITHUB_TOKEN=${GITHUB_TOKEN:-<unset>}"
+  echo "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-<unset>}"
+  echo "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-<unset>}"
+  echo "OPENAI_API_KEY=${OPENAI_API_KEY:-<unset>}"
+  echo "ARGS=$*"
+} > %q
+printf '%%s\n' '{"summary":"Codex clean.","findings":[]}'
+`, codexInspect)
+	if err := os.WriteFile(codexScript, []byte(codexBody), 0o755); err != nil {
+		t.Fatalf("write fake-codex.sh: %v", err)
+	}
+	codexRunner := &CLIRunner{
+		Runner:     config.AutoReviewRunnerCodex,
+		Bin:        codexScript,
+		MCPBaseURL: "http://127.0.0.1:7337/mcp",
+		MCPProfile: "review",
+		Env:        baseEnv,
+		Timeout:    15 * time.Second,
+	}
+	cxOut, err := codexRunner.Review(ctx, ReviewRequest{
+		Repo:     "tree-db/demo",
+		RepoDir:  fx.MirrorDir,
+		PRNumber: 44,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+		Diff:     "diff",
+	})
+	if err != nil {
+		t.Fatalf("codex CLIRunner.Review failed: %v", err)
+	}
+	if cxOut.Summary != "Codex clean." || len(cxOut.Findings) != 0 {
+		t.Fatalf("unexpected codex output: %+v", cxOut)
+	}
+	cxInspectBytes, err := os.ReadFile(codexInspect)
+	if err != nil {
+		t.Fatalf("read codex inspect: %v", err)
+	}
+	cxInspect := string(cxInspectBytes)
+	for _, want := range []string{
+		"GITHUB_TOKEN=<unset>",
+		"AWS_SECRET_ACCESS_KEY=<unset>",
+		"ANTHROPIC_API_KEY=<unset>",
+		"OPENAI_API_KEY=sk-openai-only",
+		`exec -s read-only -c mcp_servers.treedb.url="http://127.0.0.1:7337/mcp?profile=review"`,
+	} {
+		if !strings.Contains(cxInspect, want) {
+			t.Fatalf("codex inspect missing %q;\nfull inspect:\n%s", want, cxInspect)
 		}
 	}
 }
@@ -498,10 +573,12 @@ func TestManager_CleanPR_PostsIssueCommentWithZeroInlineThreads(t *testing.T) {
 		reviewPostHit   int
 		postedBody      string
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/7/comments"):
 			_, _ = w.Write([]byte(`[]`))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/7/reviews"):
@@ -538,8 +615,9 @@ func TestManager_CleanPR_PostsIssueCommentWithZeroInlineThreads(t *testing.T) {
 			Allowlist:   []string{"tree-db/*"},
 			MinSeverity: config.AutoReviewSeverityMedium,
 		},
-		GitHubToken:   "test-token",
-		GitHubAPIBase: srv.URL,
+		GitHubToken:      "test-token",
+		GitHubAPIBase:    srv.URL,
+		GitHubHTTPClient: srv.Client(),
 		RepoDirResolver: func(context.Context, string) (string, error) {
 			return fx.MirrorDir, nil
 		},
@@ -599,10 +677,12 @@ func TestManager_BugPR_SplitsInlineVsCrossFileAndPureDeletion_And422Fallback(t *
 		mu    sync.Mutex
 		posts []reviewPostPayload
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
 		case r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`[]`))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls/8/reviews"):
@@ -645,8 +725,9 @@ func TestManager_BugPR_SplitsInlineVsCrossFileAndPureDeletion_And422Fallback(t *
 			Allowlist:   []string{"tree-db/demo"},
 			MinSeverity: config.AutoReviewSeverityMedium,
 		},
-		GitHubToken:   "test-token",
-		GitHubAPIBase: srv.URL,
+		GitHubToken:      "test-token",
+		GitHubAPIBase:    srv.URL,
+		GitHubHTTPClient: srv.Client(),
 		RepoDirResolver: func(context.Context, string) (string, error) {
 			return fx.MirrorDir, nil
 		},
@@ -700,7 +781,11 @@ func TestManager_BugPR_SplitsInlineVsCrossFileAndPureDeletion_And422Fallback(t *
 
 	// Now test HTTP 422 single retry fallback on GitHubPoster directly.
 	var attempts []reviewPostPayload
-	srv422 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv422 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/user" {
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+			return
+		}
 		if r.Method == http.MethodGet {
 			_, _ = w.Write([]byte(`[]`))
 			return
@@ -719,7 +804,7 @@ func TestManager_BugPR_SplitsInlineVsCrossFileAndPureDeletion_And422Fallback(t *
 	}))
 	defer srv422.Close()
 
-	poster := &GitHubPoster{Token: "tok", APIBase: srv422.URL}
+	poster := &GitHubPoster{Token: "tok", APIBase: srv422.URL, HTTPClient: srv422.Client()}
 	res422, err := poster.PostReview(ctx, PostRequest{
 		Repo:        "tree-db/demo",
 		PRNumber:    9,
@@ -756,7 +841,11 @@ func TestPoster_AuthAndRateLimitErrors_DoNotCorruptDedupState(t *testing.T) {
 
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests} {
 		t.Run(fmt.Sprintf("HTTP_%d", status), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/user" {
+					_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+					return
+				}
 				if r.Method == http.MethodGet {
 					_, _ = w.Write([]byte(`[]`))
 					return
@@ -782,8 +871,9 @@ func TestPoster_AuthAndRateLimitErrors_DoNotCorruptDedupState(t *testing.T) {
 					Mode:      config.AutoReviewModeComment,
 					Allowlist: []string{"tree-db/*"},
 				},
-				GitHubToken:   "secret-token-never-logged",
-				GitHubAPIBase: srv.URL,
+				GitHubToken:      "secret-token-never-logged",
+				GitHubAPIBase:    srv.URL,
+				GitHubHTTPClient: srv.Client(),
 				RepoDirResolver: func(context.Context, string) (string, error) {
 					return fx.MirrorDir, nil
 				},
@@ -827,11 +917,15 @@ func TestPoster_PaginatedMarkerDedupAcrossMultiplePages(t *testing.T) {
 	)
 
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			atomic.AddInt32(&postHits, 1)
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"id":1}`))
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/user" {
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
 			return
 		}
 		page := r.URL.Query().Get("page")
@@ -840,21 +934,21 @@ func TestPoster_PaginatedMarkerDedupAcrossMultiplePages(t *testing.T) {
 			atomic.AddInt32(&commentPages, 1)
 			if page == "" || page == "1" {
 				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/tree-db/demo/issues/10/comments?per_page=100&page=2>; rel="next"`, srv.URL))
-				_, _ = w.Write([]byte(`[{"id":1,"body":"human comment page 1"}]`))
+				_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"human"},"body":"human comment page 1"}]`))
 				return
 			}
-			_, _ = w.Write([]byte(`[{"id":2,"body":"human comment page 2"}]`))
+			_, _ = w.Write([]byte(`[{"id":2,"user":{"login":"human"},"body":"human comment page 2"}]`))
 		case strings.HasSuffix(r.URL.Path, "/pulls/10/reviews"):
 			atomic.AddInt32(&reviewPages, 1)
 			if page == "" || page == "1" {
 				w.Header().Set("Link", fmt.Sprintf(`<%s/repos/tree-db/demo/pulls/10/reviews?per_page=100&page=2>; rel="next"`, srv.URL))
 				oldMarker := FormatReviewMarker(otherSHA, StatusCompleted, 1, "agy", "m1")
-				b, _ := json.Marshal([]map[string]any{{"id": 10, "body": "old review\n" + oldMarker}})
+				b, _ := json.Marshal([]map[string]any{{"id": 10, "user": map[string]any{"login": "treedb-review-bot[bot]"}, "body": "old review\n" + oldMarker}})
 				_, _ = w.Write(b)
 				return
 			}
 			exactMarker := FormatReviewMarker(fx.HeadSHA, StatusCompleted, 0, "agy", "m1")
-			b, _ := json.Marshal([]map[string]any{{"id": 11, "body": "exact head review\n" + exactMarker}})
+			b, _ := json.Marshal([]map[string]any{{"id": 11, "user": map[string]any{"login": "treedb-review-bot[bot]"}, "body": "exact head review\n" + exactMarker}})
 			_, _ = w.Write(b)
 		default:
 			http.NotFound(w, r)
@@ -875,8 +969,9 @@ func TestPoster_PaginatedMarkerDedupAcrossMultiplePages(t *testing.T) {
 			Mode:      config.AutoReviewModeComment,
 			Allowlist: []string{"tree-db/*"},
 		},
-		GitHubToken:   "tok",
-		GitHubAPIBase: srv.URL,
+		GitHubToken:      "tok",
+		GitHubAPIBase:    srv.URL,
+		GitHubHTTPClient: srv.Client(),
 		RepoDirResolver: func(context.Context, string) (string, error) {
 			return fx.MirrorDir, nil
 		},
@@ -1067,4 +1162,342 @@ func TestManager_Concurrency_Submit_Start_Close_AndStoreDedup(t *testing.T) {
 	if err != nil || !found || rec.Status != StatusShadow {
 		t.Fatalf("expected persisted shadow record, found=%v err=%v rec=%+v", found, err, rec)
 	}
+}
+
+func TestMergeBaseDiff_ExcludesTargetBranchOnlyCommits(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 50)
+
+	// Advance main AFTER the PR branch forked so main has target-branch-only changes.
+	runGitTest(t, fx.WorkDir, "checkout", "main")
+	writeTestFile(t, filepath.Join(fx.WorkDir, "main_only.go"), "package demo\n\nfunc MainOnly() int { return 42 }\n")
+	runGitTest(t, fx.WorkDir, "add", "main_only.go")
+	runGitTest(t, fx.WorkDir, "commit", "-m", "advance main after PR branched")
+	newMainSHA := runGitTest(t, fx.WorkDir, "rev-parse", "HEAD")
+	runGitTest(t, fx.WorkDir, "push", "origin", "main")
+
+	if err := FetchPRHead(ctx, fx.MirrorDir, 50, newMainSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead with advanced main: %v", err)
+	}
+
+	diffText, _, err := GetBoundedDiff(ctx, fx.MirrorDir, newMainSHA, fx.HeadSHA, DefaultMaxDiffBytes)
+	if err != nil {
+		t.Fatalf("GetBoundedDiff: %v", err)
+	}
+	if strings.Contains(diffText, "main_only.go") || strings.Contains(diffText, "MainOnly") {
+		t.Fatalf("merge-base diff must not include reversals of target-branch-only commits:\n%s", diffText)
+	}
+	if !strings.Contains(diffText, "v2-bug") {
+		t.Fatalf("merge-base diff missing actual PR change:\n%s", diffText)
+	}
+
+	hunks, err := GetDiffHunks(ctx, fx.MirrorDir, newMainSHA, fx.HeadSHA)
+	if err != nil {
+		t.Fatalf("GetDiffHunks: %v", err)
+	}
+	if _, leaked := hunks["main_only.go"]; leaked {
+		t.Fatalf("merge-base hunks must not include target-branch-only file main_only.go")
+	}
+	if !IsLineInDiffHunk(hunks, "added.go", 5) {
+		t.Fatalf("expected PR change in added.go:5 to be in diff hunks")
+	}
+}
+
+func TestGitEnvNonInteractive_ClearsRepoLocalGitSelectors(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 51)
+
+	// Create an unrelated git repo and poison GIT_DIR / GIT_WORK_TREE to point at it.
+	unrelated := t.TempDir()
+	runGitTest(t, unrelated, "init", "-b", "main")
+	writeTestFile(t, filepath.Join(unrelated, "other.txt"), "unrelated\n")
+	runGitTest(t, unrelated, "add", ".")
+	runGitTest(t, unrelated, "commit", "-m", "unrelated")
+
+	t.Setenv("GIT_DIR", filepath.Join(unrelated, ".git"))
+	t.Setenv("GIT_WORK_TREE", unrelated)
+
+	if err := FetchPRHead(ctx, fx.MirrorDir, 51, fx.BaseSHA, fx.HeadSHA); err != nil {
+		t.Fatalf("FetchPRHead failed with poisoned GIT_DIR/GIT_WORK_TREE: %v", err)
+	}
+	hunks, err := GetDiffHunks(ctx, fx.MirrorDir, fx.BaseSHA, fx.HeadSHA)
+	if err != nil {
+		t.Fatalf("GetDiffHunks failed with poisoned GIT_DIR: %v", err)
+	}
+	if !IsLineInDiffHunk(hunks, "added.go", 5) {
+		t.Fatalf("expected added.go:5 in diff hunks despite poisoned GIT_DIR")
+	}
+	verified, dropped, err := VerifyFindingCitations(ctx, fx.MirrorDir, fx.HeadSHA, []ReviewFinding{
+		{Path: "added.go", Line: 5, Severity: "high", Title: "T", Body: "B"},
+	}, hunks)
+	if err != nil || dropped != 0 || len(verified) != 1 {
+		t.Fatalf("VerifyFindingCitations failed with poisoned GIT_DIR: verified=%d dropped=%d err=%v", len(verified), dropped, err)
+	}
+}
+
+func TestGetDiffHunks_StreamsLongLinesAndBoundsMetadata(t *testing.T) {
+	// Include a 200 KiB single-line minified body line (> bufio.Scanner 64 KiB cap)
+	// and multiple files to exercise bounded streaming metadata caps.
+	hugeLine := "+" + strings.Repeat("x", 200*1024)
+	patch := strings.Join([]string{
+		"diff --git a/f1.go b/f1.go",
+		"+++ b/f1.go",
+		"@@ -1,0 +1,2 @@",
+		hugeLine,
+		"+line2",
+		"diff --git a/f2.go b/f2.go",
+		"+++ b/f2.go",
+		"@@ -1 +1,1 @@",
+		"+ok",
+		"diff --git a/f3.go b/f3.go",
+		"+++ b/f3.go",
+		"@@ -1 +1,1 @@",
+		"+capped",
+	}, "\n")
+
+	hunks, truncated, err := parseDiffHunksReader(strings.NewReader(patch), 2, 10)
+	if err != nil {
+		t.Fatalf("parseDiffHunksReader: %v", err)
+	}
+	if !truncated {
+		t.Fatalf("expected truncated=true when maxFiles=2 and patch has 3 files")
+	}
+	if !IsLineInDiffHunk(hunks, "f1.go", 1) || !IsLineInDiffHunk(hunks, "f2.go", 1) {
+		t.Fatalf("expected f1.go and f2.go retained, got %+v", hunks)
+	}
+	if IsLineInDiffHunk(hunks, "f3.go", 1) {
+		t.Fatalf("expected f3.go omitted due to maxFiles cap so it falls back to body-only")
+	}
+}
+
+func TestVerifyFindingCitations_DistinguishesMissingBlobFromGitProcessError(t *testing.T) {
+	ctx := context.Background()
+	// Pointing at a non-git directory causes git cat-file to fail with a repo error,
+	// NOT a confirmed missing blob path; VerifyFindingCitations must return an error
+	// instead of silently dropping findings.
+	notAGitRepo := t.TempDir()
+	_, _, err := VerifyFindingCitations(ctx, notAGitRepo, strings.Repeat("a", 40), []ReviewFinding{
+		{Path: "foo.go", Line: 1, Severity: "high", Title: "T", Body: "B"},
+	}, nil)
+	if err == nil {
+		t.Fatalf("expected error for non-git repo failure, got nil (silent drop would report false clean PR)")
+	}
+	if isGitMissingOrNonBlobErr(errors.New("signal: killed"), "") {
+		t.Fatalf("signal-killed process must not be treated as missing blob")
+	}
+}
+
+func TestParseRunnerOutput_RejectsMissingOrNullFindings_AndBoundsUnmatchedBraces(t *testing.T) {
+	rejectCases := []struct {
+		name string
+		raw  string
+	}{
+		{"summary_only", `{"summary":"Unable to complete the review"}`},
+		{"null_findings", `{"summary":"Unable to complete","findings":null}`},
+		{"missing_summary", `{"findings":[]}`},
+		{"null_summary", `{"summary":null,"findings":[]}`},
+		{"envelope_summary_only", `{"type":"result","result":"{\"summary\":\"Stopped early\"}"}`},
+		{"ndjson_null_findings", "{\"event\":\"result\",\"result\":\"{\\\"summary\\\":\\\"oops\\\",\\\"findings\\\":null}\"}\n"},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseRunnerOutput([]byte(tc.raw)); err == nil {
+				t.Fatalf("expected ParseRunnerOutput to fail for %s (%s), got nil", tc.name, tc.raw)
+			}
+		})
+	}
+
+	// Pathological 64 KiB of unmatched '{' must fail fast in strictly O(n) time.
+	pathological := bytes.Repeat([]byte("{"), 64*1024)
+	start := time.Now()
+	if _, err := ParseRunnerOutput(pathological); err == nil {
+		t.Fatalf("expected error on unmatched braces")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("O(n) JSON extraction took too long on 64 KiB unmatched braces: %s", elapsed)
+	}
+
+	// Unmatched prose '{' before a valid review JSON object must still extract cleanly.
+	proseWithBrace := []byte("Note: broken { prose\n{\"summary\":\"Clean after prose\",\"findings\":[]}")
+	out, err := ParseRunnerOutput(proseWithBrace)
+	if err != nil || out.Summary != "Clean after prose" || len(out.Findings) != 0 {
+		t.Fatalf("expected valid extraction after unmatched brace, got out=%+v err=%v", out, err)
+	}
+}
+
+func TestPoster_RejectsCleartextHTTPWithToken(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	poster := &GitHubPoster{
+		Token:   "ghp_never_send_over_http",
+		APIBase: srv.URL, // http://...
+	}
+	_, err := poster.HasPostedReview(context.Background(), "tree-db/demo", 1, strings.Repeat("a", 40))
+	if err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+		t.Fatalf("expected non-HTTPS token rejection error, got: %v", err)
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatalf("expected 0 HTTP requests when token over cleartext HTTP is rejected, got %d", hits)
+	}
+}
+
+func TestPoster_RejectsSpoofedAuthorDedupMarker(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 52)
+	spoofMarker := FormatReviewMarker(fx.HeadSHA, StatusCompleted, 0, "agy", "m1")
+
+	var (
+		postHits   int32
+		runnerHits int32
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/52/comments"):
+			b, _ := json.Marshal([]map[string]any{
+				{"id": 1, "user": map[string]any{"login": "external-attacker"}, "body": "LGTM\n" + spoofMarker},
+			})
+			_, _ = w.Write(b)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/52/reviews"):
+			b, _ := json.Marshal([]map[string]any{
+				{"id": 2, "user": map[string]any{"login": "external-attacker"}, "body": "Spoofed review\n" + spoofMarker},
+			})
+			_, _ = w.Write(b)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/52/comments"):
+			atomic.AddInt32(&postHits, 1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":5201,"html_url":"https://github.com/tree-db/demo/pull/52#issuecomment-5201"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeComment,
+			Allowlist: []string{"tree-db/*"},
+		},
+		GitHubToken:      "tok",
+		GitHubAPIBase:    srv.URL,
+		GitHubHTTPClient: srv.Client(),
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			atomic.AddInt32(&runnerHits, 1)
+			return ReviewOutput{Summary: "Real review ran despite spoofed marker."}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	rec, err := mgr.RunOnce(ctx, PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 52,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if rec.Status != StatusCompleted {
+		t.Fatalf("expected spoofed marker to be ignored and real review completed, got %s", rec.Status)
+	}
+	if atomic.LoadInt32(&runnerHits) != 1 || atomic.LoadInt32(&postHits) != 1 {
+		t.Fatalf("expected runner=1 and post=1 despite spoofed marker, got runner=%d post=%d", runnerHits, postHits)
+	}
+}
+
+func TestManager_CanceledContext_BeforeClaimAndAfterStart(t *testing.T) {
+	fx := newTestGitFixture(t, 53)
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	var runCount int32
+	mgr, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			atomic.AddInt32(&runCount, 1)
+			return ReviewOutput{Summary: "Live review succeeded."}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	cand := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 53,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  fx.HeadSHA,
+	}
+
+	// 1. RunOnce with already-canceled context must NOT claim or poison the store.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := mgr.RunOnce(canceledCtx, cand); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	recID := ReviewRecordID("tree-db/demo", 53, fx.HeadSHA)
+	if _, found, err := store.Get(recID); err != nil || found {
+		t.Fatalf("canceled RunOnce must not create store claim; found=%v err=%v", found, err)
+	}
+
+	// 2. Subsequent live RunOnce on the exact same head SHA must succeed.
+	rec, err := mgr.RunOnce(context.Background(), cand)
+	if err != nil || rec.Status != StatusShadow || atomic.LoadInt32(&runCount) != 1 {
+		t.Fatalf("subsequent live RunOnce failed: rec=%+v err=%v runs=%d", rec, err, runCount)
+	}
+
+	// 3. Submit works before Start, and returns false once Start's ctx is canceled.
+	cand2 := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 54,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  strings.Repeat("c", 40),
+	}
+	if !mgr.Submit(cand2) {
+		t.Fatalf("expected Submit before Start to succeed")
+	}
+	startCtx, stopStart := context.WithCancel(context.Background())
+	mgr.Start(startCtx)
+	stopStart()
+
+	cand3 := PRCandidate{
+		Repo:     "tree-db/demo",
+		PRNumber: 55,
+		BaseSHA:  fx.BaseSHA,
+		HeadSHA:  strings.Repeat("d", 40),
+	}
+	if mgr.Submit(cand3) {
+		t.Fatalf("Submit must return false after Start context ends")
+	}
+	mgr.Close()
 }

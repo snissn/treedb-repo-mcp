@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -33,17 +34,19 @@ type PRCandidate struct {
 
 // ManagerConfig configures an auto-review Manager.
 type ManagerConfig struct {
-	Store           *Store
-	Config          config.AutoReviewConfig
-	MCPBaseURL      string
-	GitHubToken     string
-	GitHubAPIBase   string
-	SkillPrompt     string
-	RepoDirResolver RepoDirResolver
-	Runner          Runner
-	Poster          Poster
-	QueueSize       int
-	Logf            func(string, ...any)
+	Store            *Store
+	Config           config.AutoReviewConfig
+	MCPBaseURL       string
+	GitHubToken      string
+	GitHubAPIBase    string
+	GitHubHTTPClient *http.Client
+	TrustedAuthors   []string
+	SkillPrompt      string
+	RepoDirResolver  RepoDirResolver
+	Runner           Runner
+	Poster           Poster
+	QueueSize        int
+	Logf             func(string, ...any)
 }
 
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
@@ -62,12 +65,13 @@ type Manager struct {
 	queue  chan PRCandidate
 	stopCh chan struct{}
 
-	mu       sync.Mutex
-	started  bool
-	closed   bool
-	cancel   context.CancelFunc
-	inQueued map[string]struct{}
-	wg       sync.WaitGroup
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	workerCtx context.Context
+	cancel    context.CancelFunc
+	inQueued  map[string]struct{}
+	wg        sync.WaitGroup
 }
 
 // NewManager validates cfg and constructs a ready-to-start Manager.
@@ -117,8 +121,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	poster := cfg.Poster
 	if poster == nil {
 		poster = &GitHubPoster{
-			Token:   cfg.GitHubToken,
-			APIBase: apiBase,
+			Token:          cfg.GitHubToken,
+			APIBase:        apiBase,
+			HTTPClient:     cfg.GitHubHTTPClient,
+			TrustedAuthors: append([]string(nil), cfg.TrustedAuthors...),
 		}
 	}
 
@@ -160,6 +166,7 @@ func (m *Manager) Start(ctx context.Context) {
 		return
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
+	m.workerCtx = workerCtx
 	m.cancel = cancel
 	m.started = true
 	for i := 0; i < m.maxConcurrency; i++ {
@@ -208,7 +215,7 @@ func (m *Manager) Submit(cand PRCandidate) bool {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed {
+	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
 		return false
 	}
 	if _, exists := m.inQueued[recID]; exists {
@@ -305,6 +312,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				Error:    "repo not matched by allowlist/denylist",
 			}, nil
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return ReviewRecord{}, err
 	}
 
 	mode := m.cfg.EffectiveMode()
