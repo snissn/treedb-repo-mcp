@@ -31,6 +31,7 @@ var batchQueryAllowlist = map[string]batchQueryToolMeta{
 	"phrase_search":     {acceptsRepo: true, acceptsRepos: true, acceptsRef: true},
 	"find_symbol":       {acceptsRepo: true, acceptsRepos: true, acceptsRef: true},
 	"code_graph":        {acceptsRepo: true, acceptsRepos: true, acceptsRef: true},
+	"review_context":    {acceptsRepo: true, acceptsRepos: false, acceptsRef: true},
 	"doc_graph":         {acceptsRepo: true, acceptsRepos: false, acceptsRef: false},
 	"query_facts":       {acceptsRepo: true, acceptsRepos: true, acceptsRef: false},
 	"get_file_context":  {acceptsRepo: true, acceptsRepos: false, acceptsRef: true},
