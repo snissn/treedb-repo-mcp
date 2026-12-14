@@ -67,6 +67,17 @@ PR_URL_RE = re.compile(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)$")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 WS_RUN_RE = re.compile(r"\s+")
+JSON_ESCAPE_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})')
+_JSON_SIMPLE_ESCAPES = {
+    '\\"': '"',
+    "\\\\": "\\",
+    "\\/": "/",
+    "\\b": " ",
+    "\\f": " ",
+    "\\n": " ",
+    "\\r": " ",
+    "\\t": " ",
+}
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 GZIP_MAGIC = b"\x1f\x8b"
@@ -321,25 +332,59 @@ def _scan_stream_for_needles(
     text_overlap = max(max_text_len + 64, 256)
     lower_text_needles = [(label, s.lower()) for label, s in text_needles]
 
+    def _decode_json_escape(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok in _JSON_SIMPLE_ESCAPES:
+            return _JSON_SIMPLE_ESCAPES[tok]
+        try:
+            return chr(int(tok[2:], 16))
+        except ValueError:
+            return tok
+
     prev_bytes = b""
     prev_norm_text = ""
+    prev_unesc_text = ""
+    pending_esc = ""
     utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
     is_binary = False
     saw_zstd = False
 
-    def _scan_decoded_text(decoded: str) -> tuple[str, str] | None:
-        nonlocal prev_norm_text
-        if not decoded:
+    def _scan_decoded_text(decoded: str, *, final: bool = False) -> tuple[str, str] | None:
+        nonlocal prev_norm_text, prev_unesc_text, pending_esc
+        if decoded:
+            chunk_norm = WS_RUN_RE.sub(" ", decoded).lower()
+            if prev_norm_text.endswith(" ") and chunk_norm.startswith(" "):
+                chunk_norm = chunk_norm[1:]
+            text_window = prev_norm_text + chunk_norm
+            for label, needle_str in lower_text_needles:
+                if needle_str in text_window:
+                    return label, needle_str
+            prev_norm_text = (
+                text_window[-text_overlap:] if len(text_window) > text_overlap else text_window
+            )
+
+        # Also scan JSON-unescaped text (handling \n, \t, \", \\, \uXXXX split across chunks)
+        raw_for_unesc = pending_esc + decoded
+        if not raw_for_unesc:
             return None
-        chunk_norm = WS_RUN_RE.sub(" ", decoded).lower()
-        if prev_norm_text.endswith(" ") and chunk_norm.startswith(" "):
-            chunk_norm = chunk_norm[1:]
-        text_window = prev_norm_text + chunk_norm
+        if not final and len(raw_for_unesc) > 5:
+            process_part, pending_esc = raw_for_unesc[:-5], raw_for_unesc[-5:]
+        elif not final:
+            pending_esc = raw_for_unesc
+            return None
+        else:
+            process_part, pending_esc = raw_for_unesc, ""
+
+        unesc = JSON_ESCAPE_RE.sub(_decode_json_escape, process_part)
+        unesc_norm = WS_RUN_RE.sub(" ", unesc).lower()
+        if prev_unesc_text.endswith(" ") and unesc_norm.startswith(" "):
+            unesc_norm = unesc_norm[1:]
+        unesc_window = prev_unesc_text + unesc_norm
         for label, needle_str in lower_text_needles:
-            if needle_str in text_window:
+            if needle_str in unesc_window:
                 return label, needle_str
-        prev_norm_text = (
-            text_window[-text_overlap:] if len(text_window) > text_overlap else text_window
+        prev_unesc_text = (
+            unesc_window[-text_overlap:] if len(unesc_window) > text_overlap else unesc_window
         )
         return None
 
@@ -364,7 +409,7 @@ def _scan_stream_for_needles(
                 is_binary = True
             else:
                 decoded = utf8_decoder.decode(buf, final=False)
-                hit = _scan_decoded_text(decoded)
+                hit = _scan_decoded_text(decoded, final=False)
                 if hit is not None:
                     return hit, saw_zstd
 
@@ -373,7 +418,7 @@ def _scan_stream_for_needles(
 
     if not is_binary and lower_text_needles:
         tail_decoded = utf8_decoder.decode(b"", final=True)
-        hit = _scan_decoded_text(tail_decoded)
+        hit = _scan_decoded_text(tail_decoded, final=True)
         if hit is not None:
             return hit, saw_zstd
 
@@ -1405,6 +1450,24 @@ def _verify_isolated_checkout_for_reuse(
             f"git_dir={git_dir}, common_dir={common_dir}"
         )
 
+    objects_proc = _git(repo_path, "rev-parse", "--git-path", "objects", check=True)
+    objects_dir = Path(objects_proc.stdout.strip())
+    if not objects_dir.is_absolute():
+        objects_dir = (repo_path / objects_dir).resolve()
+    else:
+        objects_dir = objects_dir.resolve()
+    try:
+        objects_dir.relative_to(git_dir)
+    except ValueError as exc:
+        raise LeakageError(
+            f"reusable checkout objects path escapes .git directory: {objects_dir}"
+        ) from exc
+    for alt_name in ("alternates", "http-alternates"):
+        if (objects_dir / "info" / alt_name).exists():
+            raise LeakageError(
+                f"reusable checkout must not configure git object alternates: {objects_dir / 'info' / alt_name}"
+            )
+
     if _git(repo_path, "for-each-ref", "--format=%(refname)", check=True).stdout.strip():
         raise LeakageError(f"leftover git refs present in reusable checkout {repo_path}")
     if _git(repo_path, "remote", check=True).stdout.strip():
@@ -1797,11 +1860,11 @@ def refresh_martian_manifests(
         for dest, payload in ((n50_path, n50_manifest), (n20_path, n20_manifest)):
             encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
             fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+            staged.append((tmp_name, dest))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(encoded)
                 fh.flush()
                 os.fsync(fh.fileno())
-            staged.append((tmp_name, dest))
         for tmp_name, dest in staged:
             os.replace(tmp_name, dest)
     except Exception:

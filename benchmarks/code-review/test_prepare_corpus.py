@@ -838,6 +838,14 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
                 pc._verify_isolated_checkout_for_reuse(wt_target, info["c1"], info["c2"], task)
             _git(Path(info["origin"]), "worktree", "remove", "--force", str(wt_target))
 
+            # 6f. Git object alternates in .git/objects/info/alternates rejected on reuse
+            alt_file = clean_co / ".git" / "objects" / "info" / "alternates"
+            alt_file.parent.mkdir(parents=True, exist_ok=True)
+            alt_file.write_text(str(Path(info["origin"]) / ".git" / "objects") + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(pc.LeakageError, "git object alternates"):
+                pc._verify_isolated_checkout_for_reuse(clean_co, info["c1"], info["c2"], task)
+            alt_file.unlink()
+
             # 7. Reuse rejects checkouts with leftover refs/remotes or unreferenced loose commits in .git/objects
             _git(clean_co, "branch", "stray-at-head", info["c2"])
             _git(clean_co, "remote", "add", "stray_origin", info["origin"])
@@ -903,6 +911,19 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             self.assertIsNotNone(hit_nbsp)
             assert hit_nbsp is not None
             self.assertEqual(hit_nbsp[0], "golden_comment[0]")
+
+            # 1c. JSON-escaped quotes/newlines/tabs in .json file are caught in streaming scan
+            json_leak = tmp_path / "leaked_review.json"
+            quoted_comment = 'BuggyFeature uses "n - 1" instead of\n"n + 1"\tacross callers in feature.go.'
+            json_leak.write_text(
+                json.dumps({"body": quoted_comment}),
+                encoding="utf-8",
+            )
+            quoted_needles = [("golden_comment[0]", pc._normalize_ws(quoted_comment))]
+            hit_json, _ = pc._scan_file_for_needles(json_leak, [], quoted_needles, chunk_size=32)
+            self.assertIsNotNone(hit_json)
+            assert hit_json is not None
+            self.assertEqual(hit_json[0], "golden_comment[0]")
 
             # 2. Non-UTF-8 (ISO-8859-1) commit message does not break _raw_commit_parents
             legacy_repo = tmp_path / "legacy_repo"
