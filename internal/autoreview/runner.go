@@ -1265,19 +1265,27 @@ func extractJSONObjectFromText(raw []byte) ([]byte, bool) {
 		}
 	}
 
-	// Allow the most-likely candidate up to the full stdout payload limit
-	// (maxRunnerStdoutBytes) while bounding repeated validation across fallback candidates.
-	candidatesValidated := 0
-	validatedBytes := 0
+	// Keep separate bounded validation budgets for small candidates and oversized
+	// (> maxJSONExtractValidationBytes, <= maxRunnerStdoutBytes) candidates so a
+	// small trailing malformed object never disqualifies a valid multi-MiB review.
+	const maxOversizedJSONCandidates = 2
+	smallValidatedBytes := 0
+	oversizedTried := 0
 	tryValidate := func(cand []byte) bool {
 		if len(cand) == 0 || len(cand) > maxRunnerStdoutBytes {
 			return false
 		}
-		if candidatesValidated > 0 && validatedBytes+len(cand) > maxJSONExtractValidationBytes {
+		if len(cand) > maxJSONExtractValidationBytes {
+			if oversizedTried >= maxOversizedJSONCandidates {
+				return false
+			}
+			oversizedTried++
+			return jsoncodec.Valid(cand)
+		}
+		if smallValidatedBytes+len(cand) > maxJSONExtractValidationBytes {
 			return false
 		}
-		candidatesValidated++
-		validatedBytes += len(cand)
+		smallValidatedBytes += len(cand)
 		return jsoncodec.Valid(cand)
 	}
 

@@ -352,7 +352,7 @@ func parseDiffHunksReader(r io.Reader, maxFiles, maxHunks int) (map[string][]Dif
 						if idx := strings.IndexByte(p, '\t'); idx >= 0 {
 							p = p[:idx]
 						}
-						p = unquoteGitPath(strings.TrimSpace(p))
+						p = unquoteGitPath(p)
 						if p == "" || p == "/dev/null" {
 							currentFile = ""
 						} else {
@@ -481,7 +481,6 @@ func unquoteGitPath(raw string) string {
 }
 
 func normalizeRepoRelPath(p string) string {
-	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}

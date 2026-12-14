@@ -1874,3 +1874,453 @@ func TestManager_MidRunCancellationReleasesClaim_AndSetupHeartbeatPreventsFalseS
 		t.Fatalf("expected first RunOnce to finish with StatusShadow, got %+v", r)
 	}
 }
+
+func TestPoster_PaginationExhaustedFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	var postHits int32
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/70/comments"):
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/tree-db/demo/issues/70/comments?per_page=100&page=2>; rel="next"`, srv.URL))
+			_, _ = w.Write([]byte(`[{"id":1,"user":{"login":"human"},"body":"page 1"}]`))
+		case r.Method == http.MethodPost:
+			atomic.AddInt32(&postHits, 1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":7001}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	poster := &GitHubPoster{
+		Token:      "tok",
+		APIBase:    srv.URL,
+		HTTPClient: srv.Client(),
+		MaxPages:   1,
+	}
+	if _, err := poster.HasPostedReview(ctx, "tree-db/demo", 70, strings.Repeat("a", 40)); !errors.Is(err, ErrDedupPaginationExhausted) {
+		t.Fatalf("expected ErrDedupPaginationExhausted from HasPostedReview, got: %v", err)
+	}
+	if _, err := poster.PostReview(ctx, PostRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 70,
+		HeadSHA:  strings.Repeat("a", 40),
+		Mode:     config.AutoReviewModeComment,
+		Summary:  "Clean",
+	}); !errors.Is(err, ErrDedupPaginationExhausted) {
+		t.Fatalf("expected ErrDedupPaginationExhausted from PostReview, got: %v", err)
+	}
+	if atomic.LoadInt32(&postHits) != 0 {
+		t.Fatalf("expected 0 POST calls when pagination budget is exhausted, got %d", postHits)
+	}
+}
+
+func TestGitFilenames_PreserveTrailingWhitespace(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	work := filepath.Join(root, "work")
+	mirror := filepath.Join(root, "mirror")
+
+	if err := os.MkdirAll(origin, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, origin, "init", "--bare", "-b", "main")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatalf("mkdir work: %v", err)
+	}
+	runGitTest(t, work, "init", "-b", "main")
+	runGitTest(t, work, "remote", "add", "origin", origin)
+
+	writeTestFile(t, filepath.Join(work, "foo"), "unchanged\n")
+	writeTestFile(t, filepath.Join(work, "foo "), "v1\n")
+	runGitTest(t, work, "add", ".")
+	runGitTest(t, work, "commit", "-m", "base")
+	baseSHA := runGitTest(t, work, "rev-parse", "HEAD")
+	runGitTest(t, work, "push", "-u", "origin", "main")
+
+	if out, err := exec.Command("git", "clone", origin, mirror).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v\n%s", err, string(out))
+	}
+
+	// Modify ONLY "foo " (trailing space), leaving "foo" untouched.
+	runGitTest(t, work, "checkout", "-b", "pr-space")
+	writeTestFile(t, filepath.Join(work, "foo "), "v2-changed\n")
+	runGitTest(t, work, "add", ".")
+	runGitTest(t, work, "commit", "-m", "edit trailing-space file")
+	headSHA := runGitTest(t, work, "rev-parse", "HEAD")
+	runGitTest(t, work, "push", "origin", "HEAD:refs/pull/71/head")
+
+	if err := FetchPRHead(ctx, mirror, 71, baseSHA, headSHA); err != nil {
+		t.Fatalf("FetchPRHead: %v", err)
+	}
+	hunks, err := GetDiffHunks(ctx, mirror, baseSHA, headSHA)
+	if err != nil {
+		t.Fatalf("GetDiffHunks: %v", err)
+	}
+	if IsLineInDiffHunk(hunks, "foo", 1) {
+		t.Fatalf("unchanged file \"foo\" must NOT match hunk for \"foo \"")
+	}
+	if !IsLineInDiffHunk(hunks, "foo ", 1) {
+		t.Fatalf("modified file \"foo \" must match hunk, got hunks=%+v", hunks)
+	}
+
+	verified, dropped, err := VerifyFindingCitations(ctx, mirror, headSHA, []ReviewFinding{
+		{Path: "foo ", Line: 1, Severity: "high", Title: "Bug", Body: "In trailing-space file"},
+	}, hunks)
+	if err != nil || dropped != 0 || len(verified) != 1 {
+		t.Fatalf("VerifyFindingCitations failed: verified=%+v dropped=%d err=%v", verified, dropped, err)
+	}
+	if verified[0].Path != "foo " || !verified[0].InDiffHunk {
+		t.Fatalf("expected exact path \"foo \" with InDiffHunk=true, got %+v", verified[0])
+	}
+	body := formatAllFindingsInBody(PostRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 71,
+		HeadSHA:  headSHA,
+	}, verified)
+	if !strings.Contains(body, fmt.Sprintf("https://github.com/tree-db/demo/blob/%s/foo%%20#L1", headSHA)) {
+		t.Fatalf("expected percent-encoded trailing-space blob URL, got:\n%s", body)
+	}
+}
+
+func TestPoster_RejectsCrossOriginRedirect_MethodChangingPOSTRedirect_AndZeroID(t *testing.T) {
+	ctx := context.Background()
+	headSHA := strings.Repeat("b", 40)
+
+	// 1. Cross-origin HTTPS -> HTTPS 307 redirect on POST MUST be rejected.
+	var externalHits int32
+	extTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&externalHits, 1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":999}`))
+	}))
+	defer extTLS.Close()
+
+	origTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost:
+			http.Redirect(w, r, extTLS.URL+"/stolen", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer origTLS.Close()
+
+	posterCross := &GitHubPoster{Token: "tok", APIBase: origTLS.URL, HTTPClient: origTLS.Client()}
+	if _, err := posterCross.PostReview(ctx, PostRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 72,
+		HeadSHA:  headSHA,
+		Mode:     config.AutoReviewModeComment,
+		Summary:  "Clean",
+	}); err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
+		t.Fatalf("expected cross-origin redirect rejection, got: %v", err)
+	}
+	if atomic.LoadInt32(&externalHits) != 0 {
+		t.Fatalf("expected 0 hits on external redirect host, got %d", externalHits)
+	}
+
+	// 2. Same-origin 302 redirect turning POST into GET 200 MUST be rejected.
+	var methodRedirectSrv *httptest.Server
+	methodRedirectSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/get-landing":
+			_, _ = w.Write([]byte(`{"id":123}`))
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost:
+			http.Redirect(w, r, methodRedirectSrv.URL+"/get-landing", http.StatusFound)
+		}
+	}))
+	defer methodRedirectSrv.Close()
+
+	posterMethod := &GitHubPoster{Token: "tok", APIBase: methodRedirectSrv.URL, HTTPClient: methodRedirectSrv.Client()}
+	if _, err := posterMethod.PostReview(ctx, PostRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 73,
+		HeadSHA:  headSHA,
+		Mode:     config.AutoReviewModeComment,
+		Summary:  "Clean",
+	}); err == nil || !strings.Contains(err.Error(), "redirected to GET") {
+		t.Fatalf("expected POST->GET redirect rejection, got: %v", err)
+	}
+
+	// 3. POST returning 200 OK with zero/missing id MUST be rejected on all 3 paths.
+	zeroIDSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/user" {
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+			return
+		}
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer zeroIDSrv.Close()
+
+	posterZero := &GitHubPoster{Token: "tok", APIBase: zeroIDSrv.URL, HTTPClient: zeroIDSrv.Client()}
+	if _, err := posterZero.PostReview(ctx, PostRequest{
+		Repo: "tree-db/demo", PRNumber: 74, HeadSHA: headSHA, Mode: config.AutoReviewModeComment, Summary: "Clean",
+	}); err == nil || !strings.Contains(err.Error(), "zero id") {
+		t.Fatalf("expected zero id error on clean comment POST, got: %v", err)
+	}
+	if _, err := posterZero.PostReview(ctx, PostRequest{
+		Repo: "tree-db/demo", PRNumber: 74, HeadSHA: headSHA, Mode: config.AutoReviewModeComment, Summary: "Bug",
+		Findings: []ReviewFinding{{Path: "a.go", Line: 1, Severity: "high", Title: "B", Body: "B"}},
+	}); err == nil || !strings.Contains(err.Error(), "zero id") {
+		t.Fatalf("expected zero id error on review POST, got: %v", err)
+	}
+}
+
+func TestParseRunnerOutput_SmallInvalidTrailingObjectDoesNotDisqualifyLargeReview(t *testing.T) {
+	bigBody := strings.Repeat("b", 2*1024*1024+256)
+	payload := []byte(fmt.Sprintf(
+		"Analysis:\n{\"summary\":\"Valid large review\",\"findings\":[{\"path\":\"a.go\",\"line\":1,\"severity\":\"high\",\"title\":\"Big\",\"body\":%q}]}\nNote: {\"findings\": invalid_json}",
+		bigBody,
+	))
+	out, err := ParseRunnerOutput(payload)
+	if err != nil || out.Summary != "Valid large review" || len(out.Findings) != 1 || len(out.Findings[0].Body) != len(bigBody) {
+		t.Fatalf("trailing small invalid object disqualified valid >2 MiB review: err=%v findings=%d", err, len(out.Findings))
+	}
+}
+
+func TestManager_StaleReconcileCAS_LiveRunningSkipsGitHub_ShortTimeoutLease_AndFailedReleaseRetry(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) Conditional stale reconciliation preserves StatusCompleted if owner finished
+	// while reconciler's HasPostedReview was in flight.
+	t.Run("StaleReconcileCASPreservesCompletedOwner", func(t *testing.T) {
+		fx := newTestGitFixture(t, 75)
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open store: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		t0 := time.Now().UTC().Add(-10 * time.Minute)
+		claim, err := store.TryClaim("tree-db/demo", 75, fx.HeadSHA, ClaimOptions{
+			BaseSHA: fx.BaseSHA,
+			Mode:    config.AutoReviewModeComment,
+			Timeout: time.Minute,
+			Now:     t0,
+		})
+		if err != nil || !claim.Claimed {
+			t.Fatalf("initial TryClaim: claim=%+v err=%v", claim, err)
+		}
+		staleOut, err := store.TryClaim("tree-db/demo", 75, fx.HeadSHA, ClaimOptions{
+			BaseSHA: fx.BaseSHA,
+			Mode:    config.AutoReviewModeComment,
+			Timeout: time.Minute,
+			Now:     time.Now().UTC(),
+		})
+		if err != nil || !staleOut.StaleReclaimed {
+			t.Fatalf("expected stale reclaim, got %+v err=%v", staleOut, err)
+		}
+
+		// Owner finishes and writes StatusCompleted + GitHubReviewID=777 while reconciler queries GitHub.
+		completedRec, err := store.MarkResult(claim.Record.ID, ResultUpdate{
+			Status:         StatusCompleted,
+			Mode:           config.AutoReviewModeComment,
+			FindingsCount:  1,
+			Findings:       []ReviewFinding{{Path: "added.go", Line: 5, Severity: "high", Title: "Bug", Body: "Details"}},
+			Summary:        "Owner finished",
+			GitHubReviewID: 777,
+			PostedURL:      "https://github.com/tree-db/demo/pull/75#pullrequestreview-777",
+		})
+		if err != nil {
+			t.Fatalf("MarkResult completed: %v", err)
+		}
+
+		got, reconciled, err := reconcileStaleClaimAsPosted(store, staleOut.Record, config.AutoReviewModeComment)
+		if err != nil {
+			t.Fatalf("reconcileStaleClaimAsPosted: %v", err)
+		}
+		if reconciled {
+			t.Fatalf("reconcileStaleClaimAsPosted must not overwrite completed owner record")
+		}
+		if got.Status != StatusCompleted || got.GitHubReviewID != 777 || got.Summary != completedRec.Summary {
+			t.Fatalf("completed record corrupted: %+v", got)
+		}
+		persisted, found, err := store.Get(claim.Record.ID)
+		if err != nil || !found || persisted.Status != StatusCompleted || persisted.GitHubReviewID != 777 {
+			t.Fatalf("persisted completed record corrupted: found=%v rec=%+v err=%v", found, persisted, err)
+		}
+	})
+
+	// (b) Fresh StatusRunning lookup returns immediately without calling GitHub (even if GitHub is 502).
+	t.Run("LiveRunningLookupSkipsGitHub", func(t *testing.T) {
+		fx := newTestGitFixture(t, 76)
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open store: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		if _, err := store.TryClaim("tree-db/demo", 76, fx.HeadSHA, ClaimOptions{
+			BaseSHA: fx.BaseSHA,
+			Mode:    config.AutoReviewModeComment,
+			Timeout: time.Minute,
+		}); err != nil {
+			t.Fatalf("TryClaim: %v", err)
+		}
+
+		var ghHits int32
+		srv502 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&ghHits, 1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer srv502.Close()
+
+		mgr, err := NewManager(ManagerConfig{
+			Store: store,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Mode:      config.AutoReviewModeComment,
+				Allowlist: []string{"tree-db/*"},
+			},
+			GitHubToken:      "tok",
+			GitHubAPIBase:    srv502.URL,
+			GitHubHTTPClient: srv502.Client(),
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				return fx.MirrorDir, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		rec, err := mgr.RunOnce(ctx, PRCandidate{Repo: "tree-db/demo", PRNumber: 76, BaseSHA: fx.BaseSHA, HeadSHA: fx.HeadSHA})
+		if err != nil || rec.Status != StatusRunning {
+			t.Fatalf("expected live running record without error, got rec=%+v err=%v", rec, err)
+		}
+		if atomic.LoadInt32(&ghHits) != 0 {
+			t.Fatalf("expected 0 GitHub HTTP calls for fresh running claim, got %d", ghHits)
+		}
+	})
+
+	// (c) Very short Timeout="10ms" uses compatible claim lease (>= 150ms) so live
+	// 40ms setup is NOT falsely marked StaleReclaimed at 30ms.
+	t.Run("ShortRunnerTimeoutUsesCompatibleClaimLease", func(t *testing.T) {
+		fx := newTestGitFixture(t, 77)
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open store: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		setupEntered := make(chan struct{})
+		releaseSetup := make(chan struct{})
+		mgr, err := NewManager(ManagerConfig{
+			Store: store,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Mode:      config.AutoReviewModeShadow,
+				Allowlist: []string{"tree-db/*"},
+				Timeout:   "10ms",
+			},
+			RepoDirResolver: func(context.Context, string) (string, error) {
+				close(setupEntered)
+				<-releaseSetup
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "ok"}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		cand := PRCandidate{Repo: "tree-db/demo", PRNumber: 77, BaseSHA: fx.BaseSHA, HeadSHA: fx.HeadSHA}
+		done := make(chan error, 1)
+		go func() {
+			_, e := mgr.RunOnce(context.Background(), cand)
+			done <- e
+		}()
+
+		<-setupEntered
+		time.Sleep(35 * time.Millisecond) // > 2 * 10ms, < 2 * minClaimLeaseTimeout (300ms)
+		concurrentRec, err := mgr.RunOnce(context.Background(), cand)
+		if err != nil {
+			t.Fatalf("concurrent RunOnce: %v", err)
+		}
+		if concurrentRec.StaleReclaimed || concurrentRec.Status != StatusRunning {
+			t.Fatalf("10ms runner timeout falsely stale-reclaimed live setup at 35ms: %+v", concurrentRec)
+		}
+		close(releaseSetup)
+		if err := <-done; err != nil {
+			t.Fatalf("first RunOnce: %v", err)
+		}
+	})
+
+	// (d) Failed claim release on cancellation surfaces both context.Canceled and
+	// the release error, and automatically retries release on the next live RunOnce.
+	t.Run("FailedClaimReleaseSurfacesErrorAndRetriesOnNextRun", func(t *testing.T) {
+		fx := newTestGitFixture(t, 78)
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatalf("Open store: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		origSync := store.syncDurable
+		var failNextFlush atomic.Bool
+		store.syncDurable = func() error {
+			if failNextFlush.CompareAndSwap(true, false) {
+				return errors.New("injected transient flush failure")
+			}
+			return origSync()
+		}
+
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		var resolverCalls int32
+		mgr, err := NewManager(ManagerConfig{
+			Store: store,
+			Config: config.AutoReviewConfig{
+				Enabled:   true,
+				Mode:      config.AutoReviewModeShadow,
+				Allowlist: []string{"tree-db/*"},
+			},
+			RepoDirResolver: func(rctx context.Context, _ string) (string, error) {
+				if atomic.AddInt32(&resolverCalls, 1) == 1 {
+					failNextFlush.Store(true)
+					cancel()
+					return "", rctx.Err()
+				}
+				return fx.MirrorDir, nil
+			},
+			Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+				return ReviewOutput{Summary: "Recovered after failed release"}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		cand := PRCandidate{Repo: "tree-db/demo", PRNumber: 78, BaseSHA: fx.BaseSHA, HeadSHA: fx.HeadSHA}
+		_, err = mgr.RunOnce(cancelCtx, cand)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected errors.Is(err, context.Canceled), got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "injected transient flush failure") {
+			t.Fatalf("expected release error propagated alongside context.Canceled, got: %v", err)
+		}
+
+		// Next live RunOnce retries pending release and completes cleanly.
+		rec, err := mgr.RunOnce(context.Background(), cand)
+		if err != nil || rec.Status != StatusShadow || rec.Summary != "Recovered after failed release" {
+			t.Fatalf("expected retry after failed release to succeed, got rec=%+v err=%v", rec, err)
+		}
+	})
+}

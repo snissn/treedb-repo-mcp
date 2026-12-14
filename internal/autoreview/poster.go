@@ -39,6 +39,12 @@ const (
 // no review exists or trusting arbitrary commenters.
 var ErrUntrustedPosterIdentity = errors.New("autoreview: cannot verify trusted GitHub poster identity (configure TrustedAuthors)")
 
+// ErrDedupPaginationExhausted is returned by HasPostedReview when the bounded
+// MaxPages budget is reached while GitHub still advertises a next page.
+// Callers must fail closed rather than treating an incomplete scan as proof
+// that no review exists.
+var ErrDedupPaginationExhausted = errors.New("autoreview: github dedup pagination limit reached before exhausting pages")
+
 // GitHubAPIError represents a non-2xx GitHub REST API response.
 type GitHubAPIError struct {
 	Method     string
@@ -445,22 +451,23 @@ func (p *GitHubPoster) newRequest(ctx context.Context, method, rawURL string, bo
 
 func (p *GitHubPoster) clientForRequest(hasToken bool) *http.Client {
 	base := p.httpClient()
-	if !hasToken {
-		return base
-	}
+	originU, originErr := url.Parse(p.apiBase())
 	copied := *base
 	origCheck := base.CheckRedirect
 	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
-			target := ""
-			if req.URL != nil {
-				target = sanitizeURLForErr(req.URL.String())
-			}
+		target := ""
+		if req.URL != nil {
+			target = sanitizeURLForErr(req.URL.String())
+		}
+		if hasToken && (req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https")) {
 			return fmt.Errorf("autoreview: refusing to follow non-HTTPS redirect to %q with GitHub token", target)
 		}
-		// Defense-in-depth: strip Authorization if a redirect changes host.
-		if len(via) > 0 && via[0].URL != nil && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-			req.Header.Del("Authorization")
+		// Never follow redirects off the configured API origin (prevents 307/308
+		// POST redirects from resending review bodies or tokens to unchecked origins).
+		if originErr != nil || req.URL == nil ||
+			!strings.EqualFold(req.URL.Scheme, originU.Scheme) ||
+			!strings.EqualFold(req.URL.Host, originU.Host) {
+			return fmt.Errorf("autoreview: refusing to follow cross-origin redirect to %q", target)
 		}
 		if origCheck != nil {
 			return origCheck(req, via)
@@ -484,6 +491,9 @@ func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payloa
 		return nil, nil, 0, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.Request != nil && resp.Request.Method != method {
+		return nil, resp.Header, resp.StatusCode, fmt.Errorf("autoreview: github %s %s was redirected to %s", method, sanitizeURLForErr(rawURL), resp.Request.Method)
+	}
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
 	if err != nil {
@@ -735,6 +745,9 @@ func (p *GitHubPoster) scanPaginatedEndpointForMarker(ctx context.Context, start
 		}
 		nextURL = parseLinkNext(hdr.Get("Link"), baseOrigin)
 	}
+	if nextURL != "" {
+		return false, fmt.Errorf("%w: %s (max_pages=%d)", ErrDedupPaginationExhausted, sanitizeURLForErr(startURL), maxPages)
+	}
 	return false, nil
 }
 
@@ -829,6 +842,9 @@ func (p *GitHubPoster) PostReview(ctx context.Context, req PostRequest) (PostRes
 			return baseRes, postErr
 		}
 		id, htmlURL := decodeGitHubPostedResponse(raw)
+		if id <= 0 {
+			return baseRes, fmt.Errorf("autoreview: github issue comment POST %s returned zero id", sanitizeURLForErr(endpoint))
+		}
 		baseRes.GitHubCommentID = id
 		baseRes.PostedURL = htmlURL
 		baseRes.InlineCount = 0
@@ -867,6 +883,9 @@ func (p *GitHubPoster) PostReview(ctx context.Context, req PostRequest) (PostRes
 				return baseRes, fbErr
 			}
 			id, htmlURL := decodeGitHubPostedResponse(fbRaw)
+			if id <= 0 {
+				return baseRes, fmt.Errorf("autoreview: github fallback review POST %s returned zero id", sanitizeURLForErr(reviewURL))
+			}
 			baseRes.GitHubReviewID = id
 			baseRes.PostedURL = htmlURL
 			baseRes.InlineCount = 0
@@ -877,6 +896,9 @@ func (p *GitHubPoster) PostReview(ctx context.Context, req PostRequest) (PostRes
 	}
 
 	id, htmlURL := decodeGitHubPostedResponse(raw)
+	if id <= 0 {
+		return baseRes, fmt.Errorf("autoreview: github review POST %s returned zero id", sanitizeURLForErr(reviewURL))
+	}
 	baseRes.GitHubReviewID = id
 	baseRes.PostedURL = htmlURL
 	return baseRes, nil
