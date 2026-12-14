@@ -304,6 +304,27 @@ func (c *ControlStore) Coord() *coord.Service {
 	return c.coord
 }
 
+// CollectionManager returns the underlying TreeDB CollectionManager for control.db
+// so sibling control-plane stores (such as auto-review state) can attach without
+// opening a second read-write handle on control.db.
+func (c *ControlStore) CollectionManager() *collections.CollectionManager {
+	if c == nil {
+		return nil
+	}
+	return c.manager
+}
+
+// WriteMutex returns ControlStore's writer-only RWMutex fence so attached
+// control-plane collections acquire RLock around mutations while CompactIfNeeded
+// holds Lock (matching coord.Service.SetWriteFence). Callers MUST release RLock
+// before invoking SyncDurable.
+func (c *ControlStore) WriteMutex() *sync.RWMutex {
+	if c == nil {
+		return nil
+	}
+	return &c.writeMu
+}
+
 // SetRepoCanonicalizer registers a thread-safe repository canonicalizer on
 // ControlStore and propagates it to the embedded coord.Service if present.
 func (c *ControlStore) SetRepoCanonicalizer(fn func(string) string) {
@@ -1215,21 +1236,21 @@ func (c *ControlStore) RecordTurn(_ context.Context, in TurnInput) (TurnRecord, 
 
 	if coordSvc != nil {
 		coordSvc.TouchPresencePassive(coord.TouchPresenceInput{
-			AgentID:     rec.AgentID,
-			SessionID:   rec.SessionID,
-			Host:        rec.Host,
-			Repo:        rec.Repo,
-			Branch:      rec.Branch,
-			TaskRef:     rec.TaskRef,
-			Status:      rec.Status,
-			Summary:     rec.Summary,
-			Lane:        rec.Lane,
-			CurrentWork: rec.CurrentWork,
+			AgentID:      rec.AgentID,
+			SessionID:    rec.SessionID,
+			Host:         rec.Host,
+			Repo:         rec.Repo,
+			Branch:       rec.Branch,
+			TaskRef:      rec.TaskRef,
+			Status:       rec.Status,
+			Summary:      rec.Summary,
+			Lane:         rec.Lane,
+			CurrentWork:  rec.CurrentWork,
 			WorkSummary:  rec.WorkSummary,
 			NextSteps:    rec.NextSteps,
 			NextStepsSet: in.NextStepsSet || (in.NextSteps != nil),
 			LastTool:     "register_turn",
-			IncTurns:    true,
+			IncTurns:     true,
 		})
 	}
 	return rec, nil
