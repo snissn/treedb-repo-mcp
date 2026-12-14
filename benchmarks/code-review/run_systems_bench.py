@@ -455,48 +455,57 @@ def run_treedb_review_query(
     else:
         changed_files, hunks = extract_diff_changed_files_and_hunks(repo_dir, base_sha, head_sha)
         changed_set = set(changed_files)
+        changed_code_spans: list[dict[str, Any]] = []
+        covered_by_body: dict[str, list[tuple[int, int]]] = {}
         if changed_files:
-            outlines, nbytes = client.call_tool(
-                "find_symbol", {"paths": changed_files[:8], "include_body": True, "ref": head_sha}
-            )
-            total_bytes += nbytes
-            ok, err = verify_snapshot_no_drift(outlines, head_sha)
-            if not ok:
-                drift_failures += 1
-                drift_errors.append(f"find_symbol: {err}")
-            changed_code_spans: list[dict[str, Any]] = []
-            covered_by_body: dict[str, list[tuple[int, int]]] = {}
-            for hit in outlines.get("hits") or outlines.get("symbols") or []:
-                kind = str(hit.get("kind") or "").lower()
-                name = str(hit.get("name") or "")
-                path = str(hit.get("path") or "")
-                sline = int(hit.get("start_line") or hit.get("line") or 0)
-                eline = int(hit.get("end_line") or sline)
-                body = str(hit.get("body") or "")
-                if body and path and sline > 0:
-                    body_end = sline + max(1, len(body.splitlines())) - 1
-                    covered_by_body.setdefault(path, []).append((sline, body_end))
-                if not name or (kind and kind not in {"function", "method", "func"}):
-                    continue
-                ranges = hunks.get(path) or []
-                if not ranges or any(not (eline < rs or sline > re_) for rs, re_ in ranges):
-                    if name not in symbols_used:
-                        symbols_used.append(name)
+            for idx in range(0, len(changed_files), 8):
+                batch_paths = changed_files[idx : idx + 8]
+                outlines, nbytes = client.call_tool(
+                    "find_symbol", {"paths": batch_paths, "include_body": True, "ref": head_sha}
+                )
+                total_bytes += nbytes
+                ok, err = verify_snapshot_no_drift(outlines, head_sha)
+                if not ok:
+                    drift_failures += 1
+                    drift_errors.append(f"find_symbol: {err}")
+                for hit in outlines.get("hits") or outlines.get("symbols") or []:
+                    kind = str(hit.get("kind") or "").lower()
+                    name = str(hit.get("name") or "")
+                    path = str(hit.get("path") or "")
+                    sline = int(hit.get("start_line") or hit.get("line") or 0)
+                    eline = int(hit.get("end_line") or sline)
+                    body = str(hit.get("body") or "")
+                    if body and path and sline > 0:
+                        body_end = sline + max(1, len(body.splitlines())) - 1
+                        covered_by_body.setdefault(path, []).append((sline, body_end))
+                    if not name or (kind and kind not in {"function", "method", "func"}):
+                        continue
+                    ranges = hunks.get(path) or []
+                    if not ranges or any(not (eline < rs or sline > re_) for rs, re_ in ranges):
+                        if name not in symbols_used:
+                            symbols_used.append(name)
 
-            # Fetch tight hunk windows for any changed hunk not fully covered by a returned symbol body.
-            for path in changed_files[:8]:
+            # Fetch tight hunk windows (split into <=100-line chunks so get_file_context's
+            # 120-line clamp never truncates long hunks) for every changed hunk not covered
+            # by a returned symbol body.
+            for path in changed_files:
                 cov = covered_by_body.get(path) or []
                 for rs, re_ in hunks.get(path) or []:
                     if any(cs <= rs and ce >= re_ for cs, ce in cov):
                         continue
-                    if len(changed_code_spans) < 8:
+                    win_start = max(1, rs - 5)
+                    win_end = re_ + 5
+                    cur = win_start
+                    while cur <= win_end:
+                        chunk_end = min(win_end, cur + 99)
                         changed_code_spans.append(
                             {
                                 "path": path,
-                                "start_line": max(1, rs - 5),
-                                "end_line": re_ + 5,
+                                "start_line": cur,
+                                "end_line": chunk_end,
                             }
                         )
+                        cur = chunk_end + 1
 
         caller_spans = []
         seen_caller_files = set()
@@ -548,10 +557,10 @@ def run_treedb_review_query(
                 drift_failures += 1
                 drift_errors.append(f"memory_pack: {err}")
 
-        fetch_spans = (changed_code_spans if changed_files else []) + caller_spans
-        if fetch_spans:
+        fetch_spans = changed_code_spans + caller_spans
+        for idx in range(0, len(fetch_spans), 8):
             ctx_resp, ctx_bytes = client.call_tool(
-                "get_file_context", {"paths": fetch_spans, "ref": head_sha}
+                "get_file_context", {"paths": fetch_spans[idx : idx + 8], "ref": head_sha}
             )
             total_bytes += ctx_bytes
             ok, err = verify_snapshot_no_drift(ctx_resp, head_sha)
@@ -669,19 +678,15 @@ def benchmark_repo(
 
     resolved_base = run_git(repo_dir, "rev-parse", f"{base_sha}^{{commit}}").strip()
     resolved_heads = [run_git(repo_dir, "rev-parse", f"{h}^{{commit}}").strip() for h in head_shas]
-    current_head = run_git(repo_dir, "rev-parse", "HEAD").strip()
 
     with tempfile.TemporaryDirectory(prefix="treedb_review_sysbench_") as td:
         td_path = Path(td)
         data_dir = td_path / "base-db"
-        pinned_wt: Path | None = None
-        daemon_repo = repo_dir
-        if current_head.lower() != resolved_base.lower():
-            # Pin the indexed checkout to resolved_base via a detached temporary worktree so
-            # sync_base() always indexes the exact base commit without mutating repo_dir.
-            pinned_wt = td_path / "base-worktree"
-            run_git(repo_dir, "worktree", "add", "--detach", str(pinned_wt), resolved_base)
-            daemon_repo = pinned_wt
+        # Always pin the indexed checkout to a clean detached worktree at resolved_base
+        # so SyncRepo records WorkingTreeClean=true even if repo_dir has uncommitted edits.
+        pinned_wt = td_path / "base-worktree"
+        run_git(repo_dir, "worktree", "add", "--detach", str(pinned_wt), resolved_base)
+        daemon_repo = pinned_wt
 
         daemon = TreeDBDaemon(treedb_bin, daemon_repo, data_dir)
         try:
