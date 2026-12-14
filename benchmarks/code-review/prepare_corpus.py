@@ -68,6 +68,7 @@ REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 WS_RUN_RE = re.compile(r"\s+")
 JSON_ESCAPE_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})')
+JSON_TRAILING_UNICODE_RE = re.compile(r"u[0-9a-fA-F]{0,3}$")
 _JSON_SIMPLE_ESCAPES = {
     '\\"': '"',
     "\\\\": "\\",
@@ -363,17 +364,35 @@ def _scan_stream_for_needles(
                 text_window[-text_overlap:] if len(text_window) > text_overlap else text_window
             )
 
-        # Also scan JSON-unescaped text (handling \n, \t, \", \\, \uXXXX split across chunks)
+        # Also scan JSON-unescaped text (preserving complete \", \n, \\, \uXXXX across chunks)
         raw_for_unesc = pending_esc + decoded
         if not raw_for_unesc:
             return None
-        if not final and len(raw_for_unesc) > 5:
-            process_part, pending_esc = raw_for_unesc[:-5], raw_for_unesc[-5:]
-        elif not final:
-            pending_esc = raw_for_unesc
-            return None
-        else:
+        if final:
             process_part, pending_esc = raw_for_unesc, ""
+        else:
+            def _count_preceding_backslashes(s: str, end_idx: int) -> int:
+                n = 0
+                i = end_idx - 1
+                while i >= 0 and s[i] == "\\":
+                    n += 1
+                    i -= 1
+                return n
+
+            bs_count = _count_preceding_backslashes(raw_for_unesc, len(raw_for_unesc))
+            if bs_count % 2 == 1:
+                process_part, pending_esc = raw_for_unesc[:-1], raw_for_unesc[-1:]
+            else:
+                m_uni = JSON_TRAILING_UNICODE_RE.search(raw_for_unesc[-4:])
+                if m_uni:
+                    u_pos = len(raw_for_unesc) - len(m_uni.group(0))
+                    if _count_preceding_backslashes(raw_for_unesc, u_pos) % 2 == 1:
+                        cut = u_pos - 1
+                        process_part, pending_esc = raw_for_unesc[:cut], raw_for_unesc[cut:]
+                    else:
+                        process_part, pending_esc = raw_for_unesc, ""
+                else:
+                    process_part, pending_esc = raw_for_unesc, ""
 
         unesc = JSON_ESCAPE_RE.sub(_decode_json_escape, process_part)
         unesc_norm = WS_RUN_RE.sub(" ", unesc).lower()

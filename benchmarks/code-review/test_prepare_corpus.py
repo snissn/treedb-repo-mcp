@@ -936,18 +936,34 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             assert hit_nbsp is not None
             self.assertEqual(hit_nbsp[0], "golden_comment[0]")
 
-            # 1c. JSON-escaped quotes/newlines/tabs in .json file are caught in streaming scan
-            json_leak = tmp_path / "leaked_review.json"
+            # 1c. JSON-escaped quotes/newlines/tabs in .json file are caught across every boundary offset
             quoted_comment = 'BuggyFeature uses "n - 1" instead of\n"n + 1"\tacross callers in feature.go.'
-            json_leak.write_text(
-                json.dumps({"body": quoted_comment}),
-                encoding="utf-8",
-            )
             quoted_needles = [("golden_comment[0]", pc._normalize_ws(quoted_comment))]
-            hit_json, _ = pc._scan_file_for_needles(json_leak, [], quoted_needles, chunk_size=32)
-            self.assertIsNotNone(hit_json)
-            assert hit_json is not None
-            self.assertEqual(hit_json[0], "golden_comment[0]")
+            encoded_body = json.dumps(quoted_comment)[1:-1]  # contains \" and \n and \t
+            first_bs = encoded_body.index('\\"')
+            for cut_offset in (64 - 5, 64 - 1, 64 - 6):
+                pad_len = cut_offset - first_bs
+                self.assertGreater(pad_len, 0)
+                json_leak = tmp_path / f"leaked_review_{cut_offset}.json"
+                raw_json = ("x" * pad_len) + encoded_body + " trailing"
+                self.assertEqual(raw_json[cut_offset : cut_offset + 2], '\\"')
+                json_leak.write_text(raw_json, encoding="utf-8")
+                hit_json, _ = pc._scan_file_for_needles(json_leak, [], quoted_needles, chunk_size=64)
+                self.assertIsNotNone(hit_json, f"missed JSON escape at cut_offset={cut_offset}")
+                assert hit_json is not None
+                self.assertEqual(hit_json[0], "golden_comment[0]")
+
+            # Split \u0022 escape across chunk boundary is also decoded intact
+            uni_body = encoded_body.replace('\\"', "\\u0022")
+            first_u = uni_body.index("\\u0022")
+            uni_leak = tmp_path / "leaked_review_unicode.json"
+            uni_raw = ("x" * (64 - 3 - first_u)) + uni_body
+            self.assertEqual(uni_raw[61:67], "\\u0022")
+            uni_leak.write_text(uni_raw, encoding="utf-8")
+            hit_uni, _ = pc._scan_file_for_needles(uni_leak, [], quoted_needles, chunk_size=64)
+            self.assertIsNotNone(hit_uni)
+            assert hit_uni is not None
+            self.assertEqual(hit_uni[0], "golden_comment[0]")
 
             # 2. Non-UTF-8 (ISO-8859-1) commit message does not break _raw_commit_parents
             legacy_repo = tmp_path / "legacy_repo"
