@@ -152,7 +152,11 @@ def extract_diff_changed_files_and_hunks(
     hunk_re = re.compile(r"\+(\d+)(?:,(\d+))?")
     for line in diff_u0.splitlines():
         if line.startswith("+++ b/"):
-            cur_file = line[6:]
+            # Git appends a trailing tab to patch filenames containing spaces.
+            cur_file = line[6:].rstrip("\t")
+        elif line.startswith('+++ "b/'):
+            # Fallback unquoting if a filename contains control chars/escapes.
+            cur_file = line[7:].rstrip("\t").rstrip('"')
         elif line.startswith("+++ /dev/null"):
             cur_file = None
         elif cur_file and line.startswith("@@ "):
@@ -409,6 +413,27 @@ def run_naive_baseline_for_pr(
     }
 
 
+def _git_fallback_bytes_for_context_errors(
+    repo_dir: Path, ref_sha: str, ctx_resp: dict[str, Any]
+) -> int:
+    """When get_file_context omits excluded files (e.g. .json/.lock), add bounded Git fallback bytes."""
+    extra = 0
+    for fobj in ctx_resp.get("files") or []:
+        if not isinstance(fobj, dict) or not fobj.get("error"):
+            continue
+        p = str(fobj.get("path") or "").strip()
+        if not p:
+            continue
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "show", f"{ref_sha}:{p}"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            extra += len(proc.stdout)
+    return extra
+
+
 def run_treedb_review_query(
     client: MCPClient,
     repo_dir: Path,
@@ -587,7 +612,7 @@ def run_treedb_review_query(
             ctx_resp, ctx_bytes = client.call_tool(
                 "get_file_context", {"paths": fetch_spans[idx : idx + 8], "ref": head_sha}
             )
-            total_bytes += ctx_bytes
+            total_bytes += ctx_bytes + _git_fallback_bytes_for_context_errors(repo_dir, head_sha, ctx_resp)
             ok, err = verify_snapshot_no_drift(ctx_resp, head_sha)
             if not ok:
                 drift_failures += 1
@@ -599,7 +624,7 @@ def run_treedb_review_query(
             del_resp, del_bytes = client.call_tool(
                 "get_file_context", {"paths": del_batch, "ref": base_sha}
             )
-            total_bytes += del_bytes
+            total_bytes += del_bytes + _git_fallback_bytes_for_context_errors(repo_dir, base_sha, del_resp)
             ok, err = verify_snapshot_no_drift(del_resp, base_sha)
             if not ok:
                 drift_failures += 1
