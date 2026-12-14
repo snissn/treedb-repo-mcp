@@ -21,6 +21,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +73,30 @@ Follow this high-SNR, commit-exact review workflow:
 4. **High-SNR Bar:** Report ONLY verified correctness, security, concurrency, data, API contract, or material test-gap defects with exact verified `file:line` at `<HEAD_SHA>`. Return `"findings": []` on clean PRs."""
 
 MAX_DIFF_BYTES = 64 * 1024
+
+VALID_ARMS = {
+    "arm0_diff_only",
+    "arm1_vanilla_agent",
+    "arm2_treedb_base",
+    "arm3_treedb_skill",
+    "arm4_treedb_review_v2",
+    "arm5_review_memory",
+    "arm5_static_claude_md",
+}
+
+TREEDB_ARMS = {
+    "arm2_treedb_base",
+    "arm3_treedb_skill",
+    "arm4_treedb_review_v2",
+    "arm5_review_memory",
+    "arm5_static_claude_md",
+}
+
+V2_REVIEW_ARMS = {
+    "arm4_treedb_review_v2",
+    "arm5_review_memory",
+    "arm5_static_claude_md",
+}
 
 
 def pick_free_port() -> int:
@@ -296,7 +322,7 @@ def build_review_prompt(task: dict[str, Any], arm: str, diff_text: str) -> str:
         )
     elif arm == "arm3_treedb_skill":
         skill = "\n" + SKILL_REVIEW_LEGACY.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
-    elif arm in {"arm4_treedb_review_v2", "arm5_review_memory"}:
+    elif arm in V2_REVIEW_ARMS:
         skill = "\n" + SKILL_REVIEW_V2.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
 
     static_rules_block = ""
@@ -454,17 +480,23 @@ def run_backend_cli(
             mcp_url=mcp_url,
             mcp_profile=mcp_profile,
         )
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(run_cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(run_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
+            stdout, stderr = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
             wall = time.perf_counter() - t0
             return {
                 "ok": False,
@@ -479,19 +511,19 @@ def run_backend_cli(
             if proc.returncode != 0:
                 return {
                     "ok": False,
-                    "error": f"agy rc={proc.returncode}: {proc.stderr[-400:]}",
-                    "raw_text": proc.stdout,
+                    "error": f"agy rc={proc.returncode}: {stderr[-400:]}",
+                    "raw_text": stdout,
                     "wall_seconds": round(wall, 2),
                     "total_tokens": 0,
                     "num_turns": 0,
                 }
             try:
-                outer = json.loads(proc.stdout)
+                outer = json.loads(stdout)
             except json.JSONDecodeError as exc:
                 return {
                     "ok": False,
                     "error": f"agy invalid JSON stdout: {exc}",
-                    "raw_text": proc.stdout,
+                    "raw_text": stdout,
                     "wall_seconds": round(wall, 2),
                     "total_tokens": 0,
                     "num_turns": 0,
@@ -513,19 +545,19 @@ def run_backend_cli(
             if proc.returncode != 0:
                 return {
                     "ok": False,
-                    "error": f"claude rc={proc.returncode}: {proc.stderr[-400:]}",
-                    "raw_text": proc.stdout,
+                    "error": f"claude rc={proc.returncode}: {stderr[-400:]}",
+                    "raw_text": stdout,
                     "wall_seconds": round(wall, 2),
                     "total_tokens": 0,
                     "num_turns": 0,
                 }
             try:
-                outer = json.loads(proc.stdout)
+                outer = json.loads(stdout)
             except json.JSONDecodeError as exc:
                 return {
                     "ok": False,
                     "error": f"claude invalid JSON stdout: {exc}",
-                    "raw_text": proc.stdout,
+                    "raw_text": stdout,
                     "wall_seconds": round(wall, 2),
                     "total_tokens": 0,
                     "num_turns": 0,
@@ -551,7 +583,14 @@ def run_backend_cli(
         raise ValueError(f"unsupported backend: {backend}")
 
 
-def write_atif_trajectory(traj_dir: Path, arm: str, task_id: str, trial: dict[str, Any]) -> str:
+def write_atif_trajectory(
+    traj_dir: Path,
+    arm: str,
+    task_id: str,
+    trial: dict[str, Any],
+    prompt_text: str = "",
+    raw_response: str = "",
+) -> str:
     traj_dir.mkdir(parents=True, exist_ok=True)
     safe_id = task_id.replace("/", "__").replace("#", "_")
     backend_slug = str(trial.get("backend") or "unknown").replace("/", "_")
@@ -559,17 +598,46 @@ def write_atif_trajectory(traj_dir: Path, arm: str, task_id: str, trial: dict[st
     out_path = traj_dir / f"{arm}__{backend_slug}__{model_slug}__{safe_id}.atif.json"
     atif = {
         "schema_version": "ATIF-v1.6",
-        "task_id": task_id,
-        "arm": arm,
-        "backend": trial.get("backend"),
-        "model": trial.get("model"),
-        "wall_seconds": trial.get("wall_seconds"),
-        "num_turns": trial.get("num_turns"),
-        "total_tokens": trial.get("total_tokens"),
-        "findings_count": len(trial.get("findings") or []),
-        "grounded_citation_rate": (trial.get("citation_check") or {}).get("grounded_citation_rate"),
-        "ok": trial.get("ok"),
-        "error": trial.get("error", ""),
+        "session_id": str(uuid.uuid4()),
+        "agent": {
+            "name": str(trial.get("backend") or "unknown"),
+            "version": "cli",
+            "model_name": str(trial.get("model") or "default"),
+            "extra": {"arm": arm, "treedb_bin": trial.get("treedb_bin", "")},
+        },
+        "steps": [
+            {
+                "step_id": 1,
+                "source": "user",
+                "message": prompt_text,
+            },
+            {
+                "step_id": 2,
+                "source": "agent",
+                "message": raw_response,
+                "metrics": {
+                    "prompt_tokens": int(trial.get("input_tokens") or 0),
+                    "completion_tokens": int(trial.get("output_tokens") or 0),
+                    "cost_usd": float(trial.get("cost_usd") or 0.0),
+                },
+            },
+        ],
+        "final_metrics": {
+            "total_prompt_tokens": int(trial.get("input_tokens") or 0),
+            "total_completion_tokens": int(trial.get("output_tokens") or 0),
+            "total_tokens": int(trial.get("total_tokens") or 0),
+            "total_cost_usd": float(trial.get("cost_usd") or 0.0),
+            "total_steps": int(trial.get("num_turns") or 1),
+            "wall_seconds": float(trial.get("wall_seconds") or 0.0),
+        },
+        "extra": {
+            "task_id": task_id,
+            "arm": arm,
+            "findings_count": len(trial.get("findings") or []),
+            "grounded_citation_rate": (trial.get("citation_check") or {}).get("grounded_citation_rate"),
+            "ok": trial.get("ok"),
+            "error": trial.get("error", ""),
+        },
     }
     out_path.write_text(json.dumps(atif, indent=2) + "\n", encoding="utf-8")
     return str(out_path)
@@ -629,6 +697,16 @@ def create_cutoff_repo(
     )
 
 
+def treedb_bin_fingerprint(treedb_bin: str) -> str:
+    resolved = shutil.which(treedb_bin) or treedb_bin
+    p = Path(resolved)
+    try:
+        st = p.stat()
+        return f"{p.resolve()}:{st.st_size}:{int(st.st_mtime)}"
+    except OSError:
+        return str(resolved)
+
+
 def trial_matches_resume_identity(
     cached_trial: dict[str, Any],
     *,
@@ -636,6 +714,7 @@ def trial_matches_resume_identity(
     task: dict[str, Any],
     backend: str,
     model: str,
+    treedb_bin: str = "",
 ) -> bool:
     """Return True only if a cached trial succeeded under the exact same experiment identity."""
     if not cached_trial.get("ok"):
@@ -646,6 +725,9 @@ def trial_matches_resume_identity(
         return False
     if (cached_trial.get("model") or "") != (model or ""):
         return False
+    if arm in TREEDB_ARMS and treedb_bin:
+        if cached_trial.get("treedb_bin_fp") != treedb_bin_fingerprint(treedb_bin):
+            return False
     ct = cached_trial.get("task") or {}
     return json.dumps(ct, sort_keys=True) == json.dumps(task, sort_keys=True)
 
@@ -695,7 +777,7 @@ def run_single_trial(
         mcp_url = ""
         mcp_profile = ""
         try:
-            if arm in {"arm2_treedb_base", "arm3_treedb_skill", "arm4_treedb_review_v2", "arm5_review_memory"}:
+            if arm in TREEDB_ARMS:
                 base_wt = td_path / "base_wt"
                 base_commits = [base_sha, head_sha]
                 if arm == "arm5_review_memory":
@@ -705,13 +787,13 @@ def run_single_trial(
                             base_commits.append(lsha)
                 create_cutoff_repo(src_repo, base_wt, base_commits, checkout_sha=base_sha)
                 idx_dir = td_path / "treedb-idx"
-                want_profile = "review" if arm in {"arm4_treedb_review_v2", "arm5_review_memory"} else "code"
+                want_profile = "review" if arm in V2_REVIEW_ARMS else "code"
                 # Start on full profile for v2/memory arms so we can probe capabilities and seed memories
                 # via memory_retain, then restrict agent requests via ?profile=review / X-TreeDB-Profile.
-                server_profile = "" if arm in {"arm4_treedb_review_v2", "arm5_review_memory"} else want_profile
+                server_profile = "" if arm in V2_REVIEW_ARMS else want_profile
                 daemon = LocalReviewMCPDaemon(treedb_bin, base_wt, idx_dir, profile=want_profile)
                 daemon.start(server_profile=server_profile)
-                if arm in {"arm4_treedb_review_v2", "arm5_review_memory"}:
+                if arm in V2_REVIEW_ARMS:
                     daemon.assert_review_v2_capabilities()
                 if arm == "arm5_review_memory" and task.get("memories"):
                     daemon.seed_memories(task["memories"])
@@ -743,7 +825,7 @@ def run_single_trial(
             trial_err = "empty review response"
             findings: list[dict[str, Any]] = []
             citation_check = {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0}
-        elif trial_ok and (parsed.get("_parse_error") or not isinstance(parsed.get("findings"), list)):
+        elif trial_ok and (parsed.get("_parse_error") or not jg.validate_findings_structure(parsed)):
             trial_ok = False
             trial_err = "malformed review JSON response"
             findings = []
@@ -757,6 +839,8 @@ def run_single_trial(
             "arm": arm,
             "backend": backend,
             "model": model,
+            "treedb_bin": treedb_bin if arm in TREEDB_ARMS else "",
+            "treedb_bin_fp": treedb_bin_fingerprint(treedb_bin) if arm in TREEDB_ARMS else "",
             "ok": trial_ok,
             "error": trial_err,
             "summary": str(parsed.get("summary") or "") if trial_ok else "",
@@ -769,7 +853,9 @@ def run_single_trial(
             "num_turns": res.get("num_turns", 0),
             "cost_usd": res.get("cost_usd", 0.0),
         }
-        trial["atif_path"] = write_atif_trajectory(traj_dir, arm, task["task_id"], trial)
+        trial["atif_path"] = write_atif_trajectory(
+            traj_dir, arm, task["task_id"], trial, prompt_text=prompt, raw_response=raw_text
+        )
         return trial
 
 
@@ -801,6 +887,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit > 0:
         tasks = tasks[: args.limit]
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    unknown_arms = [a for a in arms if a not in VALID_ARMS]
+    if not arms or unknown_arms:
+        raise SystemExit(
+            f"ERROR: invalid --arms {unknown_arms!r}; valid arms: {', '.join(sorted(VALID_ARMS))}"
+        )
 
     out_path = Path(args.out)
     existing: dict[str, dict[str, dict[str, Any]]] = {}
@@ -832,7 +923,12 @@ def main(argv: list[str] | None = None) -> int:
             tid = task["task_id"]
             cached = existing.get(arm, {}).get(tid)
             if cached is not None and trial_matches_resume_identity(
-                cached, arm=arm, task=task, backend=args.backend, model=args.model
+                cached,
+                arm=arm,
+                task=task,
+                backend=args.backend,
+                model=args.model,
+                treedb_bin=args.treedb_bin,
             ):
                 results_by_arm[arm].append(cached)
             else:

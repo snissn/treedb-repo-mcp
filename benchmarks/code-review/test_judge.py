@@ -359,7 +359,13 @@ class TestBackendIsolation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             repo_dir = Path(td)
-            with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["agy"], timeout=5)):
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 999999
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd=["agy"], timeout=5),
+                ("", ""),
+            ]
+            with mock.patch("subprocess.Popen", return_value=fake_proc), mock.patch("os.killpg") as killpg_mock:
                 res = rre.run_backend_cli(
                     backend="agy",
                     model="",
@@ -368,6 +374,7 @@ class TestBackendIsolation(unittest.TestCase):
                     prompt="review",
                     timeout_s=5,
                 )
+            killpg_mock.assert_called_once()
             self.assertFalse(res["ok"])
             self.assertIn("timed out", res["error"])
             self.assertEqual(res["total_tokens"], 0)
@@ -453,6 +460,28 @@ class TestBackendIsolation(unittest.TestCase):
         )
         self.assertEqual(res["by_judge"]["ok_judge"]["strict"]["recall"], 1.0)
         self.assertIn("bad_judge", res["judge_errors"])
+        # Malformed findings list elements rejected; bool/float line numbers rejected.
+        self.assertFalse(jg.validate_findings_structure({"findings": [42]}))
+        self.assertTrue(jg.validate_findings_structure({"findings": []}))
+        norm_bad_lines = jg.normalize_findings(
+            {"findings": [{"file": "a.go", "line": True, "title": "t", "explanation": "e"}, {"file": "a.go", "line": 1.9, "title": "t2", "explanation": "e2"}]}
+        )
+        self.assertEqual([f["line"] for f in norm_bad_lines], [0, 0])
+        # ATIF v1.6 includes session_id, agent, steps, and final_metrics.
+        with tempfile.TemporaryDirectory() as td:
+            p = rre.write_atif_trajectory(
+                Path(td),
+                "arm1_vanilla_agent",
+                "task#1",
+                {"backend": "agy", "model": "gemini-4-carbon-medium", "ok": True, "findings": []},
+                prompt_text="prompt",
+                raw_response="{}",
+            )
+            doc = json.loads(Path(p).read_text(encoding="utf-8"))
+            self.assertEqual(doc["schema_version"], "ATIF-v1.6")
+            self.assertTrue(doc.get("session_id"))
+            self.assertEqual(doc["agent"]["name"], "agy")
+            self.assertEqual(len(doc["steps"]), 2)
 
 
 if __name__ == "__main__":

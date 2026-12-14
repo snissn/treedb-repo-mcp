@@ -13,10 +13,10 @@ Reproducible, 3-track evaluation framework measuring how `treedb-repo-mcp` impro
 2. **Track 2 — Controlled Factorial Arms & Dual-Model Judging (`run_review_eval.py`, `judge.py`):**
    - **`arm0_diff_only`:** PR diff + title only (no repo tools).
    - **`arm1_vanilla_agent`:** Read-only coding agent with `git`/`grep`/`read_file` only.
-   - **`arm2_treedb_base`:** Pre-Wave-3 `treedb-repo-mcp` (`--profile=code`, `ref=<head_sha>`), no review skill.
-   - **`arm3_treedb_skill`:** Pre-Wave-3 `treedb-repo-mcp` + concise code-review skill.
+   - **`arm2_treedb_base`:** `treedb-repo-mcp` (`--profile=code`, `ref=<head_sha>` via `--treedb-bin`), no review skill.
+   - **`arm3_treedb_skill`:** `treedb-repo-mcp` (`--profile=code`, `ref=<head_sha>` via `--treedb-bin`) + concise code-review skill.
    - **`arm4_treedb_review_v2`:** Upgraded `treedb-repo-mcp` (`--profile=review` + `review_context` + `changed_paths` `memory_pack`) + `treedb-code-review` skill.
-   - **`arm5_review_memory` vs `arm5_static_claude_md`:** Compares TreeDB code-linked `[STALE CODE]` memory against static `CLAUDE.md` guidelines.
+   - **`arm5_review_memory` vs `arm5_static_claude_md`:** Paired controlled ablation where BOTH arms run identical Wave 3 `treedb-repo-mcp` (`--profile=review`) + review skill, differing ONLY in whether repo rules come from TreeDB code-linked `[STALE CODE]` memory (`arm5_review_memory`) or static `CLAUDE.md` prompt text (`arm5_static_claude_md`).
    - Scored with Martian-compatible candidate deduplication, deterministic citation verification at `head_sha`, and dual-model LLM judging (`agy` + `claude`) across `Strict`, `Core`, and `All` profiles with Cohen's kappa agreement.
 
 3. **Track 3 — Deterministic PR-Review Systems Benchmark (`run_systems_bench.py`):**
@@ -24,7 +24,7 @@ Reproducible, 3-track evaluation framework measuring how `treedb-repo-mcp` impro
 
 ## Prerequisites & Capability Gates
 - **Corpus manifests & systems benchmark:** Full reproduction requires `prepare_corpus.py`, `manifests/*.json` (Wave 1A, `#429`), and `run_systems_bench.py` (Wave 1B, `#430`) alongside `run_review_eval.py` and `judge.py` (Wave 1C, `#431`).
-- **Pre-Wave-3 vs Wave 3+ server arms:** `arm0_diff_only`, `arm1_vanilla_agent`, `arm2_treedb_base`, and `arm3_treedb_skill` run against the current `treedb-repo-mcp` binary (`--profile=code`). `arm4_treedb_review_v2` and `arm5_review_memory` require a Wave 3A/3B (`#433`/`#434`) binary exposing `review_context` and `--profile=review` — `run_review_eval.py` probes the daemon at startup and fails fast with an actionable error if those capabilities are absent.
+- **Pre-Wave-3 vs Wave 3+ server arms:** `arm0_diff_only`, `arm1_vanilla_agent`, `arm2_treedb_base`, and `arm3_treedb_skill` run against any `treedb-repo-mcp` binary (`--profile=code`). `arm4_treedb_review_v2`, `arm5_review_memory`, and `arm5_static_claude_md` require a Wave 3A/3B (`#433`/`#434`) binary exposing `review_context` and `--profile=review` — `run_review_eval.py` probes the daemon at startup and fails fast if absent, and `--resume` validates the `--treedb-bin` fingerprint so cached trials from an older binary are never silently reused.
 
 ## Reproduction
 
@@ -63,6 +63,6 @@ python3 benchmarks/code-review/judge.py \
 ```
 
 ## Honest Methodology Caveats
-- Static public benchmarks (Martian offline) can overlap model training corpora; we pair them with `fresh_and_clean_n20.json` (post-cutoff PRs + clean controls) to prevent memorization and comment-spam gaming.
+- Static public benchmarks (Martian offline) can overlap model training corpora; we pair them with `fresh_and_clean_n20.json` (post-cutoff PRs + clean controls) as a generalization check and false-positive discipline test alongside the public benchmark.
 - Clean control PRs are scored separately in **Clean-PR False-Positive Rate** so bug-PR precision does not shift artificially with control-PR ratio.
 - Ruby (Discourse) relies primarily on TreeDB lexical/phrase search rather than full AST call graphs; language breakdowns can be derived by grouping `per_task` entries in `judge.py` output by repository/language alongside aggregate scores.

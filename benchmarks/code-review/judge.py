@@ -49,13 +49,10 @@ CROSS_FILE_HINTS = (
     "untouched",
     "downstream",
     "upstream",
+    "cross-file",
+    "cross file",
     "contract",
     "interface",
-    "handler",
-    "cache",
-    "concurrent",
-    "race",
-    "lock",
     "invariant",
 )
 
@@ -132,6 +129,29 @@ def normalize_rel_path(raw: str) -> str:
     return p
 
 
+def _parse_strict_line(raw: Any) -> int:
+    if type(raw) is int:
+        return max(0, raw)
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return 0
+
+
+def validate_findings_structure(payload: dict[str, Any]) -> bool:
+    """Return True only when payload['findings'] is a list of valid finding dicts."""
+    raw_list = payload.get("findings")
+    if not isinstance(raw_list, list):
+        return False
+    for item in raw_list:
+        if not isinstance(item, dict):
+            return False
+        title = str(item.get("title") or "").strip()
+        expl = str(item.get("explanation") or item.get("body") or item.get("comment") or "").strip()
+        if not title and not expl:
+            return False
+    return True
+
+
 def normalize_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
     raw_list = payload.get("findings")
     if not isinstance(raw_list, list):
@@ -141,10 +161,7 @@ def normalize_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         fpath = normalize_rel_path(str(item.get("file") or item.get("path") or ""))
-        try:
-            line = int(item.get("line") or 0)
-        except (TypeError, ValueError):
-            line = 0
+        line = _parse_strict_line(item.get("line"))
         title = str(item.get("title") or "").strip()
         expl = str(item.get("explanation") or item.get("body") or item.get("comment") or "").strip()
         if not title and not expl:
