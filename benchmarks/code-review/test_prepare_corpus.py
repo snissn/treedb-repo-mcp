@@ -27,14 +27,15 @@ import prepare_corpus as pc  # noqa: E402
 
 
 def _git(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
-    env = dict(os.environ)
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
-    env["GIT_AUTHOR_NAME"] = "Test Author"
-    env["GIT_AUTHOR_EMAIL"] = "test@example.com"
-    env["GIT_COMMITTER_NAME"] = "Test Committer"
-    env["GIT_COMMITTER_EMAIL"] = "test@example.com"
-    if env_extra:
-        env.update(env_extra)
+    env = pc._sanitized_git_env(
+        {
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test Committer",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            **(env_extra or {}),
+        }
+    )
     proc = subprocess.run(
         [
             "git",
@@ -226,9 +227,46 @@ class TestCheckedInManifests(unittest.TestCase):
 
             # 4. martian_n20 task diverged from martian_n50 fails
             m20_path = mdir / "martian_n20_pilot.json"
-            m20_bad = json.loads(m20_path.read_text(encoding="utf-8"))
+            m20_orig = json.loads(m20_path.read_text(encoding="utf-8"))
+            m20_bad = copy.deepcopy(m20_orig)
             m20_bad["tasks"][0]["pr_title"] = "Tampered title"
             m20_path.write_text(json.dumps(m20_bad), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+
+            # 5. Swapping a pilot task for a lower-ranked N=50 task in the same group fails stratification check
+            m50_orig = json.loads((mdir / "martian_n50_full.json").read_text(encoding="utf-8"))
+            pilot_ids = {t["task_id"] for t in m20_orig["tasks"]}
+            alt_grafana = next(
+                t for t in m50_orig["tasks"] if t["repo_group"] == "grafana" and t["task_id"] not in pilot_ids
+            )
+            m20_non_det = copy.deepcopy(m20_orig)
+            m20_non_det["tasks"][0] = alt_grafana
+            m20_path.write_text(json.dumps(m20_non_det), encoding="utf-8")
+            with self.assertRaisesRegex(pc.CorpusError, "select_martian_pilot_tasks"):
+                pc.validate_manifests(mdir)
+            m20_path.write_text(json.dumps(m20_orig), encoding="utf-8")
+
+            # 6. Unhashable/non-list manifest field types raise CorpusError (never TypeError)
+            fc_types_bad = copy.deepcopy(fc_orig)
+            fc_types_bad["tasks"][0]["fix_commit_shas"] = 1
+            fc_types_bad["tasks"][0]["golden_comments"][0]["severity"] = []
+            fc_types_bad["tasks"][0]["golden_comments"][0]["category"] = {}
+            fc_path.write_text(json.dumps(fc_types_bad), encoding="utf-8")
+            with self.assertRaises(pc.CorpusError):
+                pc.validate_manifests(mdir)
+            fc_path.write_text(json.dumps(fc_orig), encoding="utf-8")
+
+            md_nested = copy.deepcopy(md_orig)
+            for t in md_nested["tasks"]:
+                for r in t["memory_rules"]:
+                    if r["stale_expected"]:
+                        r["linked_paths"] = [["nested"]]
+                        break
+                else:
+                    continue
+                break
+            md_path.write_text(json.dumps(md_nested), encoding="utf-8")
             with self.assertRaises(pc.CorpusError):
                 pc.validate_manifests(mdir)
 
@@ -708,32 +746,93 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             with self.assertRaisesRegex(pc.LeakageError, "leaked golden_comment"):
                 pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=gz_dir)
 
-            # 6. Zstd / opaque TreeDB data_dir fails closed without treedb_bin, and verifies via treedb_bin
+            # 6. Zstd / opaque TreeDB data_dir fails closed without treedb_bin, and verifies ALL collections via db export-jsonl
             zst_dir = tmp_path / "zst_data"
             zst_dir.mkdir()
             (zst_dir / "value-0001.log").write_bytes(b"\x28\xb5\x2f\xfd\x00\x58\x00\x00opaque")
             with self.assertRaisesRegex(pc.LeakageError, "compressed or opaque TreeDB"):
                 pc.validate_zero_leakage(clean_co, info["c1"], info["c2"], task, data_dir=zst_dir)
 
+            # 6a. Clean export containing an ordinary shared identifier ("BuggyFeature") must PASS (no OR false positive)
             mock_ok = tmp_path / "mock_treedb_ok.py"
-            mock_ok.write_text("#!/usr/bin/env python3\nimport sys\nprint('{\"hits\": []}')\n", encoding="utf-8")
+            mock_ok.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'type': 'header', 'version': 1}))\n"
+                "print(json.dumps({'collection': 'repo_chunks', 'doc': {'text': 'func BuggyFeature(n int) int { return n - 1 }'}}))\n"
+                "print(json.dumps({'collection': 'agent_memories', 'doc': {'title': 'StableInvariant', 'body': 'Keep StableInvariant constant.'}}))\n",
+                encoding="utf-8",
+            )
             mock_ok.chmod(mock_ok.stat().st_mode | stat.S_IXUSR)
             res_ok = pc.validate_zero_leakage(
                 clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_ok
             )
             self.assertTrue(res_ok["ok"])
 
-            mock_hit = tmp_path / "mock_treedb_hit.py"
-            mock_hit.write_text(
-                "#!/usr/bin/env python3\nprint('{\"hits\": [{\"path\": \"pr/1\"}]}')\n", encoding="utf-8"
+            # 6b. Leaked golden prose inside compressed agent_memories (with JSON-escaped newline) MUST fail closed
+            mock_mem_leak = tmp_path / "mock_treedb_mem_leak.py"
+            mock_mem_leak.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'type': 'header', 'version': 1}))\n"
+                "print(json.dumps({'collection': 'agent_memories', 'doc': {'body': 'BuggyFeature subtracts one instead of\\nadding one, producing an off-by-one return value across callers in feature.go.'}}))\n",
+                encoding="utf-8",
             )
-            mock_hit.chmod(mock_hit.stat().st_mode | stat.S_IXUSR)
-            with self.assertRaisesRegex(pc.LeakageError, "decoded TreeDB query"):
+            mock_mem_leak.chmod(mock_mem_leak.stat().st_mode | stat.S_IXUSR)
+            with self.assertRaisesRegex(pc.LeakageError, "agent_memories"):
                 pc.validate_zero_leakage(
-                    clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_hit
+                    clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_mem_leak
                 )
 
-            # 7. Path traversal task_id is rejected before any filesystem mutation
+            # 6c. Empty or empty-object ({}) output from exit-0 treedb_bin fails closed
+            mock_empty = tmp_path / "mock_treedb_empty.py"
+            mock_empty.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            mock_empty.chmod(mock_empty.stat().st_mode | stat.S_IXUSR)
+            with self.assertRaisesRegex(pc.LeakageError, "no valid export records"):
+                pc.validate_zero_leakage(
+                    clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_empty
+                )
+
+            mock_brace = tmp_path / "mock_treedb_brace.py"
+            mock_brace.write_text("#!/usr/bin/env python3\nprint('{}')\n", encoding="utf-8")
+            mock_brace.chmod(mock_brace.stat().st_mode | stat.S_IXUSR)
+            with self.assertRaisesRegex(pc.LeakageError, "unrecognized record"):
+                pc.validate_zero_leakage(
+                    clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_brace
+                )
+
+            # 6d. Stray non-TreeDB .zst file outside any TreeDB DB root fails closed even with treedb_bin
+            stray_zst_dir = tmp_path / "stray_zst_data"
+            stray_zst_dir.mkdir()
+            (stray_zst_dir / "random.zst").write_bytes(b"\x28\xb5\x2f\xfd\x00\x00")
+            with self.assertRaisesRegex(pc.LeakageError, "non-TreeDB compressed/opaque"):
+                pc.validate_zero_leakage(
+                    clean_co, info["c1"], info["c2"], task, data_dir=stray_zst_dir, treedb_bin=mock_ok
+                )
+
+            # 7. Reuse rejects checkouts with leftover refs/remotes or unreferenced loose commits in .git/objects
+            _git(clean_co, "branch", "stray-at-head", info["c2"])
+            _git(clean_co, "remote", "add", "stray_origin", info["origin"])
+            recreated_iso = pc.prepare_task_repo(
+                task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}, force=False
+            )
+            self.assertEqual(_git(recreated_iso, "for-each-ref"), "")
+            self.assertEqual(_git(recreated_iso, "remote"), "")
+
+            # Create an unlisted stray commit, return to head_sha, expire reflog so commit is only in .git/objects
+            (recreated_iso / "feature.go").write_text("package demo\n// stray loose object\n", encoding="utf-8")
+            _git(recreated_iso, "add", "feature.go")
+            _git(recreated_iso, "commit", "-q", "-m", "stray loose commit")
+            stray_sha = _git(recreated_iso, "rev-parse", "HEAD")
+            _git(recreated_iso, "checkout", "--quiet", "--detach", info["c2"])
+            pc._strip_all_refs_and_remotes(recreated_iso)
+            self.assertTrue(pc._git_commit_exists(recreated_iso, stray_sha))
+            recreated_obj = pc.prepare_task_repo(
+                task_no_fixes, repos_dir, repo_url_overrides={"example/synth": info["origin"]}, force=False
+            )
+            self.assertFalse(pc._git_commit_exists(recreated_obj, stray_sha))
+
+            # 8. Path traversal task_id is rejected before any filesystem mutation
             victim = tmp_path / "victim_dir"
             victim.mkdir()
             (victim / "keep.txt").write_text("important\n", encoding="utf-8")
@@ -762,6 +861,16 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             self.assertIsNotNone(hit)
             assert hit is not None
             self.assertEqual(hit[0], "golden_comment[0]")
+
+            # 1b. Split multi-byte UTF-8 nonbreaking space (\xc2\xa0) across chunk boundary is preserved
+            nbsp_txt = tmp_path / "split_nbsp.txt"
+            prefix_bytes = b"a" * 63  # place \xc2 at offset 63 and \xa0 at offset 64 (chunk_size=64)
+            nbsp_payload = prefix_bytes + b"\xc2\xa0BuggyFeature\xc2\xa0subtracts one instead of adding one, producing an off-by-one"
+            nbsp_txt.write_bytes(nbsp_payload)
+            hit_nbsp, _ = pc._scan_file_for_needles(nbsp_txt, [], needles_text, chunk_size=64)
+            self.assertIsNotNone(hit_nbsp)
+            assert hit_nbsp is not None
+            self.assertEqual(hit_nbsp[0], "golden_comment[0]")
 
             # 2. Non-UTF-8 (ISO-8859-1) commit message does not break _raw_commit_parents
             legacy_repo = tmp_path / "legacy_repo"

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import gzip
 import json
 import os
@@ -28,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -89,6 +91,29 @@ PSEUDO_REF_FILES = (
     "BISECT_HEAD",
 )
 
+GIT_REPO_LOCAL_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_SUPER_PREFIX",
+    "GIT_PREFIX",
+)
+
+TREEDB_DB_DIR_MARKERS = (
+    "maindb",
+    "index.db",
+    "durability_profile.json",
+    "value_vlog",
+    "leaf_vlog",
+)
+VALID_EXPORT_RECORD_KEYS = frozenset(
+    {"type", "collection", "collections", "doc", "document", "docs", "version", "format", "schema"}
+)
+
 
 class CorpusError(RuntimeError):
     """Raised when manifest validation or corpus provisioning fails."""
@@ -106,14 +131,24 @@ def _normalize_ws(text: str) -> str:
     return " ".join(text.split())
 
 
+def _sanitized_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a subprocess environment cleared of repository-local Git overrides."""
+    env = dict(os.environ)
+    for var in GIT_REPO_LOCAL_ENV_VARS:
+        env.pop(var, None)
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _run_cmd(
     cmd: Sequence[str],
     *,
     cwd: Path | str | None = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env = _sanitized_git_env()
     proc = subprocess.run(
         list(cmd),
         cwd=str(cwd) if cwd is not None else None,
@@ -160,8 +195,7 @@ def _raw_commit_parents(repo_dir: Path, sha: str) -> list[str]:
     Reads stdout as raw bytes and decodes only the ASCII header section before the first
     blank line so legacy-encoded (e.g. ISO-8859-1) commit messages cannot cause decode errors.
     """
-    env = dict(os.environ)
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env = _sanitized_git_env()
     proc = subprocess.run(
         ["git", "-C", str(repo_dir), "cat-file", "commit", sha],
         capture_output=True,
@@ -287,8 +321,25 @@ def _scan_stream_for_needles(
 
     prev_bytes = b""
     prev_norm_text = ""
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
     is_binary = False
     saw_zstd = False
+
+    def _scan_decoded_text(decoded: str) -> tuple[str, str] | None:
+        nonlocal prev_norm_text
+        if not decoded:
+            return None
+        chunk_norm = WS_RUN_RE.sub(" ", decoded).lower()
+        if prev_norm_text.endswith(" ") and chunk_norm.startswith(" "):
+            chunk_norm = chunk_norm[1:]
+        text_window = prev_norm_text + chunk_norm
+        for label, needle_str in lower_text_needles:
+            if needle_str in text_window:
+                return label, needle_str
+        prev_norm_text = (
+            text_window[-text_overlap:] if len(text_window) > text_overlap else text_window
+        )
+        return None
 
     first_chunk = fh.read(chunk_size)
     if b"\x00" in first_chunk:
@@ -310,20 +361,19 @@ def _scan_stream_for_needles(
             if b"\x00" in buf:
                 is_binary = True
             else:
-                decoded = buf.decode("utf-8", errors="ignore")
-                chunk_norm = WS_RUN_RE.sub(" ", decoded).lower()
-                if prev_norm_text.endswith(" ") and chunk_norm.startswith(" "):
-                    chunk_norm = chunk_norm[1:]
-                text_window = prev_norm_text + chunk_norm
-                for label, needle_str in lower_text_needles:
-                    if needle_str in text_window:
-                        return (label, needle_str), saw_zstd
-                prev_norm_text = (
-                    text_window[-text_overlap:] if len(text_window) > text_overlap else text_window
-                )
+                decoded = utf8_decoder.decode(buf, final=False)
+                hit = _scan_decoded_text(decoded)
+                if hit is not None:
+                    return hit, saw_zstd
 
         prev_bytes = buf[-byte_overlap:] if len(buf) > byte_overlap else buf
         buf = fh.read(chunk_size)
+
+    if not is_binary and lower_text_needles:
+        tail_decoded = utf8_decoder.decode(b"", final=True)
+        hit = _scan_decoded_text(tail_decoded)
+        if hit is not None:
+            return hit, saw_zstd
 
     return None, saw_zstd
 
@@ -437,52 +487,167 @@ def _scan_tree_for_needles(
     return opaque_files
 
 
+def _find_treedb_roots(data_path: Path) -> list[Path]:
+    """Locate TreeDB database root directories inside data_path (pruning nested subdirs)."""
+    roots: list[Path] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise LeakageError(f"failed traversing data_dir under {data_path}: {exc}") from exc
+
+    for dirpath, dirnames, filenames in os.walk(data_path, followlinks=False, onerror=_on_walk_error):
+        cur = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+        has_marker = any(m in dirnames or m in filenames for m in TREEDB_DB_DIR_MARKERS) or any(
+            TREEDB_VALUE_LOG_RE.match(f) for f in filenames
+        )
+        if has_marker:
+            roots.append(cur)
+            # Prune subdirectories inside this TreeDB DB root (maindb/, wal/, value_vlog/, etc.)
+            dirnames[:] = []
+    return roots
+
+
+def _scan_json_value_for_needles(
+    value: Any,
+    lower_needles: Sequence[tuple[str, str]],
+) -> tuple[str, str] | None:
+    """Recursively inspect decoded JSON strings against normalized leakage needles."""
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            raw_low = cur.lower()
+            norm_low = _normalize_ws(cur).lower()
+            for label, needle_low in lower_needles:
+                if needle_low in raw_low or needle_low in norm_low:
+                    return label, needle_low
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return None
+
+
 def _verify_treedb_data_dir_decoded(
     treedb_bin: Path | str,
-    repo_path: Path,
     data_path: Path,
+    opaque_files: Sequence[str],
     needles: Sequence[tuple[str, str]],
 ) -> None:
-    """Verify decoded TreeDB data_dir contents via treedb-repo-mcp CLI (fail-closed)."""
-    bin_path = str(treedb_bin)
-    for label, needle in needles:
-        query_text = needle[:120]
-        proc = _run_cmd(
-            [
-                bin_path,
-                "query",
-                "--repo",
-                str(repo_path),
-                "--data-dir",
-                str(data_path),
-                "--no-github",
-                "--target",
-                "all",
-                "--top-k",
-                "1",
-                query_text,
-            ],
-            check=False,
+    """Decode and scan ALL TreeDB collections (including agent_memories) via `db export-jsonl`.
+
+    Fails closed if:
+      - any opaque/compressed file lies outside a detected TreeDB database root,
+      - `treedb-repo-mcp db export-jsonl` exits non-zero or emits empty/invalid JSONL,
+      - any decoded collection document (repo chunks, GitHub items/comments, agent_memories,
+        etc.) contains an exact normalized leakage needle or fix commit SHA.
+    """
+    db_roots = _find_treedb_roots(data_path)
+    roots_to_scan: list[Path] = []
+    uncovered_opaque: list[str] = []
+
+    for rel in opaque_files:
+        fpath = (data_path / rel).resolve()
+        matched_root: Path | None = None
+        for root in db_roots:
+            root_res = root.resolve()
+            try:
+                fpath.relative_to(root_res)
+                matched_root = root_res
+                break
+            except ValueError:
+                continue
+        if matched_root is None:
+            uncovered_opaque.append(rel)
+        elif matched_root not in roots_to_scan:
+            roots_to_scan.append(matched_root)
+
+    if uncovered_opaque:
+        preview = ", ".join(uncovered_opaque[:3])
+        raise LeakageError(
+            f"non-TreeDB compressed/opaque files in data_dir cannot be decoded ({preview})"
         )
-        if proc.returncode != 0:
-            raise LeakageError(
-                f"treedb decoded verification failed (rc={proc.returncode}) for {data_path}: "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
-        out = proc.stdout.strip()
-        if not out:
-            continue
+    if not roots_to_scan:
+        raise LeakageError(
+            f"no TreeDB database roots found to decode opaque files in data_dir {data_path}"
+        )
+
+    lower_needles = [(label, _normalize_ws(n).lower()) for label, n in needles]
+    bin_path = str(treedb_bin)
+    env = _sanitized_git_env()
+
+    for db_root in roots_to_scan:
+        cmd = [
+            bin_path,
+            "db",
+            "export-jsonl",
+            "--db",
+            str(db_root),
+            "--out",
+            "-",
+            "--compression",
+            "none",
+        ]
         try:
-            payload = json.loads(out)
-        except json.JSONDecodeError as exc:
-            raise LeakageError(
-                f"treedb decoded verification returned invalid JSON for {data_path}: {exc}"
-            ) from exc
-        hits = payload.get("hits") if isinstance(payload, dict) else None
-        if isinstance(hits, list) and len(hits) > 0:
-            raise LeakageError(
-                f"leaked {label} detected via decoded TreeDB query in data_dir {data_path}: {query_text[:96]!r}"
+            proc_cm = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
             )
+        except OSError as exc:
+            raise LeakageError(
+                f"failed launching treedb_bin {bin_path!r} for decoded verification: {exc}"
+            ) from exc
+
+        with proc_cm as proc:
+            assert proc.stdout is not None and proc.stderr is not None
+            valid_records = 0
+            try:
+                for lineno, line in enumerate(proc.stdout, start=1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        record = json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        raise LeakageError(
+                            f"treedb db export-jsonl returned invalid JSON on line {lineno} for {db_root}: {exc}"
+                        ) from exc
+                    if not isinstance(record, dict) or not VALID_EXPORT_RECORD_KEYS.intersection(record.keys()):
+                        raise LeakageError(
+                            f"treedb db export-jsonl returned unrecognized record on line {lineno} for {db_root}"
+                        )
+                    valid_records += 1
+                    hit = _scan_json_value_for_needles(record, lower_needles)
+                    if hit is not None:
+                        label, matched = hit
+                        col = record.get("collection") or record.get("type") or "unknown"
+                        raise LeakageError(
+                            f"leaked {label} detected in decoded TreeDB collection '{col}' "
+                            f"under {db_root}: {matched[:96]!r}"
+                        )
+            except Exception:
+                proc.kill()
+                raise
+
+            stderr_text = proc.stderr.read().strip()
+            rc = proc.wait()
+            if rc != 0:
+                raise LeakageError(
+                    f"treedb db export-jsonl failed (rc={rc}) for {db_root}: {stderr_text}"
+                )
+            if valid_records == 0:
+                raise LeakageError(
+                    f"treedb db export-jsonl returned no valid export records for {db_root}"
+                )
 
 
 def validate_zero_leakage(
@@ -703,7 +868,7 @@ def validate_zero_leakage(
                     f"compressed or opaque TreeDB data files detected in data_dir ({preview}); "
                     f"raw byte scan cannot verify zero-leakage without treedb_bin decoded verification"
                 )
-            _verify_treedb_data_dir_decoded(treedb_bin, repo_path, data_path, needles)
+            _verify_treedb_data_dir_decoded(treedb_bin, data_path, opaque_files, needles)
         checked_data_dir = str(data_path)
 
     # 5. Verify working tree and git index match pinned HEAD cleanly (no modified/staged/untracked/ignored files)
@@ -762,9 +927,9 @@ def _validate_golden_comments(
         category = gc.get("category")
         if not isinstance(comment, str) or not comment.strip():
             errors.append(f"{gctx}: missing/empty comment")
-        if severity not in VALID_SEVERITIES:
+        if not isinstance(severity, str) or severity not in VALID_SEVERITIES:
             errors.append(f"{gctx}: invalid severity {severity!r}")
-        if category not in VALID_CATEGORIES:
+        if not isinstance(category, str) or category not in VALID_CATEGORIES:
             errors.append(f"{gctx}: invalid category {category!r}")
     return len(comments)
 
@@ -829,11 +994,16 @@ def _validate_task_common(
         errors.append(f"{ctx}: is_clean must be a boolean")
         is_clean = False
 
-    for fidx, fsha in enumerate(task.get("fix_commit_shas") or []):
-        if not _is_sha40(fsha):
-            errors.append(f"{ctx}: invalid fix_commit_shas[{fidx}] {fsha!r}")
-        elif fsha in (base_sha, head_sha):
-            errors.append(f"{ctx}: fix_commit_shas[{fidx}] must not equal base_sha/head_sha")
+    fix_shas_raw = task.get("fix_commit_shas")
+    if fix_shas_raw is not None:
+        if not isinstance(fix_shas_raw, list):
+            errors.append(f"{ctx}: fix_commit_shas must be a list")
+        else:
+            for fidx, fsha in enumerate(fix_shas_raw):
+                if not _is_sha40(fsha):
+                    errors.append(f"{ctx}: invalid fix_commit_shas[{fidx}] {fsha!r}")
+                elif fsha in (base_sha, head_sha):
+                    errors.append(f"{ctx}: fix_commit_shas[{fidx}] must not equal base_sha/head_sha")
 
     return _validate_golden_comments(
         task.get("golden_comments"),
@@ -855,27 +1025,15 @@ def _load_manifest(path: Path) -> dict[str, Any]:
     return data
 
 
-def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dict[str, Any]:
-    """Validate all four benchmark manifests offline.
+def _validate_martian_pair(
+    m50: dict[str, Any],
+    m20: dict[str, Any],
+    errors: list[str],
+) -> tuple[int, int, int, int]:
+    """Validate martian_n50 and martian_n20 manifests including deterministic pilot stratification."""
+    valid_groups = {g[0] for g in MARTIAN_GROUPS}
+    start_errors = len(errors)
 
-    Raises CorpusError if any structural, schema, count, or stratification check fails.
-    """
-    mdir = Path(manifests_dir)
-    errors: list[str] = []
-
-    loaded: dict[str, dict[str, Any]] = {}
-    for key, fname in EXPECTED_MANIFEST_FILES.items():
-        path = mdir / fname
-        try:
-            loaded[key] = _load_manifest(path)
-        except CorpusError as exc:
-            errors.append(str(exc))
-
-    if errors:
-        raise CorpusError("manifest load errors:\n  - " + "\n  - ".join(errors))
-
-    # --- 1. martian_n50_full.json ---
-    m50 = loaded["martian_n50"]
     m50_tasks = m50.get("tasks")
     if m50.get("schema_version") != SCHEMA_VERSION:
         errors.append(f"martian_n50: unexpected schema_version {m50.get('schema_version')!r}")
@@ -903,12 +1061,13 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
             if t.get("is_clean", False):
                 errors.append(f"martian_n50[{idx}]: martian tasks must have is_clean=false")
             grp = t.get("repo_group")
-            if grp not in {g[0] for g in MARTIAN_GROUPS}:
+            if not isinstance(grp, str) or grp not in valid_groups:
                 errors.append(f"martian_n50[{idx}]: invalid repo_group {grp!r}")
             else:
                 m50_group_counts[grp] = m50_group_counts.get(grp, 0) + 1
-            if isinstance(t.get("task_id"), str):
-                m50_by_id[t["task_id"]] = t
+            tid = t.get("task_id")
+            if isinstance(tid, str):
+                m50_by_id[tid] = t
 
     for grp, _, _ in MARTIAN_GROUPS:
         if m50_group_counts.get(grp, 0) != 10:
@@ -916,8 +1075,8 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
     if m50_golden_total != 173:
         errors.append(f"martian_n50: expected 173 golden comments, got {m50_golden_total}")
 
-    # --- 2. martian_n20_pilot.json ---
-    m20 = loaded["martian_n20"]
+    m50_valid = len(errors) == start_errors
+
     m20_tasks = m20.get("tasks")
     if m20.get("schema_version") != SCHEMA_VERSION:
         errors.append(f"martian_n20: unexpected schema_version {m20.get('schema_version')!r}")
@@ -942,12 +1101,12 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
         )
         if isinstance(t, dict):
             grp = t.get("repo_group")
-            if grp not in {g[0] for g in MARTIAN_GROUPS}:
+            if not isinstance(grp, str) or grp not in valid_groups:
                 errors.append(f"martian_n20[{idx}]: invalid repo_group {grp!r}")
             else:
                 m20_group_counts[grp] = m20_group_counts.get(grp, 0) + 1
             tid = t.get("task_id")
-            if tid not in m50_by_id:
+            if not isinstance(tid, str) or tid not in m50_by_id:
                 errors.append(f"martian_n20[{idx}]: task_id {tid!r} missing from martian_n50")
             elif m50_by_id[tid] != t:
                 errors.append(f"martian_n20[{idx}]: task {tid!r} differs from martian_n50 entry")
@@ -955,6 +1114,40 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
     for grp, _, _ in MARTIAN_GROUPS:
         if m20_group_counts.get(grp, 0) != 4:
             errors.append(f"martian_n20: repo_group {grp!r} expected 4, got {m20_group_counts.get(grp, 0)}")
+
+    if m50_valid and len(errors) == start_errors:
+        expected_pilot = select_martian_pilot_tasks(m50_tasks, per_group=4)
+        if m20_tasks != expected_pilot:
+            errors.append(
+                "martian_n20: tasks do not match deterministic select_martian_pilot_tasks(martian_n50, per_group=4)"
+            )
+
+    return len(m50_tasks), m50_golden_total, len(m20_tasks), m20_golden_total
+
+
+def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dict[str, Any]:
+    """Validate all four benchmark manifests offline.
+
+    Raises CorpusError if any structural, schema, count, or stratification check fails.
+    """
+    mdir = Path(manifests_dir)
+    errors: list[str] = []
+
+    loaded: dict[str, dict[str, Any]] = {}
+    for key, fname in EXPECTED_MANIFEST_FILES.items():
+        path = mdir / fname
+        try:
+            loaded[key] = _load_manifest(path)
+        except CorpusError as exc:
+            errors.append(str(exc))
+
+    if errors:
+        raise CorpusError("manifest load errors:\n  - " + "\n  - ".join(errors))
+
+    # --- 1 & 2. martian_n50_full.json + martian_n20_pilot.json ---
+    m50_len, m50_golden_total, m20_len, m20_golden_total = _validate_martian_pair(
+        loaded["martian_n50"], loaded["martian_n20"], errors
+    )
 
     # --- 3. fresh_and_clean_n20.json ---
     fc = loaded["fresh_clean"]
@@ -1040,11 +1233,12 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
                 if not isinstance(val, str) or not val.strip():
                     errors.append(f"{rctx}: missing/empty {field}")
             lpaths = rule.get("linked_paths")
-            if (
-                not isinstance(lpaths, list)
-                or len(lpaths) == 0
-                or not all(isinstance(p, str) and p.strip() for p in lpaths)
-            ):
+            lpaths_valid = (
+                isinstance(lpaths, list)
+                and len(lpaths) > 0
+                and all(isinstance(p, str) and p.strip() for p in lpaths)
+            )
+            if not lpaths_valid:
                 errors.append(f"{rctx}: linked_paths must be a non-empty list of strings")
             lsyms = rule.get("linked_symbols")
             if (
@@ -1064,13 +1258,14 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
             elif stale:
                 stale_rule_count += 1
                 exp_changed = rule.get("expected_changed_paths")
-                if (
-                    not isinstance(exp_changed, list)
-                    or len(exp_changed) == 0
-                    or not all(isinstance(p, str) and p.strip() for p in exp_changed)
-                ):
+                exp_changed_valid = (
+                    isinstance(exp_changed, list)
+                    and len(exp_changed) > 0
+                    and all(isinstance(p, str) and p.strip() for p in exp_changed)
+                )
+                if not exp_changed_valid:
                     errors.append(f"{rctx}: stale rule must list expected_changed_paths")
-                elif isinstance(lpaths, list) and not set(exp_changed).intersection(set(lpaths)):
+                elif lpaths_valid and not set(exp_changed).intersection(set(lpaths)):
                     errors.append(f"{rctx}: expected_changed_paths must overlap linked_paths")
             else:
                 active_rule_count += 1
@@ -1087,9 +1282,9 @@ def validate_manifests(manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR) -> dic
         raise CorpusError("manifest validation failed:\n  - " + "\n  - ".join(errors))
 
     return {
-        "martian_n20": len(m20_tasks),
+        "martian_n20": m20_len,
         "martian_n20_golden_comments": m20_golden_total,
-        "martian_n50": len(m50_tasks),
+        "martian_n50": m50_len,
         "martian_n50_golden_comments": m50_golden_total,
         "fresh_clean": len(fc_tasks),
         "fresh_clean_bug": fc_bug_count,
@@ -1153,6 +1348,66 @@ def _resolve_safe_task_dir(repos_dir: Path | str, task_id: str) -> Path:
     return target_dir
 
 
+def _verify_isolated_checkout_for_reuse(
+    repo_path: Path,
+    base_sha: str,
+    head_sha: str,
+    task: dict[str, Any],
+) -> None:
+    """Enforce fresh-checkout isolation guarantees before reusing an existing trial directory.
+
+    Rejects checkouts with leftover refs, remotes, reflogs/pseudo-refs, or ANY stored
+    commit object in .git/objects outside the allowed (head_sha, base_sha, linked) history.
+    """
+    if _git(repo_path, "for-each-ref", "--format=%(refname)", check=True).stdout.strip():
+        raise LeakageError(f"leftover git refs present in reusable checkout {repo_path}")
+    if _git(repo_path, "remote", check=True).stdout.strip():
+        raise LeakageError(f"leftover git remotes present in reusable checkout {repo_path}")
+
+    git_dir_proc = _git(repo_path, "rev-parse", "--git-dir", check=True)
+    git_dir = Path(git_dir_proc.stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = (repo_path / git_dir).resolve()
+    for pseudo in PSEUDO_REF_FILES:
+        if (git_dir / pseudo).exists():
+            raise LeakageError(f"leftover pseudo-ref {pseudo} in reusable checkout {repo_path}")
+    logs_dir = git_dir / "logs"
+    if logs_dir.exists() and any(logs_dir.rglob("*")):
+        raise LeakageError(f"leftover git reflog directory in reusable checkout {repo_path}")
+
+    # Verify every commit object stored in .git/objects belongs to allowed history
+    obj_proc = _git(
+        repo_path,
+        "cat-file",
+        "--batch-check=%(objecttype) %(objectname)",
+        "--batch-all-objects",
+        check=True,
+    )
+    stored_commits: list[str] = []
+    for line in obj_proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[0] == "commit" and _is_sha40(parts[1].lower()):
+            stored_commits.append(parts[1].lower())
+
+    allowed_tips = {base_sha.lower(), head_sha.lower()}
+    for rule in task.get("memory_rules") or []:
+        if isinstance(rule, dict):
+            lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
+            if _is_sha40(lsha):
+                allowed_tips.add(lsha)
+
+    exclude_args = [f"^{sha}" for sha in sorted(allowed_tips)]
+    chunk_size = 500
+    for i in range(0, len(stored_commits), chunk_size):
+        chunk = stored_commits[i : i + chunk_size]
+        rev_proc = _git(repo_path, "rev-list", *chunk, *exclude_args, check=True)
+        extra = [line.strip().lower() for line in rev_proc.stdout.splitlines() if line.strip()]
+        if extra:
+            raise LeakageError(
+                f"unallowed stored commit object {extra[0]} in reusable checkout {repo_path}"
+            )
+
+
 def prepare_task_repo(
     task: dict[str, Any],
     repos_dir: Path | str,
@@ -1176,6 +1431,7 @@ def prepare_task_repo(
         if not force:
             try:
                 validate_zero_leakage(target_dir, base_sha, head_sha, task)
+                _verify_isolated_checkout_for_reuse(target_dir, base_sha, head_sha, task)
                 return target_dir
             except LeakageError:
                 pass
@@ -1472,8 +1728,30 @@ def refresh_martian_manifests(
         "tasks": pilot_tasks,
     }
 
-    n50_path.write_text(json.dumps(n50_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    n20_path.write_text(json.dumps(n20_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    refresh_errors: list[str] = []
+    _validate_martian_pair(n50_manifest, n20_manifest, refresh_errors)
+    if refresh_errors:
+        raise CorpusError(
+            "refreshed Martian manifests failed validation (existing pinned files left untouched):\n  - "
+            + "\n  - ".join(refresh_errors)
+        )
+
+    def _atomic_write_json(dest: Path, payload: dict[str, Any]) -> None:
+        encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(encoded)
+            os.replace(tmp_name, dest)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    _atomic_write_json(n50_path, n50_manifest)
+    _atomic_write_json(n20_path, n20_manifest)
     return n50_path, n20_path
 
 
