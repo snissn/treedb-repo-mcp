@@ -572,3 +572,118 @@ func TestResolveSingleRepoEntry_PropagatesAliases(t *testing.T) {
 		t.Fatalf("resolved.Config.Aliases aliased backing array: %v", resolved.Config.Aliases)
 	}
 }
+
+func TestResolveSingleRepoEntry_PreservesMigrationAliasEqualToName(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+
+	// Seed existing data dir indexed under "old/foo".
+	stOld := openRenameTestStore(t, repoDir, dataDir, "old/foo", nil)
+	if err := stOld.PutSyncState("github", store.SyncStateRecord{
+		GitHubRepo:             "old/foo",
+		IssuesCount:            4,
+		PRsCount:               1,
+		CommentsCount:          2,
+		LastIssueAt:            t0,
+		LastPRAt:               t0,
+		SyncedAt:               time.Now().UTC(),
+		BotConfigFingerprint:   stOld.Config().BotConfigFingerprint(),
+		ChunkConfigFingerprint: stOld.Config().ChunkConfigFingerprint(),
+	}); err != nil {
+		t.Fatalf("PutSyncState: %v", err)
+	}
+	if err := stOld.Close(); err != nil {
+		t.Fatalf("close old store: %v", err)
+	}
+
+	// Keep stable registry name="old/foo" while renaming github_repo="new/foo"
+	// with explicit aliases=["old/foo"].
+	resolved, err := config.ResolveSingleRepoEntry(config.RegistryConfig{}, config.RepoEntry{
+		Name:       "old/foo",
+		Path:       repoDir,
+		DataDir:    dataDir,
+		GitHubRepo: "new/foo",
+		Aliases:    []string{"old/foo"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveSingleRepoEntry: %v", err)
+	}
+	if !reflect.DeepEqual(resolved.Aliases, []string{"new/foo"}) {
+		t.Fatalf("resolved.Aliases = %v, want [new/foo]", resolved.Aliases)
+	}
+	if !reflect.DeepEqual(resolved.Config.Aliases, []string{"old/foo"}) {
+		t.Fatalf("resolved.Config.Aliases = %v, want [old/foo]", resolved.Config.Aliases)
+	}
+
+	// Also verify stable slug registry name without duplicating it in entry.Aliases.
+	resolvedImplicit, err := config.ResolveSingleRepoEntry(config.RegistryConfig{}, config.RepoEntry{
+		Name:       "old/foo",
+		Path:       repoDir,
+		DataDir:    dataDir,
+		GitHubRepo: "new/foo",
+	})
+	if err != nil {
+		t.Fatalf("ResolveSingleRepoEntry (implicit name alias): %v", err)
+	}
+	if !reflect.DeepEqual(resolvedImplicit.Config.Aliases, []string{"old/foo"}) {
+		t.Fatalf("resolvedImplicit.Config.Aliases = %v, want [old/foo]", resolvedImplicit.Config.Aliases)
+	}
+
+	// End-to-end: open store with resolved.Config and run 0-delta incremental poll.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Variables["owner"] != "new" || req.Variables["name"] != "foo" {
+			http.Error(w, fmt.Sprintf("unexpected repo vars: %v", req.Variables), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "pullRequests(") {
+			_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4999},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4998},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+	}))
+	defer srv.Close()
+
+	cfg := resolved.Config
+	cfg.DisableGitHub = false
+	cfg.DisableWatch = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	client := &ingest.GitHubClient{
+		Endpoint:   srv.URL,
+		Token:      "test-token",
+		HTTPClient: srv.Client(),
+	}
+	if _, err := ingest.SyncGitHubWithOptions(ctx, st, client, false, ingest.GitHubSyncOptions{}); err != nil {
+		_ = st.Close()
+		t.Fatalf("SyncGitHubWithOptions failed when registry name equals migration alias: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+
+	stReopen := openRenameTestStore(t, repoDir, dataDir, "new/foo", nil)
+	defer func() { _ = stReopen.Close() }()
+	got, ok, err := stReopen.GetSyncState("github")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState after reopen: ok=%v err=%v", ok, err)
+	}
+	if got.GitHubRepo != "new/foo" {
+		t.Fatalf("SyncState.GitHubRepo = %q, want %q", got.GitHubRepo, "new/foo")
+	}
+	if got.IssuesCount != 4 || got.PRsCount != 1 || got.CommentsCount != 2 {
+		t.Fatalf("counts not preserved: %+v", got)
+	}
+}
