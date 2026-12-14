@@ -26,6 +26,7 @@ class FakeMCPServer:
         self.inject_drift = inject_drift
         self.seen_profiles: list[str] = []
         self.seen_tools: list[str] = []
+        self.seen_calls: list[tuple[str, dict[str, object]]] = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -57,6 +58,7 @@ class FakeMCPServer:
                     tname = str(params.get("name") or "")
                     args = params.get("arguments") or {}
                     outer.seen_tools.append(tname)
+                    outer.seen_calls.append((tname, dict(args)))
                     ref = str(args.get("ref") or "deadbeef")
                     snap = {"verified_commit": ref, "drift": outer.inject_drift}
                     if tname == "review_context":
@@ -147,6 +149,14 @@ class TestSystemsBench(unittest.TestCase):
         )
         self.assertFalse(ok_mismatch)
         self.assertIn("does not match", err2)
+        # Reject short prefix verified_commit against a full 40-char expected SHA.
+        full_sha = "a" * 40
+        ok_short, err3 = rsb.verify_snapshot_no_drift(
+            {"snapshot": {"verified_commit": "a", "drift": False}},
+            full_sha,
+        )
+        self.assertFalse(ok_short)
+        self.assertIn("full expected", err3)
 
     def test_synthetic_repo_legacy_and_review_context_modes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_sysbench_") as td:
@@ -166,6 +176,8 @@ class TestSystemsBench(unittest.TestCase):
                 self.assertIn("find_symbol", srv.seen_tools)
                 self.assertIn("code_graph", srv.seen_tools)
                 self.assertIn("memory_pack", srv.seen_tools)
+                fs_calls = [a for name, a in srv.seen_calls if name == "find_symbol"]
+                self.assertTrue(fs_calls and fs_calls[0].get("include_body") is True)
 
             # 2. Upgraded review_context mode with X-TreeDB-Profile: review
             with FakeMCPServer(expose_review_context=True) as srv:
@@ -273,6 +285,42 @@ class TestSystemsBench(unittest.TestCase):
         )
         self.assertIn("+50.0%", neg_md)
         self.assertNotIn("--50.0%", neg_md)
+
+    def test_deletion_only_hunks_and_cli_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_delhunk_") as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            rsb.run_git(repo, "init", "-b", "main")
+            rsb.run_git(repo, "config", "user.email", "bench@treedb.dev")
+            rsb.run_git(repo, "config", "user.name", "TreeDB Bench")
+            rsb.run_git(repo, "config", "commit.gpgsign", "false")
+            (repo / "a.go").write_text("package a\nfunc A() int {\n\tx := 1\n\treturn x\n}\n", encoding="utf-8")
+            rsb.run_git(repo, "add", ".")
+            rsb.run_git(repo, "commit", "-m", "base")
+            base = rsb.run_git(repo, "rev-parse", "HEAD").strip()
+            (repo / "a.go").write_text("package a\nfunc A() int {\n\treturn 1\n}\n", encoding="utf-8")
+            rsb.run_git(repo, "add", ".")
+            rsb.run_git(repo, "commit", "-m", "delete-only line")
+            head = rsb.run_git(repo, "rev-parse", "HEAD").strip()
+
+            files, hunks = rsb.extract_diff_changed_files_and_hunks(repo, base, head)
+            self.assertEqual(files, ["a.go"])
+            self.assertTrue(hunks.get("a.go"), "deletion-only hunk should still anchor a line range")
+
+            # Nonpositive --iters and --concurrent-prs fail cleanly.
+            with self.assertRaises(SystemExit):
+                rsb.main(["--self-test", "--iters", "0"])
+            with self.assertRaises(SystemExit):
+                rsb.main(["--self-test", "--concurrent-prs", "0"])
+
+            # Manifest with multiple distinct base_sha fails unless --base-sha is passed.
+            mpath = Path(td) / "multi.json"
+            mpath.write_text(
+                json.dumps({"tasks": [{"base_sha": "1" * 40, "head_sha": "2" * 40}, {"base_sha": "3" * 40, "head_sha": "4" * 40}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                rsb.main(["--repo-dir", str(repo), "--manifest", str(mpath)])
 
 
 if __name__ == "__main__":

@@ -80,6 +80,7 @@ def sample_rss_mib(pid: int) -> dict[str, float]:
             return {
                 "rss_mib": round(rss_kb / 1024.0, 2),
                 "peak_rss_mib": round(max(hwm_kb, rss_kb) / 1024.0, 2),
+                "peak_is_hwm": True,
             }
     try:
         out = subprocess.check_output(
@@ -89,9 +90,9 @@ def sample_rss_mib(pid: int) -> dict[str, float]:
         ).strip()
         rss_kb = float(out) if out else 0.0
         mib = round(rss_kb / 1024.0, 2)
-        return {"rss_mib": mib, "peak_rss_mib": mib}
+        return {"rss_mib": mib, "peak_rss_mib": mib, "peak_is_hwm": False}
     except Exception:
-        return {"rss_mib": 0.0, "peak_rss_mib": 0.0}
+        return {"rss_mib": 0.0, "peak_rss_mib": 0.0, "peak_is_hwm": False}
 
 
 def run_git(repo_dir: Path, *args: str, check: bool = True) -> str:
@@ -104,21 +105,41 @@ def run_git(repo_dir: Path, *args: str, check: bool = True) -> str:
     return proc.stdout
 
 
+def extract_diff_changed_files(repo_dir: Path, base_sha: str, head_sha: str) -> list[str]:
+    """Return exact changed file paths without Git octal quoting."""
+    raw = run_git(
+        repo_dir,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--name-only",
+        "-z",
+        f"{base_sha}..{head_sha}",
+    )
+    return [p for p in raw.split("\x00") if p]
+
+
 def extract_diff_changed_files_and_hunks(
     repo_dir: Path, base_sha: str, head_sha: str
 ) -> tuple[list[str], dict[str, list[tuple[int, int]]]]:
-    names = [
-        line.strip()
-        for line in run_git(repo_dir, "diff", "--name-only", f"{base_sha}..{head_sha}").splitlines()
-        if line.strip()
-    ]
-    diff_u0 = run_git(repo_dir, "diff", "-U0", f"{base_sha}..{head_sha}")
+    names = extract_diff_changed_files(repo_dir, base_sha, head_sha)
+    diff_u0 = run_git(
+        repo_dir,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "-U0",
+        "--no-ext-diff",
+        f"{base_sha}..{head_sha}",
+    )
     hunks: dict[str, list[tuple[int, int]]] = {}
     cur_file: str | None = None
     hunk_re = re.compile(r"\+(\d+)(?:,(\d+))?")
     for line in diff_u0.splitlines():
         if line.startswith("+++ b/"):
             cur_file = line[6:]
+        elif line.startswith("+++ /dev/null"):
+            cur_file = None
         elif cur_file and line.startswith("@@ "):
             m = hunk_re.search(line)
             if m:
@@ -126,6 +147,11 @@ def extract_diff_changed_files_and_hunks(
                 count = int(m.group(2)) if m.group(2) is not None else 1
                 if count > 0:
                     hunks.setdefault(cur_file, []).append((start, start + count - 1))
+                else:
+                    # Pure deletion hunk (+start,0): anchor at the adjacent line so
+                    # enclosing functions still overlap the edit.
+                    anchor = max(1, start)
+                    hunks.setdefault(cur_file, []).append((anchor, anchor))
     return names, hunks
 
 
@@ -177,7 +203,7 @@ class MCPClient:
         return tools, raw_bytes
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], int]:
-        res, _ = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        res, raw_http_bytes = self.rpc("tools/call", {"name": name, "arguments": arguments})
         if res.get("isError"):
             text = "\n".join(
                 c.get("text", "") for c in (res.get("content") or []) if c.get("type") == "text"
@@ -186,8 +212,7 @@ class MCPClient:
         text = "\n".join(
             c.get("text", "") for c in (res.get("content") or []) if c.get("type") == "text"
         )
-        raw_bytes = len(text.encode("utf-8"))
-        return json.loads(text) if text.strip() else {}, raw_bytes
+        return json.loads(text) if text.strip() else {}, raw_http_bytes
 
 
 class TreeDBDaemon:
@@ -295,9 +320,14 @@ def verify_snapshot_no_drift(resp: dict[str, Any], expected_sha: str) -> tuple[b
         return False, "missing snapshot in commit-pinned response"
     if snap.get("drift") is not False:
         return False, f"expected drift=false, got {snap.get('drift')!r}"
-    verified = str(snap.get("verified_commit") or "").lower()
-    exp = expected_sha.lower()
-    if not verified or not (verified.startswith(exp) or exp.startswith(verified)):
+    verified = str(snap.get("verified_commit") or "").strip().lower()
+    exp = expected_sha.strip().lower()
+    if not verified or not exp:
+        return False, f"verified_commit {verified!r} does not match expected {exp!r}"
+    if len(exp) == 40:
+        if verified != exp:
+            return False, f"verified_commit {verified!r} does not match full expected {exp!r}"
+    elif len(verified) < len(exp) or not verified.startswith(exp):
         return False, f"verified_commit {verified!r} does not match expected {exp!r}"
     return True, ""
 
@@ -307,8 +337,8 @@ def run_naive_baseline_for_pr(
 ) -> dict[str, Any]:
     """Measure naive git diff + git grep + full-file caller reads at head_sha."""
     t0 = time.perf_counter()
-    diff_text = run_git(repo_dir, "diff", f"{base_sha}..{head_sha}")
-    changed_files, _ = extract_diff_changed_files_and_hunks(repo_dir, base_sha, head_sha)
+    diff_text = run_git(repo_dir, "-c", "core.quotepath=false", "diff", f"{base_sha}..{head_sha}")
+    changed_files = extract_diff_changed_files(repo_dir, base_sha, head_sha)
 
     total_bytes = len(diff_text.encode("utf-8"))
     files_read: set[str] = set()
@@ -324,13 +354,13 @@ def run_naive_baseline_for_pr(
             total_bytes += len(proc.stdout)
             files_read.add(path)
 
-    # Grep for each changed symbol at head_sha and read matching caller files in full.
+    # Grep for each changed symbol at head_sha using -z to preserve filenames with colons/non-ASCII.
     grep_matches = 0
     for sym in target_symbols[:6]:
         if not sym:
             continue
         proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "grep", "-n", "-F", sym, head_sha],
+            ["git", "-C", str(repo_dir), "-c", "core.quotepath=false", "grep", "-z", "-n", "-F", sym, head_sha],
             capture_output=True,
             text=True,
             check=False,
@@ -338,10 +368,11 @@ def run_naive_baseline_for_pr(
         if proc.returncode == 0 and proc.stdout:
             total_bytes += len(proc.stdout.encode("utf-8"))
             for line in proc.stdout.splitlines():
-                # format: <sha>:<path>:<line>:<text>
-                parts = line.split(":", 3)
-                if len(parts) >= 2:
-                    fpath = parts[1]
+                # format with -z: <sha>:<path>\x00<line>\x00<text>
+                head_part = line.split("\x00", 1)[0]
+                prefix = f"{head_sha}:"
+                fpath = head_part[len(prefix):] if head_part.startswith(prefix) else head_part.split(":", 1)[-1]
+                if fpath:
                     grep_matches += 1
                     if fpath not in files_read:
                         show = subprocess.run(
@@ -377,6 +408,7 @@ def run_treedb_review_query(
     drift_errors: list[str] = []
     symbols_used: list[str] = []
     untouched_callers: list[str] = []
+    memory_pack_verified = True
 
     if use_review_context:
         resp, nbytes = client.call_tool(
@@ -425,7 +457,7 @@ def run_treedb_review_query(
         changed_set = set(changed_files)
         if changed_files:
             outlines, nbytes = client.call_tool(
-                "find_symbol", {"paths": changed_files[:8], "ref": head_sha}
+                "find_symbol", {"paths": changed_files[:8], "include_body": True, "ref": head_sha}
             )
             total_bytes += nbytes
             ok, err = verify_snapshot_no_drift(outlines, head_sha)
@@ -483,9 +515,15 @@ def run_treedb_review_query(
             },
         )
         total_bytes += p_bytes
+        # memory_pack may not emit a commit snapshot on pre-Wave-3 servers; only record
+        # snapshot drift errors when the server returns a snapshot block, and track whether
+        # memory_pack itself was snapshot-verified.
+        memory_pack_verified = False
         if isinstance(pack.get("snapshot"), dict):
             ok, err = verify_snapshot_no_drift(pack, head_sha)
-            if not ok:
+            if ok:
+                memory_pack_verified = True
+            else:
                 drift_failures += 1
                 drift_errors.append(f"memory_pack: {err}")
 
@@ -508,6 +546,7 @@ def run_treedb_review_query(
         "drift_errors": drift_errors,
         "symbols_used": symbols_used,
         "untouched_callers": sorted(untouched_callers),
+        "memory_pack_verified": memory_pack_verified,
         "mode": "review_context" if use_review_context else "legacy_multi_call",
     }
 
@@ -519,6 +558,7 @@ def create_synthetic_test_repo(root: Path) -> dict[str, Any]:
     run_git(repo, "init", "-b", "main")
     run_git(repo, "config", "user.email", "bench@treedb.dev")
     run_git(repo, "config", "user.name", "TreeDB Bench")
+    run_git(repo, "config", "commit.gpgsign", "false")
 
     (repo / "go.mod").write_text("module example.com/billing\n\ngo 1.24\n", encoding="utf-8")
     (repo / "pricing").mkdir()
@@ -600,14 +640,31 @@ def benchmark_repo(
 ) -> dict[str, Any]:
     if not head_shas:
         raise ValueError("at least one head_sha is required")
+    if iters <= 0:
+        raise ValueError("--iters must be >= 1")
+    if concurrent_prs <= 0:
+        raise ValueError("--concurrent-prs must be >= 1")
+
+    resolved_base = run_git(repo_dir, "rev-parse", f"{base_sha}^{{commit}}").strip()
+    resolved_heads = [run_git(repo_dir, "rev-parse", f"{h}^{{commit}}").strip() for h in head_shas]
+    current_head = run_git(repo_dir, "rev-parse", "HEAD").strip()
 
     with tempfile.TemporaryDirectory(prefix="treedb_review_sysbench_") as td:
         td_path = Path(td)
         data_dir = td_path / "base-db"
-        daemon = TreeDBDaemon(treedb_bin, repo_dir, data_dir)
-        base_sync_ms = daemon.sync_base()
-        daemon.start()
+        pinned_wt: Path | None = None
+        daemon_repo = repo_dir
+        if current_head.lower() != resolved_base.lower():
+            # Pin the indexed checkout to resolved_base via a detached temporary worktree so
+            # sync_base() always indexes the exact base commit without mutating repo_dir.
+            pinned_wt = td_path / "base-worktree"
+            run_git(repo_dir, "worktree", "add", "--detach", str(pinned_wt), resolved_base)
+            daemon_repo = pinned_wt
+
+        daemon = TreeDBDaemon(treedb_bin, daemon_repo, data_dir)
         try:
+            base_sync_ms = daemon.sync_base()
+            daemon.start()
             probe_client = MCPClient(daemon.url)
             probe_client.initialize()
             full_tools, full_schema_bytes = probe_client.list_tools()
@@ -619,14 +676,14 @@ def benchmark_repo(
             else:
                 use_review_ctx = has_review_ctx
 
-            # Check whether server accepts X-TreeDB-Profile: review.
+            # Check whether server actually narrows the tool surface for X-TreeDB-Profile: review.
             review_profile_supported = False
             review_schema_bytes = 0
             try:
                 rev_client = MCPClient(daemon.url, profile="review")
                 rev_client.initialize()
-                _, review_schema_bytes = rev_client.list_tools()
-                review_profile_supported = True
+                rev_tools, review_schema_bytes = rev_client.list_tools()
+                review_profile_supported = len(rev_tools) > 0 and set(rev_tools) != set(full_tools)
             except Exception:
                 review_profile_supported = False
 
@@ -644,18 +701,18 @@ def benchmark_repo(
             per_pr_results: list[dict[str, Any]] = []
 
             for i in range(iters):
-                hsha = head_shas[i % len(head_shas)]
-                td_res = run_treedb_review_query(client, repo_dir, base_sha, hsha, use_review_ctx)
+                hsha = resolved_heads[i % len(resolved_heads)]
+                td_res = run_treedb_review_query(client, daemon_repo, resolved_base, hsha, use_review_ctx)
                 treedb_latencies.append(td_res["elapsed_ms"])
                 drift_failures += td_res["drift_failures"]
                 drift_errors.extend(td_res["drift_errors"])
 
                 naive_res = run_naive_baseline_for_pr(
-                    repo_dir, base_sha, hsha, td_res["symbols_used"]
+                    daemon_repo, resolved_base, hsha, td_res["symbols_used"]
                 )
                 naive_latencies.append(naive_res["elapsed_ms"])
 
-                if i < len(head_shas):
+                if i < len(resolved_heads):
                     treedb_bytes_total += td_res["payload_bytes"]
                     naive_bytes_total += naive_res["payload_bytes"]
                     per_pr_results.append(
@@ -676,16 +733,17 @@ def benchmark_repo(
             conc_latencies: list[float] = []
             conc_errors = 0
             conc_drift_failures = 0
-            rss_samples: list[dict[str, float]] = [sample_rss_mib(daemon.pid)]
+            rss_samples: list[dict[str, Any]] = [sample_rss_mib(daemon.pid)]
 
             def worker(idx: int) -> dict[str, Any]:
-                hsha = head_shas[idx % len(head_shas)]
+                hsha = resolved_heads[idx % len(resolved_heads)]
                 c = MCPClient(daemon.url, profile=active_profile)
-                return run_treedb_review_query(c, repo_dir, base_sha, hsha, use_review_ctx)
+                return run_treedb_review_query(c, daemon_repo, resolved_base, hsha, use_review_ctx)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, concurrent_prs)) as ex:
-                futs = [ex.submit(worker, idx) for idx in range(max(1, concurrent_prs))]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=concurrent_prs) as ex:
+                futs = [ex.submit(worker, idx) for idx in range(concurrent_prs)]
                 for fut in concurrent.futures.as_completed(futs):
+                    rss_samples.append(sample_rss_mib(daemon.pid))
                     try:
                         res = fut.result()
                         conc_latencies.append(res["elapsed_ms"])
@@ -698,8 +756,16 @@ def benchmark_repo(
             rss_samples.append(sample_rss_mib(daemon.pid))
             steady_rss = rss_samples[-1]["rss_mib"]
             peak_rss = max(s["peak_rss_mib"] for s in rss_samples)
+            rss_peak_is_hwm = any(bool(s.get("peak_is_hwm")) for s in rss_samples)
         finally:
             daemon.stop()
+            if pinned_wt is not None:
+                subprocess.run(
+                    ["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(pinned_wt)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
 
     treedb_tok = est_tokens(treedb_bytes_total)
     naive_tok = est_tokens(naive_bytes_total)
@@ -712,8 +778,8 @@ def benchmark_repo(
 
     return {
         "repo_dir": str(repo_dir),
-        "base_sha": base_sha,
-        "head_shas_count": len(head_shas),
+        "base_sha": resolved_base,
+        "head_shas_count": len(resolved_heads),
         "iters": iters,
         "concurrent_prs": concurrent_prs,
         "mode": "review_context" if use_review_ctx else "legacy_multi_call",
@@ -746,6 +812,7 @@ def benchmark_repo(
             "p95_ms": percentile(conc_latencies, 95),
             "steady_rss_mib": steady_rss,
             "peak_rss_mib": peak_rss,
+            "rss_peak_is_hwm": rss_peak_is_hwm,
         },
         "total_drift_failures": drift_failures + conc_drift_failures,
         "drift_errors": drift_errors,
@@ -759,6 +826,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     cs = report["concurrent_stress"]
     caps = report["server_capabilities"]
     delta_str = f"-{td['reduction_pct']}%" if td["reduction_pct"] >= 0 else f"+{abs(td['reduction_pct'])}%"
+    rss_label = "Peak (VmHWM)" if cs.get("rss_peak_is_hwm") else "Max Sampled"
     lines = [
         "# Deterministic PR-Review Systems Benchmark",
         "",
@@ -772,7 +840,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| **PR Overlay Assembly p50 / p95** | `{ov['p50']} / {ov['p95']} ms` | `{ov['naive_grep_read_p50']} / {ov['naive_grep_read_p95']} ms` | Zero re-indexing per PR commit |",
         f"| **Review Context Payload (bytes / est. tokens)** | `{td['treedb_bytes']} B` (`{td['treedb_est_tokens']}` tok) | `{td['naive_bytes']} B` (`{td['naive_est_tokens']}` tok) | **`{td['reduction_x']}x` (`{delta_str}`)** |",
         f"| **Concurrent {cs['requests']}-PR Stress p50 / p95** | `{cs['p50_ms']} / {cs['p95_ms']} ms` | — | `errors={cs['errors']}`, `drift_failures={cs['drift_failures']}` |",
-        f"| **Daemon Steady / Peak RSS** | `{cs['steady_rss_mib']} / {cs['peak_rss_mib']} MiB` | — | Single persistent daemon |",
+        f"| **Daemon Steady / {rss_label} RSS** | `{cs['steady_rss_mib']} / {cs['peak_rss_mib']} MiB` | — | Single persistent daemon |",
     ]
     return "\n".join(lines) + "\n"
 
@@ -795,6 +863,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.iters <= 0:
+        raise SystemExit("ERROR: --iters must be >= 1")
+    if args.concurrent_prs <= 0:
+        raise SystemExit("ERROR: --concurrent-prs must be >= 1")
     if args.self_test:
         with tempfile.TemporaryDirectory(prefix="treedb_review_selftest_") as td:
             info = create_synthetic_test_repo(Path(td))
@@ -803,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                 repo_dir=info["repo_dir"],
                 base_sha=info["base_sha"],
                 head_shas=info["head_shas"],
-                iters=max(3, args.iters),
+                iters=args.iters,
                 concurrent_prs=args.concurrent_prs,
                 force_review_context=args.use_review_context,
             )
@@ -816,8 +888,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.manifest:
             manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
             tasks = manifest.get("tasks") or manifest.get("prs") or []
-            if not base_sha and tasks:
-                base_sha = str(tasks[0].get("base_sha") or "")
+            manifest_bases = {
+                str(t.get("base_sha") or "").strip()
+                for t in tasks
+                if str(t.get("base_sha") or "").strip()
+            }
+            if not base_sha:
+                if len(manifest_bases) > 1:
+                    raise SystemExit(
+                        f"ERROR: manifest specifies {len(manifest_bases)} distinct base commits; "
+                        "pass --base-sha explicitly or use a single-base manifest"
+                    )
+                if len(manifest_bases) == 1:
+                    base_sha = next(iter(manifest_bases))
             for t in tasks:
                 hs = str(t.get("head_sha") or "").strip()
                 if hs and hs not in head_shas:
