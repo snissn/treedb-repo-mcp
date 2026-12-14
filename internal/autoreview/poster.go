@@ -33,6 +33,12 @@ const (
 	maxGitHubResponseBytes   = 8 * 1024 * 1024
 )
 
+// ErrUntrustedPosterIdentity is returned when GitHubPoster cannot establish a
+// trusted author login (e.g. GitHub App installation token without TrustedAuthors).
+// Callers must fail closed rather than treating an unknown identity as proof that
+// no review exists or trusting arbitrary commenters.
+var ErrUntrustedPosterIdentity = errors.New("autoreview: cannot verify trusted GitHub poster identity (configure TrustedAuthors)")
+
 // GitHubAPIError represents a non-2xx GitHub REST API response.
 type GitHubAPIError struct {
 	Method     string
@@ -437,12 +443,43 @@ func (p *GitHubPoster) newRequest(ctx context.Context, method, rawURL string, bo
 	return req, nil
 }
 
+func (p *GitHubPoster) clientForRequest(hasToken bool) *http.Client {
+	base := p.httpClient()
+	if !hasToken {
+		return base
+	}
+	copied := *base
+	origCheck := base.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+			target := ""
+			if req.URL != nil {
+				target = sanitizeURLForErr(req.URL.String())
+			}
+			return fmt.Errorf("autoreview: refusing to follow non-HTTPS redirect to %q with GitHub token", target)
+		}
+		// Defense-in-depth: strip Authorization if a redirect changes host.
+		if len(via) > 0 && via[0].URL != nil && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &copied
+}
+
 func (p *GitHubPoster) doJSON(ctx context.Context, method, rawURL string, payload []byte) ([]byte, http.Header, int, error) {
 	req, err := p.newRequest(ctx, method, rawURL, payload)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	resp, err := p.httpClient().Do(req)
+	hasToken := strings.TrimSpace(p.Token) != ""
+	resp, err := p.clientForRequest(hasToken).Do(req)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("autoreview: github %s %s: %w", method, sanitizeURLForErr(rawURL), err)
 	}
@@ -555,10 +592,12 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 				set[norm] = struct{}{}
 			}
 		}
-		return set, nil
+		if len(set) > 0 {
+			return set, nil
+		}
 	}
 	if strings.TrimSpace(p.Token) == "" {
-		return nil, nil
+		return nil, ErrUntrustedPosterIdentity
 	}
 
 	p.mu.Lock()
@@ -566,7 +605,7 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		login := p.resolvedLogin
 		p.mu.Unlock()
 		if login == "" {
-			return nil, nil
+			return nil, ErrUntrustedPosterIdentity
 		}
 		return map[string]struct{}{login: {}}, nil
 	}
@@ -574,10 +613,11 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 
 	raw, _, statusCode, err := p.doJSON(ctx, http.MethodGet, baseOrigin+"/user", nil)
 	if err != nil {
-		// GitHub App installation tokens cannot call GET /user (HTTP 403);
-		// fail closed by returning an empty trusted set unless TrustedAuthors is configured.
+		// GitHub App installation tokens cannot call GET /user (HTTP 403).
+		// Fail closed so callers do not treat an unknown identity as proof that
+		// no review exists and post duplicates.
 		if statusCode == http.StatusForbidden {
-			return nil, nil
+			return nil, fmt.Errorf("%w: GET /user returned HTTP 403", ErrUntrustedPosterIdentity)
 		}
 		return nil, err
 	}
@@ -591,15 +631,15 @@ func (p *GitHubPoster) resolveTrustedAuthors(ctx context.Context, baseOrigin str
 		return nil
 	})
 	norm := strings.ToLower(strings.TrimSpace(login))
+	if norm == "" {
+		return nil, fmt.Errorf("%w: GET /user returned empty login", ErrUntrustedPosterIdentity)
+	}
 
 	p.mu.Lock()
 	p.resolvedLogin = norm
 	p.loginResolved = true
 	p.mu.Unlock()
 
-	if norm == "" {
-		return nil, nil
-	}
 	return map[string]struct{}{norm: {}}, nil
 }
 
@@ -629,8 +669,7 @@ func (p *GitHubPoster) HasPostedReview(ctx context.Context, repo string, prNumbe
 		return false, err
 	}
 	if len(trustedAuthors) == 0 {
-		// Fail closed: never trust markers when no trusted author identity is known.
-		return false, nil
+		return false, ErrUntrustedPosterIdentity
 	}
 
 	endpoints := []string{

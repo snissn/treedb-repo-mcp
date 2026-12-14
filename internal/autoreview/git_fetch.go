@@ -27,10 +27,11 @@ const (
 	DefaultMaxDiffHunkFiles = 2048
 	DefaultMaxDiffHunks     = 16384
 
-	defaultGitCommandTimeout = 2 * time.Minute
-	gitCmdWaitDelay          = 2 * time.Second
-	maxGitStderrBytes        = 64 * 1024
-	maxHunkHeaderLineBytes   = 8 * 1024
+	defaultGitCommandTimeout   = 2 * time.Minute
+	gitCmdWaitDelay            = 2 * time.Second
+	maxGitStderrBytes          = 64 * 1024
+	maxHunkHeaderLineBytes     = 8 * 1024
+	maxDiffPathHeaderLineBytes = 32 * 1024
 )
 
 // ErrHeadSHAMismatch is returned by FetchPRHead when refs/pull/<N>/head
@@ -290,30 +291,43 @@ func parseDiffHunksReader(r io.Reader, maxFiles, maxHunks int) (map[string][]Dif
 	br := bufio.NewReaderSize(r, 32*1024)
 	hunks := make(map[string][]DiffHunk)
 	var (
-		currentFile string
-		totalHunks  int
-		lineBuf     []byte
+		currentFile  string
+		inFileHeader = true
+		totalHunks   int
+		lineBuf      []byte
 	)
 
 	for {
 		lineBuf = lineBuf[:0]
-		keepLine := false
+		keepLimit := 0
+		lineTruncated := false
 		for firstChunk := true; ; firstChunk = false {
 			frag, err := br.ReadSlice('\n')
 			if firstChunk {
-				// Only retain potential header lines; discard +/- patch body immediately.
-				if bytes.HasPrefix(frag, []byte("diff --git ")) ||
-					bytes.HasPrefix(frag, []byte("+++ ")) ||
-					bytes.HasPrefix(frag, []byte("@@ ")) {
-					keepLine = true
+				// Only retain header lines; discard +/- patch bodies immediately.
+				// Parse `+++ ` only while in file-header state (before the first `@@ `
+				// hunk of a file) so added lines beginning with `++ ` (rendered as
+				// `+++ `) never overwrite currentFile.
+				switch {
+				case bytes.HasPrefix(frag, []byte("diff --git ")):
+					keepLimit = maxHunkHeaderLineBytes
+				case inFileHeader && bytes.HasPrefix(frag, []byte("+++ ")):
+					keepLimit = maxDiffPathHeaderLineBytes
+				case bytes.HasPrefix(frag, []byte("@@ ")):
+					keepLimit = maxHunkHeaderLineBytes
 				}
 			}
-			if keepLine && len(lineBuf) < maxHunkHeaderLineBytes {
-				remain := maxHunkHeaderLineBytes - len(lineBuf)
-				if len(frag) > remain {
-					lineBuf = append(lineBuf, frag[:remain]...)
-				} else {
-					lineBuf = append(lineBuf, frag...)
+			if keepLimit > 0 {
+				if len(lineBuf) < keepLimit {
+					remain := keepLimit - len(lineBuf)
+					if len(frag) > remain {
+						lineBuf = append(lineBuf, frag[:remain]...)
+						lineTruncated = true
+					} else {
+						lineBuf = append(lineBuf, frag...)
+					}
+				} else if len(frag) > 0 {
+					lineTruncated = true
 				}
 			}
 			if errors.Is(err, bufio.ErrBufferFull) {
@@ -322,25 +336,33 @@ func parseDiffHunksReader(r io.Reader, maxFiles, maxHunks int) (map[string][]Dif
 			if err != nil && !errors.Is(err, io.EOF) {
 				return hunks, false, err
 			}
-			if keepLine && len(lineBuf) > 0 {
+			if keepLimit > 0 && len(lineBuf) > 0 {
 				line := strings.TrimRight(string(lineBuf), "\r\n")
 				switch {
 				case strings.HasPrefix(line, "diff --git "):
 					currentFile = ""
-				case strings.HasPrefix(line, "+++ "):
-					p := strings.TrimPrefix(line, "+++ ")
-					if idx := strings.IndexByte(p, '\t'); idx >= 0 {
-						p = p[:idx]
-					}
-					p = unquoteGitPath(strings.TrimSpace(p))
-					if p == "" || p == "/dev/null" {
+					inFileHeader = true
+				case inFileHeader && strings.HasPrefix(line, "+++ "):
+					if lineTruncated {
+						// Never index a truncated Git path as a complete filename; omit
+						// so findings on this file fall back cleanly to body-only placement.
 						currentFile = ""
 					} else {
-						p = strings.TrimPrefix(p, "b/")
-						currentFile = normalizeRepoRelPath(p)
+						p := strings.TrimPrefix(line, "+++ ")
+						if idx := strings.IndexByte(p, '\t'); idx >= 0 {
+							p = p[:idx]
+						}
+						p = unquoteGitPath(strings.TrimSpace(p))
+						if p == "" || p == "/dev/null" {
+							currentFile = ""
+						} else {
+							p = strings.TrimPrefix(p, "b/")
+							currentFile = normalizeRepoRelPath(p)
+						}
 					}
 				case strings.HasPrefix(line, "@@ "):
-					if currentFile != "" {
+					inFileHeader = false
+					if currentFile != "" && !lineTruncated {
 						if h, ok := parseUnifiedHunkHeader(line); ok {
 							if _, exists := hunks[currentFile]; !exists && len(hunks) >= maxFiles {
 								return hunks, true, nil

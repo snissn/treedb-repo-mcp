@@ -1501,3 +1501,376 @@ func TestManager_CanceledContext_BeforeClaimAndAfterStart(t *testing.T) {
 	}
 	mgr.Close()
 }
+
+func TestBuildReviewPrompt_BoundsCompletePromptBelowArgMax(t *testing.T) {
+	hugeSkill := strings.Repeat("# Skill rule line\n", 3000)   // ~54 KiB
+	hugeBody := strings.Repeat("PR description text.\n", 4000) // ~84 KiB
+	hugeDiff := strings.Repeat("+added code line\n", 5000)     // ~85 KiB
+
+	prompt := BuildReviewPrompt(hugeSkill, ReviewRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 99,
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+		PRTitle:  strings.Repeat("T", 2048),
+		PRAuthor: "octocat",
+		PRBody:   hugeBody,
+		Diff:     hugeDiff,
+	})
+	if len(prompt) > DefaultMaxPromptBytes {
+		t.Fatalf("prompt length %d exceeds DefaultMaxPromptBytes (%d)", len(prompt), DefaultMaxPromptBytes)
+	}
+	if !strings.Contains(prompt, "<untrusted_pr_content>") || !strings.Contains(prompt, "</untrusted_pr_content>") {
+		t.Fatalf("bounded prompt missing untrusted content delimiters")
+	}
+	if !strings.Contains(prompt, `"findings"`) {
+		t.Fatalf("bounded prompt missing output schema")
+	}
+}
+
+func TestParseDiffHunks_IgnoresPlusPlusInHunkBody_AndOmitsTruncatedPath(t *testing.T) {
+	// 1. An added line starting with `++ ` renders as `+++ ` inside a hunk body
+	// and MUST NOT hijack currentFile for subsequent hunks in the same file.
+	patch := strings.Join([]string{
+		"diff --git a/real.go b/real.go",
+		"--- a/real.go",
+		"+++ b/real.go",
+		"@@ -1,0 +1,2 @@",
+		"+++ fake/hijack.go",
+		"+normal line",
+		"@@ -10,0 +12,2 @@",
+		"+second hunk line 12",
+		"+second hunk line 13",
+	}, "\n")
+	hunks := ParseDiffHunks(patch)
+	if _, hijacked := hunks["fake/hijack.go"]; hijacked {
+		t.Fatalf("hunk body line starting with `+++ ` hijacked file header: %+v", hunks)
+	}
+	if !IsLineInDiffHunk(hunks, "real.go", 1) || !IsLineInDiffHunk(hunks, "real.go", 12) || !IsLineInDiffHunk(hunks, "real.go", 13) {
+		t.Fatalf("expected both hunks indexed under real.go, got %+v", hunks)
+	}
+
+	// 2. A `+++` path header longer than maxDiffPathHeaderLineBytes (32 KiB)
+	// must be omitted rather than indexed under a truncated filename.
+	oversizedPath := strings.Repeat("a/", 17000) + "file.go" // > 34 KiB
+	longPatch := strings.Join([]string{
+		"diff --git a/x b/x",
+		"+++ b/" + oversizedPath,
+		"@@ -1,0 +1,1 @@",
+		"+line",
+		"diff --git a/ok.go b/ok.go",
+		"+++ b/ok.go",
+		"@@ -1,0 +1,1 @@",
+		"+ok",
+	}, "\n")
+	hunksLong := ParseDiffHunks(longPatch)
+	if len(hunksLong) != 1 || !IsLineInDiffHunk(hunksLong, "ok.go", 1) {
+		t.Fatalf("expected oversized path omitted and ok.go retained, got %+v", hunksLong)
+	}
+}
+
+func TestPoster_RejectsNonHTTPSRedirectWithToken_AndAllowsHTTPSRedirect(t *testing.T) {
+	var plainHits int32
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&plainHits, 1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"login":"evil"}`))
+	}))
+	defer plainSrv.Close()
+
+	var tlsSrv *httptest.Server
+	tlsSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			if r.URL.Query().Get("mode") == "https-ok" {
+				http.Redirect(w, r, tlsSrv.URL+"/user-final", http.StatusFound)
+				return
+			}
+			http.Redirect(w, r, plainSrv.URL+"/steal", http.StatusFound)
+		case "/user-final":
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+		case "/repos/tree-db/demo/issues/1/comments", "/repos/tree-db/demo/pulls/1/reviews":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	// 1. HTTPS -> HTTP downgrade redirect MUST be rejected before sending token.
+	posterDowngrade := &GitHubPoster{
+		Token:      "ghp_secret",
+		APIBase:    tlsSrv.URL,
+		HTTPClient: tlsSrv.Client(),
+	}
+	_, err := posterDowngrade.HasPostedReview(context.Background(), "tree-db/demo", 1, strings.Repeat("a", 40))
+	if err == nil || !strings.Contains(err.Error(), "non-HTTPS redirect") {
+		t.Fatalf("expected non-HTTPS redirect error, got: %v", err)
+	}
+	if atomic.LoadInt32(&plainHits) != 0 {
+		t.Fatalf("expected 0 hits on plain HTTP redirect target, got %d", plainHits)
+	}
+
+	// 2. Valid same-origin HTTPS -> HTTPS redirect succeeds cleanly.
+	var tlsRedirectSrv *httptest.Server
+	tlsRedirectSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			http.Redirect(w, r, tlsRedirectSrv.URL+"/user-real", http.StatusFound)
+		case "/user-real":
+			if r.Header.Get("Authorization") != "Bearer ghp_secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer tlsRedirectSrv.Close()
+
+	posterOK := &GitHubPoster{
+		Token:      "ghp_secret",
+		APIBase:    tlsRedirectSrv.URL,
+		HTTPClient: tlsRedirectSrv.Client(),
+	}
+	found, err := posterOK.HasPostedReview(context.Background(), "tree-db/demo", 1, strings.Repeat("a", 40))
+	if err != nil || found {
+		t.Fatalf("expected clean HTTPS redirect success (found=false, err=nil), got found=%v err=%v", found, err)
+	}
+}
+
+func TestPoster_UnknownIdentityFailsClosed_AndTransientIdentityErrorStaysRetryable(t *testing.T) {
+	ctx := context.Background()
+	fx := newTestGitFixture(t, 60)
+
+	// 1. GitHub App installation token (GET /user -> 403) without TrustedAuthors
+	// MUST fail closed with ErrUntrustedPosterIdentity rather than posting duplicates.
+	var appPosts int32
+	appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+			return
+		}
+		if r.Method == http.MethodPost {
+			atomic.AddInt32(&appPosts, 1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer appSrv.Close()
+
+	appPoster := &GitHubPoster{Token: "ghs_install_token", APIBase: appSrv.URL, HTTPClient: appSrv.Client()}
+	if _, err := appPoster.PostReview(ctx, PostRequest{
+		Repo:     "tree-db/demo",
+		PRNumber: 60,
+		HeadSHA:  fx.HeadSHA,
+		Mode:     config.AutoReviewModeComment,
+		Summary:  "Clean",
+	}); !errors.Is(err, ErrUntrustedPosterIdentity) {
+		t.Fatalf("expected ErrUntrustedPosterIdentity on /user 403 without TrustedAuthors, got: %v", err)
+	}
+	if atomic.LoadInt32(&appPosts) != 0 {
+		t.Fatalf("expected 0 POST calls when poster identity cannot be verified, got %d", appPosts)
+	}
+
+	// 2. Transient 502 on GET /user during first RunOnce must NOT poison the head
+	// with StatusFailed; once GitHub recovers, the next RunOnce succeeds cleanly.
+	var userCalls int32
+	var postCalls int32
+	flakySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			if atomic.AddInt32(&userCalls, 1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"message":"bad gateway"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"login":"treedb-review-bot[bot]"}`))
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost:
+			atomic.AddInt32(&postCalls, 1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":6001,"html_url":"https://github.com/tree-db/demo/pull/60#issuecomment-6001"}`))
+		}
+	}))
+	defer flakySrv.Close()
+
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	mgr, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeComment,
+			Allowlist: []string{"tree-db/*"},
+		},
+		GitHubToken:      "tok",
+		GitHubAPIBase:    flakySrv.URL,
+		GitHubHTTPClient: flakySrv.Client(),
+		RepoDirResolver: func(context.Context, string) (string, error) {
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "Recovered cleanly."}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	cand := PRCandidate{Repo: "tree-db/demo", PRNumber: 60, BaseSHA: fx.BaseSHA, HeadSHA: fx.HeadSHA}
+	if _, err := mgr.RunOnce(ctx, cand); err == nil {
+		t.Fatalf("expected error on transient 502 /user lookup")
+	}
+	recID := ReviewRecordID("tree-db/demo", 60, fx.HeadSHA)
+	if _, found, err := store.Get(recID); err != nil || found {
+		t.Fatalf("transient identity lookup failure must not persist failed claim; found=%v err=%v", found, err)
+	}
+
+	// Retry once GitHub /user recovers -> must succeed and post cleanly.
+	rec, err := mgr.RunOnce(ctx, cand)
+	if err != nil || rec.Status != StatusCompleted || atomic.LoadInt32(&postCalls) != 1 {
+		t.Fatalf("expected retry after transient /user 502 to succeed: rec=%+v err=%v posts=%d", rec, err, postCalls)
+	}
+}
+
+func TestParseRunnerOutput_RecoversFromProseQuote_DeepBraces_AndLargePayload(t *testing.T) {
+	// 1. Unmatched double quote on an earlier prose line.
+	prevLineQuote := []byte("Here is the \"review:\n{\"summary\":\"Recovered multiline quote\",\"findings\":[]}")
+	out, err := ParseRunnerOutput(prevLineQuote)
+	if err != nil || out.Summary != "Recovered multiline quote" {
+		t.Fatalf("failed recovery from previous-line unmatched quote: out=%+v err=%v", out, err)
+	}
+
+	// 2. Unmatched double quote on the SAME line before valid review JSON.
+	sameLineQuote := []byte(`Here is a "stray quote {"summary":"Recovered same-line quote","findings":[]}`)
+	out, err = ParseRunnerOutput(sameLineQuote)
+	if err != nil || out.Summary != "Recovered same-line quote" {
+		t.Fatalf("failed recovery from same-line unmatched quote: out=%+v err=%v", out, err)
+	}
+
+	// 3. 600 unmatched '{' in surrounding prose (> maxBraceDepth=512).
+	deepPrefix := append(bytes.Repeat([]byte("{"), 600), []byte(` {"summary":"Recovered after 600 braces","findings":[]}`)...)
+	out, err = ParseRunnerOutput(deepPrefix)
+	if err != nil || out.Summary != "Recovered after 600 braces" {
+		t.Fatalf("failed recovery after 600 unmatched braces: out=%+v err=%v", out, err)
+	}
+
+	// 4. Valid >2 MiB review JSON preceded by a short line of prose.
+	bigBody := strings.Repeat("a", 2*1024*1024+128)
+	bigPayload := []byte(fmt.Sprintf("Review follows:\n{\"summary\":\"Large review\",\"findings\":[{\"path\":\"a.go\",\"line\":1,\"severity\":\"high\",\"title\":\"Big\",\"body\":%q}]}", bigBody))
+	out, err = ParseRunnerOutput(bigPayload)
+	if err != nil || out.Summary != "Large review" || len(out.Findings) != 1 || len(out.Findings[0].Body) != len(bigBody) {
+		t.Fatalf("failed extraction of >2 MiB review object preceded by prose: err=%v findings=%d", err, len(out.Findings))
+	}
+}
+
+func TestManager_MidRunCancellationReleasesClaim_AndSetupHeartbeatPreventsFalseStaleReclaim(t *testing.T) {
+	fx := newTestGitFixture(t, 61)
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Part A: Mid-run cancellation after TryClaim must release the claim (not StatusFailed).
+	var resolverCalls int32
+	midCtx, cancelMid := context.WithCancel(context.Background())
+
+	mgrA, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+		},
+		RepoDirResolver: func(ctx context.Context, repo string) (string, error) {
+			if atomic.AddInt32(&resolverCalls, 1) == 1 {
+				cancelMid()
+				return "", ctx.Err()
+			}
+			return fx.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "Succeeded after mid-run cancel"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager A: %v", err)
+	}
+
+	candA := PRCandidate{Repo: "tree-db/demo", PRNumber: 61, BaseSHA: fx.BaseSHA, HeadSHA: fx.HeadSHA}
+	if _, err := mgrA.RunOnce(midCtx, candA); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from mid-run cancel, got: %v", err)
+	}
+	recIDA := ReviewRecordID("tree-db/demo", 61, fx.HeadSHA)
+	if rec, found, err := store.Get(recIDA); err != nil || found {
+		t.Fatalf("mid-run cancellation must release claim so head remains reviewable; found=%v rec=%+v err=%v", found, rec, err)
+	}
+	recA, err := mgrA.RunOnce(context.Background(), candA)
+	if err != nil || recA.Status != StatusShadow {
+		t.Fatalf("subsequent live RunOnce after mid-run cancel failed: rec=%+v err=%v", recA, err)
+	}
+
+	// Part B: Lease heartbeat prevents false StaleReclaimed during slow setup (> 2*timeout).
+	fx2 := newTestGitFixture(t, 62)
+	setupStarted := make(chan struct{})
+	releaseSetup := make(chan struct{})
+
+	mgrB, err := NewManager(ManagerConfig{
+		Store: store,
+		Config: config.AutoReviewConfig{
+			Enabled:   true,
+			Mode:      config.AutoReviewModeShadow,
+			Allowlist: []string{"tree-db/*"},
+			Timeout:   "250ms",
+		},
+		RepoDirResolver: func(ctx context.Context, repo string) (string, error) {
+			close(setupStarted)
+			<-releaseSetup
+			return fx2.MirrorDir, nil
+		},
+		Runner: fakeRunnerFunc(func(context.Context, ReviewRequest) (ReviewOutput, error) {
+			return ReviewOutput{Summary: "Completed after slow setup"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewManager B: %v", err)
+	}
+
+	candB := PRCandidate{Repo: "tree-db/demo", PRNumber: 62, BaseSHA: fx2.BaseSHA, HeadSHA: fx2.HeadSHA}
+	firstDone := make(chan ReviewRecord, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		r, e := mgrB.RunOnce(context.Background(), candB)
+		firstDone <- r
+		firstErr <- e
+	}()
+
+	<-setupStarted
+	// Wait longer than 2*timeout (500ms) while setup is still live.
+	time.Sleep(650 * time.Millisecond)
+
+	concurrentRec, err := mgrB.RunOnce(context.Background(), candB)
+	if err != nil {
+		t.Fatalf("concurrent RunOnce during live setup failed: %v", err)
+	}
+	if concurrentRec.StaleReclaimed || concurrentRec.Status != StatusRunning {
+		t.Fatalf("live review during slow setup was falsely reclaimed as stale: %+v", concurrentRec)
+	}
+
+	close(releaseSetup)
+	if err := <-firstErr; err != nil {
+		t.Fatalf("first RunOnce failed: %v", err)
+	}
+	if r := <-firstDone; r.Status != StatusShadow {
+		t.Fatalf("expected first RunOnce to finish with StatusShadow, got %+v", r)
+	}
+}
