@@ -396,11 +396,31 @@ def validate_zero_leakage(
             )
 
     allowed_extra_commits: set[str] = {base_sha_norm, head_sha_norm}
-    for rule in task.get("memory_rules") or []:
-        if isinstance(rule, dict):
-            lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
-            if _is_sha40(lsha):
-                allowed_extra_commits.add(lsha)
+    for ridx, rule in enumerate(task.get("memory_rules") or []):
+        if not isinstance(rule, dict):
+            continue
+        raw_lsha = rule.get("linked_commit_sha")
+        if raw_lsha is None or raw_lsha == "":
+            continue
+        lsha = str(raw_lsha).strip().lower()
+        if not _is_sha40(lsha):
+            raise LeakageError(f"invalid memory_rules[{ridx}].linked_commit_sha: {raw_lsha!r}")
+        if lsha == head_sha_norm:
+            raise LeakageError(
+                f"memory rule linked_commit_sha {lsha} must be <= base_sha (cannot equal head_sha)"
+            )
+        if not _git_commit_exists(repo_path, lsha):
+            raise LeakageError(
+                f"memory rule linked_commit_sha {lsha} is missing from {repo_path}"
+            )
+        if lsha != base_sha_norm and not (
+            _git_is_ancestor(repo_path, lsha, base_sha_norm)
+            or _raw_commit_is_ancestor(repo_path, lsha, base_sha_norm)
+        ):
+            raise LeakageError(
+                f"memory rule linked_commit_sha {lsha} is not a verified ancestor of base_sha {base_sha_norm}"
+            )
+        allowed_extra_commits.add(lsha)
 
     # 1. Check all refs (branches, tags, remotes, notes, stash, etc.)
     refs_proc = _git(
@@ -952,12 +972,22 @@ def prepare_task_repo(
         _git(target_dir, "init", "-q")
         _git(target_dir, "remote", "add", "origin", remote_url)
 
-        commits_to_fetch: list[str] = [base_sha, head_sha]
-        for rule in task.get("memory_rules") or []:
-            if isinstance(rule, dict):
-                lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
-                if _is_sha40(lsha) and lsha not in commits_to_fetch:
-                    commits_to_fetch.append(lsha)
+        linked_shas: list[str] = []
+        for ridx, rule in enumerate(task.get("memory_rules") or []):
+            if not isinstance(rule, dict):
+                continue
+            raw_lsha = rule.get("linked_commit_sha")
+            if raw_lsha is None or raw_lsha == "":
+                continue
+            lsha = str(raw_lsha).strip().lower()
+            if not _is_sha40(lsha):
+                raise LeakageError(f"invalid memory_rules[{ridx}].linked_commit_sha: {raw_lsha!r}")
+            if lsha == head_sha:
+                raise LeakageError(
+                    f"memory rule linked_commit_sha {lsha} must be <= base_sha (cannot equal head_sha)"
+                )
+            if lsha != base_sha and lsha not in linked_shas:
+                linked_shas.append(lsha)
 
         def _fetch_commit(sha: str, depth: int) -> None:
             proc = _git(
@@ -987,8 +1017,8 @@ def prepare_task_repo(
                         f"failed fetching commit {sha} from {remote_url}: {proc.stderr.strip()}"
                     )
 
-        for sha in commits_to_fetch:
-            _fetch_commit(sha, depth=1)
+        _fetch_commit(base_sha, depth=1)
+        _fetch_commit(head_sha, depth=1)
 
         # Verify commit ordering while origin is still available; deepen backward history if needed
         # (deepening base_sha/head_sha only traverses ancestors, never post-head_sha commits).
@@ -1005,6 +1035,33 @@ def prepare_task_repo(
                 raise LeakageError(
                     f"inverted commit range: head_sha {head_sha} is an ancestor of base_sha {base_sha}"
                 )
+
+        # Fetch pre-PR memory-rule linked_commit_shas strictly by deepening base_sha backward,
+        # never fetching untrusted SHAs directly (so post-base commits can never enter .git/objects).
+        if linked_shas:
+            def _all_linked_verified() -> bool:
+                return all(
+                    _git_commit_exists(target_dir, lsha)
+                    and (
+                        _git_is_ancestor(target_dir, lsha, base_sha)
+                        or _raw_commit_is_ancestor(target_dir, lsha, base_sha)
+                    )
+                    for lsha in linked_shas
+                )
+
+            for depth in (16, 64, 256, 512):
+                if _all_linked_verified():
+                    break
+                _fetch_commit(base_sha, depth=depth)
+
+            for lsha in linked_shas:
+                if not _git_commit_exists(target_dir, lsha) or not (
+                    _git_is_ancestor(target_dir, lsha, base_sha)
+                    or _raw_commit_is_ancestor(target_dir, lsha, base_sha)
+                ):
+                    raise LeakageError(
+                        f"memory rule linked_commit_sha {lsha} is not a verified ancestor of base_sha {base_sha}"
+                    )
 
         _git(target_dir, "checkout", "--quiet", "--detach", "--force", head_sha)
         _strip_all_refs_and_remotes(target_dir)

@@ -552,6 +552,80 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             with self.assertRaisesRegex(pc.LeakageError, "unverifiable commit ordering|inverted commit range"):
                 pc.validate_zero_leakage(severed, info["c2"], info["c0"], {})
 
+    def test_memory_linked_commit_must_predate_base_sha(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            repos_dir = tmp_path / "repos"
+
+            # 1. Exact Codex repro: rule linked to post-review commit c3 NOT listed in fix_commit_shas
+            task_post_fix = self._sample_task(info)
+            task_post_fix["task_id"] = "synth__linked_c3"
+            task_post_fix["fix_commit_shas"] = [info["c4"]]
+            task_post_fix["memory_rules"][0]["linked_commit_sha"] = info["c3"]
+            with self.assertRaisesRegex(pc.LeakageError, "not a verified ancestor of base_sha"):
+                pc.prepare_task_repo(
+                    task_post_fix, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+                )
+            self.assertFalse((repos_dir / "synth__linked_c3").exists())
+
+            # 2. Rule linked to unrelated post-base squash commit c4 NOT listed in fix_commit_shas
+            task_post_main = self._sample_task(info)
+            task_post_main["task_id"] = "synth__linked_c4"
+            task_post_main["fix_commit_shas"] = []
+            task_post_main["memory_rules"][0]["linked_commit_sha"] = info["c4"]
+            with self.assertRaisesRegex(pc.LeakageError, "not a verified ancestor of base_sha"):
+                pc.prepare_task_repo(
+                    task_post_main, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+                )
+            self.assertFalse((repos_dir / "synth__linked_c4").exists())
+
+            # 3. Rule linked to head_sha (c2) is rejected
+            task_head_link = self._sample_task(info)
+            task_head_link["task_id"] = "synth__linked_head"
+            task_head_link["memory_rules"][0]["linked_commit_sha"] = info["c2"]
+            with self.assertRaisesRegex(pc.LeakageError, "cannot equal head_sha"):
+                pc.prepare_task_repo(
+                    task_head_link, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+                )
+            self.assertFalse((repos_dir / "synth__linked_head").exists())
+
+            # 4. Standalone validate_zero_leakage rejects manually fetched c3 in .git/objects
+            valid_task = self._sample_task(info)
+            checkout = pc.prepare_task_repo(
+                valid_task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+            )
+            _git(checkout, "remote", "add", "tmp_origin", info["origin"])
+            _git(checkout, "fetch", "--quiet", "--no-tags", "--depth=1", "tmp_origin", info["c3"])
+            pc._strip_all_refs_and_remotes(checkout)
+            tampered_task = copy.deepcopy(valid_task)
+            tampered_task["fix_commit_shas"] = []
+            tampered_task["memory_rules"][0]["linked_commit_sha"] = info["c3"]
+            with self.assertRaisesRegex(pc.LeakageError, "not a verified ancestor of base_sha"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], tampered_task)
+
+            # 5. Standalone validate_zero_leakage fails closed when shallow history severs ancestry
+            #    between an older commit and base_sha (2 hops: c0 -> c1 -> c2, using base=c2, head=c3, linked=c0)
+            severed = tmp_path / "severed_linked"
+            severed.mkdir()
+            _git(severed, "init", "-q")
+            _git(severed, "remote", "add", "origin", info["origin"])
+            _git(severed, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", info["c0"])
+            _git(severed, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", info["c2"])
+            _git(severed, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", info["c3"])
+            _git(severed, "checkout", "--quiet", "--detach", "--force", info["c3"])
+            pc._strip_all_refs_and_remotes(severed)
+            severed_task = {
+                "memory_rules": [
+                    {
+                        "rule_id": "r_severed",
+                        "linked_commit_sha": info["c0"],
+                    }
+                ]
+            }
+            with self.assertRaisesRegex(pc.LeakageError, "not a verified ancestor of base_sha"):
+                pc.validate_zero_leakage(severed, info["c2"], info["c3"], severed_task)
+
 
 if __name__ == "__main__":
     unittest.main()
