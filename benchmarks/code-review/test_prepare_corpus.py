@@ -468,6 +468,90 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             with self.assertRaisesRegex(pc.LeakageError, "inverted commit range"):
                 pc.validate_zero_leakage(clone, info["c2"], info["c1"], {})
 
+    def test_dirty_worktree_rejected_and_recreated_on_reuse(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            task = self._sample_task(info)
+            repos_dir = tmp_path / "repos"
+
+            checkout = pc.prepare_task_repo(
+                task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+            )
+            orig_content = (checkout / "feature.go").read_text(encoding="utf-8")
+            self.assertIn("return n - 1", orig_content)
+
+            # 1. Unstaged edit to tracked source file without changing HEAD
+            (checkout / "feature.go").write_text(
+                "package demo\nfunc BuggyFeature(n int) int { return n + 1 }\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(pc.LeakageError, "dirty working tree or index"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task)
+
+            # 2. Staged edit also rejected
+            _git(checkout, "add", "feature.go")
+            with self.assertRaisesRegex(pc.LeakageError, "dirty working tree or index"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task)
+
+            # 3. Reuse path (force=False) rejects dirty checkout and recreates clean pre-fix tree
+            recreated = pc.prepare_task_repo(
+                task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}, force=False
+            )
+            self.assertEqual(recreated, checkout)
+            self.assertEqual((recreated / "feature.go").read_text(encoding="utf-8"), orig_content)
+
+            # 4. Untracked file also fails validation and is wiped on reuse
+            (recreated / "scratch.txt").write_text("leftover trial output\n", encoding="utf-8")
+            with self.assertRaisesRegex(pc.LeakageError, "dirty working tree or index"):
+                pc.validate_zero_leakage(recreated, info["c1"], info["c2"], task)
+            recreated2 = pc.prepare_task_repo(
+                task, repos_dir, repo_url_overrides={"example/synth": info["origin"]}, force=False
+            )
+            self.assertFalse((recreated2 / "scratch.txt").exists())
+
+    def test_prepare_task_repo_rejects_inverted_commits_in_shallow_checkout(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
+            tmp_path = Path(tmp)
+            info = _create_synthetic_origin(tmp_path)
+            repos_dir = tmp_path / "repos"
+
+            # Case A: Direct parent swapped (base=c2, head=c1)
+            swapped_direct = self._sample_task(info)
+            swapped_direct["task_id"] = "synth__swapped_direct"
+            swapped_direct["base_sha"] = info["c2"]
+            swapped_direct["head_sha"] = info["c1"]
+            swapped_direct["memory_rules"] = []
+            with self.assertRaisesRegex(pc.LeakageError, "inverted commit range"):
+                pc.prepare_task_repo(
+                    swapped_direct, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+                )
+            self.assertFalse((repos_dir / "synth__swapped_direct").exists())
+
+            # Case B: Multi-commit swap (base=c2, head=c0; 2 hops apart)
+            swapped_multi = self._sample_task(info)
+            swapped_multi["task_id"] = "synth__swapped_multi"
+            swapped_multi["base_sha"] = info["c2"]
+            swapped_multi["head_sha"] = info["c0"]
+            swapped_multi["memory_rules"] = []
+            with self.assertRaisesRegex(pc.LeakageError, "inverted commit range"):
+                pc.prepare_task_repo(
+                    swapped_multi, repos_dir, repo_url_overrides={"example/synth": info["origin"]}
+                )
+            self.assertFalse((repos_dir / "synth__swapped_multi").exists())
+
+            # Case C: Standalone validate_zero_leakage on depth-1 severed inverted checkout (c0 vs c2)
+            severed = tmp_path / "severed_inverted"
+            severed.mkdir()
+            _git(severed, "init", "-q")
+            _git(severed, "remote", "add", "origin", info["origin"])
+            _git(severed, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", info["c2"])
+            _git(severed, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", info["c0"])
+            _git(severed, "checkout", "--quiet", "--detach", "--force", info["c0"])
+            pc._strip_all_refs_and_remotes(severed)
+            with self.assertRaisesRegex(pc.LeakageError, "unverifiable commit ordering|inverted commit range"):
+                pc.validate_zero_leakage(severed, info["c2"], info["c0"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

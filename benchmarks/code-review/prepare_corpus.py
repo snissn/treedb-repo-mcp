@@ -145,6 +145,59 @@ def _git_commit_exists(repo_dir: Path, sha: str) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == "commit"
 
 
+def _raw_commit_parents(repo_dir: Path, sha: str) -> list[str]:
+    """Read raw parent SHAs directly from a commit object (ignoring .git/shallow grafts)."""
+    proc = _git(repo_dir, "cat-file", "commit", sha, check=False)
+    if proc.returncode != 0:
+        return []
+    parents: list[str] = []
+    for line in proc.stdout.splitlines():
+        if not line:
+            break
+        if line.startswith("parent "):
+            psha = line.split(" ", 1)[1].strip().lower()
+            if _is_sha40(psha):
+                parents.append(psha)
+    return parents
+
+
+def _raw_commit_is_ancestor(
+    repo_dir: Path,
+    ancestor: str,
+    descendant: str,
+    *,
+    max_nodes: int = 4096,
+) -> bool:
+    """Check commit ancestry via raw commit objects, immune to .git/shallow grafts."""
+    anc = ancestor.strip().lower()
+    desc = descendant.strip().lower()
+    if anc == desc:
+        return _git_commit_exists(repo_dir, anc)
+    visited: set[str] = {desc}
+    queue: list[str] = [desc]
+    idx = 0
+    while idx < len(queue) and len(visited) <= max_nodes:
+        cur = queue[idx]
+        idx += 1
+        for parent in _raw_commit_parents(repo_dir, cur):
+            if parent == anc:
+                return True
+            if parent not in visited and _git_commit_exists(repo_dir, parent):
+                visited.add(parent)
+                queue.append(parent)
+    return False
+
+
+def _git_has_merge_base(repo_dir: Path, sha_a: str, sha_b: str) -> bool:
+    proc = _git(repo_dir, "merge-base", sha_a, sha_b, check=False)
+    return proc.returncode == 0 and _is_sha40(proc.stdout.strip().lower())
+
+
+def _git_is_shallow(repo_dir: Path) -> bool:
+    proc = _git(repo_dir, "rev-parse", "--is-shallow-repository", check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
 def _collect_leakage_needles(task: dict[str, Any]) -> list[tuple[str, str]]:
     """Build (label, needle) pairs that must never appear in workspace or data_dir."""
     needles: list[tuple[str, str]] = []
@@ -320,10 +373,27 @@ def validate_zero_leakage(
     if not _git_commit_exists(repo_path, base_sha_norm):
         raise LeakageError(f"base_sha commit {base_sha_norm} is missing from {repo_path}")
 
-    if _git_is_ancestor(repo_path, head_sha_norm, base_sha_norm):
+    if _git_is_ancestor(repo_path, head_sha_norm, base_sha_norm) or _raw_commit_is_ancestor(
+        repo_path, head_sha_norm, base_sha_norm
+    ):
         raise LeakageError(
             f"inverted commit range: head_sha {head_sha_norm} is an ancestor of base_sha {base_sha_norm}"
         )
+
+    base_ts = _git_commit_timestamp(repo_path, base_sha_norm)
+    head_ts = _git_commit_timestamp(repo_path, head_sha_norm)
+
+    ordering_verified = (
+        _git_is_ancestor(repo_path, base_sha_norm, head_sha_norm)
+        or _raw_commit_is_ancestor(repo_path, base_sha_norm, head_sha_norm)
+        or _git_has_merge_base(repo_path, base_sha_norm, head_sha_norm)
+    )
+    if not ordering_verified and _git_is_shallow(repo_path):
+        if base_ts is None or head_ts is None or base_ts >= head_ts:
+            raise LeakageError(
+                f"unverifiable commit ordering in shallow checkout: no ancestry/merge-base between "
+                f"base_sha {base_sha_norm} (ts={base_ts}) and head_sha {head_sha_norm} (ts={head_ts})"
+            )
 
     allowed_extra_commits: set[str] = {base_sha_norm, head_sha_norm}
     for rule in task.get("memory_rules") or []:
@@ -331,8 +401,6 @@ def validate_zero_leakage(
             lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
             if _is_sha40(lsha):
                 allowed_extra_commits.add(lsha)
-
-    head_ts = _git_commit_timestamp(repo_path, head_sha_norm)
 
     # 1. Check all refs (branches, tags, remotes, notes, stash, etc.)
     refs_proc = _git(
@@ -365,7 +433,10 @@ def validate_zero_leakage(
                     ref_commits.append((pseudo, tok))
 
     for refname, commit_sha in ref_commits:
-        if commit_sha != head_sha_norm and _git_is_ancestor(repo_path, head_sha_norm, commit_sha):
+        if commit_sha != head_sha_norm and (
+            _git_is_ancestor(repo_path, head_sha_norm, commit_sha)
+            or _raw_commit_is_ancestor(repo_path, head_sha_norm, commit_sha)
+        ):
             raise LeakageError(
                 f"post-head_sha commit {commit_sha} reachable via ref {refname}"
             )
@@ -433,6 +504,17 @@ def validate_zero_leakage(
             _scan_tree_for_needles(
                 data_path, needles, skip_git_dir=False, scope_name="data_dir"
             )
+
+    # 5. Verify working tree and git index match pinned HEAD cleanly (no modified/staged/untracked files)
+    status_proc = _git(repo_path, "status", "--porcelain=v1", "--untracked-files=all", check=True)
+    dirty_lines = [line for line in status_proc.stdout.splitlines() if line.strip()]
+    if dirty_lines:
+        preview = "; ".join(dirty_lines[:5])
+        if len(dirty_lines) > 5:
+            preview += f" (+{len(dirty_lines) - 5} more)"
+        raise LeakageError(
+            f"dirty working tree or index in {repo_path}: {preview}"
+        )
 
     return {
         "ok": True,
@@ -866,39 +948,71 @@ def prepare_task_repo(
     target_dir.mkdir(parents=True, exist_ok=True)
     remote_url = (repo_url_overrides or {}).get(repo, f"https://github.com/{repo}.git")
 
-    _git(target_dir, "init", "-q")
-    _git(target_dir, "remote", "add", "origin", remote_url)
+    try:
+        _git(target_dir, "init", "-q")
+        _git(target_dir, "remote", "add", "origin", remote_url)
 
-    commits_to_fetch: list[str] = [base_sha, head_sha]
-    for rule in task.get("memory_rules") or []:
-        if isinstance(rule, dict):
-            lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
-            if _is_sha40(lsha) and lsha not in commits_to_fetch:
-                commits_to_fetch.append(lsha)
+        commits_to_fetch: list[str] = [base_sha, head_sha]
+        for rule in task.get("memory_rules") or []:
+            if isinstance(rule, dict):
+                lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
+                if _is_sha40(lsha) and lsha not in commits_to_fetch:
+                    commits_to_fetch.append(lsha)
 
-    for sha in commits_to_fetch:
-        proc = _git(target_dir, "fetch", "--quiet", "--no-tags", "--depth=1", "origin", sha, check=False)
-        if proc.returncode != 0:
-            pr_num = task.get("pr_number")
-            if sha == head_sha and isinstance(pr_num, int) and pr_num > 0:
-                _git(
-                    target_dir,
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--depth=1",
-                    "origin",
-                    f"refs/pull/{pr_num}/head",
+        def _fetch_commit(sha: str, depth: int) -> None:
+            proc = _git(
+                target_dir,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                f"--depth={depth}",
+                "origin",
+                sha,
+                check=False,
+            )
+            if proc.returncode != 0:
+                pr_num = task.get("pr_number")
+                if sha == head_sha and isinstance(pr_num, int) and pr_num > 0:
+                    _git(
+                        target_dir,
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        f"--depth={depth}",
+                        "origin",
+                        f"refs/pull/{pr_num}/head",
+                    )
+                else:
+                    raise CorpusError(
+                        f"failed fetching commit {sha} from {remote_url}: {proc.stderr.strip()}"
+                    )
+
+        for sha in commits_to_fetch:
+            _fetch_commit(sha, depth=1)
+
+        # Verify commit ordering while origin is still available; deepen backward history if needed
+        # (deepening base_sha/head_sha only traverses ancestors, never post-head_sha commits).
+        if _raw_commit_is_ancestor(target_dir, head_sha, base_sha):
+            raise LeakageError(
+                f"inverted commit range: head_sha {head_sha} is an ancestor of base_sha {base_sha}"
+            )
+        if not _raw_commit_is_ancestor(target_dir, base_sha, head_sha):
+            _fetch_commit(head_sha, depth=64)
+            _fetch_commit(base_sha, depth=64)
+            if _raw_commit_is_ancestor(target_dir, head_sha, base_sha) or _git_is_ancestor(
+                target_dir, head_sha, base_sha
+            ):
+                raise LeakageError(
+                    f"inverted commit range: head_sha {head_sha} is an ancestor of base_sha {base_sha}"
                 )
-            else:
-                raise CorpusError(
-                    f"failed fetching commit {sha} from {remote_url}: {proc.stderr.strip()}"
-                )
 
-    _git(target_dir, "checkout", "--quiet", "--detach", "--force", head_sha)
-    _strip_all_refs_and_remotes(target_dir)
+        _git(target_dir, "checkout", "--quiet", "--detach", "--force", head_sha)
+        _strip_all_refs_and_remotes(target_dir)
 
-    validate_zero_leakage(target_dir, base_sha, head_sha, task)
+        validate_zero_leakage(target_dir, base_sha, head_sha, task)
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
     return target_dir
 
 
