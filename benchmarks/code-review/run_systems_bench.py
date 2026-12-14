@@ -119,6 +119,21 @@ def extract_diff_changed_files(repo_dir: Path, base_sha: str, head_sha: str) -> 
     return [p for p in raw.split("\x00") if p]
 
 
+def extract_diff_deleted_files(repo_dir: Path, base_sha: str, head_sha: str) -> list[str]:
+    """Return paths deleted between base_sha and head_sha without Git octal quoting."""
+    raw = run_git(
+        repo_dir,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--diff-filter=D",
+        "--name-only",
+        "-z",
+        f"{base_sha}..{head_sha}",
+    )
+    return [p for p in raw.split("\x00") if p]
+
+
 def extract_diff_changed_files_and_hunks(
     repo_dir: Path, base_sha: str, head_sha: str
 ) -> tuple[list[str], dict[str, list[tuple[int, int]]]]:
@@ -454,14 +469,24 @@ def run_treedb_review_query(
                 drift_errors.append(f"get_file_context: {err}")
     else:
         changed_files, hunks = extract_diff_changed_files_and_hunks(repo_dir, base_sha, head_sha)
+        deleted_files = extract_diff_deleted_files(repo_dir, base_sha, head_sha)
+        deleted_set = set(deleted_files)
+        live_changed_files = [p for p in changed_files if p not in deleted_set]
         changed_set = set(changed_files)
         changed_code_spans: list[dict[str, Any]] = []
         covered_by_body: dict[str, list[tuple[int, int]]] = {}
-        if changed_files:
-            for idx in range(0, len(changed_files), 8):
-                batch_paths = changed_files[idx : idx + 8]
+        if live_changed_files:
+            for idx in range(0, len(live_changed_files), 8):
+                batch_paths = live_changed_files[idx : idx + 8]
                 outlines, nbytes = client.call_tool(
-                    "find_symbol", {"paths": batch_paths, "include_body": True, "ref": head_sha}
+                    "find_symbol",
+                    {
+                        "paths": batch_paths,
+                        "defs_only": True,
+                        "include_body": True,
+                        "limit": 500,
+                        "ref": head_sha,
+                    },
                 )
                 total_bytes += nbytes
                 ok, err = verify_snapshot_no_drift(outlines, head_sha)
@@ -488,7 +513,7 @@ def run_treedb_review_query(
             # Fetch tight hunk windows (split into <=100-line chunks so get_file_context's
             # 120-line clamp never truncates long hunks) for every changed hunk not covered
             # by a returned symbol body.
-            for path in changed_files:
+            for path in live_changed_files:
                 cov = covered_by_body.get(path) or []
                 for rs, re_ in hunks.get(path) or []:
                     if any(cs <= rs and ce >= re_ for cs, ce in cov):
@@ -567,6 +592,18 @@ def run_treedb_review_query(
             if not ok:
                 drift_failures += 1
                 drift_errors.append(f"get_file_context: {err}")
+
+        # Include deleted-file content at base_sha so legacy review context covers deletions.
+        for idx in range(0, len(deleted_files), 8):
+            del_batch = [{"path": p, "full": True} for p in deleted_files[idx : idx + 8]]
+            del_resp, del_bytes = client.call_tool(
+                "get_file_context", {"paths": del_batch, "ref": base_sha}
+            )
+            total_bytes += del_bytes
+            ok, err = verify_snapshot_no_drift(del_resp, base_sha)
+            if not ok:
+                drift_failures += 1
+                drift_errors.append(f"get_file_context(deleted@base): {err}")
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return {
