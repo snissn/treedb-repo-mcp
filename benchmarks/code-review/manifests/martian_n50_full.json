@@ -23,7 +23,7 @@
       "pr_number": 79265,
       "pr_title": "Anonymous: Add configurable device limit",
       "pr_url": "https://github.com/grafana/grafana/pull/79265",
-      "base_sha": "50f4e78a39914711d0d231a501ba215becf17ebc",
+      "base_sha": "7ddcd0c9611882858701f4f876fb8e449fe73980",
       "head_sha": "bbd8c507cdf56f6b884373809e0b24abd4a2353d",
       "is_clean": false,
       "golden_comments": [
@@ -139,7 +139,7 @@
       "pr_number": 106778,
       "pr_title": "Notification Rule Processing Engine",
       "pr_url": "https://github.com/grafana/grafana/pull/106778",
-      "base_sha": "47e5bd23163e6037fc0741068ac78930bba2769f",
+      "base_sha": "15e1aa88551d925a80796a966e52f2b7a178203b",
       "head_sha": "8df850371034b73dc4dd9908cc30fa09f12a1f97",
       "is_clean": false,
       "golden_comments": [
@@ -216,7 +216,7 @@
       "pr_number": 90939,
       "pr_title": "Frontend Asset Optimization",
       "pr_url": "https://github.com/grafana/grafana/pull/90939",
-      "base_sha": "3ce1a5b0caab215346a51629b0344b90d67e9478",
+      "base_sha": "cca9dee702ac4338ddc38aa56257273b8143e32e",
       "head_sha": "b1613e320acff00623e6efc59f00ee68c7684a97",
       "is_clean": false,
       "golden_comments": [
@@ -288,7 +288,7 @@
       "pr_number": 1,
       "pr_title": "Enhanced Pagination Performance for High-Volume Audit Logs",
       "pr_url": "https://github.com/ai-code-review-evaluation/sentry-greptile/pull/1",
-      "base_sha": "a5d290951def84afdcc4c88d2f1f20023fc36e2a",
+      "base_sha": "74618671bff8114fcec8fe77c6260c9a2bc2864a",
       "head_sha": "8ab88145113dd23a930e23b9cbbcf8b30e4c0b17",
       "is_clean": false,
       "golden_comments": [
@@ -357,7 +357,7 @@
       "pr_number": 3,
       "pr_title": "feat(upsampling) - Support upsampled error count with performance optimizations",
       "pr_url": "https://github.com/ai-code-review-evaluation/sentry-greptile/pull/3",
-      "base_sha": "a5d290951def84afdcc4c88d2f1f20023fc36e2a",
+      "base_sha": "83f40559985e1365a43f35ba3febb7ea4fabb5d5",
       "head_sha": "6ad6fe3899f630ccf922ce7ac681147dc7987435",
       "is_clean": false,
       "golden_comments": [
@@ -387,7 +387,7 @@
       "pr_number": 67876,
       "pr_title": "GitHub OAuth Security Enhancement",
       "pr_url": "https://github.com/getsentry/sentry/pull/67876",
-      "base_sha": "344aa102e7818606e29426ebe69d5a680d8727c6",
+      "base_sha": "f3b740199ef0b8057c2c68a377fd3b4d42346deb",
       "head_sha": "bb75657fc8f13923c1d7983f422290908a1e7310",
       "is_clean": false,
       "golden_comments": [
@@ -1038,7 +1038,7 @@
       "pr_number": 36882,
       "pr_title": "Add rolling-updates feature flag and compatibility framework",
       "pr_url": "https://github.com/keycloak/keycloak/pull/36882",
-      "base_sha": "8671f860469d6d95e54df3e13f77ebc401249489",
+      "base_sha": "1b28ac610dc16e0de14199f9ca5d2acdf7f3cc16",
       "head_sha": "62bf98939eda58f0d0a1a41a58aa6d4ecdc24dba",
       "is_clean": false,
       "golden_comments": [
@@ -1062,7 +1062,7 @@
       "pr_number": 36880,
       "pr_title": "Add Client resource type and scopes to authorization schema",
       "pr_url": "https://github.com/keycloak/keycloak/pull/36880",
-      "base_sha": "b8c1cd410f4499c77a8b372decfe1718b80ccfd2",
+      "base_sha": "b7b84d75d16e91d3f56ec527a260c53c5dd4396c",
       "head_sha": "1950a511026d520a7329c7b6b9ee60a4af8f8b55",
       "is_clean": false,
       "golden_comments": [
@@ -1222,7 +1222,7 @@
       "pr_number": 40940,
       "pr_title": "Fix concurrent group access to prevent NullPointerException",
       "pr_url": "https://github.com/keycloak/keycloak/pull/40940",
-      "base_sha": "c834e7473c02f11451216b3fbf355f953cfd95e9",
+      "base_sha": "7fd37690c44c7068cb19ecee3aa6ff99c46a821d",
       "head_sha": "4def149a50c4b9b2c24fbb753ac60fe4f4df0cac",
       "is_clean": false,
       "golden_comments": [

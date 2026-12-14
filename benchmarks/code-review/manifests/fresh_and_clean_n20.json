@@ -128,7 +128,7 @@
       "pr_number": 393,
       "pr_title": "feat(mcp): parallelize batch phrase/symbol/code search and add heterogeneous batch_query tool",
       "pr_url": "https://github.com/tree-db/treedb-repo-mcp/pull/393",
-      "base_sha": "2cc9019e17279db21f06cbd914f766d8a3fc5fb1",
+      "base_sha": "e6a238fc146c483b8c3b4bc95b0c407d5b5faf40",
       "head_sha": "aad80106d6ea619ddcbf0152ac599f0f02e32548",
       "fix_commit_shas": [
         "6a546a5d8d6512558017482147025f6f93d06f62"
@@ -212,7 +212,7 @@
       "pr_number": 63,
       "pr_title": "perf(collections,typedcolumn): lazy ValidUTF8, opt-in ZeroCopyGranules scan, and dict cache thrash guard",
       "pr_url": "https://github.com/tree-db/treedb/pull/63",
-      "base_sha": "a10d701adebe3bc0ddb8917a45d3c98741cb7292",
+      "base_sha": "e3e924b0e65eceb5e08257060157fc1c9dbdfeff",
       "head_sha": "ec1fcd14dbc6ab4f21239e24245e18727c2c7138",
       "fix_commit_shas": [
         "6b1e203ecc23784f22ca25f99a2f9ce01e2522be"
@@ -235,7 +235,7 @@
       "pr_number": 46,
       "pr_title": "perf(collections,typedcolumn): PREWHERE filter-first column decoding API, string granule pruning, and cached DictValidUTF8/DictRuneLens",
       "pr_url": "https://github.com/tree-db/treedb/pull/46",
-      "base_sha": "d32d7f2a6425fb827057c04b428c59855ec3b4e1",
+      "base_sha": "8981fa01d6ad4cc80754f87ccaf8066ee846ba6a",
       "head_sha": "33fc3ca1aa7175b9bee75db56049c93cb8a9178a",
       "fix_commit_shas": [
         "778717586b27ba2978de3982196eabb88f009d57",
@@ -347,7 +347,7 @@
       "pr_number": 100,
       "pr_title": "perf(caching): smooth cold-start fast Batch Write backpressure",
       "pr_url": "https://github.com/tree-db/treedb/pull/100",
-      "base_sha": "3e76c5f0ac01d2492324c2b9623004298764cb15",
+      "base_sha": "6d7945fa53e2f90230e9e713a80dca491dab4a8b",
       "head_sha": "c2b8fe5bf86fe8b4f844018edb07390cb642bf09",
       "changed_lines": 510,
       "is_clean": true,
@@ -360,7 +360,7 @@
       "pr_number": 92,
       "pr_title": "perf(collections): lazily cache pointer-free XXH3 dict hashes and expose PopulateDictHashes (#88)",
       "pr_url": "https://github.com/tree-db/treedb/pull/92",
-      "base_sha": "78098da72bcbe399e66a757502bbb8467c4fcb73",
+      "base_sha": "d7108dbe95553e36624d8bee5f2466f86e46b7ca",
       "head_sha": "68ace48ebb83e80c4b47ed655feb8a8e98e394af",
       "changed_lines": 1455,
       "is_clean": true,
@@ -386,7 +386,7 @@
       "pr_number": 66,
       "pr_title": "perf(txnhistory,memtable): cut high-index BuildPrebuiltEffects and COW bulk build/merge CPU (#29)",
       "pr_url": "https://github.com/tree-db/treedb/pull/66",
-      "base_sha": "35d3cef0b809e11922feca11a2276926e3aabf85",
+      "base_sha": "6019663030bc57907ae8b38e76aeb6b9cb57a5e3",
       "head_sha": "7298f4ce2842a8a9e10e8c14a7a0ab55f12a4155",
       "changed_lines": 2248,
       "is_clean": true,
@@ -399,7 +399,7 @@
       "pr_number": 65,
       "pr_title": "perf(mongo_gateway): eliminate avoidable bulk insert mallocgcLarge & memclrNoHeapPointers overhead",
       "pr_url": "https://github.com/tree-db/treedb/pull/65",
-      "base_sha": "35d3cef0b809e11922feca11a2276926e3aabf85",
+      "base_sha": "a10d701adebe3bc0ddb8917a45d3c98741cb7292",
       "head_sha": "758ecfca513864e78ba8526c86687f027da0b9e3",
       "changed_lines": 1034,
       "is_clean": true,

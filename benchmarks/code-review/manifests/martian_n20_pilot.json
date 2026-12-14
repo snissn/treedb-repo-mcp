@@ -48,7 +48,7 @@
       "pr_number": 79265,
       "pr_title": "Anonymous: Add configurable device limit",
       "pr_url": "https://github.com/grafana/grafana/pull/79265",
-      "base_sha": "50f4e78a39914711d0d231a501ba215becf17ebc",
+      "base_sha": "7ddcd0c9611882858701f4f876fb8e449fe73980",
       "head_sha": "bbd8c507cdf56f6b884373809e0b24abd4a2353d",
       "is_clean": false,
       "golden_comments": [
@@ -175,7 +175,7 @@
       "pr_number": 1,
       "pr_title": "Enhanced Pagination Performance for High-Volume Audit Logs",
       "pr_url": "https://github.com/ai-code-review-evaluation/sentry-greptile/pull/1",
-      "base_sha": "a5d290951def84afdcc4c88d2f1f20023fc36e2a",
+      "base_sha": "74618671bff8114fcec8fe77c6260c9a2bc2864a",
       "head_sha": "8ab88145113dd23a930e23b9cbbcf8b30e4c0b17",
       "is_clean": false,
       "golden_comments": [
@@ -521,7 +521,7 @@
       "pr_number": 40940,
       "pr_title": "Fix concurrent group access to prevent NullPointerException",
       "pr_url": "https://github.com/keycloak/keycloak/pull/40940",
-      "base_sha": "c834e7473c02f11451216b3fbf355f953cfd95e9",
+      "base_sha": "7fd37690c44c7068cb19ecee3aa6ff99c46a821d",
       "head_sha": "4def149a50c4b9b2c24fbb753ac60fe4f4df0cac",
       "is_clean": false,
       "golden_comments": [
@@ -545,7 +545,7 @@
       "pr_number": 36880,
       "pr_title": "Add Client resource type and scopes to authorization schema",
       "pr_url": "https://github.com/keycloak/keycloak/pull/36880",
-      "base_sha": "b8c1cd410f4499c77a8b372decfe1718b80ccfd2",
+      "base_sha": "b7b84d75d16e91d3f56ec527a260c53c5dd4396c",
       "head_sha": "1950a511026d520a7329c7b6b9ee60a4af8f8b55",
       "is_clean": false,
       "golden_comments": [

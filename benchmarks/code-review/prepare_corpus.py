@@ -1457,6 +1457,68 @@ def _resolve_safe_task_dir(repos_dir: Path | str, task_id: str) -> Path:
     return target_dir
 
 
+def _raw_reachable_ancestors(repo_dir: Path, start_commits: set[str], stored_commits: set[str]) -> set[str]:
+    """Return all commits in stored_commits reachable via raw parent headers from start_commits.
+
+    Immune to .git/shallow grafts so valid pre-head ancestors hidden behind a shallow
+    boundary are never falsely flagged while any non-ancestor/post-head commit is caught.
+    Uses a single batched `git cat-file --batch` invocation over stored_commits.
+    """
+    if not start_commits or not stored_commits:
+        return set()
+    env = _sanitized_git_env()
+    ordered = sorted(stored_commits)
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "cat-file", "--batch"],
+        input=("\n".join(ordered) + "\n").encode("ascii"),
+        capture_output=True,
+        text=False,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise LeakageError(f"failed batch-reading commit headers in {repo_dir}")
+
+    parents_map: dict[str, list[str]] = {}
+    data = proc.stdout
+    pos = 0
+    n = len(data)
+    while pos < n:
+        nl = data.find(b"\n", pos)
+        if nl == -1:
+            break
+        header_line = data[pos:nl].decode("ascii", errors="ignore").strip()
+        pos = nl + 1
+        parts = header_line.split()
+        if len(parts) < 3 or parts[1] != "commit":
+            if len(parts) >= 2 and parts[1] == "missing":
+                raise LeakageError(f"missing commit object in batch read: {header_line!r}")
+            break
+        sha = parts[0].lower()
+        size = int(parts[2])
+        body = data[pos : pos + size]
+        pos += size + 1  # trailing LF after object payload
+        hdr_bytes = body.split(b"\n\n", 1)[0]
+        plist: list[str] = []
+        for hline in hdr_bytes.decode("ascii", errors="ignore").splitlines():
+            if hline.startswith("parent "):
+                psha = hline.split(" ", 1)[1].strip().lower()
+                if _is_sha40(psha):
+                    plist.append(psha)
+        parents_map[sha] = plist
+
+    reachable: set[str] = set()
+    stack = [s.lower() for s in start_commits if s.lower() in stored_commits]
+    while stack:
+        cur = stack.pop()
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        for p in parents_map.get(cur, ()):
+            if p in stored_commits and p not in reachable:
+                stack.append(p)
+    return reachable
+
+
 def _verify_no_unallowed_stored_commits(
     repo_path: Path,
     allowed_tips: set[str],
@@ -1488,15 +1550,23 @@ def _verify_no_unallowed_stored_commits(
             stored_commits.append(parts[1].lower())
 
     exclude_args = [f"^{sha}" for sha in sorted(allowed_tips)]
+    candidates: list[str] = []
     chunk_size = 500
     for i in range(0, len(stored_commits), chunk_size):
         chunk = stored_commits[i : i + chunk_size]
         rev_proc = _git(repo_path, "rev-list", *chunk, *exclude_args, check=True)
-        extra = [line.strip().lower() for line in rev_proc.stdout.splitlines() if line.strip()]
-        if extra:
-            raise LeakageError(
-                f"unallowed stored commit object {extra[0]} in {repo_path}"
-            )
+        for line in rev_proc.stdout.splitlines():
+            sha = line.strip().lower()
+            if sha:
+                candidates.append(sha)
+
+    if candidates:
+        raw_allowed = _raw_reachable_ancestors(repo_path, allowed_tips, set(stored_commits))
+        for sha in candidates:
+            if sha not in raw_allowed:
+                raise LeakageError(
+                    f"unallowed stored commit object {sha} in {repo_path}"
+                )
 
 
 def _verify_isolated_checkout_for_reuse(
@@ -1672,6 +1742,12 @@ def prepare_task_repo(
             ):
                 break
             _fetch_commit(head_sha, depth=depth)
+            if (
+                _raw_commit_is_ancestor(target_dir, base_sha, head_sha)
+                or _git_is_ancestor(target_dir, base_sha, head_sha)
+                or _git_has_merge_base(target_dir, base_sha, head_sha)
+            ):
+                break
             _fetch_commit(base_sha, depth=depth)
             if _raw_commit_is_ancestor(target_dir, head_sha, base_sha) or _git_is_ancestor(
                 target_dir, head_sha, base_sha
@@ -1778,6 +1854,18 @@ def _gh_api_json(endpoint: str) -> Any:
     return json.loads(proc.stdout)
 
 
+def _resolve_pr_merge_base(repo_slug: str, raw_base_sha: str, head_sha: str) -> str:
+    """Resolve the exact PR merge-base via GitHub compare API so base..head matches the PR diff."""
+    try:
+        comp = _gh_api_json(f"repos/{repo_slug}/compare/{raw_base_sha}...{head_sha}")
+        mb = str(((comp.get("merge_base_commit") or {}).get("sha")) or "").strip().lower()
+        if _is_sha40(mb):
+            return mb
+    except (CorpusError, json.JSONDecodeError, TypeError, AttributeError):
+        pass
+    return raw_base_sha
+
+
 def refresh_martian_manifests(
     manifests_dir: Path | str = DEFAULT_MANIFESTS_DIR,
     *,
@@ -1829,8 +1917,9 @@ def refresh_martian_manifests(
                 base_sha, head_sha, fallback_title = existing_pins[pr_url]
             else:
                 pr_meta = _gh_api_json(f"repos/{repo_slug}/pulls/{pr_number}")
-                base_sha = str(pr_meta["base"]["sha"]).lower()
+                raw_base_sha = str(pr_meta["base"]["sha"]).lower()
                 head_sha = str(pr_meta["head"]["sha"]).lower()
+                base_sha = _resolve_pr_merge_base(repo_slug, raw_base_sha, head_sha)
                 fallback_title = str(pr_meta.get("title") or "").strip()
             repo_short = repo_slug.split("/", 1)[1].replace(".", "_")
             task_id = f"martian__{repo_group}__{repo_short}__{pr_number}"
