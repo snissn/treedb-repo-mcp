@@ -289,7 +289,12 @@ def build_review_prompt(task: dict[str, Any], arm: str, diff_text: str) -> str:
         "broken callers/contracts, data corruption, or material test gaps introduced by this PR.\n"
     )
     skill = ""
-    if arm == "arm3_treedb_skill":
+    if arm == "arm2_treedb_base":
+        skill = (
+            f"\nNote: The local `treedb` MCP server indexes the base commit (`{base_sha}`); "
+            f'pass `ref="{head_sha}"` on `treedb` MCP tool calls so queries evaluate the PR head commit.\n'
+        )
+    elif arm == "arm3_treedb_skill":
         skill = "\n" + SKILL_REVIEW_LEGACY.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
     elif arm in {"arm4_treedb_review_v2", "arm5_review_memory"}:
         skill = "\n" + SKILL_REVIEW_V2.replace("<HEAD_SHA>", head_sha).replace("<BASE_SHA>", base_sha) + "\n"
@@ -480,7 +485,17 @@ def run_backend_cli(
                     "total_tokens": 0,
                     "num_turns": 0,
                 }
-            outer = json.loads(proc.stdout)
+            try:
+                outer = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                return {
+                    "ok": False,
+                    "error": f"agy invalid JSON stdout: {exc}",
+                    "raw_text": proc.stdout,
+                    "wall_seconds": round(wall, 2),
+                    "total_tokens": 0,
+                    "num_turns": 0,
+                }
             usage = outer.get("usage") or {}
             return {
                 "ok": outer.get("status") == "SUCCESS",
@@ -504,7 +519,17 @@ def run_backend_cli(
                     "total_tokens": 0,
                     "num_turns": 0,
                 }
-            outer = json.loads(proc.stdout)
+            try:
+                outer = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                return {
+                    "ok": False,
+                    "error": f"claude invalid JSON stdout: {exc}",
+                    "raw_text": proc.stdout,
+                    "wall_seconds": round(wall, 2),
+                    "total_tokens": 0,
+                    "num_turns": 0,
+                }
             usage = outer.get("usage") or {}
             in_tok = (
                 int(usage.get("input_tokens") or 0)
@@ -529,7 +554,9 @@ def run_backend_cli(
 def write_atif_trajectory(traj_dir: Path, arm: str, task_id: str, trial: dict[str, Any]) -> str:
     traj_dir.mkdir(parents=True, exist_ok=True)
     safe_id = task_id.replace("/", "__").replace("#", "_")
-    out_path = traj_dir / f"{arm}__{safe_id}.atif.json"
+    backend_slug = str(trial.get("backend") or "unknown").replace("/", "_")
+    model_slug = (str(trial.get("model") or "default").replace("/", "_").replace(" ", "_"))[:48]
+    out_path = traj_dir / f"{arm}__{backend_slug}__{model_slug}__{safe_id}.atif.json"
     atif = {
         "schema_version": "ATIF-v1.6",
         "task_id": task_id,
@@ -620,12 +647,7 @@ def trial_matches_resume_identity(
     if (cached_trial.get("model") or "") != (model or ""):
         return False
     ct = cached_trial.get("task") or {}
-    return (
-        ct.get("task_id") == task.get("task_id")
-        and ct.get("repo") == task.get("repo")
-        and ct.get("base_sha") == task.get("base_sha")
-        and ct.get("head_sha") == task.get("head_sha")
-    )
+    return json.dumps(ct, sort_keys=True) == json.dumps(task, sort_keys=True)
 
 
 def resolve_prepared_repo_dir(repos_dir: Path, task: dict[str, Any]) -> Path:
@@ -712,14 +734,19 @@ def run_single_trial(
             if daemon is not None:
                 daemon.stop()
 
-        raw_text = res.get("raw_text") or ""
+        raw_text = (res.get("raw_text") or "").strip()
         parsed = jg.extract_json_object(raw_text)
         trial_ok = bool(res.get("ok", False))
         trial_err = str(res.get("error") or "")
-        if trial_ok and (parsed.get("_parse_error") or not isinstance(parsed.get("findings"), list)):
+        if trial_ok and not raw_text:
+            trial_ok = False
+            trial_err = "empty review response"
+            findings: list[dict[str, Any]] = []
+            citation_check = {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0}
+        elif trial_ok and (parsed.get("_parse_error") or not isinstance(parsed.get("findings"), list)):
             trial_ok = False
             trial_err = "malformed review JSON response"
-            findings: list[dict[str, Any]] = []
+            findings = []
             citation_check = {"total_findings": 0, "grounded_count": 0, "grounded_citation_rate": 1.0}
         else:
             findings = jg.normalize_findings(parsed)
@@ -795,7 +822,9 @@ def main(argv: list[str] | None = None) -> int:
             "model": args.model,
             "arms": results_by_arm,
         }
-        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, out_path)
 
     work_items: list[tuple[str, dict[str, Any]]] = []
     for arm in arms:

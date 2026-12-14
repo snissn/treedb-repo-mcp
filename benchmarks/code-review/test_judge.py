@@ -250,6 +250,8 @@ class TestBackendIsolation(unittest.TestCase):
                 )
                 self.assertIn("--strict-mcp-config", cmd)
                 self.assertIn("--setting-sources", cmd)
+                ss_idx = cmd.index("--setting-sources")
+                self.assertEqual(cmd[ss_idx + 1], "")
                 idx = cmd.index("--mcp-config")
                 cfg = json.loads(Path(cmd[idx + 1]).read_text(encoding="utf-8"))
                 self.assertEqual(cfg, {"mcpServers": expected_servers})
@@ -423,6 +425,34 @@ class TestBackendIsolation(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx2:
                 d.seed_memories([{"title": "rule1", "body": "desc", "linked_commit_sha": "deadbeef"}])
             self.assertIn("memory_retain tool error", str(ctx2.exception))
+
+    def test_coderabbit_regressions_dedup_strict_indices_and_empty_json(self) -> None:
+        # Different files with identical wording are NOT collapsed.
+        cands = [
+            {"file": "a/handler.go", "line": 10, "severity": "high", "category": "bug", "title": "Missing auth check", "explanation": "Missing auth check before write"},
+            {"file": "b/handler.go", "line": 10, "severity": "high", "category": "bug", "title": "Missing auth check", "explanation": "Missing auth check before write"},
+        ]
+        self.assertEqual(len(jg.dedup_findings(cands)), 2)
+        # Non-int / out-of-range / duplicate judge indices fail closed.
+        with self.assertRaises(ValueError):
+            jg.parse_judge_matches('{"matches":[{"golden_idx":0.9,"candidate_idx":0}]}', 1, 1)
+        with self.assertRaises(ValueError):
+            jg.parse_judge_matches('{"matches":[{"golden_idx":5,"candidate_idx":0}]}', 1, 1)
+        with self.assertRaises(ValueError):
+            jg.parse_judge_matches('{"matches":[{"golden_idx":0,"candidate_idx":0},{"golden_idx":0,"candidate_idx":1}]}', 1, 2)
+        # Empty response marks _parse_error=True.
+        self.assertTrue(jg.extract_json_object("").get("_parse_error"))
+        # Partial judge failure preserves completed judge scores and records judge_errors.
+        res = jg.score_multi_judge(
+            [{"ok": True, "task": {"task_id": "t1", "is_clean": False, "golden_comments": [{"comment": "bug", "category": "bug"}]}, "findings": [{"file": "a.go", "line": 1, "severity": "high", "category": "bug", "title": "bug", "explanation": "bug"}], "citation_check": {"total_findings": 1, "grounded_count": 1}}],
+            judges={
+                "ok_judge": lambda _t, g, c: [(0, 0)],
+                "bad_judge": lambda _t, g, c: (_ for _ in ()).throw(RuntimeError("timeout")),
+            },
+            profiles=["strict"],
+        )
+        self.assertEqual(res["by_judge"]["ok_judge"]["strict"]["recall"], 1.0)
+        self.assertIn("bad_judge", res["judge_errors"])
 
 
 if __name__ == "__main__":

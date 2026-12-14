@@ -92,7 +92,7 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Extract the first valid JSON object from raw LLM output (handles fenced code blocks)."""
     text = (raw_text or "").strip()
     if not text:
-        return {"summary": "", "findings": []}
+        return {"summary": "", "findings": [], "_parse_error": True}
     # Strip markdown fences if present.
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
     if fence:
@@ -194,6 +194,15 @@ def verify_citations_at_commit(
             return cache[norm]
         if repo_dir is None or not head_sha:
             return None
+        kind_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "cat-file", "-t", f"{head_sha}:{norm}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if kind_proc.returncode != 0 or kind_proc.stdout.strip() != "blob":
+            cache[norm] = None
+            return None
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "show", f"{head_sha}:{norm}"],
             capture_output=True,
@@ -266,7 +275,7 @@ def dedup_findings(findings: list[dict[str, Any]], line_window: int = 12) -> lis
             inter = len(cand_toks & ex_toks)
             union = max(1, len(cand_toks | ex_toks))
             jacc = inter / union
-            if (same_file and line_dist <= line_window and jacc >= 0.35) or jacc >= 0.72:
+            if same_file and ((line_dist <= line_window and jacc >= 0.35) or jacc >= 0.72):
                 # Keep higher severity and combine explanation if distinct.
                 sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
                 if sev_rank.get(cand.get("severity", "low"), 1) > sev_rank.get(
@@ -445,15 +454,20 @@ def parse_judge_matches(
     for m in parsed["matches"]:
         if not isinstance(m, dict):
             raise ValueError(f"malformed judge match entry: {m!r}")
-        try:
-            gi = int(m["golden_idx"])
-            ci = int(m["candidate_idx"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"invalid judge match indices: {m!r}") from exc
-        if 0 <= gi < n_goldens and 0 <= ci < n_candidates and gi not in used_g and ci not in used_c:
-            used_g.add(gi)
-            used_c.add(ci)
-            matches.append((gi, ci))
+        gi_raw = m.get("golden_idx")
+        ci_raw = m.get("candidate_idx")
+        if type(gi_raw) is not int or type(ci_raw) is not int:
+            raise ValueError(f"judge match indices must be integers: {m!r}")
+        gi, ci = gi_raw, ci_raw
+        if not (0 <= gi < n_goldens and 0 <= ci < n_candidates):
+            raise ValueError(
+                f"out-of-range judge match indices ({gi}, {ci}) for {n_goldens} goldens / {n_candidates} candidates"
+            )
+        if gi in used_g or ci in used_c:
+            raise ValueError(f"duplicate judge match endpoint ({gi}, {ci})")
+        used_g.add(gi)
+        used_c.add(ci)
+        matches.append((gi, ci))
     return matches
 
 
@@ -542,21 +556,39 @@ def score_arm_trials(
         grounded_findings += int(cit.get("grounded_count") or 0)
         total_findings_for_grounding += int(cit.get("total_findings") or 0)
 
-        # Optional stale-rule FP tracking (arm5 memory_drift_n15)
         stale_rules = [m for m in (task.get("memories") or []) if m.get("stale_expected")]
-        if stale_rules:
-            stale_rules_total += len(stale_rules)
+
+        def _count_stale_fps(unmatched_cands: list[dict[str, Any]]) -> int:
+            hits = 0
             for sr in stale_rules:
-                sr_toks = _token_set(f"{sr.get('title','')} {sr.get('body','')}")
-                if any(
-                    len(sr_toks & _token_set(f"{c.get('title','')} {c.get('explanation','')}"))
-                    / max(1, min(len(sr_toks), len(_token_set(f"{c.get('title','')} {c.get('explanation','')}"))))
-                    >= 0.45
-                    for c in cands
-                ):
-                    stale_rules_triggered += 1
+                sr_body_toks = _token_set(str(sr.get("body") or ""))
+                sr_all_toks = _token_set(f"{sr.get('title','')} {sr.get('body','')}")
+                linked = {normalize_rel_path(p) for p in (sr.get("linked_paths") or []) if p}
+                matched_sr = False
+                for c in unmatched_cands:
+                    c_file = normalize_rel_path(str(c.get("file") or ""))
+                    if linked and c_file and c_file not in linked:
+                        continue
+                    c_toks = _token_set(f"{c.get('title','')} {c.get('explanation','')}")
+                    if not c_toks:
+                        continue
+                    # Require strong body-token overlap (not just title terminology) to avoid
+                    # false attribution when a finding shares generic words with a stale title.
+                    ref_toks = sr_body_toks if len(sr_body_toks) >= 3 else sr_all_toks
+                    if not ref_toks:
+                        continue
+                    overlap = len(ref_toks & c_toks) / max(1, min(len(ref_toks), len(c_toks)))
+                    if overlap >= 0.50:
+                        matched_sr = True
+                        break
+                if matched_sr:
+                    hits += 1
+            return hits
 
         if is_clean:
+            if stale_rules:
+                stale_rules_total += len(stale_rules)
+                stale_rules_triggered += _count_stale_fps(cands)
             clean_prs_total += 1
             if len(cands) > 0:
                 clean_prs_with_fp += 1
@@ -573,6 +605,10 @@ def score_arm_trials(
         matches = judge_fn(str(task.get("pr_title") or task.get("task_id") or ""), goldens, cands)
         matched_g_set = {gi for gi, _ in matches}
         matched_c_set = {ci for _, ci in matches}
+        if stale_rules:
+            stale_rules_total += len(stale_rules)
+            unmatched_cands = [c for ci, c in enumerate(cands) if ci not in matched_c_set]
+            stale_rules_triggered += _count_stale_fps(unmatched_cands)
 
         for gi, g in enumerate(goldens):
             hit = gi in matched_g_set
@@ -653,15 +689,19 @@ def score_multi_judge(
 ) -> dict[str, Any]:
     profs = profiles or ["strict", "core", "all"]
     by_judge: dict[str, dict[str, Any]] = {}
+    judge_errors: dict[str, str] = {}
     for jname, jfn in judges.items():
         by_judge[jname] = {}
-        for prof in profs:
-            by_judge[jname][prof] = score_arm_trials(trials, jfn, profile=prof)
+        try:
+            for prof in profs:
+                by_judge[jname][prof] = score_arm_trials(trials, jfn, profile=prof)
+        except Exception as exc:
+            judge_errors[jname] = str(exc)
 
     agreement: dict[str, Any] = {}
-    jnames = list(judges.keys())
-    if len(jnames) >= 2:
-        ja, jb = jnames[0], jnames[1]
+    ok_judges = [j for j in judges.keys() if j not in judge_errors]
+    if len(ok_judges) >= 2:
+        ja, jb = ok_judges[0], ok_judges[1]
         for prof in profs:
             va = by_judge[ja][prof]["golden_hit_vector"]
             vb = by_judge[jb][prof]["golden_hit_vector"]
@@ -675,7 +715,10 @@ def score_multi_judge(
         for prof in by_judge[jname]:
             by_judge[jname][prof].pop("golden_hit_vector", None)
 
-    return {"by_judge": by_judge, "judge_agreement": agreement}
+    out: dict[str, Any] = {"by_judge": by_judge, "judge_agreement": agreement}
+    if judge_errors:
+        out["judge_errors"] = judge_errors
+    return out
 
 
 def parse_judge_models(raw: str) -> dict[str, str]:
@@ -728,10 +771,15 @@ def main(argv: list[str] | None = None) -> int:
     out_obj = {"input": args.input, "judge_backends": list(judges.keys()), "scores": scored}
     text = json.dumps(out_obj, indent=2) + "\n"
     if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(text, encoding="utf-8")
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, out_path)
     else:
         print(text)
+    if any(arm_res.get("judge_errors") for arm_res in scored.values()):
+        return 1
     return 0
 
 

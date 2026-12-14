@@ -8,7 +8,7 @@ Reproducible, 3-track evaluation framework measuring how `treedb-repo-mcp` impro
    - **Martian Code Review Bench Offline (`withmartian/code-review-benchmark`, MIT):** `50` real PRs (`173` human-verified golden comments with `severity` and `category`) across **Grafana (Go)**, **Sentry (Python)**, **Cal.com (TypeScript)**, **Keycloak (Java)**, and **Discourse (Ruby)** — stratified `N=20` pilot (`manifests/martian_n20_pilot.json`) and full `N=50` (`manifests/martian_n50_full.json`).
    - **Fresh Post-Cutoff + Clean Controls (`manifests/fresh_and_clean_n20.json`):** `10` recent real PRs with verified cross-file/concurrency/contract bugs + `10` verified clean/benign control PRs to measure **Clean-PR False-Positive Rate**.
    - **Memory & `[STALE CODE]` Drift Suite (`manifests/memory_drift_n15.json`):** `15` PRs seeded with genuine pre-PR architectural invariants plus `10` intentionally outdated rules whose `linked_paths` changed prior to `head_sha` to measure stale-rule false-positive resistance against static `CLAUDE.md` rules.
-   - **Zero-leakage enforcement:** Every trial checkout strips branch/tag refs postdating `head_sha`, excludes target-PR GitHub review threads, and runs `validate_zero_leakage`.
+   - **Zero-leakage enforcement:** `prepare_corpus.py --prepare-repos` runs `validate_zero_leakage` on each prepared checkout, and `run_review_eval.py` creates per-trial shallow exact-SHA cutoff repositories (`--depth=1` on `base_sha`/`head_sha` only) with `treedb-repo-mcp --no-github` so post-cutoff commits and PR review threads are excluded.
 
 2. **Track 2 — Controlled Factorial Arms & Dual-Model Judging (`run_review_eval.py`, `judge.py`):**
    - **`arm0_diff_only`:** PR diff + title only (no repo tools).
@@ -65,4 +65,4 @@ python3 benchmarks/code-review/judge.py \
 ## Honest Methodology Caveats
 - Static public benchmarks (Martian offline) can overlap model training corpora; we pair them with `fresh_and_clean_n20.json` (post-cutoff PRs + clean controls) to prevent memorization and comment-spam gaming.
 - Clean control PRs are scored separately in **Clean-PR False-Positive Rate** so bug-PR precision does not shift artificially with control-PR ratio.
-- Ruby (Discourse) relies primarily on TreeDB lexical/phrase search rather than full AST call graphs; language breakdowns are always reported alongside aggregate scores.
+- Ruby (Discourse) relies primarily on TreeDB lexical/phrase search rather than full AST call graphs; language breakdowns can be derived by grouping `per_task` entries in `judge.py` output by repository/language alongside aggregate scores.
