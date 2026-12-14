@@ -853,6 +853,8 @@ func decodeReviewContextParams(data []byte, out *reviewContextParams) error {
 		switch string(key) {
 		case "repo":
 			out.Repo, err = jsoncodec.String(val, dt, &scratch)
+		case "repos":
+			return errors.New("review_context does not accept 'repos'; use singular 'repo'")
 		case "base_ref":
 			out.BaseRef, err = jsoncodec.String(val, dt, &scratch)
 		case "ref":

@@ -373,7 +373,32 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 func runReviewGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(),
+	var env []string
+	for _, kv := range os.Environ() {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		switch strings.ToUpper(kv[:eq]) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_COMMON_DIR",
+			"GIT_SUPER_PREFIX",
+			"GIT_PREFIX",
+			"GIT_NAMESPACE",
+			"GIT_CONFIG",
+			"GIT_CONFIG_PARAMETERS",
+			"GIT_CONFIG_COUNT",
+			"GIT_TERMINAL_PROMPT":
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env,
+		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=Test",
 		"GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=Test",
@@ -598,6 +623,49 @@ func helperTwo(a int) int { return a * 3 }
 	}
 	if len(batchResp.Results[0].Result.Memories) != 2 {
 		t.Fatalf("expected 2 memories in batch_query review_context, got %+v", batchResp.Results[0].Result.Memories)
+	}
+
+	// 5. Reject `repos` directly in review_context and in batch_query subquery arguments.
+	if errTxt, isErr := callMCPToolRaw(t, srv, "review_context", map[string]any{
+		"repos": []string{"org/repo"},
+		"ref":   headSHA,
+	}); !isErr || !strings.Contains(errTxt, "singular 'repo'") {
+		t.Fatalf("expected review_context to reject 'repos', got isErr=%v txt=%s", isErr, errTxt)
+	}
+
+	// 6. Reject multi-repo batch_query default `repos` for single-repo review_context without explicit subquery `repo`.
+	if errTxt, isErr := callMCPToolRaw(t, srv, "batch_query", map[string]any{
+		"repos": []string{"org/repoA", "org/repoB"},
+		"ref":   headSHA,
+		"queries": []map[string]any{
+			{
+				"id":        "rc_ambig",
+				"tool":      "review_context",
+				"arguments": map[string]any{},
+			},
+		},
+	}); !isErr || !strings.Contains(errTxt, "arguments.repo") {
+		t.Fatalf("expected batch_query to reject multi-repo default for review_context without explicit repo, got isErr=%v txt=%s", isErr, errTxt)
+	}
+
+	// 7. Subquery `arguments.repos` inside batch_query must fail the subquery rather than silently falling back to default repo.
+	subReposTxt, isErr := callMCPToolRaw(t, srv, "batch_query", map[string]any{
+		"ref": headSHA,
+		"queries": []map[string]any{
+			{
+				"id":   "rc_sub_repos",
+				"tool": "review_context",
+				"arguments": map[string]any{
+					"repos": []string{"org/repoB"},
+				},
+			},
+		},
+	})
+	if isErr {
+		t.Fatalf("expected batch_query wrapper to return per-subquery error, got top-level error: %s", subReposTxt)
+	}
+	if !strings.Contains(subReposTxt, "singular 'repo'") {
+		t.Fatalf("expected subquery error rejecting 'repos', got: %s", subReposTxt)
 	}
 }
 

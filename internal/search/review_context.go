@@ -208,7 +208,7 @@ func (e *Engine) ReviewContext(ctx context.Context, opts ReviewContextOptions) (
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
-		ov, ovErr := e.resolveCommitOverlay(ctx, headRef)
+		ov, ovErr := e.resolveReviewOverlay(ctx, cfg, repoDir, headRef)
 		if ovErr != nil {
 			return ReviewContextResponse{}, ovErr
 		}
@@ -342,19 +342,19 @@ func (e *Engine) reviewContextWithOverlay(
 		if err != nil {
 			return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: check diff blob sizes: %w", err)
 		}
-		var headDeltaBytes, baseDeltaBytes int64
+		var totalDeltaBytes int64
 		for _, ent := range entries {
 			if ent.status != "D" && isRegularGitMode(ent.dstMode) && isValidBlobOID(ent.dstOID) {
-				headDeltaBytes += blobSizes[ent.dstOID]
+				totalDeltaBytes += blobSizes[ent.dstOID]
 			}
 			if ent.status != "A" && isRegularGitMode(ent.srcMode) && isValidBlobOID(ent.srcOID) {
-				baseDeltaBytes += blobSizes[ent.srcOID]
+				totalDeltaBytes += blobSizes[ent.srcOID]
 			}
 		}
-		if headDeltaBytes > defaultMaxOverlayTotalBytes || baseDeltaBytes > defaultMaxOverlayTotalBytes {
+		if totalDeltaBytes > defaultMaxOverlayTotalBytes {
 			return ReviewContextResponse{}, fmt.Errorf(
-				"review_context failed closed: diff %s..%s delta exceeds %d MiB safety limit",
-				shortReviewSHA(baseSHA), shortReviewSHA(headSHA), defaultMaxOverlayTotalBytes>>20,
+				"review_context failed closed: diff %s..%s combined delta (%d bytes) exceeds %d MiB safety limit",
+				shortReviewSHA(baseSHA), shortReviewSHA(headSHA), totalDeltaBytes, defaultMaxOverlayTotalBytes>>20,
 			)
 		}
 	}
@@ -363,7 +363,8 @@ func (e *Engine) reviewContextWithOverlay(
 	numstatArgs := []string{
 		"-c", "core.quotepath=false",
 		"-c", "diff.relative=false",
-		"diff", "--numstat", "-z", "-M", baseSHA, headSHA, "--",
+		"-c", "diff.external=",
+		"diff", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv", baseSHA, headSHA, "--",
 	}
 	if subdirPrefix != "" {
 		numstatArgs = append(numstatArgs, ".")
@@ -378,7 +379,8 @@ func (e *Engine) reviewContextWithOverlay(
 		"-c", "core.quotepath=false",
 		"-c", "diff.relative=false",
 		"-c", "diff.noprefix=false",
-		"diff", "-U0", "-M", "--no-ext-diff", "--no-color",
+		"-c", "diff.external=",
+		"diff", "-U0", "-M", "--no-ext-diff", "--no-textconv", "--no-color",
 		"--src-prefix=a/", "--dst-prefix=b/",
 		baseSHA, headSHA, "--",
 	}
@@ -423,16 +425,38 @@ func (e *Engine) reviewContextWithOverlay(
 	var oidsToRead []string
 	needHeadFromGit := make([]bool, len(entries))
 	needBaseFromGit := make([]bool, len(entries))
+	headEligible := make([]bool, len(entries))
+	baseEligible := make([]bool, len(entries))
+	headParsed := make([]bool, len(entries))
+	baseParsed := make([]bool, len(entries))
+	headSkipReason := make([]string, len(entries))
+	baseSkipReason := make([]string, len(entries))
+	reuseOverlayHead := make([]bool, len(entries))
 
 	for i, ent := range entries {
 		// Head side
 		if ent.status != "D" && isRegularGitMode(ent.dstMode) && isValidBlobOID(ent.dstOID) {
 			_, headLang, include, _ := cfg.ClassifyRepoFile(ent.path)
 			if include && symbols.SupportedLang(headLang, ent.path) {
-				// Reuse already-extracted overlay AST when available at headSHA.
-				hasOverlayAST := ov != nil && !ov.isFastPath() && ov.Files[ent.path] != nil && ov.Files[ent.path].Status == "indexed"
-				if !hasOverlayAST {
-					if sz, ok := blobSizes[ent.dstOID]; ok && sz > 0 && sz <= maxBlobBytes {
+				headEligible[i] = true
+				sz, ok := blobSizes[ent.dstOID]
+				switch {
+				case !ok:
+					headSkipReason[i] = "head blob missing"
+				case sz == 0:
+					headParsed[i] = true
+				case sz > maxBlobBytes:
+					headSkipReason[i] = fmt.Sprintf("head exceeds AST size limit (%d > %d bytes)", sz, maxBlobBytes)
+				default:
+					// Reuse already-extracted overlay AST only when within AST size limit and non-empty
+					// (if empty in overlay, re-extract from git to distinguish empty file from parse error).
+					if ov != nil && !ov.isFastPath() {
+						if ovFile := ov.Files[ent.path]; ovFile != nil && ovFile.Status == "indexed" && len(ovFile.Symbols) > 0 {
+							reuseOverlayHead[i] = true
+							headParsed[i] = true
+						}
+					}
+					if !reuseOverlayHead[i] {
 						needHeadFromGit[i] = true
 						oidsToRead = append(oidsToRead, ent.dstOID)
 					}
@@ -447,7 +471,16 @@ func (e *Engine) reviewContextWithOverlay(
 			}
 			_, baseLang, include, _ := cfg.ClassifyRepoFile(basePath)
 			if include && symbols.SupportedLang(baseLang, basePath) {
-				if sz, ok := blobSizes[ent.srcOID]; ok && sz > 0 && sz <= maxBlobBytes {
+				baseEligible[i] = true
+				sz, ok := blobSizes[ent.srcOID]
+				switch {
+				case !ok:
+					baseSkipReason[i] = "base blob missing"
+				case sz == 0:
+					baseParsed[i] = true
+				case sz > maxBlobBytes:
+					baseSkipReason[i] = fmt.Sprintf("base exceeds AST size limit (%d > %d bytes)", sz, maxBlobBytes)
+				default:
 					needBaseFromGit[i] = true
 					oidsToRead = append(oidsToRead, ent.srcOID)
 				}
@@ -472,34 +505,85 @@ func (e *Engine) reviewContextWithOverlay(
 		var baseSyms []reviewSymbol
 		var baseEdges []reviewCallEdge
 		if needBaseFromGit[i] {
-			if raw, ok := blobsByOID[ent.srcOID]; ok && !isLikelyBinaryBlob(raw) {
+			raw, ok := blobsByOID[ent.srcOID]
+			if !ok {
+				baseSkipReason[i] = "base blob unreadable"
+			} else if isLikelyBinaryBlob(raw) {
+				baseSkipReason[i] = "base blob is binary"
+			} else {
 				basePath := ent.oldPath
 				if basePath == "" {
 					basePath = ent.path
 				}
 				_, baseLang, _, _ := cfg.ClassifyRepoFile(basePath)
-				syms, edges, _ := symbols.ExtractWithEdges(baseLang, basePath, raw)
-				baseSyms = convertExtractedSymbols(syms)
-				baseEdges = convertExtractedCallEdges(edges)
+				syms, edges, extractErr := symbols.ExtractWithEdges(baseLang, basePath, raw)
+				if extractErr != nil {
+					baseSkipReason[i] = "base AST parse error"
+				} else {
+					baseSyms = convertExtractedSymbols(syms)
+					baseEdges = convertExtractedCallEdges(edges)
+					baseParsed[i] = true
+				}
 			}
 		}
 
 		var headSyms []reviewSymbol
 		var headEdges []reviewCallEdge
 		if ent.status != "D" {
-			if ov != nil && !ov.isFastPath() {
-				if ovFile, ok := ov.Files[ent.path]; ok && ovFile != nil && ovFile.Status == "indexed" {
-					headSyms = convertOverlaySymbols(ovFile.Symbols)
-					headEdges = convertOverlayCallEdges(ovFile.Edges)
+			if reuseOverlayHead[i] {
+				ovFile := ov.Files[ent.path]
+				headSyms = convertOverlaySymbols(ovFile.Symbols)
+				headEdges = convertOverlayCallEdges(ovFile.Edges)
+			} else if needHeadFromGit[i] {
+				raw, ok := blobsByOID[ent.dstOID]
+				if !ok {
+					headSkipReason[i] = "head blob unreadable"
+				} else if isLikelyBinaryBlob(raw) {
+					headSkipReason[i] = "head blob is binary"
+				} else {
+					_, headLang, _, _ := cfg.ClassifyRepoFile(ent.path)
+					syms, edges, extractErr := symbols.ExtractWithEdges(headLang, ent.path, raw)
+					if extractErr != nil {
+						headSkipReason[i] = "head AST parse error"
+					} else {
+						headSyms = convertExtractedSymbols(syms)
+						headEdges = convertExtractedCallEdges(edges)
+						headParsed[i] = true
+					}
 				}
 			}
-			if len(headSyms) == 0 && len(headEdges) == 0 && needHeadFromGit[i] {
-				if raw, ok := blobsByOID[ent.dstOID]; ok && !isLikelyBinaryBlob(raw) {
-					_, headLang, _, _ := cfg.ClassifyRepoFile(ent.path)
-					syms, edges, _ := symbols.ExtractWithEdges(headLang, ent.path, raw)
-					headSyms = convertExtractedSymbols(syms)
-					headEdges = convertExtractedCallEdges(edges)
+		}
+
+		// Distinguish an unparsed blob from a genuinely empty symbol list so
+		// oversized or unparseable sides never produce false symbol additions or removals.
+		switch ent.status {
+		case "A":
+			if headEligible[i] && !headParsed[i] {
+				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, headSkipReason[i]))
+				continue
+			}
+		case "D":
+			if baseEligible[i] && !baseParsed[i] {
+				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, baseSkipReason[i]))
+				continue
+			}
+		default:
+			baseMissing := baseEligible[i] && !baseParsed[i]
+			headMissing := headEligible[i] && !headParsed[i]
+			if baseMissing || headMissing {
+				var reasons []string
+				if baseMissing && baseSkipReason[i] != "" {
+					reasons = append(reasons, baseSkipReason[i])
 				}
+				if headMissing && headSkipReason[i] != "" {
+					reasons = append(reasons, headSkipReason[i])
+				}
+				reason := strings.Join(reasons, "; ")
+				if reason == "" {
+					reason = "AST extraction unavailable"
+				}
+				resp.Notes = append(resp.Notes, fmt.Sprintf("incomplete AST analysis for %s (%s); symbol diff skipped", ent.path, reason))
+				continue
 			}
 		}
 
@@ -601,7 +685,8 @@ func (e *Engine) computeReviewImpact(
 	bestCaller := make(map[callerKey]UntouchedCallerHit, maxCallers)
 	untouchedTests := make(map[string]struct{})
 	seenQuerySym := make(map[string]struct{}, len(changedSymbols))
-	fetchCap := max(maxCallers*2, 100)
+	prodFetchCap := max(maxCallers*2, 100)
+	testFetchCap := max(maxReviewUntouchedTests*2, 100)
 
 	for _, sym := range changedSymbols {
 		if err := ctx.Err(); err != nil {
@@ -623,24 +708,20 @@ func (e *Engine) computeReviewImpact(
 		}
 		seenQuerySym[qKey] = struct{}{}
 
-		hits, summary, err := e.computeBlastRadius(ctx, targetSym, depth, fetchCap, includeTests, false, eqc)
+		hits, testPaths, truncated, err := e.computeReviewBlastRadius(ctx, targetSym, depth, prodFetchCap, testFetchCap, includeTests, changedFilesSet, eqc)
 		if err != nil {
 			return nil, nil, err
 		}
-		if summary != nil && summary.Truncated {
+		if truncated {
 			impact.Truncated = true
+		}
+		if includeTests {
+			for _, tp := range testPaths {
+				untouchedTests[tp] = struct{}{}
+			}
 		}
 
 		for _, h := range hits {
-			if _, touched := changedFilesSet[h.Path]; touched {
-				continue
-			}
-			if h.IsTest || isTestSourcePath(h.Path) {
-				if includeTests {
-					untouchedTests[h.Path] = struct{}{}
-				}
-				continue
-			}
 			callerQual := h.CallerQualifiedName
 			if callerQual == "" {
 				callerQual = h.CallerName
@@ -696,6 +777,393 @@ func (e *Engine) computeReviewImpact(
 	}
 
 	return impact, notes, nil
+}
+
+// computeReviewBlastRadius traverses 1..maxDepth callers of sym while applying
+// the untouched-file filter BEFORE filling result budgets. Callers in
+// changedFilesSet are still expanded for hop-two discovery, and untouched
+// production callers and untouched test files have independent caps so neither
+// can crowd out the other.
+func (e *Engine) computeReviewBlastRadius(
+	ctx context.Context,
+	sym string,
+	maxDepth, prodCap, testCap int,
+	includeTests bool,
+	changedFilesSet map[string]struct{},
+	eqc *edgeQueryCtx,
+) ([]CodeGraphEdgeHit, []string, bool, error) {
+	isQualified := strings.ContainsAny(sym, ".:")
+	canUsePrecomputed := !isQualified &&
+		eqc != nil &&
+		eqc.nativeView != nil &&
+		eqc.callerPathPrefix == "" &&
+		(eqc.ov == nil || eqc.ov.isFastPath()) &&
+		len(eqc.masked) == 0 &&
+		len(eqc.maskedIDs) == 0 &&
+		eqc.nativeView.HasReachIndex()
+	if canUsePrecomputed {
+		rec, _, err := eqc.nativeView.GetCodeGraphReach(strings.ToLower(strings.TrimSpace(sym)))
+		if err != nil {
+			return nil, nil, false, err
+		}
+		tiers := [3][]store.NativeReachEntry{rec.D1, rec.D2, rec.D3}
+		truncated := rec.Truncated && (rec.TruncatedDepth == 0 || maxDepth >= int(rec.TruncatedDepth))
+		prodHits := make([]CodeGraphEdgeHit, 0, min(prodCap, len(rec.D1)+len(rec.D2)))
+		testSet := make(map[string]struct{})
+		for hop := 1; hop <= maxDepth && hop <= 3; hop++ {
+			for _, entry := range tiers[hop-1] {
+				if !includeTests && entry.IsTest {
+					continue
+				}
+				if _, touched := changedFilesSet[entry.Path]; touched {
+					continue
+				}
+				if entry.IsTest || isTestSourcePath(entry.Path) {
+					if includeTests {
+						if _, seen := testSet[entry.Path]; !seen {
+							if len(testSet) < testCap {
+								testSet[entry.Path] = struct{}{}
+							} else {
+								truncated = true
+							}
+						}
+					}
+					continue
+				}
+				if len(prodHits) < prodCap {
+					prodHits = append(prodHits, CodeGraphEdgeHit{
+						CallerName:          entry.CallerName,
+						CallerQualifiedName: entry.CallerQualifiedName,
+						CallerKind:          entry.CallerKind,
+						CallerStartLine:     entry.CallerStartLine,
+						CallerEndLine:       entry.CallerEndLine,
+						CalleeName:          entry.CalleeName,
+						CalleeQualifiedName: entry.CalleeQualifiedName,
+						Kind:                "calls",
+						Lang:                entry.Lang,
+						Path:                entry.Path,
+						Line:                entry.Line,
+						Snippet:             entry.Snippet,
+						IsTest:              entry.IsTest,
+						Hop:                 hop,
+					})
+				} else {
+					truncated = true
+				}
+			}
+		}
+		return prodHits, sortedKeys(testSet), truncated, nil
+	}
+
+	seedLower := strings.ToLower(sym)
+	seedBareLower := strings.ToLower(bareSymbolName(sym))
+	visitedSym := map[string]struct{}{
+		seedLower:     {},
+		seedBareLower: {},
+	}
+	frontier := []string{sym}
+	var prodHits []CodeGraphEdgeHit
+	testSet := make(map[string]struct{})
+	impactedSyms := make(map[string]struct{})
+	truncated := false
+
+	for hop := 1; hop <= maxDepth && len(frontier) > 0; hop++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
+		var nextFrontier []string
+		for _, cur := range frontier {
+			callers, err := e.lookupCallers(ctx, cur, includeTests, 0, eqc)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			for _, c := range callers {
+				if eqc != nil && eqc.callerPathPrefix != "" && !strings.HasPrefix(c.Path, eqc.callerPathPrefix) {
+					continue
+				}
+				callerQual := c.CallerQualifiedName
+				if callerQual == "" {
+					callerQual = c.CallerName
+				}
+				if strings.EqualFold(callerQual, seedLower) || (!isQualified && strings.EqualFold(c.CallerName, seedBareLower)) {
+					continue
+				}
+				symKey := callerQual + "@" + c.Path
+				if _, seen := impactedSyms[symKey]; seen {
+					continue
+				}
+				impactedSyms[symKey] = struct{}{}
+				c.Hop = hop
+
+				isTest := c.IsTest || isTestSourcePath(c.Path)
+				if _, touched := changedFilesSet[c.Path]; !touched {
+					if isTest {
+						if includeTests {
+							if _, seen := testSet[c.Path]; !seen {
+								if len(testSet) < testCap {
+									testSet[c.Path] = struct{}{}
+								} else {
+									truncated = true
+								}
+							}
+						}
+					} else {
+						if len(prodHits) < prodCap {
+							prodHits = append(prodHits, c)
+						} else {
+							truncated = true
+						}
+					}
+				}
+
+				if hop < maxDepth {
+					nextKey := strings.ToLower(callerQual)
+					if _, seen := visitedSym[nextKey]; !seen && c.CallerKind != "file" && !isTest {
+						visitedSym[nextKey] = struct{}{}
+						if len(nextFrontier) < maxBlastRadiusFrontier {
+							nextFrontier = append(nextFrontier, callerQual)
+						} else {
+							truncated = true
+						}
+					}
+				}
+			}
+		}
+		frontier = nextFrontier
+	}
+
+	return prodHits, sortedKeys(testSet), truncated, nil
+}
+
+// resolveReviewOverlay resolves the review head commit and builds/reuses the
+// head overlay using strictly scrubbed Git commands so inherited GIT_DIR or
+// GIT_WORK_TREE variables cannot redirect head resolution to another checkout.
+func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, repoDir, ref string) (*commitOverlay, error) {
+	ref, err := validateCommitRefArg(ref)
+	if err != nil {
+		return nil, err
+	}
+	if ref == "" {
+		return nil, nil
+	}
+	rec, ok, err := e.store.GetSyncState("repo")
+	if err != nil {
+		return nil, fmt.Errorf("read repo sync state: %w", err)
+	}
+	baseSHA := strings.TrimSpace(rec.HeadSHA)
+	if !ok || baseSHA == "" {
+		return nil, errors.New("commit-pinned ref failed closed: repository has no indexed git head_sha (run sync first)")
+	}
+	if rec.WorkingTreeClean == nil || !*rec.WorkingTreeClean {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: base index at %s was not synced from a clean git working tree (commit or stash changes and run sync first)", baseSHA[:min(12, len(baseSHA))])
+	}
+	targetSHA, err := gitResolveCommitSHAScrubbed(ctx, repoDir, ref)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: %w", err)
+	}
+	if targetSHA == baseSHA {
+		return &commitOverlay{
+			BaseSHA:      baseSHA,
+			BaseSyncedAt: rec.SyncedAt,
+			TargetSHA:    targetSHA,
+		}, nil
+	}
+	if _, err := gitResolveCommitSHAScrubbed(ctx, repoDir, baseSHA); err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: indexed base commit %s is unavailable in git (%w); run sync first", baseSHA, err)
+	}
+
+	key := overlayKey{
+		repoDir:     repoDir,
+		baseSHA:     baseSHA,
+		targetSHA:   targetSHA,
+		chunkConfig: cfg.ChunkConfigFingerprint(),
+	}
+	if e.overlays != nil {
+		if cached, found := e.overlays.get(key); found {
+			cp := *cached
+			cp.BaseSyncedAt = rec.SyncedAt
+			return &cp, nil
+		}
+	}
+
+	return e.buildReviewOverlayScrubbed(ctx, cfg, repoDir, baseSHA, targetSHA, rec.SyncedAt)
+}
+
+func (e *Engine) buildReviewOverlayScrubbed(ctx context.Context, cfg config.Config, repoDir, baseSHA, targetSHA string, baseSyncedAt time.Time) (*commitOverlay, error) {
+	subdirPrefix, err := gitRepoSubdirPrefixScrubbed(ctx, repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: git rev-parse --show-prefix: %w", err)
+	}
+	diffArgs := []string{"-c", "core.quotepath=false", "diff-tree", "-r", "--no-commit-id", "--raw", "-z", "-M", baseSHA, targetSHA}
+	if subdirPrefix != "" {
+		diffArgs = append(diffArgs, "--", ".")
+	}
+	diffOut, err := gitRunStdoutScrubbed(ctx, repoDir, nil, diffArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: git diff-tree %s..%s: %w", baseSHA, targetSHA, err)
+	}
+	entries, err := parseReviewDiffTreeRawZ(diffOut, subdirPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: parse git diff-tree: %w", err)
+	}
+
+	masked := make(map[string]struct{}, len(entries)*2)
+	type candidateBlob struct {
+		path string
+		oid  string
+		ext  string
+		lang string
+	}
+	var candidates []candidateBlob
+
+	ov := &commitOverlay{
+		BaseSHA:      baseSHA,
+		BaseSyncedAt: baseSyncedAt,
+		TargetSHA:    targetSHA,
+		MaskedPaths:  masked,
+		Files:        make(map[string]*overlayFile, len(entries)*2),
+	}
+
+	for _, ent := range entries {
+		switch ent.status {
+		case "D":
+			masked[ent.path] = struct{}{}
+			ov.Files[ent.path] = &overlayFile{
+				Path:       ent.path,
+				Status:     "deleted",
+				SkipReason: "not_found",
+				Detail:     fmt.Sprintf("file does not exist at commit %s", targetSHA[:min(12, len(targetSHA))]),
+			}
+			continue
+		case "R":
+			if ent.oldPath != "" {
+				masked[ent.oldPath] = struct{}{}
+				ov.Files[ent.oldPath] = &overlayFile{
+					Path:       ent.oldPath,
+					Status:     "deleted",
+					SkipReason: "not_found",
+					Detail:     fmt.Sprintf("file was renamed to %s at commit %s", ent.path, targetSHA[:min(12, len(targetSHA))]),
+				}
+			}
+			masked[ent.path] = struct{}{}
+		default:
+			masked[ent.path] = struct{}{}
+		}
+		if !isRegularGitMode(ent.dstMode) {
+			topDir, subDir := overlayTopAndSubDir(ent.path)
+			ov.Files[ent.path] = &overlayFile{
+				Path:       ent.path,
+				Status:     "excluded",
+				SkipReason: "non_regular_file",
+				Detail:     fmt.Sprintf("git mode %s is not a regular file", ent.dstMode),
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		ext, lang, include, reason := cfg.ClassifyRepoFile(ent.path)
+		if !include {
+			topDir, subDir := overlayTopAndSubDir(ent.path)
+			ov.Files[ent.path] = &overlayFile{
+				Path:       ent.path,
+				Status:     "excluded",
+				SkipReason: "excluded_extension",
+				Detail:     reason,
+				Ext:        ext,
+				Lang:       lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		candidates = append(candidates, candidateBlob{
+			path: ent.path,
+			oid:  ent.dstOID,
+			ext:  ext,
+			lang: lang,
+		})
+	}
+
+	if len(masked) > defaultMaxOverlayFiles {
+		return nil, fmt.Errorf("commit-pinned ref %q differs from indexed base %s by %d files (exceeds overlay limit %d); run sync first",
+			targetSHA, baseSHA[:min(10, len(baseSHA))], len(masked), defaultMaxOverlayFiles)
+	}
+	if len(candidates) == 0 {
+		return ov, nil
+	}
+
+	oids := make([]string, len(candidates))
+	for i, c := range candidates {
+		oids[i] = c.oid
+	}
+	sizes, err := gitBatchCheckBlobSizesScrubbed(ctx, repoDir, oids)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: check blob sizes at %s: %w", targetSHA, err)
+	}
+
+	var toRead []candidateBlob
+	var totalBytes int64
+	for _, c := range candidates {
+		sz, ok := sizes[c.oid]
+		if !ok {
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q is missing at %s", c.oid, c.path, targetSHA)
+		}
+		topDir, subDir := overlayTopAndSubDir(c.path)
+		if sz == 0 {
+			ov.Files[c.path] = &overlayFile{
+				Path:       c.path,
+				Status:     "excluded",
+				SkipReason: "empty_or_binary",
+				Detail:     "file is empty",
+				Ext:        c.ext,
+				Lang:       c.lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		if cfg.MaxFileBytes > 0 && sz > cfg.MaxFileBytes {
+			ov.Files[c.path] = &overlayFile{
+				Path:       c.path,
+				Status:     "excluded",
+				SkipReason: "too_large",
+				Detail:     fmt.Sprintf("file size %d exceeds max_file_bytes %d", sz, cfg.MaxFileBytes),
+				Ext:        c.ext,
+				Lang:       c.lang,
+				TopDir:     topDir,
+				SubDir:     subDir,
+			}
+			continue
+		}
+		totalBytes += sz
+		if totalBytes > defaultMaxOverlayTotalBytes {
+			return nil, fmt.Errorf("commit-pinned ref %q eligible overlay delta exceeds %d MiB budget; run sync first",
+				targetSHA[:min(12, len(targetSHA))], defaultMaxOverlayTotalBytes>>20)
+		}
+		toRead = append(toRead, c)
+	}
+	if len(toRead) == 0 {
+		return ov, nil
+	}
+
+	readOIDs := make([]string, len(toRead))
+	for i, c := range toRead {
+		readOIDs[i] = c.oid
+	}
+	blobsByOID, err := gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, readOIDs)
+	if err != nil {
+		return nil, fmt.Errorf("commit-pinned ref failed closed: read blobs at %s: %w", targetSHA, err)
+	}
+
+	spec := e.store.TextAnalyzerFor(e.store.RepoChunks)
+	for _, c := range toRead {
+		blob, exists := blobsByOID[c.oid]
+		if !exists {
+			return nil, fmt.Errorf("commit-pinned ref failed closed: expected blob %s for %q could not be read at %s", c.oid, c.path, targetSHA)
+		}
+		ov.Files[c.path] = buildOverlayFile(cfg, spec, c.path, blob)
+	}
+	return ov, nil
 }
 
 func untouchedCallerBetter(a, b UntouchedCallerHit) bool {
@@ -1158,6 +1626,57 @@ type fileHunkInfo struct {
 	summaryHunks []DiffHunkRange
 }
 
+// unquoteGitPath decodes a Git C-quoted path (e.g. `"b/core\tfile.go"` or
+// `"b/foo\303\251.go"`) emitted in unified diff headers when a path contains
+// tabs, newlines, quotes, or other control characters even under
+// core.quotepath=false. Unquoted inputs are returned unchanged.
+func unquoteGitPath(s string) string {
+	if len(s) < 2 || s[0] != '"' {
+		return s
+	}
+	trimmed := strings.TrimRight(s, "\t")
+	if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '"' {
+		return s
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	out := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' || i+1 >= len(inner) {
+			out = append(out, inner[i])
+			continue
+		}
+		i++
+		switch inner[i] {
+		case 'a':
+			out = append(out, '\a')
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'v':
+			out = append(out, '\v')
+		case '\\', '"':
+			out = append(out, inner[i])
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			val := int(inner[i] - '0')
+			for j := 0; j < 2 && i+1 < len(inner) && inner[i+1] >= '0' && inner[i+1] <= '7'; j++ {
+				i++
+				val = (val << 3) | int(inner[i]-'0')
+			}
+			out = append(out, byte(val))
+		default:
+			out = append(out, '\\', inner[i])
+		}
+	}
+	return string(out)
+}
+
 func parseUnifiedDiffHunks(raw []byte, subdirPrefix string, knownPaths map[string]int) map[string]*fileHunkInfo {
 	out := make(map[string]*fileHunkInfo)
 	if len(raw) == 0 {
@@ -1182,34 +1701,78 @@ func parseUnifiedDiffHunks(raw []byte, subdirPrefix string, knownPaths map[strin
 
 	var curPath string
 	var curOldPath string
+	inFileHeader := true
 
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		switch {
-		case strings.HasPrefix(line, "diff --git "):
-			curPath = ""
-			curOldPath = ""
-		case strings.HasPrefix(line, "rename from "):
-			curOldPath = normalizeDiffPath(strings.TrimPrefix(line, "rename from "))
-		case strings.HasPrefix(line, "rename to "):
-			curPath = normalizeDiffPath(strings.TrimPrefix(line, "rename to "))
-		case strings.HasPrefix(line, "--- a/"):
-			if curOldPath == "" {
-				curOldPath = normalizeDiffPath(strings.TrimPrefix(line, "--- a/"))
+	// Iterate directly over raw bytes so arbitrarily long diff body lines (>4 MiB)
+	// are skipped without scanner token-length errors or partial-patch truncation.
+	rem := raw
+	for len(rem) > 0 {
+		var lineBytes []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			lineBytes = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			lineBytes = rem
+			rem = nil
+		}
+		if len(lineBytes) > 0 && lineBytes[len(lineBytes)-1] == '\r' {
+			lineBytes = lineBytes[:len(lineBytes)-1]
+		}
+		if len(lineBytes) == 0 {
+			continue
+		}
+		switch lineBytes[0] {
+		case 'd':
+			if bytes.HasPrefix(lineBytes, []byte("diff --git ")) {
+				curPath = ""
+				curOldPath = ""
+				inFileHeader = true
 			}
-		case strings.HasPrefix(line, "+++ b/"):
-			curPath = normalizeDiffPath(strings.TrimPrefix(line, "+++ b/"))
-		case line == "+++ /dev/null":
-			if curPath == "" {
-				curPath = curOldPath
+		case 'r':
+			if !inFileHeader {
+				continue
 			}
-		case strings.HasPrefix(line, "@@ "):
+			if bytes.HasPrefix(lineBytes, []byte("rename from ")) {
+				curOldPath = normalizeDiffPath(unquoteGitPath(string(lineBytes[len("rename from "):])))
+			} else if bytes.HasPrefix(lineBytes, []byte("rename to ")) {
+				curPath = normalizeDiffPath(unquoteGitPath(string(lineBytes[len("rename to "):])))
+			}
+		case '-':
+			if !inFileHeader || !bytes.HasPrefix(lineBytes, []byte("--- ")) {
+				continue
+			}
+			rawP := string(lineBytes[len("--- "):])
+			if rawP == "/dev/null" {
+				continue
+			}
+			unq := unquoteGitPath(rawP)
+			if strings.HasPrefix(unq, "a/") && curOldPath == "" {
+				curOldPath = normalizeDiffPath(strings.TrimPrefix(unq, "a/"))
+			}
+		case '+':
+			if !inFileHeader || !bytes.HasPrefix(lineBytes, []byte("+++ ")) {
+				continue
+			}
+			rawP := string(lineBytes[len("+++ "):])
+			if rawP == "/dev/null" {
+				if curPath == "" {
+					curPath = curOldPath
+				}
+				continue
+			}
+			unq := unquoteGitPath(rawP)
+			if strings.HasPrefix(unq, "b/") {
+				curPath = normalizeDiffPath(strings.TrimPrefix(unq, "b/"))
+			}
+		case '@':
+			if !bytes.HasPrefix(lineBytes, []byte("@@ ")) {
+				continue
+			}
+			inFileHeader = false
 			if curPath == "" {
 				continue
 			}
-			oldStart, oldCount, newStart, newCount, ok := parseUnifiedHunkHeader(line)
+			oldStart, oldCount, newStart, newCount, ok := parseUnifiedHunkHeader(string(lineBytes))
 			if !ok {
 				continue
 			}

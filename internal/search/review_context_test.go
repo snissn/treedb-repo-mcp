@@ -606,3 +606,420 @@ func TestReviewContext_FailClosedValidation(t *testing.T) {
 		t.Fatalf("expected fail-closed safety limit error for >500 changed files, got: %v", err)
 	}
 }
+
+func TestReviewContext_DisablesTextconvAndDecodesQuotedPaths(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Configure a textconv filter that strips `return` lines so a naive git diff
+	// without --no-textconv sees zero hunks for return-value edits.
+	writeFile(".gitattributes", "*.go diff=strip_return\n")
+	runGitCommit(t, repoDir, "config", "diff.strip_return.textconv", "grep -v return")
+
+	tabPath := "core\tfile.go"
+	writeFile("plain.go", "package demo\n\nfunc Value() int {\n\treturn 1\n}\n")
+	writeFile(tabPath, "package demo\n\nfunc TabValue() int {\n\treturn 10\n}\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Body-only edits with unchanged signature and callees.
+	writeFile("plain.go", "package demo\n\nfunc Value() int {\n\treturn 2\n}\n")
+	writeFile(tabPath, "package demo\n\nfunc TabValue() int {\n\treturn 20\n}\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "body edits")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+	resp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+
+	gotSyms := make(map[string]string, len(resp.ChangedSymbols))
+	for _, s := range resp.ChangedSymbols {
+		gotSyms[s.Path+":"+s.Name] = s.ChangeKind
+	}
+	if gotSyms["plain.go:Value"] != "modified" {
+		t.Fatalf("expected plain.go:Value modified despite textconv driver, got %+v", resp.ChangedSymbols)
+	}
+	if gotSyms[tabPath+":TabValue"] != "modified" {
+		t.Fatalf("expected %q:TabValue modified via unquoted patch header, got %+v", tabPath, resp.ChangedSymbols)
+	}
+}
+
+func TestReviewContext_ScrubbedHeadResolutionIgnoresInheritedGitEnv(t *testing.T) {
+	tmp := t.TempDir()
+	otherRepo := filepath.Join(tmp, "other")
+	targetRepo := filepath.Join(tmp, "target")
+	if err := os.MkdirAll(otherRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(targetRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build targetRepo at commit B1, index it, then advance targetRepo to B2.
+	runGitCommit(t, targetRepo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(targetRepo, "a.go"), []byte("package a\n\nfunc Alpha() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, targetRepo, "add", ".")
+	runGitCommit(t, targetRepo, "commit", "-m", "B1")
+	b1 := runGitCommit(t, targetRepo, "rev-parse", "HEAD")
+
+	// Clone targetRepo at B1 into otherRepo so otherRepo's HEAD equals B1.
+	runGitCommit(t, otherRepo, "clone", targetRepo, ".")
+	if got := runGitCommit(t, otherRepo, "rev-parse", "HEAD"); got != b1 {
+		t.Fatalf("expected otherRepo HEAD=%s, got %s", b1, got)
+	}
+
+	cfg, err := config.DefaultConfig(targetRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Advance targetRepo to B2.
+	if err := os.WriteFile(filepath.Join(targetRepo, "a.go"), []byte("package a\n\nfunc Alpha() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, targetRepo, "add", ".")
+	runGitCommit(t, targetRepo, "commit", "-m", "B2")
+	b2 := runGitCommit(t, targetRepo, "rev-parse", "HEAD")
+
+	// Poison inherited Git location variables to point at otherRepo (still at B1).
+	t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
+	t.Setenv("GIT_WORK_TREE", otherRepo)
+
+	eng := search.NewEngine(st)
+	resp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		Ref: "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext with poisoned GIT_DIR/GIT_WORK_TREE: %v", err)
+	}
+	if resp.Snapshot == nil || resp.Snapshot.VerifiedCommit != b2 {
+		t.Fatalf("expected verified_commit=%s from targetRepo, got %+v", b2, resp.Snapshot)
+	}
+	if len(resp.ChangedFiles) != 1 || resp.ChangedFiles[0].Path != "a.go" {
+		t.Fatalf("expected a.go in changed_files, got %+v", resp.ChangedFiles)
+	}
+}
+
+func TestReviewContext_CombinedDelta32MiBBudget(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	// Base commit has an 18 MiB file (below 32 MiB individually).
+	payload := strings.Repeat("a", 18<<20)
+	if err := os.WriteFile(filepath.Join(repoDir, "old.bin"), []byte(payload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base 18MiB")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Head commit deletes old.bin (18 MiB) and adds new.bin (18 MiB) -> 36 MiB combined.
+	if err := os.Remove(filepath.Join(repoDir, "old.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "new.bin"), []byte(strings.Repeat("b", 18<<20)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", "-A")
+	runGitCommit(t, repoDir, "commit", "-m", "swap 18MiB")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	if _, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+	}); err == nil || !strings.Contains(err.Error(), "combined delta") {
+		t.Fatalf("expected combined delta safety limit error for 36 MiB diff, got: %v", err)
+	}
+}
+
+func TestReviewContext_OversizedASTSideReportsIncompleteAnalysis(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	baseSrc := "package demo\n\nfunc KeepMe() int {\n\treturn 42\n}\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "big.go"), []byte(baseSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "small base")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Grow big.go past the 1 MiB AST limit with comments while keeping KeepMe intact.
+	pad := "// " + strings.Repeat("x", 100) + "\n"
+	headSrc := baseSrc + strings.Repeat(pad, (1<<20)/len(pad)+64)
+	if err := os.WriteFile(filepath.Join(repoDir, "big.go"), []byte(headSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "oversized head")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	// Forward: base parsed, head > 1 MiB -> must NOT report KeepMe as removed.
+	fwd, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext forward: %v", err)
+	}
+	if len(fwd.ChangedSymbols) != 0 {
+		t.Fatalf("expected no false removals when head exceeds AST limit, got %+v", fwd.ChangedSymbols)
+	}
+	if !slices.ContainsFunc(fwd.Notes, func(n string) bool { return strings.Contains(n, "incomplete AST analysis") && strings.Contains(n, "big.go") }) {
+		t.Fatalf("expected incomplete AST analysis note for big.go, got notes=%+v", fwd.Notes)
+	}
+
+	// Reverse: base > 1 MiB, head parsed -> must NOT report KeepMe as added.
+	rev, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: headSHA,
+		Ref:     baseSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext reverse: %v", err)
+	}
+	if len(rev.ChangedSymbols) != 0 {
+		t.Fatalf("expected no false additions when base exceeds AST limit, got %+v", rev.ChangedSymbols)
+	}
+	if !slices.ContainsFunc(rev.Notes, func(n string) bool { return strings.Contains(n, "incomplete AST analysis") && strings.Contains(n, "big.go") }) {
+		t.Fatalf("expected incomplete AST analysis note in reverse, got notes=%+v", rev.Notes)
+	}
+}
+
+func TestReviewContext_UntouchedFilterBeforeBudgetAndHopTwoThroughTouched(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("core.go", "package demo\n\nfunc CoreFn(x int) int {\n\treturn x + 1\n}\n")
+	// 110 distinct production callers in a touched file (exceeds default 100 fetch cap).
+	var touchedBuf strings.Builder
+	touchedBuf.WriteString("package demo\n\n")
+	for i := 0; i < 110; i++ {
+		fmt.Fprintf(&touchedBuf, "func TouchedCaller%03d(x int) int { return CoreFn(x) }\n", i)
+	}
+	writeFile("touched_callers.go", touchedBuf.String())
+	writeFile("untouched_hop2.go", "package demo\n\nfunc UntouchedHopTwo(x int) int {\n\treturn TouchedCaller000(x)\n}\n")
+	writeFile("z_untouched_test.go", "package demo\n\nimport \"testing\"\n\nfunc TestCoreFnUntouched(t *testing.T) {\n\t_ = CoreFn(1)\n}\n")
+
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	// Modify core.go AND touched_callers.go so the overlay BFS path runs and
+	// touched_callers.go is in changedFilesSet.
+	writeFile("core.go", "package demo\n\nfunc CoreFn(x int) int {\n\treturn x + 2\n}\n")
+	writeFile("touched_callers.go", touchedBuf.String()+"// touched\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "head")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	eng := search.NewEngine(st)
+	resp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+		Depth:   2,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+	if resp.Impact == nil {
+		t.Fatalf("expected non-nil impact")
+	}
+	if !slices.Contains(resp.Impact.UntouchedTestFiles, "z_untouched_test.go") {
+		t.Fatalf("expected z_untouched_test.go in untouched_test_files despite 110 touched callers, got %+v", resp.Impact.UntouchedTestFiles)
+	}
+	foundHop2 := false
+	for _, c := range resp.Impact.UntouchedCallers {
+		if c.Path == "touched_callers.go" {
+			t.Fatalf("touched_callers.go must not appear in untouched_callers")
+		}
+		if c.CallerName == "UntouchedHopTwo" && c.Hop == 2 {
+			foundHop2 = true
+		}
+	}
+	if !foundHop2 {
+		t.Fatalf("expected hop-2 UntouchedHopTwo traversed through touched caller, got %+v", resp.Impact.UntouchedCallers)
+	}
+}
+
+func TestReviewContext_LongDiffLineOver4MiBDoesNotDropFollowingFile(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "a_long.txt"), []byte("short\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "z_code.go"), []byte("package demo\n\nfunc AfterLong() int {\n\treturn 1\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// First file has a single line > 4 MiB; second file has a body-only Go edit.
+	longLine := strings.Repeat("x", (4<<20)+1024) + "\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "a_long.txt"), []byte(longLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "z_code.go"), []byte("package demo\n\nfunc AfterLong() int {\n\treturn 2\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "head")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	resp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+	foundSym := false
+	for _, s := range resp.ChangedSymbols {
+		if s.Path == "z_code.go" && s.Name == "AfterLong" && s.ChangeKind == "modified" {
+			foundSym = true
+		}
+	}
+	if !foundSym {
+		t.Fatalf("expected z_code.go:AfterLong modified after >4 MiB line in a_long.txt, got %+v", resp.ChangedSymbols)
+	}
+}
