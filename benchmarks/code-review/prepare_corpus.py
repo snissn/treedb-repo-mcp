@@ -948,6 +948,9 @@ def validate_zero_leakage(
         if _is_sha40(fsha) and _git_commit_exists(repo_path, fsha):
             raise LeakageError(f"post-review fix commit {fsha} exists in git object database")
 
+    # 3b. Verify NO unreferenced/loose/packed commit object in .git/objects lies outside allowed history
+    _verify_no_unallowed_stored_commits(repo_path, allowed_extra_commits)
+
     # 4. Scan workspace (excluding .git) and optional TreeDB data_dir for leaked text/SHAs
     needles = _collect_leakage_needles(task)
     _scan_tree_for_needles(repo_path, needles, skip_git_dir=True, scope_name="workspace")
@@ -1454,6 +1457,48 @@ def _resolve_safe_task_dir(repos_dir: Path | str, task_id: str) -> Path:
     return target_dir
 
 
+def _verify_no_unallowed_stored_commits(
+    repo_path: Path,
+    allowed_tips: set[str],
+) -> None:
+    """Fail closed if ANY stored commit object in .git/objects lies outside allowed history."""
+    obj_proc = _git(
+        repo_path,
+        "cat-file",
+        "--batch-check=%(objecttype) %(objectname)",
+        "--batch-all-objects",
+        check=False,
+    )
+    if obj_proc.returncode != 0:
+        raise LeakageError(
+            f"failed enumerating git objects in {repo_path}: {obj_proc.stderr.strip()}"
+        )
+    stored_commits: list[str] = []
+    valid_obj_types = {"blob", "tree", "commit", "tag"}
+    for line in obj_proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) != 2 or parts[0] not in valid_obj_types or not _is_sha40(parts[1].lower()):
+            raise LeakageError(
+                f"unexpected or missing git object entry in {repo_path}: {stripped!r}"
+            )
+        if parts[0] == "commit":
+            stored_commits.append(parts[1].lower())
+
+    exclude_args = [f"^{sha}" for sha in sorted(allowed_tips)]
+    chunk_size = 500
+    for i in range(0, len(stored_commits), chunk_size):
+        chunk = stored_commits[i : i + chunk_size]
+        rev_proc = _git(repo_path, "rev-list", *chunk, *exclude_args, check=True)
+        extra = [line.strip().lower() for line in rev_proc.stdout.splitlines() if line.strip()]
+        if extra:
+            raise LeakageError(
+                f"unallowed stored commit object {extra[0]} in {repo_path}"
+            )
+
+
 def _verify_isolated_checkout_for_reuse(
     repo_path: Path,
     base_sha: str,
@@ -1514,48 +1559,13 @@ def _verify_isolated_checkout_for_reuse(
         raise LeakageError(f"leftover git reflog directory in reusable checkout {repo_path}")
 
     # Verify every commit object stored in .git/objects belongs to allowed history
-    obj_proc = _git(
-        repo_path,
-        "cat-file",
-        "--batch-check=%(objecttype) %(objectname)",
-        "--batch-all-objects",
-        check=False,
-    )
-    if obj_proc.returncode != 0:
-        raise LeakageError(
-            f"failed enumerating git objects in reusable checkout {repo_path}: {obj_proc.stderr.strip()}"
-        )
-    stored_commits: list[str] = []
-    valid_obj_types = {"blob", "tree", "commit", "tag"}
-    for line in obj_proc.stdout.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        parts = stripped.split()
-        if len(parts) != 2 or parts[0] not in valid_obj_types or not _is_sha40(parts[1].lower()):
-            raise LeakageError(
-                f"unexpected or missing git object entry in reusable checkout {repo_path}: {stripped!r}"
-            )
-        if parts[0] == "commit":
-            stored_commits.append(parts[1].lower())
-
     allowed_tips = {base_sha.lower(), head_sha.lower()}
     for rule in task.get("memory_rules") or []:
         if isinstance(rule, dict):
             lsha = str(rule.get("linked_commit_sha") or "").strip().lower()
             if _is_sha40(lsha):
                 allowed_tips.add(lsha)
-
-    exclude_args = [f"^{sha}" for sha in sorted(allowed_tips)]
-    chunk_size = 500
-    for i in range(0, len(stored_commits), chunk_size):
-        chunk = stored_commits[i : i + chunk_size]
-        rev_proc = _git(repo_path, "rev-list", *chunk, *exclude_args, check=True)
-        extra = [line.strip().lower() for line in rev_proc.stdout.splitlines() if line.strip()]
-        if extra:
-            raise LeakageError(
-                f"unallowed stored commit object {extra[0]} in reusable checkout {repo_path}"
-            )
+    _verify_no_unallowed_stored_commits(repo_path, allowed_tips)
 
 
 def prepare_task_repo(

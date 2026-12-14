@@ -434,6 +434,12 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             with self.assertRaisesRegex(pc.LeakageError, "post-review fix commit"):
                 pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task)
 
+            # Standalone validate_zero_leakage also rejects unreferenced c3 when omitted from fix_commit_shas
+            task_only_c4 = copy.deepcopy(task)
+            task_only_c4["fix_commit_shas"] = [info["c4"]]
+            with self.assertRaisesRegex(pc.LeakageError, "unallowed stored commit object"):
+                pc.validate_zero_leakage(checkout, info["c1"], info["c2"], task_only_c4)
+
     def test_validate_zero_leakage_fails_on_leaked_golden_text_and_fix_sha(self) -> None:
         with tempfile.TemporaryDirectory(prefix="treedb_code_review_prep_test_") as tmp:
             tmp_path = Path(tmp)
