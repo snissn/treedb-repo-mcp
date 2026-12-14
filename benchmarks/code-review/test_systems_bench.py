@@ -322,6 +322,14 @@ class TestSystemsBench(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 rsb.main(["--repo-dir", str(repo), "--manifest", str(mpath)])
 
+            # Excluded-file Git fallback deduplicates repeated hunk errors across batches.
+            seen: set[tuple[str, str]] = set()
+            err_resp = {"files": [{"path": "a.go", "error": "excluded"}, {"path": "a.go", "error": "excluded"}]}
+            b1 = rsb._git_fallback_bytes_for_context_errors(repo, head, err_resp, seen)
+            b2 = rsb._git_fallback_bytes_for_context_errors(repo, head, err_resp, seen)
+            self.assertGreater(b1, 0)
+            self.assertEqual(b2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

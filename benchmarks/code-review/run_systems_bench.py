@@ -414,9 +414,12 @@ def run_naive_baseline_for_pr(
 
 
 def _git_fallback_bytes_for_context_errors(
-    repo_dir: Path, ref_sha: str, ctx_resp: dict[str, Any]
+    repo_dir: Path,
+    ref_sha: str,
+    ctx_resp: dict[str, Any],
+    seen_fallbacks: set[tuple[str, str]],
 ) -> int:
-    """When get_file_context omits excluded files (e.g. .json/.lock), add bounded Git fallback bytes."""
+    """When get_file_context omits excluded files (e.g. .json/.lock), add each full-file Git fallback once per (ref, path)."""
     extra = 0
     for fobj in ctx_resp.get("files") or []:
         if not isinstance(fobj, dict) or not fobj.get("error"):
@@ -424,6 +427,10 @@ def _git_fallback_bytes_for_context_errors(
         p = str(fobj.get("path") or "").strip()
         if not p:
             continue
+        key = (ref_sha, p)
+        if key in seen_fallbacks:
+            continue
+        seen_fallbacks.add(key)
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "show", f"{ref_sha}:{p}"],
             capture_output=True,
@@ -607,12 +614,15 @@ def run_treedb_review_query(
                 drift_failures += 1
                 drift_errors.append(f"memory_pack: {err}")
 
+        seen_fallbacks: set[tuple[str, str]] = set()
         fetch_spans = changed_code_spans + caller_spans
         for idx in range(0, len(fetch_spans), 8):
             ctx_resp, ctx_bytes = client.call_tool(
                 "get_file_context", {"paths": fetch_spans[idx : idx + 8], "ref": head_sha}
             )
-            total_bytes += ctx_bytes + _git_fallback_bytes_for_context_errors(repo_dir, head_sha, ctx_resp)
+            total_bytes += ctx_bytes + _git_fallback_bytes_for_context_errors(
+                repo_dir, head_sha, ctx_resp, seen_fallbacks
+            )
             ok, err = verify_snapshot_no_drift(ctx_resp, head_sha)
             if not ok:
                 drift_failures += 1
@@ -624,7 +634,9 @@ def run_treedb_review_query(
             del_resp, del_bytes = client.call_tool(
                 "get_file_context", {"paths": del_batch, "ref": base_sha}
             )
-            total_bytes += del_bytes + _git_fallback_bytes_for_context_errors(repo_dir, base_sha, del_resp)
+            total_bytes += del_bytes + _git_fallback_bytes_for_context_errors(
+                repo_dir, base_sha, del_resp, seen_fallbacks
+            )
             ok, err = verify_snapshot_no_drift(del_resp, base_sha)
             if not ok:
                 drift_failures += 1
