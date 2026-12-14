@@ -464,6 +464,7 @@ def run_treedb_review_query(
             if not ok:
                 drift_failures += 1
                 drift_errors.append(f"find_symbol: {err}")
+            changed_code_spans: list[dict[str, Any]] = []
             for hit in outlines.get("hits") or outlines.get("symbols") or []:
                 kind = str(hit.get("kind") or "").lower()
                 name = str(hit.get("name") or "")
@@ -476,6 +477,14 @@ def run_treedb_review_query(
                 if not ranges or any(not (eline < rs or sline > re_) for rs, re_ in ranges):
                     if name not in symbols_used:
                         symbols_used.append(name)
+                    if not hit.get("body") and path and sline > 0 and len(changed_code_spans) < 6:
+                        changed_code_spans.append(
+                            {
+                                "path": path,
+                                "start_line": max(1, sline),
+                                "end_line": max(sline, min(eline, sline + 80)),
+                            }
+                        )
 
         caller_spans = []
         seen_caller_files = set()
@@ -527,9 +536,10 @@ def run_treedb_review_query(
                 drift_failures += 1
                 drift_errors.append(f"memory_pack: {err}")
 
-        if caller_spans:
+        fetch_spans = (changed_code_spans if changed_files else []) + caller_spans
+        if fetch_spans:
             ctx_resp, ctx_bytes = client.call_tool(
-                "get_file_context", {"paths": caller_spans, "ref": head_sha}
+                "get_file_context", {"paths": fetch_spans, "ref": head_sha}
             )
             total_bytes += ctx_bytes
             ok, err = verify_snapshot_no_drift(ctx_resp, head_sha)
@@ -700,7 +710,8 @@ def benchmark_repo(
             drift_errors: list[str] = []
             per_pr_results: list[dict[str, Any]] = []
 
-            for i in range(iters):
+            seq_runs = max(iters, len(resolved_heads))
+            for i in range(seq_runs):
                 hsha = resolved_heads[i % len(resolved_heads)]
                 td_res = run_treedb_review_query(client, daemon_repo, resolved_base, hsha, use_review_ctx)
                 treedb_latencies.append(td_res["elapsed_ms"])
@@ -888,11 +899,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.manifest:
             manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
             tasks = manifest.get("tasks") or manifest.get("prs") or []
-            manifest_bases = {
-                str(t.get("base_sha") or "").strip()
-                for t in tasks
-                if str(t.get("base_sha") or "").strip()
-            }
+            manifest_bases: set[str] = set()
+            for t in tasks:
+                raw_b = str(t.get("base_sha") or "").strip()
+                if not raw_b:
+                    continue
+                try:
+                    resolved_b = run_git(repo_dir, "rev-parse", f"{raw_b}^{{commit}}").strip().lower()
+                except Exception:
+                    resolved_b = raw_b.lower()
+                manifest_bases.add(resolved_b)
             if not base_sha:
                 if len(manifest_bases) > 1:
                     raise SystemExit(
