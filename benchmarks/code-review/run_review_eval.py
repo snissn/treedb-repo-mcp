@@ -449,7 +449,7 @@ def build_backend_invocation(
             cmd.extend(
                 [
                     "--allowedTools",
-                    "mcp__treedb__*,Read,Glob,Grep,Bash(git *)",
+                    "mcp__treedb__*,Read,Glob,Grep,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(git status*),Bash(git grep *),Bash(git ls-files*),Bash(git blame *),Bash(git rev-parse *),Bash(git cat-file *)",
                     "--disallowedTools",
                     "Edit,Write,NotebookEdit,WebFetch,WebSearch",
                 ]
@@ -458,7 +458,7 @@ def build_backend_invocation(
             cmd.extend(
                 [
                     "--allowedTools",
-                    "Read,Glob,Grep,Bash(git *)",
+                    "Read,Glob,Grep,Bash(git diff *),Bash(git show *),Bash(git log *),Bash(git status*),Bash(git grep *),Bash(git ls-files*),Bash(git blame *),Bash(git rev-parse *),Bash(git cat-file *)",
                     "--disallowedTools",
                     "Edit,Write,NotebookEdit,WebFetch,WebSearch",
                 ]
@@ -501,6 +501,7 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
         }
 
     tool_calls: list[dict[str, Any]] = []
+    agent_turns = 0
     outer: dict[str, Any] | None = None
     if len(lines) == 1:
         try:
@@ -530,7 +531,9 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
             ev_type = ev.get("event")
             if ev_type == "step_update":
                 su = ev.get("step_update") or {}
-                if su.get("step_type") == "tool" and su.get("state") == "DONE":
+                if su.get("step_type") == "agent_response" and su.get("state") == "DONE":
+                    agent_turns += 1
+                elif su.get("step_type") == "tool" and su.get("state") == "DONE":
                     tinfo = su.get("tool_info") or {}
                     raw_name = str(su.get("tool_name") or tinfo.get("name") or "")
                     params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
@@ -579,7 +582,7 @@ def _parse_agy_output(stdout: str, wall: float) -> dict[str, Any]:
         "output_tokens": int(usage.get("output_tokens") or 0),
         "thinking_tokens": int(usage.get("thinking_tokens") or 0),
         "cache_read_tokens": int(usage.get("cache_read_tokens") or 0),
-        "num_turns": max(int(outer.get("num_turns") or 1), 1 + len(tool_calls)),
+        "num_turns": max(int(outer.get("num_turns") or 1), agent_turns),
         "tool_calls": tool_calls,
         "mcp_tool_calls": mcp_cnt,
         "local_tool_calls": local_cnt,

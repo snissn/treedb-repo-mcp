@@ -523,6 +523,8 @@ class TestBackendIsolation(unittest.TestCase):
                 td_path=td_path / "c1",
             )
             self.assertNotIn("mcp__treedb__*", cmd_c1[cmd_c1.index("--allowedTools") + 1])
+            self.assertNotIn("Bash(git *)", cmd_c1[cmd_c1.index("--allowedTools") + 1])
+            self.assertIn("Bash(git diff *)", cmd_c1[cmd_c1.index("--allowedTools") + 1])
 
             cmd_c2, _, _ = rre.build_backend_invocation(
                 backend="claude",
@@ -535,6 +537,7 @@ class TestBackendIsolation(unittest.TestCase):
                 mcp_profile="code",
             )
             self.assertIn("mcp__treedb__*", cmd_c2[cmd_c2.index("--allowedTools") + 1])
+            self.assertNotIn("Bash(git *)", cmd_c2[cmd_c2.index("--allowedTools") + 1])
             self.assertEqual(cmd_c2[cmd_c2.index("--output-format") + 1], "stream-json")
             self.assertIn("--verbose", cmd_c2)
 
