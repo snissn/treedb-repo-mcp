@@ -73,6 +73,8 @@ GZIP_MAGIC = b"\x1f\x8b"
 COMPRESSED_SUFFIXES = frozenset({".zst", ".zstd", ".s2", ".snappy", ".lz4", ".xz", ".bz2", ".zip"})
 TREEDB_OPAQUE_STORE_FILES = frozenset({"index.db"})
 TREEDB_VALUE_LOG_RE = re.compile(r"^value-[0-9A-Za-z_.-]+\.log$")
+TREEDB_WAL_LOG_RE = re.compile(r"^(?:commit|wal)-[0-9A-Za-z_.-]+\.log$")
+TREEDB_INTERNAL_SUBDIRS = frozenset({"maindb", "dictdb", "templatedb", "wal", "value_vlog", "leaf_vlog"})
 
 DEFAULT_MANIFESTS_DIR = Path(__file__).resolve().parent / "manifests"
 EXPECTED_MANIFEST_FILES = {
@@ -532,6 +534,25 @@ def _scan_json_value_for_needles(
     return None
 
 
+def _is_treedb_managed_store_file(rel_to_db_root: Path) -> bool:
+    """Return True only for actual TreeDB storage files covered by `db export-jsonl`."""
+    if not rel_to_db_root.parts:
+        return False
+    parent_parts = rel_to_db_root.parts[:-1]
+    if any(part not in TREEDB_INTERNAL_SUBDIRS for part in parent_parts):
+        return False
+    name = rel_to_db_root.name
+    if Path(name).suffix.lower() in COMPRESSED_SUFFIXES:
+        return False
+    return (
+        name in TREEDB_OPAQUE_STORE_FILES
+        or name == "LOCK"
+        or name.startswith("MANIFEST")
+        or bool(TREEDB_VALUE_LOG_RE.match(name))
+        or bool(TREEDB_WAL_LOG_RE.match(name))
+    )
+
+
 def _verify_treedb_data_dir_decoded(
     treedb_bin: Path | str,
     data_path: Path,
@@ -541,8 +562,9 @@ def _verify_treedb_data_dir_decoded(
     """Decode and scan ALL TreeDB collections (including agent_memories) via `db export-jsonl`.
 
     Fails closed if:
-      - any opaque/compressed file lies outside a detected TreeDB database root,
-      - `treedb-repo-mcp db export-jsonl` exits non-zero or emits empty/invalid JSONL,
+      - any opaque/compressed file is not a TreeDB-managed store file inside a detected DB root
+        (rejecting stray archives such as `.zst`/`.zip` even beneath a DB root),
+      - `treedb-repo-mcp db export-jsonl` exits non-zero or emits empty/header-only/invalid JSONL,
       - any decoded collection document (repo chunks, GitHub items/comments, agent_memories,
         etc.) contains an exact normalized leakage needle or fix commit SHA.
     """
@@ -556,11 +578,12 @@ def _verify_treedb_data_dir_decoded(
         for root in db_roots:
             root_res = root.resolve()
             try:
-                fpath.relative_to(root_res)
-                matched_root = root_res
-                break
+                rel_in_root = fpath.relative_to(root_res)
             except ValueError:
                 continue
+            if _is_treedb_managed_store_file(rel_in_root):
+                matched_root = root_res
+                break
         if matched_root is None:
             uncovered_opaque.append(rel)
         elif matched_root not in roots_to_scan:
@@ -592,62 +615,67 @@ def _verify_treedb_data_dir_decoded(
             "--compression",
             "none",
         ]
-        try:
-            proc_cm = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-            )
-        except OSError as exc:
-            raise LeakageError(
-                f"failed launching treedb_bin {bin_path!r} for decoded verification: {exc}"
-            ) from exc
-
-        with proc_cm as proc:
-            assert proc.stdout is not None and proc.stderr is not None
-            valid_records = 0
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_fh:
             try:
-                for lineno, line in enumerate(proc.stdout, start=1):
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        record = json.loads(stripped)
-                    except json.JSONDecodeError as exc:
-                        raise LeakageError(
-                            f"treedb db export-jsonl returned invalid JSON on line {lineno} for {db_root}: {exc}"
-                        ) from exc
-                    if not isinstance(record, dict) or not VALID_EXPORT_RECORD_KEYS.intersection(record.keys()):
-                        raise LeakageError(
-                            f"treedb db export-jsonl returned unrecognized record on line {lineno} for {db_root}"
-                        )
-                    valid_records += 1
-                    hit = _scan_json_value_for_needles(record, lower_needles)
-                    if hit is not None:
-                        label, matched = hit
-                        col = record.get("collection") or record.get("type") or "unknown"
-                        raise LeakageError(
-                            f"leaked {label} detected in decoded TreeDB collection '{col}' "
-                            f"under {db_root}: {matched[:96]!r}"
-                        )
-            except Exception:
-                proc.kill()
-                raise
+                proc_cm = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_fh,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                )
+            except OSError as exc:
+                raise LeakageError(
+                    f"failed launching treedb_bin {bin_path!r} for decoded verification: {exc}"
+                ) from exc
 
-            stderr_text = proc.stderr.read().strip()
-            rc = proc.wait()
-            if rc != 0:
-                raise LeakageError(
-                    f"treedb db export-jsonl failed (rc={rc}) for {db_root}: {stderr_text}"
-                )
-            if valid_records == 0:
-                raise LeakageError(
-                    f"treedb db export-jsonl returned no valid export records for {db_root}"
-                )
+            with proc_cm as proc:
+                assert proc.stdout is not None
+                valid_records = 0
+                saw_non_header = False
+                try:
+                    for lineno, line in enumerate(proc.stdout, start=1):
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            record = json.loads(stripped)
+                        except json.JSONDecodeError as exc:
+                            raise LeakageError(
+                                f"treedb db export-jsonl returned invalid JSON on line {lineno} for {db_root}: {exc}"
+                            ) from exc
+                        if not isinstance(record, dict) or not VALID_EXPORT_RECORD_KEYS.intersection(record.keys()):
+                            raise LeakageError(
+                                f"treedb db export-jsonl returned unrecognized record on line {lineno} for {db_root}"
+                            )
+                        valid_records += 1
+                        if record.get("type") != "header":
+                            saw_non_header = True
+                        hit = _scan_json_value_for_needles(record, lower_needles)
+                        if hit is not None:
+                            label, matched = hit
+                            col = record.get("collection") or record.get("type") or "unknown"
+                            raise LeakageError(
+                                f"leaked {label} detected in decoded TreeDB collection '{col}' "
+                                f"under {db_root}: {matched[:96]!r}"
+                            )
+                except Exception:
+                    proc.kill()
+                    raise
+
+                rc = proc.wait()
+                stderr_fh.seek(0)
+                stderr_text = stderr_fh.read().strip()
+                if rc != 0:
+                    raise LeakageError(
+                        f"treedb db export-jsonl failed (rc={rc}) for {db_root}: {stderr_text}"
+                    )
+                if valid_records == 0 or not saw_non_header:
+                    raise LeakageError(
+                        f"treedb db export-jsonl returned incomplete export (no data/footer records) for {db_root}"
+                    )
 
 
 def validate_zero_leakage(
@@ -1356,18 +1384,32 @@ def _verify_isolated_checkout_for_reuse(
 ) -> None:
     """Enforce fresh-checkout isolation guarantees before reusing an existing trial directory.
 
-    Rejects checkouts with leftover refs, remotes, reflogs/pseudo-refs, or ANY stored
-    commit object in .git/objects outside the allowed (head_sha, base_sha, linked) history.
+    Rejects linked worktrees, checkouts with leftover refs, remotes, reflogs/pseudo-refs,
+    or ANY stored commit object in .git/objects outside the allowed history.
     """
-    if _git(repo_path, "for-each-ref", "--format=%(refname)", check=True).stdout.strip():
-        raise LeakageError(f"leftover git refs present in reusable checkout {repo_path}")
-    if _git(repo_path, "remote", check=True).stdout.strip():
-        raise LeakageError(f"leftover git remotes present in reusable checkout {repo_path}")
+    dot_git = repo_path / ".git"
+    if not dot_git.is_dir() or dot_git.is_symlink():
+        raise LeakageError(f"reusable checkout must own an isolated .git directory: {repo_path}")
 
     git_dir_proc = _git(repo_path, "rev-parse", "--git-dir", check=True)
     git_dir = Path(git_dir_proc.stdout.strip())
     if not git_dir.is_absolute():
         git_dir = (repo_path / git_dir).resolve()
+    common_dir_proc = _git(repo_path, "rev-parse", "--git-common-dir", check=True)
+    common_dir = Path(common_dir_proc.stdout.strip())
+    if not common_dir.is_absolute():
+        common_dir = (repo_path / common_dir).resolve()
+    if git_dir != dot_git.resolve() or common_dir != git_dir:
+        raise LeakageError(
+            f"reusable checkout must not share a linked worktree object store: "
+            f"git_dir={git_dir}, common_dir={common_dir}"
+        )
+
+    if _git(repo_path, "for-each-ref", "--format=%(refname)", check=True).stdout.strip():
+        raise LeakageError(f"leftover git refs present in reusable checkout {repo_path}")
+    if _git(repo_path, "remote", check=True).stdout.strip():
+        raise LeakageError(f"leftover git remotes present in reusable checkout {repo_path}")
+
     for pseudo in PSEUDO_REF_FILES:
         if (git_dir / pseudo).exists():
             raise LeakageError(f"leftover pseudo-ref {pseudo} in reusable checkout {repo_path}")
@@ -1381,12 +1423,24 @@ def _verify_isolated_checkout_for_reuse(
         "cat-file",
         "--batch-check=%(objecttype) %(objectname)",
         "--batch-all-objects",
-        check=True,
+        check=False,
     )
+    if obj_proc.returncode != 0:
+        raise LeakageError(
+            f"failed enumerating git objects in reusable checkout {repo_path}: {obj_proc.stderr.strip()}"
+        )
     stored_commits: list[str] = []
+    valid_obj_types = {"blob", "tree", "commit", "tag"}
     for line in obj_proc.stdout.splitlines():
-        parts = line.strip().split()
-        if len(parts) == 2 and parts[0] == "commit" and _is_sha40(parts[1].lower()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) != 2 or parts[0] not in valid_obj_types or not _is_sha40(parts[1].lower()):
+            raise LeakageError(
+                f"unexpected or missing git object entry in reusable checkout {repo_path}: {stripped!r}"
+            )
+        if parts[0] == "commit":
             stored_commits.append(parts[1].lower())
 
     allowed_tips = {base_sha.lower(), head_sha.lower()}
@@ -1736,22 +1790,28 @@ def refresh_martian_manifests(
             + "\n  - ".join(refresh_errors)
         )
 
-    def _atomic_write_json(dest: Path, payload: dict[str, Any]) -> None:
-        encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
-        try:
+    # Stage both temp files and flush/fsync before replacing to minimize partial-write risk
+    # (POSIX has no atomic multi-file rename; _validate_martian_pair fails closed on mismatch).
+    staged: list[tuple[str, Path]] = []
+    try:
+        for dest, payload in ((n50_path, n50_manifest), (n20_path, n20_manifest)):
+            encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
+            staged.append((tmp_name, dest))
+        for tmp_name, dest in staged:
             os.replace(tmp_name, dest)
-        except Exception:
+    except Exception:
+        for tmp_name, _ in staged:
             try:
-                os.unlink(tmp_name)
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
             except OSError:
                 pass
-            raise
-
-    _atomic_write_json(n50_path, n50_manifest)
-    _atomic_write_json(n20_path, n20_manifest)
+        raise
     return n50_path, n20_path
 
 

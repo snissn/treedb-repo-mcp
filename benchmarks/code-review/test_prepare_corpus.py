@@ -784,13 +784,24 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
                     clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_mem_leak
                 )
 
-            # 6c. Empty or empty-object ({}) output from exit-0 treedb_bin fails closed
+            # 6c. Empty, bare {}, or header-only output from exit-0 treedb_bin fails closed
             mock_empty = tmp_path / "mock_treedb_empty.py"
             mock_empty.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
             mock_empty.chmod(mock_empty.stat().st_mode | stat.S_IXUSR)
-            with self.assertRaisesRegex(pc.LeakageError, "no valid export records"):
+            with self.assertRaisesRegex(pc.LeakageError, "incomplete export"):
                 pc.validate_zero_leakage(
                     clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_empty
+                )
+
+            mock_header_only = tmp_path / "mock_treedb_header_only.py"
+            mock_header_only.write_text(
+                "#!/usr/bin/env python3\nprint('{\"type\": \"header\", \"version\": 1}')\n",
+                encoding="utf-8",
+            )
+            mock_header_only.chmod(mock_header_only.stat().st_mode | stat.S_IXUSR)
+            with self.assertRaisesRegex(pc.LeakageError, "incomplete export"):
+                pc.validate_zero_leakage(
+                    clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_header_only
                 )
 
             mock_brace = tmp_path / "mock_treedb_brace.py"
@@ -801,7 +812,14 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
                     clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_brace
                 )
 
-            # 6d. Stray non-TreeDB .zst file outside any TreeDB DB root fails closed even with treedb_bin
+            # 6d. Stray non-TreeDB .zst file fails closed even inside a detected TreeDB DB root
+            (zst_dir / "sidecar.zst").write_bytes(b"\x28\xb5\x2f\xfd\x00\x00")
+            with self.assertRaisesRegex(pc.LeakageError, "non-TreeDB compressed/opaque"):
+                pc.validate_zero_leakage(
+                    clean_co, info["c1"], info["c2"], task, data_dir=zst_dir, treedb_bin=mock_ok
+                )
+            (zst_dir / "sidecar.zst").unlink()
+
             stray_zst_dir = tmp_path / "stray_zst_data"
             stray_zst_dir.mkdir()
             (stray_zst_dir / "random.zst").write_bytes(b"\x28\xb5\x2f\xfd\x00\x00")
@@ -809,6 +827,16 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
                 pc.validate_zero_leakage(
                     clean_co, info["c1"], info["c2"], task, data_dir=stray_zst_dir, treedb_bin=mock_ok
                 )
+
+            # 6e. Linked git worktree sharing another object store is rejected on reuse
+            wt_repos_dir = tmp_path / "wt_repos"
+            wt_repos_dir.mkdir()
+            wt_target = wt_repos_dir / task["task_id"]
+            _git(Path(info["origin"]), "worktree", "add", "-q", "--detach", str(wt_target), info["c2"])
+            self.assertTrue((wt_target / ".git").is_file())
+            with self.assertRaisesRegex(pc.LeakageError, "isolated \\.git directory"):
+                pc._verify_isolated_checkout_for_reuse(wt_target, info["c1"], info["c2"], task)
+            _git(Path(info["origin"]), "worktree", "remove", "--force", str(wt_target))
 
             # 7. Reuse rejects checkouts with leftover refs/remotes or unreferenced loose commits in .git/objects
             _git(clean_co, "branch", "stray-at-head", info["c2"])
@@ -862,10 +890,14 @@ class TestPrepareReposAndZeroLeakage(unittest.TestCase):
             assert hit is not None
             self.assertEqual(hit[0], "golden_comment[0]")
 
-            # 1b. Split multi-byte UTF-8 nonbreaking space (\xc2\xa0) across chunk boundary is preserved
+            # 1b. Split multi-byte UTF-8 NBSP (\xc2\xa0) BETWEEN words across chunk boundary is preserved
             nbsp_txt = tmp_path / "split_nbsp.txt"
-            prefix_bytes = b"a" * 63  # place \xc2 at offset 63 and \xa0 at offset 64 (chunk_size=64)
-            nbsp_payload = prefix_bytes + b"\xc2\xa0BuggyFeature\xc2\xa0subtracts one instead of adding one, producing an off-by-one"
+            # len(b"a"*51 + b"BuggyFeature") == 63 -> \xc2 lands at byte 63 (chunk 1) and \xa0 at byte 64 (chunk 2)
+            nbsp_payload = (
+                b"a" * 51
+                + b"BuggyFeature\xc2\xa0subtracts one instead of adding one, producing an off-by-one"
+            )
+            self.assertEqual(nbsp_payload[63:65], b"\xc2\xa0")
             nbsp_txt.write_bytes(nbsp_payload)
             hit_nbsp, _ = pc._scan_file_for_needles(nbsp_txt, [], needles_text, chunk_size=64)
             self.assertIsNotNone(hit_nbsp)
