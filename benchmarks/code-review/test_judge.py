@@ -351,6 +351,25 @@ class TestBackendIsolation(unittest.TestCase):
         with self.assertRaises(ValueError):
             jg.parse_judge_matches('{"unexpected": true}', 1, 1)
 
+    def test_backend_timeout_returns_failed_trial_dict(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td)
+            with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd=["agy"], timeout=5)):
+                res = rre.run_backend_cli(
+                    backend="agy",
+                    model="",
+                    arm="arm1_vanilla_agent",
+                    workdir=repo_dir,
+                    prompt="review",
+                    timeout_s=5,
+                )
+            self.assertFalse(res["ok"])
+            self.assertIn("timed out", res["error"])
+            self.assertEqual(res["total_tokens"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

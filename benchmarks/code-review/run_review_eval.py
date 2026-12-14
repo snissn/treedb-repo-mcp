@@ -400,15 +400,26 @@ def run_backend_cli(
             mcp_url=mcp_url,
             mcp_profile=mcp_profile,
         )
-        proc = subprocess.run(
-            cmd,
-            cwd=str(run_cwd),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(run_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            wall = time.perf_counter() - t0
+            return {
+                "ok": False,
+                "error": f"{backend} timed out after {timeout_s}s: {exc}",
+                "raw_text": "",
+                "wall_seconds": round(wall, 2),
+                "total_tokens": 0,
+                "num_turns": 0,
+            }
         wall = time.perf_counter() - t0
         if backend == "agy":
             if proc.returncode != 0:
