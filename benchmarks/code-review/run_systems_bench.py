@@ -500,6 +500,11 @@ def run_treedb_review_query(
                 drift_failures += 1
                 drift_errors.append(f"get_file_context: {err}")
     else:
+        # Include the PR unified diff in legacy mode so removed lines in surviving files
+        # and deleted files are always present in the measured review payload alongside
+        # targeted TreeDB symbol/blast-radius/caller context.
+        pr_diff_text = run_git(repo_dir, "-c", "core.quotepath=false", "diff", f"{base_sha}..{head_sha}")
+        total_bytes += len(pr_diff_text.encode("utf-8"))
         changed_files, hunks = extract_diff_changed_files_and_hunks(repo_dir, base_sha, head_sha)
         deleted_files = extract_diff_deleted_files(repo_dir, base_sha, head_sha)
         deleted_set = set(deleted_files)
