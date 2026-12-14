@@ -84,6 +84,17 @@ func TestNormalizeRepoPatternAndMatchAllowlist(t *testing.T) {
 	if autoreview.MatchAllowlist("tree-db/treedb", allow, []string{"https://github.com/"}) {
 		t.Fatalf("nonblank empty-normalized denylist must fail closed")
 	}
+	// Nonblank denylist entry lacking "owner/repo" shape fails closed.
+	if autoreview.MatchAllowlist("tree-db/acb", allow, []string{"tree-db"}) {
+		t.Fatalf("nonblank single-segment denylist must fail closed")
+	}
+	// Multi-segment target must be rejected even if character class could match '/'.
+	if autoreview.MatchAllowlist("tree-db/a/b", []string{"tree-db/a[^x]b"}, nil) {
+		t.Fatalf("3-segment target must be rejected before path.Match")
+	}
+	if !autoreview.MatchAllowlist("tree-db/acb", []string{"tree-db/a[^x]b"}, nil) {
+		t.Fatalf("valid 2-segment target must still match character-class pattern")
+	}
 }
 
 func TestExtractAllowlistOrgs(t *testing.T) {
@@ -397,6 +408,11 @@ func TestStore_OpenOnManagerControlStorePersistenceAndList(t *testing.T) {
 	if len(bySince) != 1 || bySince[0].ID != claim2.Record.ID {
 		t.Fatalf("List by since+status = %+v", bySince)
 	}
+
+	// Nonblank repo filter normalizing to empty must error instead of returning all repos.
+	if _, err := st2.List(autoreview.ListFilter{Repo: "https://github.com/"}); err == nil {
+		t.Fatalf("List with invalid nonblank repo filter must return error")
+	}
 }
 
 func TestStore_ListChronologicalSubSecondOrderAndLimit(t *testing.T) {
@@ -644,6 +660,31 @@ func TestStore_OpenOnManagerValidationMultiHandleAndSyncFailureRecovery(t *testi
 	if !gotWM.Equal(t0) {
 		t.Fatalf("EnsureSkipBefore after sync recovery = %v, want preserved T0 %v", gotWM, t0)
 	}
+
+	// 4. Stale-reclaim sync failure rolls back to running so the next poll retries
+	// durability and preserves the StaleReclaimed signal.
+	staleClaim, err := stFlaky.TryClaim("tree-db/treedb", 89, "8989898989898989898989898989898989898989", autoreview.ClaimOptions{
+		Timeout: time.Minute,
+		Now:     t0,
+	})
+	if err != nil || !staleClaim.Claimed {
+		t.Fatalf("seed stale claim: claimed=%v err=%v", staleClaim.Claimed, err)
+	}
+	failSync.Store(true)
+	if out, err := stFlaky.TryClaim("tree-db/treedb", 89, "8989898989898989898989898989898989898989", autoreview.ClaimOptions{
+		Timeout: time.Minute,
+		Now:     t0.Add(3 * time.Minute),
+	}); err == nil || out.StaleReclaimed {
+		t.Fatalf("expected error on stale-reclaim sync failure, got out=%+v err=%v", out, err)
+	}
+	failSync.Store(false)
+	reclaimedOut, err := stFlaky.TryClaim("tree-db/treedb", 89, "8989898989898989898989898989898989898989", autoreview.ClaimOptions{
+		Timeout: time.Minute,
+		Now:     t0.Add(3*time.Minute + time.Second),
+	})
+	if err != nil || reclaimedOut.Claimed || !reclaimedOut.StaleReclaimed || reclaimedOut.Record.Status != autoreview.StatusFailed {
+		t.Fatalf("retry stale reclaim after sync recovery failed: out=%+v err=%v", reclaimedOut, err)
+	}
 }
 
 func TestStore_ListPropagatesCorruptRecordError(t *testing.T) {
@@ -732,5 +773,81 @@ func TestStore_CloseWaitsForInFlightSync(t *testing.T) {
 	}
 	if !syncDone.Load() {
 		t.Fatalf("expected in-flight sync to complete before Close returned")
+	}
+}
+
+func TestStore_MultiHandleStaleReclaimVsMarkResultSerialization(t *testing.T) {
+	cs, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	stA, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager A: %v", err)
+	}
+	defer func() { _ = stA.Close() }()
+	stB, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager B: %v", err)
+	}
+	defer func() { _ = stB.Close() }()
+
+	t0 := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+	for i := 0; i < 25; i++ {
+		sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + string(rune('a'+(i/10))) + string(rune('0'+(i%10)))
+		claim, err := stA.TryClaim("tree-db/treedb", 200+i, sha, autoreview.ClaimOptions{
+			Mode:    "comment",
+			Runner:  "agy",
+			Timeout: time.Minute,
+			Now:     t0,
+		})
+		if err != nil || !claim.Claimed {
+			t.Fatalf("iter %d initial claim: claimed=%v err=%v", i, claim.Claimed, err)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			// Handle A attempts stale reclamation past 2*timeout.
+			if _, rErr := stA.TryClaim("tree-db/treedb", 200+i, sha, autoreview.ClaimOptions{
+				Timeout: time.Minute,
+				Now:     t0.Add(3 * time.Minute),
+			}); rErr != nil {
+				t.Errorf("iter %d stale TryClaim: %v", i, rErr)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			// Handle B concurrently completes the review with findings + GitHub review ID.
+			if _, mErr := stB.MarkResult(claim.Record.ID, autoreview.ResultUpdate{
+				Status:         autoreview.StatusCompleted,
+				FindingsCount:  1,
+				GitHubReviewID: int64(500 + i),
+				PostedURL:      "https://github.com/tree-db/treedb/pull/200#pullrequestreview-500",
+				Now:            t0.Add(3*time.Minute + time.Millisecond),
+			}); mErr != nil {
+				t.Errorf("iter %d MarkResult: %v", i, mErr)
+			}
+		}()
+		close(start)
+		wg.Wait()
+
+		// Because manager-wide serialization orders the two RMWs strictly, a completed
+		// review can NEVER be overwritten by a stale failed snapshot:
+		// - If MarkResult ran first, TryClaim observes StatusCompleted and does NOT reclaim.
+		// - If TryClaim reclaimed first, MarkResult runs strictly after and persists StatusCompleted.
+		got, found, err := stA.Get(claim.Record.ID)
+		if err != nil || !found {
+			t.Fatalf("iter %d Get: found=%v err=%v", i, found, err)
+		}
+		if got.Status != autoreview.StatusCompleted || got.GitHubReviewID != int64(500+i) || got.StaleReclaimed {
+			t.Fatalf("iter %d completed record was clobbered by stale reclaim: %+v", i, got)
+		}
 	}
 }

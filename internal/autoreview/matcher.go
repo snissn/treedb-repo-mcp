@@ -31,11 +31,12 @@ func NormalizeRepoPattern(raw string) string {
 
 // MatchAllowlist reports whether repo is permitted by allowlist and not excluded
 // by denylist using path.Match glob matching on normalized "owner/repo" patterns.
+// Target must normalize to a valid two-segment "owner/repo" identifier.
 // Denylist always overrides allowlist, and invalid or malformed nonblank
 // denylist patterns fail closed.
 func MatchAllowlist(repo string, allowlist, denylist []string) bool {
 	target := NormalizeRepoPattern(repo)
-	if target == "" {
+	if !isTwoSegmentRepo(target) {
 		return false
 	}
 	for _, pat := range denylist {
@@ -43,7 +44,7 @@ func MatchAllowlist(repo string, allowlist, denylist []string) bool {
 			continue
 		}
 		norm := NormalizeRepoPattern(pat)
-		if norm == "" {
+		if !isTwoSegmentRepo(norm) {
 			return false
 		}
 		ok, err := path.Match(norm, target)
@@ -56,7 +57,7 @@ func MatchAllowlist(repo string, allowlist, denylist []string) bool {
 	}
 	for _, pat := range allowlist {
 		norm := NormalizeRepoPattern(pat)
-		if norm == "" {
+		if !isTwoSegmentRepo(norm) {
 			continue
 		}
 		ok, err := path.Match(norm, target)
@@ -65,6 +66,11 @@ func MatchAllowlist(repo string, allowlist, denylist []string) bool {
 		}
 	}
 	return false
+}
+
+func isTwoSegmentRepo(norm string) bool {
+	owner, repo, ok := strings.Cut(norm, "/")
+	return ok && owner != "" && repo != "" && !strings.Contains(repo, "/")
 }
 
 // ExtractAllowlistOrgs returns unique concrete organization prefixes for

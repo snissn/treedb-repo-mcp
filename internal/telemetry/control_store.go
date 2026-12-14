@@ -648,15 +648,17 @@ func (c *ControlStore) Close() error {
 		c.syncMu.Unlock()
 		if err := c.manager.Close(); err != nil {
 			errs = append(errs, err)
+			syncErrs = append(syncErrs, err)
 		}
-	}
-	if len(syncErrs) > 0 {
-		c.closeSyncErr = fmt.Errorf("telemetry: control store closed without durable sync: %w", errors.Join(syncErrs...))
 	}
 	if c.closeDB != nil {
 		if err := c.closeDB(); err != nil {
 			errs = append(errs, err)
+			syncErrs = append(syncErrs, err)
 		}
+	}
+	if len(syncErrs) > 0 {
+		c.closeSyncErr = fmt.Errorf("telemetry: control store closed without durable sync: %w", errors.Join(syncErrs...))
 	}
 	return errors.Join(errs...)
 }

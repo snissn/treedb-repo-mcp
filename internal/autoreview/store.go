@@ -152,6 +152,47 @@ type metaRecord struct {
 	CreatedAtISO           string `json:"created_at_iso"`
 }
 
+type mgrLockEntry struct {
+	mu   sync.RWMutex
+	refs int
+}
+
+var (
+	mgrLocksMu sync.Mutex
+	mgrLocks   = make(map[*collections.CollectionManager]*mgrLockEntry)
+)
+
+func acquireMgrLock(mgr *collections.CollectionManager) *sync.RWMutex {
+	if mgr == nil {
+		return &sync.RWMutex{}
+	}
+	mgrLocksMu.Lock()
+	defer mgrLocksMu.Unlock()
+	entry, ok := mgrLocks[mgr]
+	if !ok {
+		entry = &mgrLockEntry{}
+		mgrLocks[mgr] = entry
+	}
+	entry.refs++
+	return &entry.mu
+}
+
+func releaseMgrLock(mgr *collections.CollectionManager) {
+	if mgr == nil {
+		return
+	}
+	mgrLocksMu.Lock()
+	defer mgrLocksMu.Unlock()
+	entry, ok := mgrLocks[mgr]
+	if !ok {
+		return
+	}
+	entry.refs--
+	if entry.refs <= 0 {
+		delete(mgrLocks, mgr)
+	}
+}
+
 // Store persists durable idempotent auto-review queue records and the initial
 // skip_existing_before watermark natively inside TreeDB (typically attached to
 // ControlStore's shared control.db CollectionManager + writeMu fence).
@@ -159,6 +200,7 @@ type Store struct {
 	manager     *collections.CollectionManager
 	syncDurable func() error
 	writeFence  *sync.RWMutex
+	mgrMu       *sync.RWMutex // shared per CollectionManager to serialize RMW across handles
 	ownsDB      bool
 	backend     *backenddb.DB
 	closeDB     func() error
@@ -167,8 +209,8 @@ type Store struct {
 	metaCol    *collections.Collection
 
 	closeMu    sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
-	flushMu    sync.Mutex   // serializes durable flushes OUTSIDE mu & writeFence
-	mu         sync.RWMutex // guards atomic RMW mutations, metaSynced & closed state
+	flushMu    sync.Mutex   // serializes durable flushes OUTSIDE mu, mgrMu & writeFence
+	mu         sync.RWMutex // guards per-handle closed/metaSynced/nowFn state
 	closed     bool
 	metaSynced bool
 	nowFn      func() time.Time
@@ -198,10 +240,12 @@ func OpenOnManager(mgr *collections.CollectionManager, syncDurable func() error,
 		manager:     mgr,
 		syncDurable: syncDurable,
 		writeFence:  writeMu,
+		mgrMu:       acquireMgrLock(mgr),
 		ownsDB:      false,
 		nowFn:       func() time.Time { return time.Now().UTC() },
 	}
 	if err := s.ensureCollections(); err != nil {
+		releaseMgrLock(mgr)
 		return nil, err
 	}
 	return s, nil
@@ -232,6 +276,7 @@ func Open(dir string) (*Store, error) {
 	mgr := collections.NewCollectionManager(backend)
 	s := &Store{
 		manager: mgr,
+		mgrMu:   acquireMgrLock(mgr),
 		ownsDB:  true,
 		backend: backend,
 		closeDB: closeFn,
@@ -352,6 +397,7 @@ func (s *Store) Close() error {
 	}
 	s.closed = true
 	s.mu.Unlock()
+	defer releaseMgrLock(s.manager)
 
 	if !s.ownsDB {
 		return nil
@@ -376,17 +422,26 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
-// lockWriteHoldingClose acquires writeFence.RLock -> mu.Lock while the caller
-// already holds s.closeMu.RLock(). Callers release this lock BEFORE calling
-// flushHoldingCloseRLock() so ControlStore.syncDurable can safely escalate to
-// writeMu.Lock while closeMu.RLock remains held across both mutation and sync.
+// lockWriteHoldingClose acquires writeFence.RLock -> mgrMu.Lock -> mu.Lock
+// while the caller already holds s.closeMu.RLock(). Serializing on mgrMu ensures
+// multi-handle RMW transitions (such as stale reclamation vs MarkResult across
+// attached Store handles sharing one CollectionManager) never interleave.
+// Callers release this lock BEFORE calling flushHoldingCloseRLock() so
+// ControlStore.syncDurable can safely escalate to writeMu.Lock while
+// closeMu.RLock remains held across both mutation and sync.
 func (s *Store) lockWriteHoldingClose() func() {
 	if s.writeFence != nil {
 		s.writeFence.RLock()
 	}
+	if s.mgrMu != nil {
+		s.mgrMu.Lock()
+	}
 	s.mu.Lock()
 	return func() {
 		s.mu.Unlock()
+		if s.mgrMu != nil {
+			s.mgrMu.Unlock()
+		}
 		if s.writeFence != nil {
 			s.writeFence.RUnlock()
 		}
@@ -548,11 +603,14 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 	defer s.closeMu.RUnlock()
 
 	var (
-		outcome    ClaimOutcome
-		needFlush  bool
-		claimedNew bool
-		claimedRec ReviewRecord
-		err        error
+		outcome            ClaimOutcome
+		needFlush          bool
+		claimedNew         bool
+		claimedRec         ReviewRecord
+		reclaimedStale     bool
+		reclaimedRec       ReviewRecord
+		prevRunningPayload []byte
+		err                error
 	)
 
 	handleExisting := func(raw []byte) error {
@@ -563,6 +621,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 		if existing.Status == StatusRunning {
 			refTime := recordReferenceTime(existing)
 			if !refTime.IsZero() && now.Sub(refTime) > staleAfter {
+				prevRunningPayload = append([]byte(nil), raw...)
 				existing.Status = StatusFailed
 				existing.StaleReclaimed = true
 				existing.Error = fmt.Sprintf("stale running review reclaimed after %s (threshold %s)", now.Sub(refTime).Truncate(time.Millisecond), staleAfter)
@@ -578,6 +637,8 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 					return fmt.Errorf("autoreview: persist reclaimed record %q: %w", id, uErr)
 				}
 				needFlush = true
+				reclaimedStale = true
+				reclaimedRec = existing
 				outcome = ClaimOutcome{
 					Claimed:        false,
 					StaleReclaimed: true,
@@ -677,6 +738,23 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 					}
 				}
 				unlock()
+			} else if reclaimedStale && len(prevRunningPayload) > 0 {
+				// Roll back the unconfirmed stale reclamation if it is still our
+				// exact failed record so the next poll retries durability and
+				// preserves the StaleReclaimed signal.
+				unlock := s.lockWriteHoldingClose()
+				if !s.closed {
+					if raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id)); gErr == nil && len(raw) > 0 {
+						var cur ReviewRecord
+						if decodeReviewRecordJSON(raw, &cur) == nil &&
+							cur.Status == StatusFailed &&
+							cur.StaleReclaimed &&
+							cur.UpdatedAtISO == reclaimedRec.UpdatedAtISO {
+							_ = upsertJSONWithRetry(s.reviewsCol, []byte(id), prevRunningPayload)
+						}
+					}
+				}
+				unlock()
 			}
 			return ClaimOutcome{}, fmt.Errorf("autoreview: flush claim %q: %w", id, fErr)
 		}
@@ -766,9 +844,7 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		rec.OutputTokens = update.OutputTokens
 		rec.DurationMs = update.DurationMs
 		rec.Error = update.Error
-		if update.StaleReclaimed {
-			rec.StaleReclaimed = true
-		}
+		rec.StaleReclaimed = update.StaleReclaimed
 		rec.UpdatedAt = nowUnix
 		rec.UpdatedAtISO = nowISO
 		if status == StatusRunning {
@@ -809,6 +885,10 @@ func (s *Store) Get(id string) (ReviewRecord, bool, error) {
 	}
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
+	if s.mgrMu != nil {
+		s.mgrMu.RLock()
+		defer s.mgrMu.RUnlock()
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
@@ -836,13 +916,21 @@ func (s *Store) List(filter ListFilter) ([]ReviewRecord, error) {
 	}
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
+	if s.mgrMu != nil {
+		s.mgrMu.RLock()
+		defer s.mgrMu.RUnlock()
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return nil, ErrStoreClosed
 	}
 
-	wantRepo := NormalizeRepoPattern(filter.Repo)
+	wantRepoRaw := strings.TrimSpace(filter.Repo)
+	wantRepo := NormalizeRepoPattern(wantRepoRaw)
+	if wantRepoRaw != "" && wantRepo == "" {
+		return nil, fmt.Errorf("autoreview: invalid repo filter %q", filter.Repo)
+	}
 	wantStatus := strings.ToLower(strings.TrimSpace(filter.Status))
 	wantSHA := strings.ToLower(strings.TrimSpace(filter.HeadSHA))
 
