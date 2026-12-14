@@ -636,8 +636,13 @@ def score_arm_trials(
                 pool.submit(judge_fn, title, g_list, c_list): idx
                 for idx, title, g_list, c_list in judge_jobs
             }
-            for fut in concurrent.futures.as_completed(futs):
-                matches_by_idx[futs[fut]] = fut.result()
+            try:
+                for fut in concurrent.futures.as_completed(futs):
+                    matches_by_idx[futs[fut]] = fut.result()
+            except Exception:
+                for pending in futs:
+                    pending.cancel()
+                raise
     else:
         for idx, title, g_list, c_list in judge_jobs:
             matches_by_idx[idx] = judge_fn(title, g_list, c_list)
