@@ -579,6 +579,23 @@ def trial_matches_resume_identity(
     )
 
 
+def resolve_prepared_repo_dir(repos_dir: Path, task: dict[str, Any]) -> Path:
+    """Locate prepared checkout under repos_dir, matching prepare_corpus.py (`task_id`) first."""
+    task_id = str(task.get("task_id") or "").strip()
+    if task_id:
+        by_task = repos_dir / task_id
+        if by_task.exists():
+            return by_task
+    repo_slug = str(task.get("repo") or "").replace("/", "__")
+    by_repo = repos_dir / repo_slug
+    if by_repo.exists():
+        return by_repo
+    raise FileNotFoundError(
+        f"prepared repo checkout missing: tried {repos_dir / task_id if task_id else by_repo} and {by_repo} "
+        "(run prepare_corpus.py --prepare-repos first)"
+    )
+
+
 def run_single_trial(
     task: dict[str, Any],
     arm: str,
@@ -589,10 +606,7 @@ def run_single_trial(
     traj_dir: Path,
     timeout_s: int,
 ) -> dict[str, Any]:
-    repo_slug = task["repo"].replace("/", "__")
-    src_repo = repos_dir / repo_slug
-    if not src_repo.exists():
-        raise FileNotFoundError(f"prepared repo checkout missing: {src_repo} (run prepare_corpus.py --prepare-repos first)")
+    src_repo = resolve_prepared_repo_dir(repos_dir, task)
 
     base_sha = task["base_sha"]
     head_sha = task["head_sha"]

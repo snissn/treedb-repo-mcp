@@ -370,6 +370,23 @@ class TestBackendIsolation(unittest.TestCase):
             self.assertIn("timed out", res["error"])
             self.assertEqual(res["total_tokens"], 0)
 
+    def test_resolve_prepared_repo_dir_and_judge_models(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repos = Path(td)
+            (repos / "owner__repo").mkdir()
+            (repos / "martian__repo__123").mkdir()
+            # Prefers prepare_corpus.py task_id checkout over repo_slug fallback.
+            p1 = rre.resolve_prepared_repo_dir(repos, {"task_id": "martian__repo__123", "repo": "owner/repo"})
+            self.assertEqual(p1, repos / "martian__repo__123")
+            # Falls back to repo_slug if task_id checkout does not exist.
+            p2 = rre.resolve_prepared_repo_dir(repos, {"task_id": "missing_task", "repo": "owner/repo"})
+            self.assertEqual(p2, repos / "owner__repo")
+            with self.assertRaises(FileNotFoundError):
+                rre.resolve_prepared_repo_dir(repos, {"task_id": "missing", "repo": "none/repo"})
+
+        models = jg.parse_judge_models("agy=gemini-4-carbon-medium, claude=claude-sonnet-5-5")
+        self.assertEqual(models, {"agy": "gemini-4-carbon-medium", "claude": "claude-sonnet-5-5"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -668,10 +668,29 @@ def score_multi_judge(
     return {"by_judge": by_judge, "judge_agreement": agreement}
 
 
+def parse_judge_models(raw: str) -> dict[str, str]:
+    """Parse comma-separated `backend=model` overrides for multi-model judging."""
+    out: dict[str, str] = {}
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k and v:
+            out[k] = v
+    return out
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Score code-review benchmark trials using Martian-compatible dual-model judging.")
     p.add_argument("--input", required=True, help="Raw trial results JSON from run_review_eval.py")
     p.add_argument("--judge-backends", default="agy,claude", help="Comma-separated judge backends (agy,claude,lexical)")
+    p.add_argument(
+        "--judge-models",
+        default="agy=gemini-4-carbon-medium,claude=claude-sonnet-5-5",
+        help="Comma-separated backend=model overrides (e.g. agy=gemini-4-carbon-medium,claude=claude-sonnet-5-5)",
+    )
     p.add_argument("--profiles", default="strict,core,all")
     p.add_argument("--out", default="", help="Output scored JSON path")
     return p.parse_args(argv)
@@ -681,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     data = json.loads(Path(args.input).read_text(encoding="utf-8"))
     arms: dict[str, list[dict[str, Any]]] = data.get("arms") or {}
+    model_map = parse_judge_models(args.judge_models)
     judges: dict[str, Callable[..., list[tuple[int, int]]]] = {}
     for raw_b in args.judge_backends.split(","):
         b = raw_b.strip()
@@ -689,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         if b == "lexical":
             judges[b] = lambda _t, g, c: lexical_fallback_matcher(g, c)
         else:
-            judges[b] = cli_judge_fn(b)
+            judges[b] = cli_judge_fn(b, model=model_map.get(b, ""))
     profs = [p.strip().lower() for p in args.profiles.split(",") if p.strip()]
     scored = {
         arm: score_multi_judge(trials, judges, profiles=profs)
