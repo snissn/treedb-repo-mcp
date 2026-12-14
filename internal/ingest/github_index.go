@@ -621,6 +621,23 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			BotConfigFingerprint:   wantBotFP,
 			ChunkConfigFingerprint: wantChunkFP,
 		}
+		if repoMigrated {
+			if prev.IssuesCount > ghRec.IssuesCount {
+				ghRec.IssuesCount = prev.IssuesCount
+			}
+			if prev.PRsCount > ghRec.PRsCount {
+				ghRec.PRsCount = prev.PRsCount
+			}
+			if prev.CommentsCount > ghRec.CommentsCount {
+				ghRec.CommentsCount = prev.CommentsCount
+			}
+			if prev.LastIssueAt.After(ghRec.LastIssueAt) {
+				ghRec.LastIssueAt = prev.LastIssueAt
+			}
+			if prev.LastPRAt.After(ghRec.LastPRAt) {
+				ghRec.LastPRAt = prev.LastPRAt
+			}
+		}
 		if useEmbeddings {
 			ghRec.EmbedProvider = cfg.Embedding.Provider
 			ghRec.EmbedModel = cfg.Embedding.Model

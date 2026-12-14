@@ -245,6 +245,74 @@ func TestSyncGitHub_AliasMigrationFromCacheOnlyEmptyCache(t *testing.T) {
 	}
 }
 
+func TestSyncGitHub_AliasMigrationFromCacheOnlyNonEmptyPreservesWatermarks(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	tOlder := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+	tNewerIssue := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	tNewerPR := time.Date(2026, 11, 12, 15, 0, 0, 0, time.UTC)
+
+	// Seed a store indexed under "snissn/foo" whose sync state has higher
+	// counts and newer watermarks than a partial gh-cache/items.jsonl.
+	stOld := openRenameTestStore(t, repoDir, dataDir, "snissn/foo", nil)
+	partialCacheItem := ingest.GitHubItem{
+		Kind:      "issue",
+		NodeID:    "I_10",
+		Number:    10,
+		Title:     "Older partial cache issue",
+		Body:      "Partial cache entry.",
+		State:     "open",
+		Author:    "alice",
+		URL:       "https://github.com/snissn/foo/issues/10",
+		CreatedAt: tOlder.Add(-time.Hour),
+		UpdatedAt: tOlder,
+	}
+	if err := ingest.AppendGitHubCache(stOld.Config().GitHubCacheDir(), []ingest.GitHubItem{partialCacheItem}); err != nil {
+		t.Fatalf("AppendGitHubCache: %v", err)
+	}
+	if err := stOld.PutSyncState("github", store.SyncStateRecord{
+		GitHubRepo:    "snissn/foo",
+		IssuesCount:   12,
+		PRsCount:      5,
+		CommentsCount: 30,
+		LastIssueAt:   tNewerIssue,
+		LastPRAt:      tNewerPR,
+		SyncedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("PutSyncState: %v", err)
+	}
+	if err := stOld.Close(); err != nil {
+		t.Fatalf("close old store: %v", err)
+	}
+
+	st := openRenameTestStore(t, repoDir, dataDir, "tree-db/foo", []string{"snissn/foo"})
+	if _, err := ingest.SyncGitHubWithOptions(ctx, st, nil, true, ingest.GitHubSyncOptions{}); err != nil {
+		_ = st.Close()
+		t.Fatalf("fromCacheOnly nonempty-cache alias migration failed: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	stReopen := openRenameTestStore(t, repoDir, dataDir, "tree-db/foo", nil)
+	defer func() { _ = stReopen.Close() }()
+	got, ok, err := stReopen.GetSyncState("github")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState: ok=%v err=%v", ok, err)
+	}
+	if got.GitHubRepo != "tree-db/foo" {
+		t.Fatalf("SyncState.GitHubRepo = %q, want %q", got.GitHubRepo, "tree-db/foo")
+	}
+	if got.IssuesCount != 12 || got.PRsCount != 5 || got.CommentsCount != 30 {
+		t.Fatalf("counts downgraded on nonempty-cache migration: %+v", got)
+	}
+	if !got.LastIssueAt.Equal(tNewerIssue) || !got.LastPRAt.Equal(tNewerPR) {
+		t.Fatalf("watermarks downgraded on nonempty-cache migration: lastIssue=%v (want %v) lastPR=%v (want %v)",
+			got.LastIssueAt, tNewerIssue, got.LastPRAt, tNewerPR)
+	}
+}
+
 func TestSyncGitHub_UnrelatedRepoFailsClosed(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
