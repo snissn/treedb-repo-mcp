@@ -264,20 +264,20 @@ func (a *AutoReviewConfig) Validate() error {
 
 	validAllow := 0
 	for i, pat := range a.Allowlist {
-		norm := normalizeAutoReviewPattern(pat)
-		if norm == "" {
+		if strings.TrimSpace(pat) == "" {
 			continue
 		}
+		norm := normalizeAutoReviewPattern(pat)
 		if err := validateRepoGlobPattern(norm); err != nil {
 			return fmt.Errorf("invalid allowlist[%d] pattern %q: %w", i, pat, err)
 		}
 		validAllow++
 	}
 	for i, pat := range a.Denylist {
-		norm := normalizeAutoReviewPattern(pat)
-		if norm == "" {
+		if strings.TrimSpace(pat) == "" {
 			continue
 		}
+		norm := normalizeAutoReviewPattern(pat)
 		if err := validateRepoGlobPattern(norm); err != nil {
 			return fmt.Errorf("invalid denylist[%d] pattern %q: %w", i, pat, err)
 		}
@@ -326,10 +326,22 @@ func hasAllowlistOrgWildcard(allowlist []string) bool {
 		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 			continue
 		}
-		if strings.ContainsAny(owner, "*?[") {
+		if hasUnescapedGlobMeta(owner) {
 			continue
 		}
-		if strings.ContainsAny(repo, "*?[") {
+		if hasUnescapedGlobMeta(repo) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnescapedGlobMeta(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '*', '?', '[':
 			return true
 		}
 	}

@@ -240,6 +240,7 @@ type ControlStore struct {
 	compactMu           sync.Mutex   // serializes CompactIfNeeded (lock order: compactMu -> mu -> writeMu -> collectionMu -> syncMu)
 	syncMu              sync.Mutex   // serializes FlushAll + Checkpoint without holding mu.Lock()
 	closed              bool
+	closeSyncErr        error // non-nil if Close failed to flush/checkpoint before shutting down
 	idxStats            telemetryIndexStats
 	turnsCount          atomic.Int64
 	eventsCount         atomic.Int64
@@ -631,20 +632,26 @@ func (c *ControlStore) Close() error {
 	}
 	c.closed = true
 	var errs []error
+	var syncErrs []error
 	if c.manager != nil {
 		c.syncMu.Lock()
 		if err := c.flushAllWithRetry(); err != nil {
 			errs = append(errs, err)
+			syncErrs = append(syncErrs, err)
 		}
 		if c.backend != nil {
 			if err := c.backend.Checkpoint(); err != nil {
 				errs = append(errs, err)
+				syncErrs = append(syncErrs, err)
 			}
 		}
 		c.syncMu.Unlock()
 		if err := c.manager.Close(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if len(syncErrs) > 0 {
+		c.closeSyncErr = fmt.Errorf("telemetry: control store closed without durable sync: %w", errors.Join(syncErrs...))
 	}
 	if c.closeDB != nil {
 		if err := c.closeDB(); err != nil {
@@ -674,7 +681,7 @@ func (c *ControlStore) SyncDurable() error {
 // dashboard readers remain unblocked).
 func (c *ControlStore) syncDurable() error {
 	if c.closed {
-		return nil
+		return c.closeSyncErr
 	}
 	err := c.syncDurableOnce()
 	if err != nil && isRetriableRootPublishErr(err) {
@@ -690,7 +697,7 @@ func (c *ControlStore) syncDurable() error {
 // directly instead of syncDurable to avoid re-acquiring writeMu.
 func (c *ControlStore) syncDurableOnce() error {
 	if c.closed {
-		return nil
+		return c.closeSyncErr
 	}
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()

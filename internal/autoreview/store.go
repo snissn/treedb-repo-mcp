@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	randv2 "math/rand/v2"
 	"os"
 	"path/filepath"
@@ -165,11 +166,12 @@ type Store struct {
 	reviewsCol *collections.Collection
 	metaCol    *collections.Collection
 
-	closeMu sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
-	flushMu sync.Mutex   // serializes durable flushes OUTSIDE mu & writeFence
-	mu      sync.RWMutex // guards atomic RMW mutations & closed state
-	closed  bool
-	nowFn   func() time.Time
+	closeMu    sync.RWMutex // RLock for active ops/flushes; Lock ONLY for Close()
+	flushMu    sync.Mutex   // serializes durable flushes OUTSIDE mu & writeFence
+	mu         sync.RWMutex // guards atomic RMW mutations, metaSynced & closed state
+	closed     bool
+	metaSynced bool
+	nowFn      func() time.Time
 }
 
 // ReviewRecordID builds the deterministic primary key for one (repo, PR, head SHA)
@@ -183,9 +185,14 @@ func ReviewRecordID(repo string, prNumber int, headSHA string) string {
 // OpenOnManager attaches the auto_reviews and auto_review_meta collections to an
 // existing TreeDB CollectionManager (such as telemetry.ControlStore's manager)
 // with an optional external writer-only RWMutex fence (ControlStore.WriteMutex).
+// syncDurable is required so claims, results, and the initial watermark only
+// report success after a real durability boundary (flush + checkpoint).
 func OpenOnManager(mgr *collections.CollectionManager, syncDurable func() error, writeMu *sync.RWMutex) (*Store, error) {
 	if mgr == nil {
 		return nil, errors.New("autoreview: collection manager is required")
+	}
+	if syncDurable == nil {
+		return nil, errors.New("autoreview: syncDurable callback is required")
 	}
 	s := &Store{
 		manager:     mgr,
@@ -369,11 +376,11 @@ func (s *Store) Close() error {
 	return errors.Join(errs...)
 }
 
-func (s *Store) lockWrite() func() {
-	// Strict lock order: closeMu.RLock -> writeFence.RLock -> mu.Lock.
-	// Released BEFORE calling flushUnlocked/syncDurable so ControlStore.syncDurable
-	// can safely escalate to writeMu.Lock without deadlocking.
-	s.closeMu.RLock()
+// lockWriteHoldingClose acquires writeFence.RLock -> mu.Lock while the caller
+// already holds s.closeMu.RLock(). Callers release this lock BEFORE calling
+// flushHoldingCloseRLock() so ControlStore.syncDurable can safely escalate to
+// writeMu.Lock while closeMu.RLock remains held across both mutation and sync.
+func (s *Store) lockWriteHoldingClose() func() {
 	if s.writeFence != nil {
 		s.writeFence.RLock()
 	}
@@ -383,7 +390,6 @@ func (s *Store) lockWrite() func() {
 		if s.writeFence != nil {
 			s.writeFence.RUnlock()
 		}
-		s.closeMu.RUnlock()
 	}
 }
 
@@ -402,31 +408,23 @@ func (s *Store) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *Store) flushUnlocked() error {
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	if closed {
-		return nil
-	}
+// flushHoldingCloseRLock runs the required durability boundary while the caller
+// holds s.closeMu.RLock() and has already released s.mu and s.writeFence.
+func (s *Store) flushHoldingCloseRLock() error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
-	if s.syncDurable != nil {
-		var err error
-		for attempt := 0; attempt < 32; attempt++ {
-			err = s.syncDurable()
-			if err == nil || !isRetriableRootPublishErr(err) {
-				return err
-			}
-			time.Sleep(retryWriteBackoff(attempt))
-		}
-		return err
+	if s.syncDurable == nil {
+		return errors.New("autoreview: syncDurable callback is required")
 	}
-	unlockFence := s.lockWriteFence()
-	defer unlockFence()
-	return s.flushManagerAllWithRetry()
+	var err error
+	for attempt := 0; attempt < 32; attempt++ {
+		err = s.syncDurable()
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(retryWriteBackoff(attempt))
+	}
+	return err
 }
 
 func (s *Store) flushManagerAllWithRetry() error {
@@ -444,6 +442,24 @@ func (s *Store) flushManagerAllWithRetry() error {
 	return err
 }
 
+func insertJSONIfAbsentWithRetry(col *collections.Collection, id, payload []byte) (bool, error) {
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		_, err = doccodec.InsertJSON(col, id, payload)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, collections.ErrDocumentExists) {
+			return false, nil
+		}
+		if !isRetriableRootPublishErr(err) {
+			return false, err
+		}
+		time.Sleep(retryWriteBackoff(attempt))
+	}
+	return false, err
+}
+
 func upsertJSONWithRetry(col *collections.Collection, id, payload []byte) error {
 	var err error
 	for attempt := 0; attempt < 16; attempt++ {
@@ -454,6 +470,28 @@ func upsertJSONWithRetry(col *collections.Collection, id, payload []byte) error 
 		time.Sleep(retryWriteBackoff(attempt))
 	}
 	return err
+}
+
+func deleteDocumentWithRetry(col *collections.Collection, id []byte) error {
+	var err error
+	for attempt := 0; attempt < 16; attempt++ {
+		_, err = col.DeleteDocument(id)
+		if err == nil || !isRetriableRootPublishErr(err) {
+			return err
+		}
+		time.Sleep(retryWriteBackoff(attempt))
+	}
+	return err
+}
+
+func staleThreshold(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		timeout = config.DefaultAutoReviewTimeout
+	}
+	if timeout > math.MaxInt64/2 {
+		return math.MaxInt64
+	}
+	return 2 * timeout
 }
 
 func isRetriableRootPublishErr(err error) bool {
@@ -497,10 +535,7 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 	if sha == "" {
 		return ClaimOutcome{}, errors.New("autoreview: head_sha is required")
 	}
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = config.DefaultAutoReviewTimeout
-	}
+	staleAfter := staleThreshold(opts.Timeout)
 	now := opts.Now.UTC()
 	if opts.Now.IsZero() {
 		now = s.now()
@@ -509,106 +544,141 @@ func (s *Store) TryClaim(repo string, prNumber int, headSHA string, opts ClaimOp
 	nowISO := now.Format(time.RFC3339Nano)
 	id := ReviewRecordID(normRepo, prNumber, sha)
 
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
 	var (
-		outcome   ClaimOutcome
-		needFlush bool
-		err       error
+		outcome    ClaimOutcome
+		needFlush  bool
+		claimedNew bool
+		claimedRec ReviewRecord
+		err        error
 	)
 
+	handleExisting := func(raw []byte) error {
+		var existing ReviewRecord
+		if dErr := decodeReviewRecordJSON(raw, &existing); dErr != nil {
+			return fmt.Errorf("autoreview: decode record %q: %w", id, dErr)
+		}
+		if existing.Status == StatusRunning {
+			refTime := recordReferenceTime(existing)
+			if !refTime.IsZero() && now.Sub(refTime) > staleAfter {
+				existing.Status = StatusFailed
+				existing.StaleReclaimed = true
+				existing.Error = fmt.Sprintf("stale running review reclaimed after %s (threshold %s)", now.Sub(refTime).Truncate(time.Millisecond), staleAfter)
+				existing.UpdatedAt = nowUnix
+				existing.UpdatedAtISO = nowISO
+				existing.CompletedAt = nowUnix
+				existing.CompletedAtISO = nowISO
+				payload, mErr := jsoncodec.Marshal(existing)
+				if mErr != nil {
+					return fmt.Errorf("autoreview: encode reclaimed record %q: %w", id, mErr)
+				}
+				if uErr := upsertJSONWithRetry(s.reviewsCol, []byte(id), payload); uErr != nil {
+					return fmt.Errorf("autoreview: persist reclaimed record %q: %w", id, uErr)
+				}
+				needFlush = true
+				outcome = ClaimOutcome{
+					Claimed:        false,
+					StaleReclaimed: true,
+					Record:         existing,
+				}
+				return nil
+			}
+		}
+		outcome = ClaimOutcome{
+			Claimed:        false,
+			StaleReclaimed: false,
+			Record:         existing,
+		}
+		return nil
+	}
+
 	func() {
-		unlock := s.lockWrite()
+		unlock := s.lockWriteHoldingClose()
 		defer unlock()
 		if s.closed {
 			err = ErrStoreClosed
 			return
 		}
-		raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
-		if gErr != nil {
-			err = fmt.Errorf("autoreview: read record %q: %w", id, gErr)
-			return
-		}
-		if len(raw) > 0 {
-			var existing ReviewRecord
-			if dErr := decodeReviewRecordJSON(raw, &existing); dErr != nil {
-				err = fmt.Errorf("autoreview: decode record %q: %w", id, dErr)
+
+		for attempt := 0; attempt < 4; attempt++ {
+			raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id))
+			if gErr != nil {
+				err = fmt.Errorf("autoreview: read record %q: %w", id, gErr)
 				return
 			}
-			if existing.Status == StatusRunning {
-				refTime := recordReferenceTime(existing)
-				staleAfter := 2 * timeout
-				if !refTime.IsZero() && now.Sub(refTime) > staleAfter {
-					existing.Status = StatusFailed
-					existing.StaleReclaimed = true
-					existing.Error = fmt.Sprintf("stale running review reclaimed after %s (threshold %s)", now.Sub(refTime).Truncate(time.Millisecond), staleAfter)
-					existing.UpdatedAt = nowUnix
-					existing.UpdatedAtISO = nowISO
-					existing.CompletedAt = nowUnix
-					existing.CompletedAtISO = nowISO
-					payload, mErr := jsoncodec.Marshal(existing)
-					if mErr != nil {
-						err = fmt.Errorf("autoreview: encode reclaimed record %q: %w", id, mErr)
-						return
-					}
-					if uErr := upsertJSONWithRetry(s.reviewsCol, []byte(id), payload); uErr != nil {
-						err = fmt.Errorf("autoreview: persist reclaimed record %q: %w", id, uErr)
-						return
-					}
-					needFlush = true
-					outcome = ClaimOutcome{
-						Claimed:        false,
-						StaleReclaimed: true,
-						Record:         existing,
-					}
-					return
-				}
+			if len(raw) > 0 {
+				err = handleExisting(raw)
+				return
 			}
-			outcome = ClaimOutcome{
-				Claimed:        false,
-				StaleReclaimed: false,
-				Record:         existing,
-			}
-			return
-		}
 
-		rec := ReviewRecord{
-			ID:           id,
-			Repo:         normRepo,
-			PRNumber:     prNumber,
-			HeadSHA:      sha,
-			BaseSHA:      strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
-			PRTitle:      strings.TrimSpace(opts.PRTitle),
-			PRAuthor:     strings.TrimSpace(opts.PRAuthor),
-			PRURL:        strings.TrimSpace(opts.PRURL),
-			Mode:         strings.ToLower(strings.TrimSpace(opts.Mode)),
-			Status:       StatusRunning,
-			Runner:       strings.ToLower(strings.TrimSpace(opts.Runner)),
-			Model:        strings.TrimSpace(opts.Model),
-			CreatedAt:    nowUnix,
-			CreatedAtISO: nowISO,
-			UpdatedAt:    nowUnix,
-			UpdatedAtISO: nowISO,
+			rec := ReviewRecord{
+				ID:           id,
+				Repo:         normRepo,
+				PRNumber:     prNumber,
+				HeadSHA:      sha,
+				BaseSHA:      strings.ToLower(strings.TrimSpace(opts.BaseSHA)),
+				PRTitle:      strings.TrimSpace(opts.PRTitle),
+				PRAuthor:     strings.TrimSpace(opts.PRAuthor),
+				PRURL:        strings.TrimSpace(opts.PRURL),
+				Mode:         strings.ToLower(strings.TrimSpace(opts.Mode)),
+				Status:       StatusRunning,
+				Runner:       strings.ToLower(strings.TrimSpace(opts.Runner)),
+				Model:        strings.TrimSpace(opts.Model),
+				CreatedAt:    nowUnix,
+				CreatedAtISO: nowISO,
+				UpdatedAt:    nowUnix,
+				UpdatedAtISO: nowISO,
+			}
+			payload, mErr := jsoncodec.Marshal(rec)
+			if mErr != nil {
+				err = fmt.Errorf("autoreview: encode record %q: %w", id, mErr)
+				return
+			}
+			inserted, iErr := insertJSONIfAbsentWithRetry(s.reviewsCol, []byte(id), payload)
+			if iErr != nil {
+				err = fmt.Errorf("autoreview: persist claim %q: %w", id, iErr)
+				return
+			}
+			if inserted {
+				needFlush = true
+				claimedNew = true
+				claimedRec = rec
+				outcome = ClaimOutcome{
+					Claimed: true,
+					Record:  rec,
+				}
+				return
+			}
+			// Another store handle attached to the same CollectionManager inserted
+			// this key concurrently; re-read and follow the existing-record path.
 		}
-		payload, mErr := jsoncodec.Marshal(rec)
-		if mErr != nil {
-			err = fmt.Errorf("autoreview: encode record %q: %w", id, mErr)
-			return
-		}
-		if uErr := upsertJSONWithRetry(s.reviewsCol, []byte(id), payload); uErr != nil {
-			err = fmt.Errorf("autoreview: persist claim %q: %w", id, uErr)
-			return
-		}
-		needFlush = true
-		outcome = ClaimOutcome{
-			Claimed: true,
-			Record:  rec,
-		}
+		err = fmt.Errorf("autoreview: concurrent claim contention for %q", id)
 	}()
 	if err != nil {
 		return ClaimOutcome{}, err
 	}
 	if needFlush {
-		if fErr := s.flushUnlocked(); fErr != nil {
-			return outcome, fmt.Errorf("autoreview: flush claim %q: %w", id, fErr)
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			if claimedNew {
+				// Roll back the unconfirmed claim if it is still our exact running
+				// record so a subsequent retry can acquire the claim cleanly.
+				unlock := s.lockWriteHoldingClose()
+				if !s.closed {
+					if raw, gErr := doccodec.GetJSON(s.reviewsCol, []byte(id)); gErr == nil && len(raw) > 0 {
+						var cur ReviewRecord
+						if decodeReviewRecordJSON(raw, &cur) == nil &&
+							cur.Status == StatusRunning &&
+							cur.CreatedAtISO == claimedRec.CreatedAtISO &&
+							cur.UpdatedAtISO == claimedRec.UpdatedAtISO {
+							_ = deleteDocumentWithRetry(s.reviewsCol, []byte(id))
+						}
+					}
+				}
+				unlock()
+			}
+			return ClaimOutcome{}, fmt.Errorf("autoreview: flush claim %q: %w", id, fErr)
 		}
 	}
 	return outcome, nil
@@ -644,12 +714,15 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 	nowUnix := now.Unix()
 	nowISO := now.Format(time.RFC3339Nano)
 
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
 	var (
 		rec ReviewRecord
 		err error
 	)
 	func() {
-		unlock := s.lockWrite()
+		unlock := s.lockWriteHoldingClose()
 		defer unlock()
 		if s.closed {
 			err = ErrStoreClosed
@@ -698,7 +771,10 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 		}
 		rec.UpdatedAt = nowUnix
 		rec.UpdatedAtISO = nowISO
-		if status != StatusRunning {
+		if status == StatusRunning {
+			rec.CompletedAt = 0
+			rec.CompletedAtISO = ""
+		} else {
 			rec.CompletedAt = nowUnix
 			rec.CompletedAtISO = nowISO
 		}
@@ -716,7 +792,7 @@ func (s *Store) MarkResult(id string, update ResultUpdate) (ReviewRecord, error)
 	if err != nil {
 		return ReviewRecord{}, err
 	}
-	if fErr := s.flushUnlocked(); fErr != nil {
+	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
 		return rec, fmt.Errorf("autoreview: flush result %q: %w", id, fErr)
 	}
 	return rec, nil
@@ -809,7 +885,11 @@ func (s *Store) List(filter ListFilter) ([]ReviewRecord, error) {
 		}
 	}
 
-	var out []ReviewRecord
+	type sortableRecord struct {
+		rec       ReviewRecord
+		createdAt time.Time
+	}
+	var items []sortableRecord
 	if len(idSets) > 0 {
 		candidateIDs := intersectIDs(idSets)
 		if len(candidateIDs) > 0 {
@@ -822,26 +902,32 @@ func (s *Store) List(filter ListFilter) ([]ReviewRecord, error) {
 			for _, id := range candidateIDs {
 				raw, nextBuf, found, gErr := reader.GetIntoJSON(id, buf)
 				buf = nextBuf
-				if gErr != nil || !found || len(raw) == 0 {
+				if gErr != nil {
+					if errors.Is(gErr, collections.ErrNotFound) {
+						continue
+					}
+					return nil, fmt.Errorf("autoreview: read record %q: %w", string(id), gErr)
+				}
+				if !found || len(raw) == 0 {
 					continue
 				}
 				var rec ReviewRecord
 				if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
-					continue
+					return nil, fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
 				}
 				if matches(rec) {
-					out = append(out, rec)
+					items = append(items, sortableRecord{rec: rec, createdAt: recordCreatedTime(rec)})
 				}
 			}
 		}
 	} else {
-		if err := doccodec.ForEachJSON(s.reviewsCol, 4096, func(_, raw []byte) error {
+		if err := doccodec.ForEachJSON(s.reviewsCol, 4096, func(id, raw []byte) error {
 			var rec ReviewRecord
 			if dErr := decodeReviewRecordJSON(raw, &rec); dErr != nil {
-				return nil
+				return fmt.Errorf("autoreview: decode record %q: %w", string(id), dErr)
 			}
 			if matches(rec) {
-				out = append(out, rec)
+				items = append(items, sortableRecord{rec: rec, createdAt: recordCreatedTime(rec)})
 			}
 			return nil
 		}); err != nil {
@@ -849,17 +935,24 @@ func (s *Store) List(filter ListFilter) ([]ReviewRecord, error) {
 		}
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt != out[j].CreatedAt {
-			return out[i].CreatedAt > out[j].CreatedAt
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].createdAt.Equal(items[j].createdAt) {
+			return items[i].createdAt.After(items[j].createdAt)
 		}
-		if out[i].CreatedAtISO != out[j].CreatedAtISO {
-			return out[i].CreatedAtISO > out[j].CreatedAtISO
+		if items[i].rec.CreatedAt != items[j].rec.CreatedAt {
+			return items[i].rec.CreatedAt > items[j].rec.CreatedAt
 		}
-		return out[i].ID > out[j].ID
+		return items[i].rec.ID > items[j].rec.ID
 	})
-	if filter.Limit > 0 && len(out) > filter.Limit {
-		out = out[:filter.Limit]
+	if filter.Limit > 0 && len(items) > filter.Limit {
+		items = items[:filter.Limit]
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]ReviewRecord, len(items))
+	for i := range items {
+		out[i] = items[i].rec
 	}
 	return out, nil
 }
@@ -877,31 +970,49 @@ func (s *Store) EnsureSkipBefore(now time.Time) (time.Time, error) {
 	}
 	now = now.UTC()
 
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+
 	var (
 		watermark time.Time
 		needFlush bool
 		err       error
 	)
 	func() {
-		unlock := s.lockWrite()
+		unlock := s.lockWriteHoldingClose()
 		defer unlock()
 		if s.closed {
 			err = ErrStoreClosed
 			return
 		}
-		raw, gErr := doccodec.GetJSON(s.metaCol, []byte(autoReviewMetaDocID))
-		if gErr != nil {
-			err = fmt.Errorf("autoreview: read meta watermark: %w", gErr)
+		readExisting := func() (time.Time, bool, error) {
+			raw, gErr := doccodec.GetJSON(s.metaCol, []byte(autoReviewMetaDocID))
+			if gErr != nil {
+				return time.Time{}, false, fmt.Errorf("autoreview: read meta watermark: %w", gErr)
+			}
+			if len(raw) == 0 {
+				return time.Time{}, false, nil
+			}
+			var meta metaRecord
+			if dErr := decodeMetaRecordJSON(raw, &meta); dErr != nil {
+				return time.Time{}, false, fmt.Errorf("autoreview: decode meta watermark: %w", dErr)
+			}
+			parsed, pErr := parseMetaTimestamp(meta)
+			if pErr != nil || parsed.IsZero() {
+				return time.Time{}, false, fmt.Errorf("autoreview: parse meta watermark: %w", pErr)
+			}
+			return parsed.UTC(), true, nil
+		}
+
+		existing, found, rErr := readExisting()
+		if rErr != nil {
+			err = rErr
 			return
 		}
-		if len(raw) > 0 {
-			var meta metaRecord
-			if dErr := decodeMetaRecordJSON(raw, &meta); dErr == nil {
-				if parsed, pErr := parseMetaTimestamp(meta); pErr == nil && !parsed.IsZero() {
-					watermark = parsed.UTC()
-					return
-				}
-			}
+		if found {
+			watermark = existing
+			needFlush = !s.metaSynced
+			return
 		}
 
 		meta := metaRecord{
@@ -916,22 +1027,58 @@ func (s *Store) EnsureSkipBefore(now time.Time) (time.Time, error) {
 			err = fmt.Errorf("autoreview: encode meta watermark: %w", mErr)
 			return
 		}
-		if uErr := upsertJSONWithRetry(s.metaCol, []byte(autoReviewMetaDocID), payload); uErr != nil {
-			err = fmt.Errorf("autoreview: persist meta watermark: %w", uErr)
+		inserted, iErr := insertJSONIfAbsentWithRetry(s.metaCol, []byte(autoReviewMetaDocID), payload)
+		if iErr != nil {
+			err = fmt.Errorf("autoreview: persist meta watermark: %w", iErr)
 			return
 		}
-		watermark = now
+		if inserted {
+			watermark = now
+			s.metaSynced = false
+			needFlush = true
+			return
+		}
+		// Another store handle won the insert; read and return its watermark.
+		winner, ok, wErr := readExisting()
+		if wErr != nil {
+			err = wErr
+			return
+		}
+		if !ok {
+			err = errors.New("autoreview: meta watermark missing after concurrent insert")
+			return
+		}
+		watermark = winner
 		needFlush = true
 	}()
 	if err != nil {
 		return time.Time{}, err
 	}
 	if needFlush {
-		if fErr := s.flushUnlocked(); fErr != nil {
-			return watermark, fmt.Errorf("autoreview: flush meta watermark: %w", fErr)
+		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+			return time.Time{}, fmt.Errorf("autoreview: flush meta watermark: %w", fErr)
 		}
+		s.mu.Lock()
+		s.metaSynced = true
+		s.mu.Unlock()
 	}
 	return watermark, nil
+}
+
+func recordCreatedTime(rec ReviewRecord) time.Time {
+	raw := strings.TrimSpace(rec.CreatedAtISO)
+	if raw != "" {
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return t.UTC()
+		}
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			return t.UTC()
+		}
+	}
+	if rec.CreatedAt > 0 {
+		return time.Unix(rec.CreatedAt, 0).UTC()
+	}
+	return time.Time{}
 }
 
 func recordReferenceTime(rec ReviewRecord) time.Time {

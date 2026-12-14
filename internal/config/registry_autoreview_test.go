@@ -305,6 +305,14 @@ func TestAutoReviewConfig_ValidationFailClosed(t *testing.T) {
 			name: "malformed denylist glob",
 			cfg:  AutoReviewConfig{Denylist: []string{"tree-db/[unclosed"}},
 		},
+		{
+			name: "nonblank denylist normalizing to empty",
+			cfg:  AutoReviewConfig{Allowlist: []string{"tree-db/*"}, Denylist: []string{"https://github.com/"}},
+		},
+		{
+			name: "nonblank allowlist normalizing to empty",
+			cfg:  AutoReviewConfig{Allowlist: []string{"https://github.com/"}},
+		},
 	}
 
 	for _, tc := range cases {

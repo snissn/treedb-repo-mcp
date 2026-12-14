@@ -31,16 +31,20 @@ func NormalizeRepoPattern(raw string) string {
 
 // MatchAllowlist reports whether repo is permitted by allowlist and not excluded
 // by denylist using path.Match glob matching on normalized "owner/repo" patterns.
-// Denylist always overrides allowlist, and malformed denylist patterns fail closed.
+// Denylist always overrides allowlist, and invalid or malformed nonblank
+// denylist patterns fail closed.
 func MatchAllowlist(repo string, allowlist, denylist []string) bool {
 	target := NormalizeRepoPattern(repo)
 	if target == "" {
 		return false
 	}
 	for _, pat := range denylist {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
 		norm := NormalizeRepoPattern(pat)
 		if norm == "" {
-			continue
+			return false
 		}
 		ok, err := path.Match(norm, target)
 		if err != nil || ok {
@@ -65,7 +69,9 @@ func MatchAllowlist(repo string, allowlist, denylist []string) bool {
 
 // ExtractAllowlistOrgs returns unique concrete organization prefixes for
 // wildcard allowlist patterns (e.g., "github.com/tree-db/*" -> ["tree-db"]).
-// Exact "owner/repo" entries and wildcard owners (e.g., "*/*") are skipped.
+// Literal glob escapes in owner names (e.g., "tree\\-db/*") are unescaped before
+// deduplication. Exact "owner/repo" entries and wildcard owners (e.g., "*/*")
+// are skipped.
 func ExtractAllowlistOrgs(allowlist []string) []string {
 	if len(allowlist) == 0 {
 		return nil
@@ -74,14 +80,15 @@ func ExtractAllowlistOrgs(allowlist []string) []string {
 	out := make([]string, 0, len(allowlist))
 	for _, pat := range allowlist {
 		norm := NormalizeRepoPattern(pat)
-		owner, repo, ok := strings.Cut(norm, "/")
-		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		ownerRaw, repo, ok := strings.Cut(norm, "/")
+		if !ok || ownerRaw == "" || repo == "" || strings.Contains(repo, "/") {
 			continue
 		}
-		if strings.ContainsAny(owner, "*?[") {
+		owner, literal := unescapeLiteralGlobOwner(ownerRaw)
+		if !literal || owner == "" {
 			continue
 		}
-		if !strings.ContainsAny(repo, "*?[") {
+		if !hasUnescapedGlobMeta(repo) {
 			continue
 		}
 		if _, dup := seen[owner]; dup {
@@ -94,4 +101,42 @@ func ExtractAllowlistOrgs(allowlist []string) []string {
 		return nil
 	}
 	return out
+}
+
+func unescapeLiteralGlobOwner(owner string) (string, bool) {
+	if !strings.ContainsAny(owner, `\*?[`) {
+		return owner, true
+	}
+	var b strings.Builder
+	b.Grow(len(owner))
+	for i := 0; i < len(owner); i++ {
+		switch owner[i] {
+		case '\\':
+			if i+1 >= len(owner) {
+				return "", false
+			}
+			i++
+			b.WriteByte(owner[i])
+		case '*', '?', '[':
+			return "", false
+		default:
+			b.WriteByte(owner[i])
+		}
+	}
+	return b.String(), true
+}
+
+func hasUnescapedGlobMeta(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if i+1 >= len(s) {
+				return false
+			}
+			i++
+		case '*', '?', '[':
+			return true
+		}
+	}
+	return false
 }

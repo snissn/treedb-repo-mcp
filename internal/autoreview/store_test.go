@@ -2,6 +2,7 @@ package autoreview_test
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 )
 
@@ -78,12 +80,17 @@ func TestNormalizeRepoPatternAndMatchAllowlist(t *testing.T) {
 	if autoreview.MatchAllowlist("tree-db/treedb", allow, []string{"tree-db/[bad"}) {
 		t.Fatalf("malformed denylist must fail closed")
 	}
+	// Nonblank denylist entry normalizing to empty fails closed.
+	if autoreview.MatchAllowlist("tree-db/treedb", allow, []string{"https://github.com/"}) {
+		t.Fatalf("nonblank empty-normalized denylist must fail closed")
+	}
 }
 
 func TestExtractAllowlistOrgs(t *testing.T) {
 	allow := []string{
 		"github.com/tree-db/*",
 		"https://github.com/Tree-DB/treedb-*",
+		`tree\-db/*`,
 		"snissn/gomap",
 		"other-org/app-?",
 		"*/*",
@@ -389,5 +396,341 @@ func TestStore_OpenOnManagerControlStorePersistenceAndList(t *testing.T) {
 	}
 	if len(bySince) != 1 || bySince[0].ID != claim2.Record.ID {
 		t.Fatalf("List by since+status = %+v", bySince)
+	}
+}
+
+func TestStore_ListChronologicalSubSecondOrderAndLimit(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Variable-width RFC3339Nano strings within the same second:
+	//   t0 = 15:00:00Z       (0ms)
+	//   t1 = 15:00:00.1Z     (100ms)
+	//   t2 = 15:00:00.11Z    (110ms)
+	// Lexicographically, "15:00:00Z" > "15:00:00.1Z" > "15:00:00.11Z" in reverse
+	// because 'Z' > '.' and 'Z' > '1', so string sort breaks newest-first order.
+	base := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	t0 := base
+	t1 := base.Add(100 * time.Millisecond)
+	t2 := base.Add(110 * time.Millisecond)
+
+	c0, err := st.TryClaim("tree-db/treedb", 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", autoreview.ClaimOptions{Now: t0})
+	if err != nil || !c0.Claimed {
+		t.Fatalf("claim c0: %v %v", c0.Claimed, err)
+	}
+	c1, err := st.TryClaim("tree-db/treedb", 2, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", autoreview.ClaimOptions{Now: t1})
+	if err != nil || !c1.Claimed {
+		t.Fatalf("claim c1: %v %v", c1.Claimed, err)
+	}
+	c2, err := st.TryClaim("tree-db/treedb", 3, "cccccccccccccccccccccccccccccccccccccccc", autoreview.ClaimOptions{Now: t2})
+	if err != nil || !c2.Claimed {
+		t.Fatalf("claim c2: %v %v", c2.Claimed, err)
+	}
+
+	all, err := st.List(autoreview.ListFilter{})
+	if err != nil {
+		t.Fatalf("List all: %v", err)
+	}
+	if len(all) != 3 || all[0].ID != c2.Record.ID || all[1].ID != c1.Record.ID || all[2].ID != c0.Record.ID {
+		t.Fatalf("List order = [%s, %s, %s], want [%s, %s, %s]",
+			all[0].ID, all[1].ID, all[2].ID, c2.Record.ID, c1.Record.ID, c0.Record.ID)
+	}
+
+	top1, err := st.List(autoreview.ListFilter{Limit: 1})
+	if err != nil {
+		t.Fatalf("List limit 1: %v", err)
+	}
+	if len(top1) != 1 || top1[0].ID != c2.Record.ID {
+		t.Fatalf("List(Limit=1) = %+v, want newest %s", top1, c2.Record.ID)
+	}
+}
+
+func TestStore_StaleThresholdOverflowAndStrictBoundary(t *testing.T) {
+	st, err := autoreview.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	c1, err := st.TryClaim("tree-db/treedb", 55, "5555555555555555555555555555555555555555", autoreview.ClaimOptions{
+		Timeout: time.Duration(1 << 62),
+		Now:     t0,
+	})
+	if err != nil || !c1.Claimed {
+		t.Fatalf("initial claim failed: %v %v", c1.Claimed, err)
+	}
+	// Huge timeout must NOT overflow 2*timeout negative and falsely reclaim at age 0.
+	cDup, err := st.TryClaim("tree-db/treedb", 55, "5555555555555555555555555555555555555555", autoreview.ClaimOptions{
+		Timeout: time.Duration(1 << 62),
+		Now:     t0,
+	})
+	if err != nil {
+		t.Fatalf("duplicate claim with huge timeout: %v", err)
+	}
+	if cDup.Claimed || cDup.StaleReclaimed || cDup.Record.Status != autoreview.StatusRunning {
+		t.Fatalf("huge timeout falsely reclaimed running record: %+v", cDup)
+	}
+
+	// Strict boundary check: age == 2*timeout is NOT stale; age == 2*timeout + 1ns IS stale.
+	cExact, err := st.TryClaim("tree-db/treedb", 55, "5555555555555555555555555555555555555555", autoreview.ClaimOptions{
+		Timeout: 5 * time.Minute,
+		Now:     t0.Add(10 * time.Minute),
+	})
+	if err != nil || cExact.StaleReclaimed || cExact.Record.Status != autoreview.StatusRunning {
+		t.Fatalf("exact 2*timeout boundary must not be stale: %+v err=%v", cExact, err)
+	}
+	cOver, err := st.TryClaim("tree-db/treedb", 55, "5555555555555555555555555555555555555555", autoreview.ClaimOptions{
+		Timeout: 5 * time.Minute,
+		Now:     t0.Add(10*time.Minute + time.Nanosecond),
+	})
+	if err != nil || cOver.Claimed || !cOver.StaleReclaimed || cOver.Record.Status != autoreview.StatusFailed {
+		t.Fatalf("expected stale reclaim just past 2*timeout: %+v err=%v", cOver, err)
+	}
+}
+
+func TestStore_OpenOnManagerValidationMultiHandleAndSyncFailureRecovery(t *testing.T) {
+	cs, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// Nil syncDurable must be rejected fail-closed.
+	if _, err := autoreview.OpenOnManager(cs.CollectionManager(), nil, cs.WriteMutex()); err == nil {
+		t.Fatalf("OpenOnManager with nil syncDurable succeeded; want error")
+	}
+
+	// Two independent Store handles attached to the same CollectionManager:
+	// insert-if-absent ensures at most 1 claim winner and preserves first watermark.
+	stA, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager A: %v", err)
+	}
+	defer func() { _ = stA.Close() }()
+	stB, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager B: %v", err)
+	}
+	defer func() { _ = stB.Close() }()
+
+	t0 := time.Date(2026, 12, 14, 17, 0, 0, 0, time.UTC)
+	var claimWinners atomic.Int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		st := stA
+		if i%2 == 1 {
+			st = stB
+		}
+		go func(store *autoreview.Store) {
+			defer wg.Done()
+			<-start
+			out, cErr := store.TryClaim("tree-db/treedb", 77, "7777777777777777777777777777777777777777", autoreview.ClaimOptions{Now: t0})
+			if cErr != nil {
+				t.Errorf("multi-handle TryClaim: %v", cErr)
+				return
+			}
+			if out.Claimed {
+				claimWinners.Add(1)
+			}
+		}(st)
+	}
+	close(start)
+	wg.Wait()
+	if claimWinners.Load() != 1 {
+		t.Fatalf("multi-handle TryClaim winners = %d, want 1", claimWinners.Load())
+	}
+
+	// Concurrent EnsureSkipBefore across two handles with distinct timestamps must
+	// converge on one single winning watermark (never overwrite the winner).
+	wmCh := make(chan time.Time, 2)
+	var wmWG sync.WaitGroup
+	wmStart := make(chan struct{})
+	for idx, ts := range []time.Time{t0, t0.Add(30 * time.Minute)} {
+		wmWG.Add(1)
+		st := stA
+		if idx == 1 {
+			st = stB
+		}
+		go func(store *autoreview.Store, now time.Time) {
+			defer wmWG.Done()
+			<-wmStart
+			wm, wErr := store.EnsureSkipBefore(now)
+			if wErr != nil {
+				t.Errorf("multi-handle EnsureSkipBefore: %v", wErr)
+				return
+			}
+			wmCh <- wm
+		}(st, ts)
+	}
+	close(wmStart)
+	wmWG.Wait()
+	close(wmCh)
+	var gotWMs []time.Time
+	for wm := range wmCh {
+		gotWMs = append(gotWMs, wm)
+	}
+	if len(gotWMs) != 2 || !gotWMs[0].Equal(gotWMs[1]) {
+		t.Fatalf("multi-handle EnsureSkipBefore diverged: %v", gotWMs)
+	}
+
+	// Sync-failure recovery for TryClaim and EnsureSkipBefore on a fresh ControlStore.
+	cs2, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore 2: %v", err)
+	}
+	defer func() { _ = cs2.Close() }()
+
+	var failSync atomic.Bool
+	failSync.Store(true)
+	syncErr := errors.New("injected disk checkpoint failure")
+	flakySync := func() error {
+		if failSync.Load() {
+			return syncErr
+		}
+		return cs2.SyncDurable()
+	}
+	stFlaky, err := autoreview.OpenOnManager(cs2.CollectionManager(), flakySync, cs2.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager flaky: %v", err)
+	}
+	defer func() { _ = stFlaky.Close() }()
+
+	// 1. TryClaim sync failure rolls back unconfirmed claim so retry wins.
+	if out, err := stFlaky.TryClaim("tree-db/treedb", 88, "8888888888888888888888888888888888888888", autoreview.ClaimOptions{Now: t0}); err == nil || out.Claimed {
+		t.Fatalf("expected error and Claimed=false on sync failure, got out=%+v err=%v", out, err)
+	}
+	failSync.Store(false)
+	retryOut, err := stFlaky.TryClaim("tree-db/treedb", 88, "8888888888888888888888888888888888888888", autoreview.ClaimOptions{Now: t0.Add(time.Second)})
+	if err != nil || !retryOut.Claimed {
+		t.Fatalf("retry TryClaim after sync recovery failed: out=%+v err=%v", retryOut, err)
+	}
+
+	// 2. MarkResult back to StatusRunning clears CompletedAt/CompletedAtISO.
+	doneRec, err := stFlaky.MarkResult(retryOut.Record.ID, autoreview.ResultUpdate{
+		Status: autoreview.StatusCompleted,
+		Now:    t0.Add(2 * time.Second),
+	})
+	if err != nil || doneRec.CompletedAt == 0 || doneRec.CompletedAtISO == "" {
+		t.Fatalf("MarkResult completed: rec=%+v err=%v", doneRec, err)
+	}
+	reopenedRec, err := stFlaky.MarkResult(retryOut.Record.ID, autoreview.ResultUpdate{
+		Status: autoreview.StatusRunning,
+		Now:    t0.Add(3 * time.Second),
+	})
+	if err != nil || reopenedRec.CompletedAt != 0 || reopenedRec.CompletedAtISO != "" {
+		t.Fatalf("MarkResult back to running must clear completion timestamps: rec=%+v err=%v", reopenedRec, err)
+	}
+
+	// 3. EnsureSkipBefore sync failure retries durability on next call while preserving T0.
+	failSync.Store(true)
+	if _, err := stFlaky.EnsureSkipBefore(t0); err == nil {
+		t.Fatalf("expected EnsureSkipBefore error when sync fails")
+	}
+	// Still failing sync: second call MUST still error rather than returning nil without syncing.
+	if _, err := stFlaky.EnsureSkipBefore(t0.Add(5 * time.Minute)); err == nil {
+		t.Fatalf("expected EnsureSkipBefore retry error while sync is still failing")
+	}
+	failSync.Store(false)
+	gotWM, err := stFlaky.EnsureSkipBefore(t0.Add(10 * time.Minute))
+	if err != nil {
+		t.Fatalf("EnsureSkipBefore after sync recovery: %v", err)
+	}
+	if !gotWM.Equal(t0) {
+		t.Fatalf("EnsureSkipBefore after sync recovery = %v, want preserved T0 %v", gotWM, t0)
+	}
+}
+
+func TestStore_ListPropagatesCorruptRecordError(t *testing.T) {
+	cs, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	st, err := autoreview.OpenOnManager(cs.CollectionManager(), cs.SyncDurable, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Inject a record whose pr_number field has the wrong JSON type (string instead of int)
+	// so TreeDB TemplateV1 stores/indexes repo & status while decodeReviewRecordJSON fails.
+	col, err := cs.CollectionManager().OpenCollection(autoreview.ColAutoReviews)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	corruptPayload := []byte(`{"id":"tree-db/treedb#9@bad","repo":"tree-db/treedb","pr_number":"not-an-int","head_sha":"bad","status":"running","created_at":1700000000,"created_at_iso":"2026-12-14T15:00:00Z"}`)
+	if _, err := doccodec.InsertJSON(col, []byte("tree-db/treedb#9@bad"), corruptPayload); err != nil {
+		t.Fatalf("seed corrupt doc: %v", err)
+	}
+	// Indexed path must propagate decode error.
+	if _, err := st.List(autoreview.ListFilter{Repo: "tree-db/treedb"}); err == nil {
+		t.Fatalf("indexed List must return error on corrupt record")
+	}
+	// Full scan path must propagate decode error.
+	if _, err := st.List(autoreview.ListFilter{}); err == nil {
+		t.Fatalf("scan List must return error on corrupt record")
+	}
+}
+
+func TestStore_CloseWaitsForInFlightSync(t *testing.T) {
+	cs, err := telemetry.OpenControlStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenControlStore: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	inSync := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var syncDone atomic.Bool
+	blockingSync := func() error {
+		close(inSync)
+		<-releaseSync
+		err := cs.SyncDurable()
+		syncDone.Store(true)
+		return err
+	}
+
+	st, err := autoreview.OpenOnManager(cs.CollectionManager(), blockingSync, cs.WriteMutex())
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+
+	claimErrCh := make(chan error, 1)
+	go func() {
+		_, cErr := st.TryClaim("tree-db/treedb", 91, "9191919191919191919191919191919191919191", autoreview.ClaimOptions{
+			Now: time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC),
+		})
+		claimErrCh <- cErr
+	}()
+
+	<-inSync
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- st.Close()
+	}()
+
+	// Close must block until the in-flight sync finishes rather than returning early.
+	select {
+	case cErr := <-closeDone:
+		t.Fatalf("Close returned while in-flight sync was still running (err=%v, syncDone=%v)", cErr, syncDone.Load())
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseSync)
+	if err := <-claimErrCh; err != nil {
+		t.Fatalf("in-flight TryClaim failed: %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if !syncDone.Load() {
+		t.Fatalf("expected in-flight sync to complete before Close returned")
 	}
 }
