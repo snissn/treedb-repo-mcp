@@ -1013,7 +1013,9 @@ func TestDBCompact_EncryptedAtRest(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	t.Setenv("TREEDB_ENCRYPT_KEY_ENV", "")
+	t.Setenv("TREEDB_ENCRYPT_AT_REST", "1")
+	t.Setenv("TREEDB_ENCRYPT_KEY_FILE", keyPath)
+	t.Setenv("TREEDB_ENCRYPT_KEY_ENV", "SOME_UNUSED_ENV")
 	var out, errBuf bytes.Buffer
 	if err := execDBCompact([]string{"--db", tracesDir, "--encrypt-at-rest", "--encrypt-key-file", keyPath, "--json"}, &out, &errBuf); err != nil {
 		t.Fatalf("execDBCompact encrypted: %v (stderr=%s)", err, errBuf.String())
@@ -1024,5 +1026,24 @@ func TestDBCompact_EncryptedAtRest(t *testing.T) {
 	}
 	if sum.After.TotalBytes <= 0 {
 		t.Fatalf("expected positive after bytes, got %+v", sum.After)
+	}
+
+	// Verify inherited TREEDB_ENCRYPT_* env vars do NOT implicitly enable
+	// encryption or cause flag conflicts when compacting a plaintext DB.
+	plainDir := filepath.Join(t.TempDir(), "plain-db")
+	plainTS, err := traces.OpenTraceStore(plainDir, traces.TraceStoreOptions{EnableBM25: false})
+	if err != nil {
+		t.Fatalf("OpenTraceStore plaintext: %v", err)
+	}
+	if _, err := plainTS.WriteSpans(context.Background(), spans[:2]); err != nil {
+		t.Fatalf("WriteSpans plaintext: %v", err)
+	}
+	if err := plainTS.Close(); err != nil {
+		t.Fatalf("Close plaintext: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := execDBCompact([]string{"--db", plainDir, "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("execDBCompact plaintext with inherited TREEDB_ENCRYPT_* env failed: %v (stderr=%s)", err, errBuf.String())
 	}
 }

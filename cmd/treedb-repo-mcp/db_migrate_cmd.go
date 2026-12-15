@@ -1545,12 +1545,17 @@ func execDBCompact(args []string, stdout, stderr io.Writer) error {
 	dbPath := fs.String("db", "", "TreeDB directory (or parent store/control dir containing treedb/ or db/)")
 	maintain := fs.Bool("maintain", false, "Run full text-index maintenance + storage compaction instead of storage-only compaction")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON summary")
-	var secFlags tracesSecurityFlags
-	bindTracesSecurityFlags(fs, &secFlags)
+	// Use explicit CLI-only flags (do not inherit TREEDB_ENCRYPT_* env vars)
+	// so running `db compact` against a plaintext control/repo DB in a daemon's
+	// environment can never implicitly enable trace encryption or conflict with
+	// inherited key settings.
+	encryptAtRest := fs.Bool("encrypt-at-rest", false, "Enable AES-256-GCM encryption-at-rest for an encrypted DB (explicit CLI opt-in)")
+	encryptKeyFile := fs.String("encrypt-key-file", "", "Path to key file for --encrypt-at-rest")
+	encryptKeyEnv := fs.String("encrypt-key-env", "", "Environment variable name containing key material for --encrypt-at-rest")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	keyRing, err := resolveEncryptionKeyRing(secFlags.encryptAtRest, secFlags.encryptKeyFile, secFlags.encryptKeyEnv)
+	keyRing, err := resolveEncryptionKeyRing(*encryptAtRest, *encryptKeyFile, *encryptKeyEnv)
 	if err != nil {
 		return err
 	}
