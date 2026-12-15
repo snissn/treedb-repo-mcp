@@ -1454,4 +1454,11 @@ func TestComputeWaitlistRejectsUnfillableRequestsAndAutoEvictsOnHostResize(t *te
 	if err != nil || len(offlineInbox.Messages) != 0 {
 		t.Fatalf("expected no false eviction notice when host registry scan fails, got err=%v msgs=%+v", err, offlineInbox.Messages)
 	}
+	// Acquisition with WaitIfBusy must also propagate the registry scan error rather than
+	// falsely rejecting as unfillable against an incomplete host list.
+	if res, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-wait-scan-err", Workload: "go-build", EstMemGB: 4, WaitIfBusy: true,
+	}); err == nil || !strings.Contains(err.Error(), "missing host_id") {
+		t.Fatalf("expected strict host scan error during WaitIfBusy acquire, got err=%v res=%+v", err, res)
+	}
 }

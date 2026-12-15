@@ -1725,9 +1725,10 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 			}
 		}
 		if in.WaitIfBusy {
-			hosts := make([]ComputeHostRecord, len(candidates))
-			for i, c := range candidates {
-				hosts[i] = c.Host
+			hosts, hostsErr := s.loadComputeHostsStrictLocked()
+			if hostsErr != nil {
+				s.mu.Unlock()
+				return ComputeLeaseResult{}, hostsErr
 			}
 			feasible, infeasibleReason := s.hasStaticallyFeasibleHost(
 				hosts,
