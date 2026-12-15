@@ -164,10 +164,9 @@ function buildActivityLogURL(logFilters, state, { csv = false } = {}) {
   const q = String(state?.search || '').trim();
   if (q) sp.set('q', q);
 
+  sp.set('limit', '200');
   if (csv) {
     sp.set('format', 'csv');
-  } else {
-    sp.set('limit', '200');
   }
   const qs = sp.toString();
   return '/api/activity-log' + (qs ? '?' + qs : '');
@@ -183,6 +182,7 @@ function createViewInstance() {
   let ctxRef = null;
   let activeTab = 'kb';
   let localController = null;
+  let mountGen = 0;
   let searchTimer = null;
   let lastGlobalRepo = '';
   const cleanups = [];
@@ -838,46 +838,57 @@ function createViewInstance() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    dom.addErrorBox.hidden = true;
-    dom.addErrorBox.textContent = '';
-    dom.addSubmitBtn.disabled = true;
+    const myGen = mountGen;
+    const myDom = dom;
+    const myCtx = ctxRef;
+    myDom.addErrorBox.hidden = true;
+    myDom.addErrorBox.textContent = '';
+    myDom.addSubmitBtn.disabled = true;
 
     try {
-      await ctxRef.api.post('/api/memories/retain', {
+      await myCtx.api.post('/api/memories/retain', {
         repo,
         kind,
         title,
         linked_paths,
         body,
       });
+      if (myGen !== mountGen || dom !== myDom || !ctxRef) return;
       // Success: clear draft, close form, refresh KB
-      dom.addTitleInput.value = '';
-      dom.addPathsInput.value = '';
-      dom.addBodyInput.value = '';
+      myDom.addTitleInput.value = '';
+      myDom.addPathsInput.value = '';
+      myDom.addBodyInput.value = '';
       kbAddOpen = false;
-      dom.addForm.hidden = true;
+      myDom.addForm.hidden = true;
       ctxRef.ui.emitToast('Knowledge entry saved', 'ok');
       await fetchActiveTab(ctxRef);
     } catch (err) {
+      if (myGen !== mountGen || dom !== myDom) return;
       // Failure (including secret-scanner 400): preserve draft & show exact inline error
-      dom.addErrorBox.hidden = false;
-      dom.addErrorBox.textContent = err?.message || 'Failed to save knowledge entry';
+      myDom.addErrorBox.hidden = false;
+      myDom.addErrorBox.textContent = err?.message || 'Failed to save knowledge entry';
     } finally {
-      dom.addSubmitBtn.disabled = false;
+      if (myGen === mountGen && dom === myDom) {
+        myDom.addSubmitBtn.disabled = false;
+      }
     }
   }
 
   async function handleConsolidate(dryRun) {
     if (!dom || !ctxRef) return;
+    const myGen = mountGen;
+    const myDom = dom;
+    const myCtx = ctxRef;
     const targetRepo = kbFilters.repo || 'global';
-    dom.dryConsolidateBtn.disabled = true;
-    dom.liveConsolidateBtn.disabled = true;
+    myDom.dryConsolidateBtn.disabled = true;
+    myDom.liveConsolidateBtn.disabled = true;
     kbConsolidateError = '';
     try {
-      const res = await ctxRef.api.post('/api/memories/consolidate', {
+      const res = await myCtx.api.post('/api/memories/consolidate', {
         repo: targetRepo,
         dry_run: Boolean(dryRun),
       });
+      if (myGen !== mountGen || dom !== myDom || !ctxRef) return;
       kbConsolidateResult = { ...(res || {}), dry_run: Boolean(dryRun), _repo: targetRepo };
       renderConsolidateBanner();
       if (!dryRun) {
@@ -885,13 +896,16 @@ function createViewInstance() {
         await fetchActiveTab(ctxRef);
       }
     } catch (err) {
+      if (myGen !== mountGen || dom !== myDom) return;
       kbConsolidateResult = null;
       kbConsolidateError = err?.message || 'Consolidation failed';
       renderConsolidateBanner();
       ctxRef.ui.emitToast(kbConsolidateError, 'danger');
     } finally {
-      dom.dryConsolidateBtn.disabled = false;
-      dom.liveConsolidateBtn.disabled = false;
+      if (myGen === mountGen && dom === myDom) {
+        myDom.dryConsolidateBtn.disabled = false;
+        myDom.liveConsolidateBtn.disabled = false;
+      }
     }
   }
 
@@ -986,6 +1000,7 @@ function createViewInstance() {
   }
 
   function mount(ctx) {
+    mountGen++;
     ctxRef = ctx;
     const { el, clearAndAppend, pauseAutoRefreshWhileEditing } = ctx.ui;
 
@@ -1356,6 +1371,7 @@ function createViewInstance() {
   }
 
   function unmount() {
+    mountGen++;
     abortInFlight();
     if (searchTimer) {
       clearTimeout(searchTimer);
