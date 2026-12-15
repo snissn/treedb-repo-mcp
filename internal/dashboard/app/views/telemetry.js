@@ -1344,11 +1344,6 @@ function renderTracesTab(ctx) {
         el('strong', { class: 'trace-kpi-val tabular' }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
       ),
     ));
-  } else if (st.rollupsError) {
-    nodes.push(el('div', { class: 'inline-error-banner', role: 'alert' },
-      el('span', null, `Trace rollups unavailable: ${st.rollupsError}`),
-      el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'retry-traces' } }, 'Retry'),
-    ));
   }
 
   // Clickable Error Groups strip
@@ -1555,14 +1550,14 @@ async function loadCoreBatch(ctx, signal) {
       st.coreKey = evScope;
     }
     st.coreError = st.eventsError || st.dashError || '';
-    renderActiveTab(ctx);
+    renderActiveTab(st.ctx || ctx);
   } catch (err) {
     if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.coreReqGen) return;
     const msg = err?.message || 'Failed to load telemetry';
     st.coreError = msg;
     st.eventsError = msg;
     st.dashError = msg;
-    renderActiveTab(ctx);
+    renderActiveTab(st.ctx || ctx);
   }
 }
 
