@@ -26,6 +26,13 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 )
 
+const (
+	// piHeartbeatFreshWindow bounds how recent a Pi session file's mtime or last
+	// event timestamp must be to emit a live presence heartbeat on /api/agents/heartbeat.
+	// Older archived sessions still ship OTLP spans without appearing actively working.
+	piHeartbeatFreshWindow = 15 * time.Minute
+)
+
 // PiTailerOptions configures the incremental Pi v3 session JSONL tailer.
 type PiTailerOptions struct {
 	SessionsDir       string
@@ -62,6 +69,8 @@ type piCursor struct {
 	TokenOutputTotal    int64  `json:"token_output_total,omitempty"`
 	TokenCacheRead      int64  `json:"token_cache_read,omitempty"`
 	HeartbeatPending    bool   `json:"heartbeat_pending,omitempty"`
+	PendingStatus       string `json:"pending_status,omitempty"`
+	PendingLastTool     string `json:"pending_last_tool,omitempty"`
 }
 
 func (c piCursor) toFileCursor() FileCursor {
@@ -174,6 +183,10 @@ func (cs *piCursorStore) Load() error {
 				pc.TokenCacheRead, fErr = jsoncodec.Int64(fv, fdt)
 			case "heartbeat_pending":
 				pc.HeartbeatPending, fErr = jsoncodec.Bool(fv, fdt)
+			case "pending_status":
+				pc.PendingStatus, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "pending_last_tool":
+				pc.PendingLastTool, fErr = jsoncodec.String(fv, fdt, &scratch)
 			}
 			return fErr
 		}); err != nil {
@@ -256,16 +269,18 @@ func (cs *piCursorStore) Set(key string, pc piCursor) {
 // to POST <endpoint>/v1/traces, and syncs non-fatal presence heartbeats to
 // POST <endpoint>/api/agents/heartbeat.
 type PiTailer struct {
-	sessionsDir       string
-	endpoint          string
-	host              string
-	batchSize         int
-	maxLineBytes      int
-	maxPayloadBytes   int
-	client            *http.Client
-	cursors           *piCursorStore
-	logf              func(format string, args ...any)
-	presenceWarnEvery time.Duration
+	sessionsDir          string
+	endpoint             string
+	host                 string
+	batchSize            int
+	maxLineBytes         int
+	maxPayloadBytes      int
+	client               *http.Client
+	cursors              *piCursorStore
+	logf                 func(format string, args ...any)
+	presenceWarnEvery    time.Duration
+	heartbeatFreshWindow time.Duration
+	nowFn                func() time.Time
 
 	warnMu           sync.Mutex
 	lastPresenceWarn time.Time
@@ -316,17 +331,19 @@ func NewPiTailer(opts PiTailerOptions) (*PiTailer, error) {
 		return nil, err
 	}
 	return &PiTailer{
-		sessionsDir:       sessionsDir,
-		endpoint:          endpoint,
-		host:              host,
-		batchSize:         batchSize,
-		maxLineBytes:      maxLine,
-		maxPayloadBytes:   maxPayload,
-		client:            hc,
-		cursors:           cs,
-		logf:              opts.Logf,
-		presenceWarnEvery: warnEvery,
-		repoCache:         make(map[string]string, 16),
+		sessionsDir:          sessionsDir,
+		endpoint:             endpoint,
+		host:                 host,
+		batchSize:            batchSize,
+		maxLineBytes:         maxLine,
+		maxPayloadBytes:      maxPayload,
+		client:               hc,
+		cursors:              cs,
+		logf:                 opts.Logf,
+		presenceWarnEvery:    warnEvery,
+		heartbeatFreshWindow: piHeartbeatFreshWindow,
+		nowFn:                time.Now,
+		repoCache:            make(map[string]string, 16),
 	}, nil
 }
 
@@ -395,6 +412,20 @@ func (t *PiTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 		}
 		name := d.Name()
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".jsonl") {
+			return nil
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				return nil
+			}
+			if firstWalkErr == nil {
+				firstWalkErr = fmt.Errorf("traces: stat pi session file %s: %w", path, statErr)
+			}
+			t.logWarn("pi tailer stat error (%s): %v", path, statErr)
+			return nil
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		paths = append(paths, path)
@@ -499,6 +530,14 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		sessionID = fallbackSessionID
 	}
 
+	initStatus := "working"
+	initLastTool := ""
+	if cur.HeartbeatPending {
+		if cur.PendingStatus != "" {
+			initStatus = cur.PendingStatus
+		}
+		initLastTool = cur.PendingLastTool
+	}
 	pres := piPresenceState{
 		SessionID:           sessionID,
 		CWD:                 cur.CWD,
@@ -507,7 +546,8 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		ActiveRepo:          cur.ActiveRepo,
 		Model:               cur.Model,
 		Provider:            cur.Provider,
-		Status:              "working",
+		LastTool:            initLastTool,
+		Status:              initStatus,
 	}
 	var (
 		deltaInput        int64
@@ -652,6 +692,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		pres.Model = ""
 		pres.Provider = ""
 		pres.LastTool = ""
+		pres.Status = "working"
 	}, func(lineOffset int64, line []byte) error {
 		if pendingAckOffset {
 			ackedCur = commitAckedMeta(ackedCur, lineOffset)
@@ -866,25 +907,57 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	newCur.TokenOutputTotal = pres.OutputTokens
 	newCur.TokenCacheRead = pres.CacheReadTokens
 	newCur.HeartbeatPending = cur.HeartbeatPending && !scanRes.Rotated
+	if newCur.HeartbeatPending {
+		newCur.PendingStatus = cur.PendingStatus
+		newCur.PendingLastTool = cur.PendingLastTool
+	}
 
 	needHeartbeat := scanRes.LinesRead > 0 || newCur.HeartbeatPending
 	if needHeartbeat && pres.SessionID != "" {
-		agentID := piAgentID(pres.SessionID)
-		if pres.DisplayName == "" {
-			pres.DisplayName = agentID
-		}
-		if err := t.postPresenceHeartbeat(ctx, pres.SessionID, agentID, pres); err != nil {
-			newCur.HeartbeatPending = true
-			t.logPresenceWarn("non-fatal pi presence heartbeat error (%s): %v", pres.SessionID, err)
-		} else {
+		if !t.isRecentActivity(scanRes.Cursor.ModTimeNs, prevStepNs) {
 			newCur.HeartbeatPending = false
-			stats.PresenceSent++
+			newCur.PendingStatus = ""
+			newCur.PendingLastTool = ""
+		} else {
+			agentID := piAgentID(pres.SessionID)
+			if pres.DisplayName == "" {
+				pres.DisplayName = agentID
+			}
+			if err := t.postPresenceHeartbeat(ctx, pres.SessionID, agentID, pres); err != nil {
+				newCur.HeartbeatPending = true
+				newCur.PendingStatus = pres.Status
+				newCur.PendingLastTool = pres.LastTool
+				t.logPresenceWarn("non-fatal pi presence heartbeat error (%s): %v", pres.SessionID, err)
+			} else {
+				newCur.HeartbeatPending = false
+				newCur.PendingStatus = ""
+				newCur.PendingLastTool = ""
+				stats.PresenceSent++
+			}
 		}
 	}
 	changed := scanRes.LinesRead > 0 || scanRes.BytesRead > 0 || scanRes.Rotated ||
 		newCur.Offset != cur.Offset || newCur.Inode != cur.Inode ||
-		newCur.HeartbeatPending != cur.HeartbeatPending
+		newCur.HeartbeatPending != cur.HeartbeatPending ||
+		newCur.PendingStatus != cur.PendingStatus ||
+		newCur.PendingLastTool != cur.PendingLastTool
 	return stats, newCur, changed, nil
+}
+
+func (t *PiTailer) now() time.Time {
+	if t != nil && t.nowFn != nil {
+		return t.nowFn()
+	}
+	return time.Now()
+}
+
+func (t *PiTailer) isRecentActivity(modTimeNs, lastEventNs int64) bool {
+	window := piHeartbeatFreshWindow
+	if t != nil && t.heartbeatFreshWindow > 0 {
+		window = t.heartbeatFreshWindow
+	}
+	cutoffNs := t.now().Add(-window).UnixNano()
+	return modTimeNs >= cutoffNs || lastEventNs >= cutoffNs
 }
 
 // scanPiCompleteLines mirrors scanCompleteLines while strictly enforcing maxLineBytes

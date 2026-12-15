@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -839,5 +840,214 @@ func TestPiTailer_UUIDv7DistinctAgentIDsSymlinkRootHeartbeatAndSaveRetryAndMaxLi
 	}
 	if fi, err := os.Stat(cursorPath); err != nil || fi.IsDir() {
 		t.Fatalf("expected pending dirty cursor Save() retried and persisted to regular file %s: err=%v", cursorPath, err)
+	}
+}
+
+func TestPiTailer_HeartbeatRetryPreservesFailedStatusAndLastTool(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-eeee-7000-8000-000000000011"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	now := time.Now().UTC()
+	ts0 := now.Add(-10 * time.Second).Format(time.RFC3339)
+	ts1 := now.Add(-5 * time.Second).Format(time.RFC3339)
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"` + ts0 + `","cwd":"/Users/alice/dev/tree-db/treedb-repo-mcp"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"` + ts1 + `","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"error","errorMessage":"tool crash","durationMs":1200,"usage":{"input":50,"output":10},"content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"cmd":"go test"}}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		failHB     atomic.Bool
+		mu         sync.Mutex
+		heartbeats []map[string]any
+	)
+	failHB.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/agents/heartbeat" {
+			if failHB.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				mu.Lock()
+				heartbeats = append(heartbeats, m)
+				mu.Unlock()
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer1, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer(1): %v", err)
+	}
+	if _, err := tailer1.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(1): %v", err)
+	}
+
+	// Verify pending status & last_tool were persisted on disk.
+	cs := newPiCursorStore(cursorFile)
+	if err := cs.Load(); err != nil {
+		t.Fatalf("Load(1): %v", err)
+	}
+	cur, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl")
+	if !ok || !cur.HeartbeatPending || cur.PendingStatus != "failed" || cur.PendingLastTool != "bash" {
+		t.Fatalf("expected persisted pending heartbeat state (failed/bash), got ok=%v cur=%+v", ok, cur)
+	}
+
+	// Restart tailer from cursor file and allow heartbeat to succeed with 0 new file bytes.
+	failHB.Store(false)
+	tailer2, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer(2): %v", err)
+	}
+	stats2, err := tailer2.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+	if stats2.LinesRead != 0 || stats2.PresenceSent != 1 {
+		t.Fatalf("expected 0 lines read and 1 retried heartbeat, got %+v", stats2)
+	}
+
+	mu.Lock()
+	if len(heartbeats) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 retried heartbeat, got %d", len(heartbeats))
+	}
+	hb := heartbeats[0]
+	mu.Unlock()
+	if got := hb["status"]; got != "failed" {
+		t.Fatalf("retried heartbeat status = %v, want failed", got)
+	}
+	if got := hb["last_tool"]; got != "bash" {
+		t.Fatalf("retried heartbeat last_tool = %v, want bash", got)
+	}
+
+	// Verify pending fields cleared after successful retry.
+	cs2 := newPiCursorStore(cursorFile)
+	if err := cs2.Load(); err != nil {
+		t.Fatalf("Load(2): %v", err)
+	}
+	cur2, _ := cs2.Get("2026-12-15_" + sessionID + ".jsonl")
+	if cur2.HeartbeatPending || cur2.PendingStatus != "" || cur2.PendingLastTool != "" {
+		t.Fatalf("expected pending heartbeat fields cleared after retry, got %+v", cur2)
+	}
+}
+
+func TestPiTailer_HistoricalArchivedSessionShipsTracesWithoutHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-ffff-7000-8000-000000000022"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	fixedNow := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	twoHoursAgo := fixedNow.Add(-2 * time.Hour)
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"` + twoHoursAgo.Format(time.RFC3339) + `","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"` + twoHoursAgo.Add(2*time.Second).Format(time.RFC3339) + `","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":500,"usage":{"input":100,"output":25,"cacheRead":400},"content":[{"type":"text","text":"archived turn"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sessionPath, twoHoursAgo, twoHoursAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	var tracePosts, hbPosts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.URL.Path {
+		case "/v1/traces":
+			tracePosts.Add(1)
+		case "/api/agents/heartbeat":
+			hbPosts.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	tailer.nowFn = func() time.Time { return fixedNow }
+
+	stats, err := tailer.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if stats.SpansShipped != 1 || tracePosts.Load() != 1 {
+		t.Fatalf("expected archived session to ship OTLP span, got stats=%+v tracePosts=%d", stats, tracePosts.Load())
+	}
+	if stats.PresenceSent != 0 || hbPosts.Load() != 0 {
+		t.Fatalf("expected 0 heartbeats for 2-hour-old archived session, got stats=%+v hbPosts=%d", stats, hbPosts.Load())
+	}
+}
+
+func TestPiTailer_SkipsNonRegularFIFOWithoutBlocking(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+
+	// Create a named pipe (FIFO) and a symlink pointing to it; opening either would block forever.
+	fifoPath := filepath.Join(sessionsDir, "blocking-pipe.jsonl")
+	if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
+		t.Skipf("mkfifo unsupported on this platform: %v", err)
+	}
+	if err := os.Symlink(fifoPath, filepath.Join(sessionsDir, "link-to-pipe.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also place one valid regular session file to ensure normal files still process.
+	sessionID := "01a27b31-1234-7000-8000-000000000033"
+	validPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T19:55:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T19:55:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":200,"usage":{"input":20,"output":5},"content":[{"type":"text","text":"regular file"}]}}` + "\n"
+	if err := os.WriteFile(validPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+
+	stats, err := tailer.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if stats.FilesScanned != 1 || stats.SpansShipped != 1 {
+		t.Fatalf("expected only the 1 regular .jsonl file scanned (FIFOs skipped), got %+v", stats)
 	}
 }
