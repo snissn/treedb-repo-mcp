@@ -481,7 +481,7 @@ function renderCallsTab(ctx) {
         }, 'Export CSV'),
       ),
     ),
-    el('div', { class: 'form-row telemetry-filter-bar' },
+    el('form', { class: 'form-row telemetry-filter-bar', onSubmit: (ev) => ev.preventDefault() },
       el('input', {
         type: 'text',
         placeholder: 'Tool (e.g. search_code)',
@@ -1043,7 +1043,7 @@ function renderSessionsTab(ctx) {
         ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'clear-sessions-filters' } }, 'Clear filters')
         : null,
     ),
-    el('div', { class: 'form-row telemetry-filter-bar' },
+    el('form', { class: 'form-row telemetry-filter-bar', onSubmit: (ev) => ev.preventDefault() },
       el('input', {
         type: 'text',
         placeholder: 'Client (e.g. claude-code)',
@@ -1313,37 +1313,44 @@ function renderTracesTab(ctx) {
     ));
   }
 
-  // Compact Trace KPI Strip from /api/traces/rollups
-  const roll = st.rollupsData || {};
-  nodes.push(el('div', { class: 'trace-kpi-strip' },
-    el('div', { class: 'trace-kpi-item' },
-      el('span', { class: 'kpi-label' }, 'Traces'),
-      el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_traces || 0)),
-    ),
-    el('div', { class: 'trace-kpi-item' },
-      el('span', { class: 'kpi-label' }, 'Spans'),
-      el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_spans || 0)),
-    ),
-    el('div', { class: 'trace-kpi-item' },
-      el('span', { class: 'kpi-label' }, 'Error Spans'),
-      el('strong', { class: `trace-kpi-val tabular${Number(roll.error_spans || 0) > 0 ? ' text-danger' : ''}` }, String(roll.error_spans || 0)),
-    ),
-    el('div', { class: 'trace-kpi-item' },
-      el('span', { class: 'kpi-label' }, 'P50 / P95'),
-      el('strong', { class: 'trace-kpi-val tabular' }, `${fmtDur(roll.p50_latency_ms)} / ${fmtDur(roll.p95_latency_ms)}`),
-    ),
-    el('div', { class: 'trace-kpi-item' },
-      el('span', { class: 'kpi-label' }, 'Tokens (In / Out)'),
-      el('strong', { class: 'trace-kpi-val tabular' }, `${fmtTokens(roll.input_tokens)} / ${fmtTokens(roll.output_tokens)}`),
-    ),
-    el('div', { class: 'trace-kpi-item' },
-      el('span', { class: 'kpi-label' }, 'Cache Hit / Cost'),
-      el('strong', { class: 'trace-kpi-val tabular' }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
-    ),
-  ));
+  // Compact Trace KPI Strip from /api/traces/rollups (strictly scoped to current query)
+  const roll = hasRollupsForScope ? st.rollupsData : null;
+  if (roll) {
+    nodes.push(el('div', { class: 'trace-kpi-strip' },
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Traces'),
+        el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_traces || 0)),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Spans'),
+        el('strong', { class: 'trace-kpi-val tabular' }, String(roll.total_spans || 0)),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Error Spans'),
+        el('strong', { class: `trace-kpi-val tabular${Number(roll.error_spans || 0) > 0 ? ' text-danger' : ''}` }, String(roll.error_spans || 0)),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'P50 / P95'),
+        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtDur(roll.p50_latency_ms)} / ${fmtDur(roll.p95_latency_ms)}`),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Tokens (In / Out)'),
+        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtTokens(roll.input_tokens)} / ${fmtTokens(roll.output_tokens)}`),
+      ),
+      el('div', { class: 'trace-kpi-item' },
+        el('span', { class: 'kpi-label' }, 'Cache Hit / Cost'),
+        el('strong', { class: 'trace-kpi-val tabular' }, `${fmtPct(roll.cache_hit_pct)} · ${fmtCost(roll.cost_usd)}`),
+      ),
+    ));
+  } else if (st.rollupsError) {
+    nodes.push(el('div', { class: 'inline-error-banner', role: 'alert' },
+      el('span', null, `Trace rollups unavailable: ${st.rollupsError}`),
+      el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'retry-traces' } }, 'Retry'),
+    ));
+  }
 
   // Clickable Error Groups strip
-  const topErrors = Array.isArray(roll.top_errors) ? roll.top_errors : [];
+  const topErrors = Array.isArray(roll?.top_errors) ? roll.top_errors : [];
   if (topErrors.length > 0) {
     nodes.push(el('div', { class: 'trace-errors-strip' },
       el('span', { class: 'kpi-label' }, 'Top Errors:'),
@@ -1373,7 +1380,7 @@ function renderTracesTab(ctx) {
         ? el('button', { type: 'button', class: 'btn btn-ghost btn-sm', dataset: { action: 'clear-traces-filters' } }, 'Clear filters')
         : null,
     ),
-    el('div', { class: 'form-row telemetry-filter-bar' },
+    el('form', { class: 'form-row telemetry-filter-bar', onSubmit: (ev) => ev.preventDefault() },
       el('input', {
         type: 'text',
         placeholder: 'Client',
