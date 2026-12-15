@@ -1610,4 +1610,95 @@ func TestRunSetupPiClient(t *testing.T) {
 			t.Fatalf("expected hidden server allowlist preserved without adding defaults, got %#v", entry3["toolExposure"])
 		}
 	})
+
+	t.Run("preserve_tool_exposure_pattern_order_for_treedb_and_unrelated_servers", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mcpPath := filepath.Join(piDir, "mcp.json")
+
+		// Both servers have overlapping wildcard rules where first-match wins:
+		// "*" sorts alphabetically before "memory_*" and "delete_*", so map-based
+		// serialization would invert semantics.
+		orderedCfg := `{
+  "mcpServers": {
+    "other": {
+      "url": "http://other.local/mcp",
+      "toolExposure": {
+        "delete_*": "hidden",
+        "*": "direct"
+      }
+    },
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "exposure": "codemode",
+      "toolExposure": {
+        "memory_*": "hidden",
+        "*": "codemode"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(orderedCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("setup rerun with ordered toolExposure failed: %v", err)
+		}
+
+		raw, err := os.ReadFile(mcpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Parse into orderedJSONObject to verify exact key order on BOTH servers.
+		doc, err := decodeOrderedJSONObject(raw)
+		if err != nil {
+			t.Fatalf("decodeOrderedJSONObject: %v\n%s", err, string(raw))
+		}
+		serversRaw, _ := doc.get("mcpServers")
+		servers := serversRaw.(*orderedJSONObject)
+
+		otherRaw, _ := servers.get("other")
+		otherTE := func() *orderedJSONObject {
+			v, _ := otherRaw.(*orderedJSONObject).get("toolExposure")
+			return v.(*orderedJSONObject)
+		}()
+		if len(otherTE.fields) != 2 ||
+			otherTE.fields[0].Key != "delete_*" || otherTE.fields[0].Value != "hidden" ||
+			otherTE.fields[1].Key != "*" || otherTE.fields[1].Value != "direct" {
+			t.Fatalf("unrelated server toolExposure order/contents corrupted: %#v\nraw:\n%s", otherTE.fields, string(raw))
+		}
+
+		treedbRaw, _ := servers.get("treedb")
+		treedbTE := func() *orderedJSONObject {
+			v, _ := treedbRaw.(*orderedJSONObject).get("toolExposure")
+			return v.(*orderedJSONObject)
+		}()
+		if len(treedbTE.fields) != 2 ||
+			treedbTE.fields[0].Key != "memory_*" || treedbTE.fields[0].Value != "hidden" ||
+			treedbTE.fields[1].Key != "*" || treedbTE.fields[1].Value != "codemode" {
+			t.Fatalf("treedb toolExposure order/contents corrupted (expected no defaults overriding *): %#v\nraw:\n%s", treedbTE.fields, string(raw))
+		}
+
+		// Also verify raw JSON text ordering directly (independent of decodeOrderedJSONObject).
+		rawStr := string(raw)
+		idxDelete := strings.Index(rawStr, `"delete_*"`)
+		idxOtherStar := strings.Index(rawStr[idxDelete:], `"*"`)
+		if idxDelete < 0 || idxOtherStar < 0 {
+			t.Fatalf("expected delete_* before * in raw mcp.json:\n%s", rawStr)
+		}
+		idxMem := strings.Index(rawStr, `"memory_*"`)
+		idxTreedbStar := strings.Index(rawStr[idxMem:], `"*"`)
+		if idxMem < 0 || idxTreedbStar < 0 {
+			t.Fatalf("expected memory_* before * in raw mcp.json:\n%s", rawStr)
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/buger/jsonparser"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/skills"
@@ -220,8 +222,8 @@ func runSetup(args []string) error {
 		case "pi":
 			piDir := resolvePiAgentDir(home)
 			p := filepath.Join(piDir, "mcp.json")
-			entry := piMCPEntry(home, url, regArg)
-			if err := upsertJSONMCPServerWith(p, "treedb", entry, mergePiMCPServerEntry, *dryRun); err != nil {
+			entry := piMCPEntryOrdered(home, url, regArg)
+			if err := upsertOrderedJSONMCPServer(p, "treedb", entry, mergePiMCPServerEntry, *dryRun); err != nil {
 				return err
 			}
 			if !*noDirective {
@@ -354,17 +356,25 @@ func resolveTreeDBBinaryPathWith(home string, execFn func() (string, error)) str
 	return "~/.local/bin/treedb-repo-mcp"
 }
 
+var piDefaultDirectTools = []string{
+	"batch_query",
+	"find_symbol",
+	"search_code",
+	"code_graph",
+	"memory_pack",
+}
+
+const piServerDescription = "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination."
+
 func piMCPEntry(home, httpURL, cfgPath string) map[string]any {
+	te := make(map[string]string, len(piDefaultDirectTools))
+	for _, tool := range piDefaultDirectTools {
+		te[tool] = "direct"
+	}
 	entry := map[string]any{
-		"exposure":    "codemode",
-		"description": "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination.",
-		"toolExposure": map[string]string{
-			"batch_query": "direct",
-			"find_symbol": "direct",
-			"search_code": "direct",
-			"code_graph":  "direct",
-			"memory_pack": "direct",
-		},
+		"exposure":     "codemode",
+		"description":  piServerDescription,
+		"toolExposure": te,
 	}
 	if u := strings.TrimSpace(httpURL); u != "" {
 		entry["url"] = u
@@ -373,6 +383,159 @@ func piMCPEntry(home, httpURL, cfgPath string) map[string]any {
 	entry["command"] = resolveTreeDBBinaryPath(home)
 	entry["args"] = []string{"mcp", "--config", cfgPath}
 	return entry
+}
+
+func piMCPEntryOrdered(home, httpURL, cfgPath string) *orderedJSONObject {
+	entry := &orderedJSONObject{}
+	if u := strings.TrimSpace(httpURL); u != "" {
+		entry.set("url", u)
+	} else {
+		entry.set("command", resolveTreeDBBinaryPath(home))
+		entry.set("args", []string{"mcp", "--config", cfgPath})
+	}
+	entry.set("exposure", "codemode")
+	entry.set("description", piServerDescription)
+	te := &orderedJSONObject{}
+	for _, tool := range piDefaultDirectTools {
+		te.set(tool, "direct")
+	}
+	entry.set("toolExposure", te)
+	return entry
+}
+
+type orderedJSONField struct {
+	Key   string
+	Value any
+}
+
+type orderedJSONObject struct {
+	fields []orderedJSONField
+}
+
+func (o *orderedJSONObject) clone() *orderedJSONObject {
+	if o == nil {
+		return &orderedJSONObject{}
+	}
+	cp := make([]orderedJSONField, len(o.fields))
+	copy(cp, o.fields)
+	return &orderedJSONObject{fields: cp}
+}
+
+func (o *orderedJSONObject) get(key string) (any, bool) {
+	if o == nil {
+		return nil, false
+	}
+	for _, f := range o.fields {
+		if f.Key == key {
+			return f.Value, true
+		}
+	}
+	return nil, false
+}
+
+func (o *orderedJSONObject) set(key string, val any) {
+	for i := range o.fields {
+		if o.fields[i].Key == key {
+			o.fields[i].Value = val
+			return
+		}
+	}
+	o.fields = append(o.fields, orderedJSONField{Key: key, Value: val})
+}
+
+func (o *orderedJSONObject) delete(key string) {
+	for i := 0; i < len(o.fields); {
+		if o.fields[i].Key == key {
+			o.fields = append(o.fields[:i], o.fields[i+1:]...)
+			continue
+		}
+		i++
+	}
+}
+
+func (o *orderedJSONObject) MarshalJSON() ([]byte, error) {
+	if o == nil {
+		return []byte("null"), nil
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, f := range o.fields {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kBytes, err := jsoncodec.Marshal(f.Key)
+		if err != nil {
+			return nil, err
+		}
+		vBytes, err := jsoncodec.Marshal(f.Value)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(kBytes)
+		buf.WriteByte(':')
+		buf.Write(vBytes)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+func decodeOrderedJSONObject(data []byte) (*orderedJSONObject, error) {
+	trimmed := bytes.TrimSpace(data)
+	if !jsoncodec.Valid(trimmed) {
+		return nil, jsoncodec.ErrInvalidJSON
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return &orderedJSONObject{}, nil
+	}
+	return parseOrderedJSONObject(trimmed)
+}
+
+func parseOrderedJSONObject(data []byte) (*orderedJSONObject, error) {
+	obj := &orderedJSONObject{}
+	var scratch []byte
+	err := jsoncodec.DecodeObject(data, func(key, value []byte, dt jsonparser.ValueType) error {
+		v, err := parseOrderedJSONValue(value, dt, &scratch)
+		if err != nil {
+			return err
+		}
+		obj.set(string(key), v)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+func parseOrderedJSONValue(value []byte, dt jsonparser.ValueType, scratch *[]byte) (any, error) {
+	switch dt {
+	case jsonparser.Object:
+		return parseOrderedJSONObject(value)
+	case jsonparser.Array:
+		out := make([]any, 0)
+		err := jsoncodec.DecodeArray(value, func(elem []byte, elemType jsonparser.ValueType) error {
+			v, err := parseOrderedJSONValue(elem, elemType, scratch)
+			if err != nil {
+				return err
+			}
+			out = append(out, v)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	case jsonparser.String:
+		return jsoncodec.String(value, dt, scratch)
+	case jsonparser.Boolean:
+		return jsoncodec.Bool(value, dt)
+	case jsonparser.Null:
+		return nil, nil
+	case jsonparser.Number:
+		return jsoncodec.RawValue(value, dt), nil
+	default:
+		return nil, fmt.Errorf("%w: unexpected JSON type %s", jsoncodec.ErrInvalidJSON, dt)
+	}
 }
 
 var piHTTPAuthKeys = []string{
@@ -464,100 +627,138 @@ func matchesPiToolPattern(pattern, name string) bool {
 	return pi == len(pattern)
 }
 
-func mergePiToolExposure(existingRaw, desiredRaw any) map[string]any {
-	out := map[string]any{}
-	var hiddenPatterns []string
-	switch existing := existingRaw.(type) {
-	case map[string]any:
-		for k, v := range existing {
-			out[k] = v
-			if isPiHiddenValue(v) {
-				hiddenPatterns = append(hiddenPatterns, k)
-			}
-		}
-	case map[string]string:
-		for k, v := range existing {
-			out[k] = v
-			if strings.EqualFold(strings.TrimSpace(v), "hidden") {
-				hiddenPatterns = append(hiddenPatterns, k)
-			}
-		}
+func mergePiToolExposure(existing, desired *orderedJSONObject) *orderedJSONObject {
+	out := existing.clone()
+	if desired == nil {
+		return out
 	}
-
-	addDesired := func(k string, v any) {
-		if _, exists := out[k]; exists {
-			return
-		}
-		for _, pat := range hiddenPatterns {
-			if matchesPiToolPattern(pat, k) {
-				return
+	for _, df := range desired.fields {
+		matched := false
+		for _, ef := range out.fields {
+			if matchesPiToolPattern(ef.Key, df.Key) {
+				matched = true
+				break
 			}
 		}
-		out[k] = v
-	}
-
-	switch desired := desiredRaw.(type) {
-	case map[string]string:
-		for k, v := range desired {
-			addDesired(k, v)
-		}
-	case map[string]any:
-		for k, v := range desired {
-			addDesired(k, v)
+		if !matched {
+			out.set(df.Key, df.Value)
 		}
 	}
 	return out
 }
 
-func mergePiMCPServerEntry(existing, desired map[string]any) map[string]any {
-	merged := make(map[string]any, len(existing)+len(desired))
-	for k, v := range existing {
-		merged[k] = v
+func mergePiMCPServerEntry(existing, desired *orderedJSONObject) *orderedJSONObject {
+	merged := existing.clone()
+	if desired == nil {
+		return merged
 	}
 
-	desiredURL, _ := desired["url"].(string)
+	desiredURLRaw, _ := desired.get("url")
+	desiredURL, _ := desiredURLRaw.(string)
 	desiredURL = strings.TrimSpace(desiredURL)
 	if desiredURL != "" {
 		for _, k := range piStdioTransportKeys {
-			delete(merged, k)
+			merged.delete(k)
 		}
-		if t, ok := merged["type"].(string); ok && strings.EqualFold(strings.TrimSpace(t), "stdio") {
-			delete(merged, "type")
+		if typeRaw, ok := merged.get("type"); ok {
+			if t, ok := typeRaw.(string); ok && strings.EqualFold(strings.TrimSpace(t), "stdio") {
+				merged.delete("type")
+			}
 		}
-		existingURL, _ := existing["url"].(string)
+		existingURLRaw, _ := existing.get("url")
+		existingURL, _ := existingURLRaw.(string)
 		if !sameMCPHTTPURL(existingURL, desiredURL) {
 			for _, k := range piHTTPAuthKeys {
-				delete(merged, k)
+				merged.delete(k)
 			}
 		}
 	} else {
-		delete(merged, "url")
+		merged.delete("url")
 		for _, k := range piHTTPAuthKeys {
-			delete(merged, k)
+			merged.delete(k)
 		}
-		if t, ok := merged["type"].(string); ok {
-			switch strings.ToLower(strings.TrimSpace(t)) {
-			case "http", "streamable-http", "streamable_http", "sse":
-				delete(merged, "type")
+		if typeRaw, ok := merged.get("type"); ok {
+			if t, ok := typeRaw.(string); ok {
+				switch strings.ToLower(strings.TrimSpace(t)) {
+				case "http", "streamable-http", "streamable_http", "sse":
+					merged.delete("type")
+				}
 			}
 		}
 	}
 
-	existingHidden := isPiHiddenValue(existing["exposure"])
-	for k, v := range desired {
-		if k == "exposure" && existingHidden {
+	existingExposure, _ := existing.get("exposure")
+	existingHidden := isPiHiddenValue(existingExposure)
+	for _, f := range desired.fields {
+		if f.Key == "exposure" && existingHidden {
 			continue
 		}
-		if k == "toolExposure" {
+		if f.Key == "toolExposure" {
 			if existingHidden {
 				continue
 			}
-			merged[k] = mergePiToolExposure(existing["toolExposure"], v)
+			var existingTE *orderedJSONObject
+			if rawTE, ok := existing.get("toolExposure"); ok {
+				existingTE, _ = rawTE.(*orderedJSONObject)
+			}
+			desiredTE, _ := f.Value.(*orderedJSONObject)
+			merged.set(f.Key, mergePiToolExposure(existingTE, desiredTE))
 			continue
 		}
-		merged[k] = v
+		merged.set(f.Key, f.Value)
 	}
 	return merged
+}
+
+func upsertOrderedJSONMCPServer(path, serverName string, desired *orderedJSONObject, mergeFn func(existing, desired *orderedJSONObject) *orderedJSONObject, dryRun bool) error {
+	if dryRun {
+		fmt.Printf("[dry-run] upsert mcpServers.%s in %s\n", serverName, path)
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	root := &orderedJSONObject{}
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		parsed, err := decodeOrderedJSONObject(raw)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		if parsed != nil {
+			root = parsed
+		}
+	}
+	var servers *orderedJSONObject
+	if existingServers, ok := root.get("mcpServers"); ok {
+		servers, _ = existingServers.(*orderedJSONObject)
+	}
+	if servers == nil {
+		servers = &orderedJSONObject{}
+		root.set("mcpServers", servers)
+	}
+	if mergeFn != nil {
+		var existing *orderedJSONObject
+		if prev, ok := servers.get(serverName); ok {
+			existing, _ = prev.(*orderedJSONObject)
+		}
+		servers.set(serverName, mergeFn(existing, desired))
+	} else {
+		servers.set(serverName, desired)
+	}
+	out, err := jsoncodec.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("  updated %s (mcpServers.%s)\n", path, serverName)
+	return nil
 }
 
 func jsonMCPEntry(httpURL, cfgPath string, claudeHTTPType bool) map[string]any {
@@ -575,10 +776,6 @@ func jsonMCPEntry(httpURL, cfgPath string, claudeHTTPType bool) map[string]any {
 }
 
 func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun bool) error {
-	return upsertJSONMCPServerWith(path, serverName, entry, nil, dryRun)
-}
-
-func upsertJSONMCPServerWith(path, serverName string, entry map[string]any, mergeFn func(existing, desired map[string]any) map[string]any, dryRun bool) error {
 	if dryRun {
 		fmt.Printf("[dry-run] upsert mcpServers.%s in %s\n", serverName, path)
 		return nil
@@ -605,12 +802,7 @@ func upsertJSONMCPServerWith(path, serverName string, entry map[string]any, merg
 		servers = map[string]any{}
 		root["mcpServers"] = servers
 	}
-	if mergeFn != nil {
-		existing, _ := servers[serverName].(map[string]any)
-		servers[serverName] = mergeFn(existing, entry)
-	} else {
-		servers[serverName] = entry
-	}
+	servers[serverName] = entry
 	out, err := jsoncodec.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err
