@@ -402,13 +402,13 @@ test("extension wires SSE push bridge into pi.sendMessage, respects --treedb-no-
   }
 });
 
-test("TreeDBPushBridge drains >50 missed messages via onReconnectCatchUp, holds cursor on uncaught 50-cap burst, and blocks credentialed plaintext remote HTTP", async () => {
-  // 1. CWE-319: credentialed remote plaintext HTTP SSE refuses to connect cleanly.
+test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, onMessage retry, W3C EOF discard, AbortSignal stop, live >50 advance, and CWE-319/CWE-201 guards", async () => {
+  // 1. CWE-319: custom operator header on remote plaintext HTTP SSE refuses to connect cleanly.
   const unsafeBridge = new TreeDBPushBridge({
     httpBaseUrl: "http://192.168.0.185:7337",
     agentId: "pi-demo",
     sessionId: "sess-1",
-    headers: { Authorization: "Bearer secret" },
+    headers: { "X-Custom-Secret": "secret" },
     onMessage: () => {},
   });
   unsafeBridge.start();
@@ -416,16 +416,64 @@ test("TreeDBPushBridge drains >50 missed messages via onReconnectCatchUp, holds 
   assert.match(unsafeBridge.getStatus().lastError ?? "", /plaintext remote HTTP/i);
   await unsafeBridge.stop();
 
-  // 2. Reconnect catch-up drains 60 missed messages (>50 SSE server cap) in order and advances after_id to msg_061!
+  // 2. CWE-201: credentialed SSE request MUST NOT follow 302 redirect!
+  let redirectTargetHits = 0;
+  const redirTarget = createServer((_req, res) => {
+    redirectTargetHits += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end();
+  });
+  await new Promise<void>((r) => redirTarget.listen(0, "127.0.0.1", () => r()));
+  const redirTargetAddr = redirTarget.address();
+  assert.ok(redirTargetAddr && typeof redirTargetAddr === "object");
+
+  const redirSource = createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${redirTargetAddr.port}/api/messages/stream` });
+    res.end();
+  });
+  await new Promise<void>((r) => redirSource.listen(0, "127.0.0.1", () => r()));
+  const redirSourceAddr = redirSource.address();
+  assert.ok(redirSourceAddr && typeof redirSourceAddr === "object");
+
+  const redirBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${redirSourceAddr.port}`,
+    agentId: "pi-demo",
+    sessionId: "sess-1",
+    headers: { Authorization: "Bearer secret-token" },
+    initialBackoffMs: 500,
+    maxBackoffMs: 500,
+    onMessage: () => {},
+  });
+  try {
+    redirBridge.start();
+    await waitFor(() => Boolean(redirBridge.getStatus().lastError));
+    assert.match(redirBridge.getStatus().lastError ?? "", /Refusing to follow HTTP 302 redirect/i);
+    assert.equal(redirectTargetHits, 0, "credentialed SSE redirect target must NEVER be contacted");
+  } finally {
+    await redirBridge.stop();
+    await new Promise<void>((r, rej) => redirSource.close((e) => (e ? rej(e) : r())));
+    await new Promise<void>((r, rej) => redirTarget.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 3. Post-subscribe catch-up covers messages arriving DURING reconnect with zero window gap,
+  //    while failed and truncated (100-msg cap) catch-ups hold lastEventId at pre-gap cursor!
   let connCount = 0;
   const seenAfterIds: Array<string | null> = [];
   const activeRes = new Set<ServerResponse>();
+  let currentRes: ServerResponse | undefined;
+  let releaseCatchUp!: () => void;
+  let catchUpInvoked!: () => void;
+  let catchUpStartedPromise = new Promise<void>((r) => {
+    catchUpInvoked = r;
+  });
+
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const u = new URL(req.url ?? "/", "http://127.0.0.1");
     seenAfterIds.push(u.searchParams.get("after_id"));
     connCount += 1;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
     activeRes.add(res);
+    currentRes = res;
     res.on("close", () => activeRes.delete(res));
 
     res.write(`event: connected\ndata: {"cursor":"msg_000"}\n\n`);
@@ -437,7 +485,18 @@ test("TreeDBPushBridge drains >50 missed messages via onReconnectCatchUp, holds 
         body: "first",
       };
       res.write(`event: message\nid: ${m1.id}\ndata: ${JSON.stringify(m1)}\n\n`);
-      setTimeout(() => res.end(), 25);
+      // Truncated trailing SSE frame without terminating blank line MUST be discarded at EOF!
+      const truncatedEof: AgentMessageRecord = {
+        id: "msg_eof_partial",
+        from_agent_id: "peer",
+        to_agent_id: "me",
+        body: "truncated at EOF",
+      };
+      res.write(`event: message\nid: ${truncatedEof.id}\ndata: ${JSON.stringify(truncatedEof)}`);
+      setTimeout(() => res.end(), 20);
+    } else if (connCount === 2 || connCount === 3) {
+      // Connections 2 (failed catch-up) and 3 (truncated 100-msg catch-up) drop shortly after catch-up completes.
+      setTimeout(() => res.end(), 60);
     }
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -446,26 +505,55 @@ test("TreeDBPushBridge drains >50 missed messages via onReconnectCatchUp, holds 
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   const deliveredIds: string[] = [];
-  let catchUpAfterId: string | undefined;
+  let catchUpCalls = 0;
+  let abortObserved = false;
   const bridge = new TreeDBPushBridge({
     httpBaseUrl: baseUrl,
     agentId: "me",
     sessionId: "sess-1",
     initialBackoffMs: 20,
     maxBackoffMs: 50,
-    onReconnectCatchUp: async (afterId) => {
-      catchUpAfterId = afterId;
-      // Return 60 missed messages (out of order to verify chronological sorting!)
-      const missed: AgentMessageRecord[] = [];
-      for (let i = 61; i >= 2; i -= 1) {
-        missed.push({
-          id: `msg_${String(i).padStart(3, "0")}`,
-          from_agent_id: "peer",
-          to_agent_id: "me",
-          body: `missed ${i}`,
-        });
+    onReconnectCatchUp: async (afterId, signal) => {
+      catchUpCalls += 1;
+      assert.equal(afterId, "msg_001", "pre-gap cursor must stay at msg_001 until catch-up succeeds untruncated");
+      if (catchUpCalls === 1) {
+        // Attempt 1 (conn 2): simulated failed inbox call -> ok: false, truncated: true!
+        return { ok: false, messages: [], truncated: true };
       }
-      return missed;
+      if (catchUpCalls === 2) {
+        // Attempt 2 (conn 3): simulated 100-message server-cap truncation -> truncated: true!
+        const batch: AgentMessageRecord[] = [];
+        for (let i = 2; i <= 101; i += 1) {
+          batch.push({
+            id: `msg_${String(i).padStart(3, "0")}`,
+            from_agent_id: "peer",
+            to_agent_id: "me",
+            body: `capped ${i}`,
+          });
+        }
+        return { ok: true, messages: batch, truncated: true };
+      }
+      // Attempt 3 (conn 4): post-subscribe catch-up while a LIVE message arrives during catch-up!
+      assert.equal(connCount, 4, "onReconnectCatchUp must run AFTER SSE connection #4 is established");
+      const midReconnectLive: AgentMessageRecord = {
+        id: "msg_103",
+        from_agent_id: "peer",
+        to_agent_id: "me",
+        body: "arrived while catch-up was in flight",
+      };
+      currentRes?.write(`event: message\nid: ${midReconnectLive.id}\ndata: ${JSON.stringify(midReconnectLive)}\n\n`);
+      return {
+        ok: true,
+        truncated: false,
+        messages: [
+          {
+            id: "msg_102",
+            from_agent_id: "peer",
+            to_agent_id: "me",
+            body: "final missed before live",
+          },
+        ],
+      };
     },
     onMessage: (msg) => {
       deliveredIds.push(msg.id);
@@ -474,16 +562,148 @@ test("TreeDBPushBridge drains >50 missed messages via onReconnectCatchUp, holds 
 
   try {
     bridge.start();
-    await waitFor(() => deliveredIds.length === 61 && seenAfterIds.length >= 2);
-    assert.equal(catchUpAfterId, "msg_001");
-    assert.equal(deliveredIds[0], "msg_001");
-    assert.equal(deliveredIds[1], "msg_002");
-    assert.equal(deliveredIds[60], "msg_061");
-    assert.equal(seenAfterIds[1], "msg_061", "reconnected SSE stream must advance after_id to msg_061 after complete catch-up");
+    await waitFor(() => deliveredIds.includes("msg_103") && connCount >= 4);
+    assert.ok(!deliveredIds.includes("msg_eof_partial"), "incomplete SSE event at EOF must be discarded");
+    // Conn 2 (after conn 1), Conn 3 (after failed catch-up), Conn 4 (after truncated catch-up) MUST all pass after_id=msg_001!
+    assert.equal(seenAfterIds[1], "msg_001");
+    assert.equal(seenAfterIds[2], "msg_001", "failed catch-up must NOT advance lastEventId");
+    assert.equal(seenAfterIds[3], "msg_001", "truncated 100-msg catch-up must NOT advance lastEventId");
+    assert.ok(deliveredIds.includes("msg_102"));
+    assert.ok(deliveredIds.includes("msg_103"), "live message arriving during post-subscribe catch-up must not be lost");
+    assert.equal(bridge.getStatus().lastEventId, "msg_103", "cursor must advance cleanly once catch-up succeeds untruncated");
     await bridge.stop();
   } finally {
     await bridge.stop();
     for (const r of activeRes) r.end();
     await new Promise<void>((r, rej) => server.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 4. Verify onMessage failure does NOT commit seenIds/lastEventId (retried on reconnect),
+  //    AND stop() aborts an in-flight onReconnectCatchUp via AbortSignal,
+  //    AND >50 steady-state live messages on a reconnected stream without catch-up advance lastEventId!
+  let retryConn = 0;
+  let throwOnce = true;
+  const retryDelivered: string[] = [];
+  const retryAfterIds: Array<string | null> = [];
+  const retryActive = new Set<ServerResponse>();
+  const retryServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    retryAfterIds.push(u.searchParams.get("after_id"));
+    retryConn += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    retryActive.add(res);
+    res.on("close", () => retryActive.delete(res));
+
+    if (retryConn === 1) {
+      res.write(`event: connected\ndata: {"cursor":"msg_000"}\n\n`);
+      res.write(
+        `event: message\nid: msg_001\ndata: ${JSON.stringify({ id: "msg_001", from_agent_id: "peer", to_agent_id: "me", body: "ok" })}\n\n`,
+      );
+      res.write(
+        `event: message\nid: msg_002\ndata: ${JSON.stringify({ id: "msg_002", from_agent_id: "peer", to_agent_id: "me", body: "fail once" })}\n\n`,
+      );
+    } else if (retryConn === 2) {
+      // Connect-time cursor is msg_002; send keepalive and then 55 live post-connected messages (>50 cap)!
+      res.write(`event: connected\ndata: {"cursor":"msg_002"}\n\n`);
+      res.write(
+        `event: message\nid: msg_002\ndata: ${JSON.stringify({ id: "msg_002", from_agent_id: "peer", to_agent_id: "me", body: "fail once" })}\n\n`,
+      );
+      res.write(`: keepalive 1\n\n`);
+      for (let i = 3; i <= 57; i += 1) {
+        const id = `msg_${String(i).padStart(3, "0")}`;
+        res.write(
+          `event: message\nid: ${id}\ndata: ${JSON.stringify({ id, from_agent_id: "peer", to_agent_id: "me", body: `live ${i}` })}\n\n`,
+        );
+      }
+    }
+  });
+  await new Promise<void>((r) => retryServer.listen(0, "127.0.0.1", () => r()));
+  const retryAddr = retryServer.address();
+  assert.ok(retryAddr && typeof retryAddr === "object");
+
+  const retryBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${retryAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-retry",
+    initialBackoffMs: 20,
+    maxBackoffMs: 40,
+    onMessage: async (msg) => {
+      if (msg.id === "msg_002" && throwOnce) {
+        throwOnce = false;
+        throw new Error("transient delivery error");
+      }
+      retryDelivered.push(msg.id);
+    },
+  });
+  try {
+    retryBridge.start();
+    await waitFor(() => retryDelivered.length === 57);
+    assert.equal(retryAfterIds[1], "msg_001", "throwing onMessage must NOT advance lastEventId past msg_001");
+    assert.equal(retryDelivered[0], "msg_001");
+    assert.equal(retryDelivered[1], "msg_002", "failed msg_002 must be retried on reconnect (not committed to seenIds)");
+    assert.equal(
+      retryBridge.getStatus().lastEventId,
+      "msg_057",
+      "55 live post-connected SSE messages must advance lastEventId without falsely triggering the 50-message replay cap",
+    );
+  } finally {
+    await retryBridge.stop();
+    for (const r of retryActive) r.end();
+    await new Promise<void>((r, rej) => retryServer.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 5. Verify stop() aborts an in-flight onReconnectCatchUp via AbortSignal immediately!
+  let abortConn = 0;
+  const abortActive = new Set<ServerResponse>();
+  const abortServer = createServer((_req, res) => {
+    abortConn += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    abortActive.add(res);
+    res.on("close", () => abortActive.delete(res));
+    res.write(`event: connected\ndata: {"cursor":"msg_001"}\n\n`);
+    if (abortConn === 1) {
+      setTimeout(() => res.end(), 15);
+    }
+  });
+  await new Promise<void>((r) => abortServer.listen(0, "127.0.0.1", () => r()));
+  const abortAddr = abortServer.address();
+  assert.ok(abortAddr && typeof abortAddr === "object");
+
+  catchUpStartedPromise = new Promise<void>((r) => {
+    catchUpInvoked = r;
+  });
+  const abortBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${abortAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-abort",
+    initialBackoffMs: 15,
+    maxBackoffMs: 30,
+    onReconnectCatchUp: async (_afterId, signal) => {
+      catchUpInvoked();
+      await new Promise<void>((resolve) => {
+        releaseCatchUp = resolve;
+        signal.addEventListener(
+          "abort",
+          () => {
+            abortObserved = true;
+            resolve();
+          },
+          { once: true },
+        );
+      });
+      return { ok: false, messages: [], truncated: true };
+    },
+    onMessage: () => {},
+  });
+  try {
+    abortBridge.start();
+    await catchUpStartedPromise;
+    await abortBridge.stop();
+    assert.equal(abortObserved, true, "stop() must abort in-flight onReconnectCatchUp via AbortSignal");
+  } finally {
+    releaseCatchUp?.();
+    await abortBridge.stop();
+    for (const r of abortActive) r.end();
+    await new Promise<void>((r, rej) => abortServer.close((e) => (e ? rej(e) : r())));
   }
 });

@@ -110,15 +110,50 @@ function isPlainStringRecord(value: unknown): value is Record<string, string> {
   return Object.values(value as Record<string, unknown>).every((v) => typeof v === "string");
 }
 
-function validateMcpEntryShape(raw: unknown): string | undefined {
+const PROJECT_OVERRIDE_KEYS = new Set(["enabled", "exposure", "toolExposure"]);
+
+function validateMcpEntryShape(raw: unknown, allowOverrideOnly = false): string | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return "entry must be a JSON object";
   }
   const obj = raw as Record<string, unknown>;
-  if (obj.command !== undefined && (typeof obj.command !== "string" || obj.command.trim() === "")) {
-    return "command must be a non-empty string";
+  if (obj.enabled !== undefined && typeof obj.enabled !== "boolean") {
+    return "enabled must be a boolean";
   }
-  if (obj.url !== undefined) {
+  if (obj.type !== undefined) {
+    if (obj.type !== "stdio" && obj.type !== "http" && obj.type !== "streamable-http") {
+      return `unsupported type ${String(obj.type)}`;
+    }
+  }
+
+  // Match Pi 1.10.0 override semantics: a project entry with no command/url/type
+  // may only override enabled/exposure/toolExposure on an existing user server.
+  if (obj.command === undefined && obj.url === undefined && obj.type === undefined) {
+    if (!allowOverrideOnly) {
+      return 'entry requires either "command" (stdio) or "url" (streamable HTTP)';
+    }
+    const extraKeys = Object.keys(obj).filter((k) => !PROJECT_OVERRIDE_KEYS.has(k));
+    if (extraKeys.length > 0) {
+      return `override entry may only set enabled, exposure, toolExposure (found ${extraKeys.join(", ")})`;
+    }
+    return undefined;
+  }
+
+  const explicitType = obj.type;
+  const isHttp =
+    explicitType === "http" || explicitType === "streamable-http"
+      ? true
+      : explicitType === "stdio"
+        ? false
+        : obj.url !== undefined;
+  const isStdio =
+    explicitType === "stdio"
+      ? true
+      : explicitType === "http" || explicitType === "streamable-http"
+        ? false
+        : !isHttp && obj.command !== undefined;
+
+  if (isHttp) {
     if (typeof obj.url !== "string" || obj.url.trim() === "") {
       return "url must be a non-empty string";
     }
@@ -130,30 +165,31 @@ function validateMcpEntryShape(raw: unknown): string | undefined {
     } catch {
       return "url must be a valid URL";
     }
-  }
-  if (obj.type !== undefined) {
-    if (obj.type !== "stdio" && obj.type !== "http" && obj.type !== "streamable-http") {
-      return `unsupported type ${String(obj.type)}`;
+    if (obj.headers !== undefined && !isPlainStringRecord(obj.headers)) {
+      return "headers must be an object of string values";
     }
+    return undefined;
   }
-  if (obj.args !== undefined) {
-    if (!Array.isArray(obj.args) || !obj.args.every((a) => typeof a === "string")) {
-      return "args must be an array of strings";
+
+  if (isStdio) {
+    if (typeof obj.command !== "string" || obj.command.trim() === "") {
+      return "command must be a non-empty string";
     }
+    if (obj.args !== undefined) {
+      if (!Array.isArray(obj.args) || !obj.args.every((a) => typeof a === "string")) {
+        return "args must be an array of strings";
+      }
+    }
+    if (obj.env !== undefined && !isPlainStringRecord(obj.env)) {
+      return "env must be an object of string values";
+    }
+    if (obj.cwd !== undefined && typeof obj.cwd !== "string") {
+      return "cwd must be a string";
+    }
+    return undefined;
   }
-  if (obj.headers !== undefined && !isPlainStringRecord(obj.headers)) {
-    return "headers must be an object of string values";
-  }
-  if (obj.env !== undefined && !isPlainStringRecord(obj.env)) {
-    return "env must be an object of string values";
-  }
-  if (obj.cwd !== undefined && typeof obj.cwd !== "string") {
-    return "cwd must be a string";
-  }
-  if (obj.enabled !== undefined && typeof obj.enabled !== "boolean") {
-    return "enabled must be a boolean";
-  }
-  return undefined;
+
+  return 'entry requires either "command" (stdio) or "url" (streamable HTTP)';
 }
 
 function mergeMcpEntries(
@@ -310,9 +346,20 @@ function entryToTransport(
   env: NodeJS.ProcessEnv,
   allowApiKeyFallback: boolean,
 ): { transport?: TransportConfig; httpBaseUrl?: string; unsupportedAuthReason?: string } {
-  if (typeof entry.url === "string" && entry.url.trim() !== "") {
+  const explicitType = typeof entry.type === "string" ? entry.type.trim().toLowerCase() : "";
+  const isHttp =
+    typeof entry.url === "string" &&
+    entry.url.trim() !== "" &&
+    (explicitType === "" || explicitType === "http" || explicitType === "streamable-http");
+  const isStdio =
+    !isHttp &&
+    typeof entry.command === "string" &&
+    entry.command.trim() !== "" &&
+    (explicitType === "" || explicitType === "stdio");
+
+  if (isHttp) {
     // Match Pi's StreamableHttpTransport: URLs are used literally without env interpolation.
-    const httpUrl = entry.url.trim();
+    const httpUrl = entry.url!.trim();
     const authCheck = detectUnsupportedHttpAuth(entry, env, allowApiKeyFallback);
     if (authCheck.reason) {
       return {
@@ -366,8 +413,8 @@ function entryToTransport(
       httpBaseUrl: deriveHttpBaseUrl(httpUrl),
     };
   }
-  if (typeof entry.command === "string" && entry.command.trim() !== "") {
-    const binaryPath = expandHomePath(entry.command.trim());
+  if (isStdio) {
+    const binaryPath = expandHomePath(entry.command!.trim());
     const extraArgs = Array.isArray(entry.args)
       ? entry.args.map((a) => expandHomePath(String(a)))
       : [];
@@ -420,7 +467,9 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
   const userPath = opts.userMcpJsonPath ?? defaultUserMcpJsonPath(env);
   const projectPath = opts.projectMcpJsonPath ?? join(opts.cwd, ".pi", "mcp.json");
 
-  const userEntry = readMcpJsonEntry(userPath, TREEDB_SERVER_NAME);
+  const rawUserEntry = readMcpJsonEntry(userPath, TREEDB_SERVER_NAME);
+  const userEntry =
+    rawUserEntry && !validateMcpEntryShape(rawUserEntry, false) ? rawUserEntry : undefined;
   const rawProjectEntry = opts.isProjectTrusted
     ? readMcpJsonEntry(projectPath, TREEDB_SERVER_NAME)
     : undefined;
@@ -430,7 +479,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
   let projectEntry = rawProjectEntry;
   let projectRejectionWarning: string | undefined;
   if (rawProjectEntry) {
-    const shapeErr = validateMcpEntryShape(rawProjectEntry);
+    const shapeErr = validateMcpEntryShape(rawProjectEntry, Boolean(userEntry));
     if (shapeErr) {
       projectEntry = undefined;
       projectRejectionWarning =

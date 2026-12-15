@@ -109,12 +109,15 @@ export function interpolateEnvString(
   return resolveEnvTemplate(value, env).resolved;
 }
 
-const CREDENTIAL_HEADER_NAMES = new Set([
-  "authorization",
-  "cookie",
-  "proxy-authorization",
-  "x-api-key",
-  "x-auth-token",
+const PUBLIC_NON_SECRET_HEADERS = new Set([
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "cache-control",
+  "content-type",
+  "last-event-id",
+  "mcp-session-id",
+  "user-agent",
 ]);
 
 export function isLoopbackHost(hostname: string): boolean {
@@ -122,19 +125,43 @@ export function isLoopbackHost(hostname: string): boolean {
   return h === "localhost" || h === "127.0.0.1" || h === "::1";
 }
 
+/**
+ * Returns true if `headers` contains any non-empty header outside the small
+ * public non-secret allowlist (`accept`, `accept-encoding`, `accept-language`,
+ * `cache-control`, `content-type`, `last-event-id`, `mcp-session-id`, `user-agent`).
+ */
 export function hasCredentialHeaders(headers?: Record<string, string>): boolean {
   if (!headers) return false;
   for (const [k, v] of Object.entries(headers)) {
     if (typeof v !== "string" || v.trim() === "") continue;
-    if (CREDENTIAL_HEADER_NAMES.has(k.trim().toLowerCase())) return true;
+    if (!PUBLIC_NON_SECRET_HEADERS.has(k.trim().toLowerCase())) return true;
   }
   return false;
 }
 
 /**
- * Rejects sending credentials (auth headers, API keys, or URL userinfo) over
- * remote plaintext `http:` URLs (CWE-319), while allowing loopback `http:`
- * (`localhost`, `127.0.0.1`, `::1`), `https:`, and uncredentialed LAN `http:`.
+ * Returns true if the request carries credentials or any non-public custom
+ * operator header (URL userinfo, implicit API key, or non-allowlisted header).
+ */
+export function hasRequestCredentials(
+  urlStr: string,
+  headers?: Record<string, string>,
+  hasImplicitCredential = false,
+): boolean {
+  if (hasImplicitCredential || hasCredentialHeaders(headers)) return true;
+  try {
+    const parsed = new URL(urlStr.trim());
+    return Boolean(parsed.username || parsed.password);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rejects sending credentials or custom operator headers (any non-allowlisted
+ * header, API keys, or URL userinfo) over remote plaintext `http:` URLs (CWE-319),
+ * while allowing loopback `http:` (`localhost`, `127.0.0.1`, `::1`), `https:`,
+ * and uncredentialed LAN `http:` (no custom headers).
  */
 export function validateCredentialTransportSecurity(
   urlStr: string,
@@ -149,10 +176,9 @@ export function validateCredentialTransportSecurity(
   }
   if (parsed.protocol !== "http:") return undefined;
   if (isLoopbackHost(parsed.hostname)) return undefined;
-  const hasUserInfo = Boolean(parsed.username || parsed.password);
-  if (hasUserInfo || hasImplicitCredential || hasCredentialHeaders(headers)) {
+  if (hasRequestCredentials(urlStr, headers, hasImplicitCredential)) {
     return (
-      `Refusing to send credentials over plaintext remote HTTP (${parsed.origin}); ` +
+      `Refusing to send credentials or custom headers over plaintext remote HTTP (${parsed.origin}); ` +
       `use https:// or a loopback URL (localhost/127.0.0.1/::1).`
     );
   }
@@ -571,18 +597,21 @@ export class TreeDBClient {
       if (validateCredentialTransportSecurity(this.cfg.httpUrl, headers)) {
         return;
       }
+      const hasCreds = hasRequestCredentials(this.cfg.httpUrl, this.cfg.headers);
       if (this.httpSessionId) headers["Mcp-Session-Id"] = this.httpSessionId;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 5000));
       const onAbort = () => controller.abort();
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        await fetch(this.cfg.httpUrl, {
+        const resp = await fetch(this.cfg.httpUrl, {
           method: "POST",
           headers,
           body: payload,
+          redirect: hasCreds ? "manual" : "follow",
           signal: controller.signal,
         });
+        await resp.body?.cancel().catch(() => {});
       } catch {
         // Best-effort notification.
       } finally {
@@ -668,6 +697,7 @@ export class TreeDBClient {
     if (secErr) {
       throw new Error(secErr);
     }
+    const hasCreds = hasRequestCredentials(this.cfg.httpUrl, this.cfg.headers);
     if (this.httpSessionId) {
       headers["Mcp-Session-Id"] = this.httpSessionId;
     }
@@ -685,8 +715,16 @@ export class TreeDBClient {
         method: "POST",
         headers,
         body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        redirect: hasCreds ? "manual" : "follow",
         signal: controller.signal,
       });
+
+      if (hasCreds && resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(
+          `Refusing to follow HTTP ${resp.status} redirect for credentialed request to ${this.cfg.httpUrl}`,
+        );
+      }
 
       const sessionHeader = resp.headers.get("mcp-session-id");
       if (sessionHeader) {

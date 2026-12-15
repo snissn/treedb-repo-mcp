@@ -377,7 +377,7 @@ function escapeXmlAttr(value: string): string {
 }
 
 function formatSessionIdentityTag(agentId: string, sessionId: string): string {
-  return `<treedb_session agent_id="${escapeXmlAttr(agentId)}" session_id="${escapeXmlAttr(sessionId)}" />`;
+  return `<treedb_session agent_id="${escapeXmlAttr(agentId)}" session_id="${escapeXmlAttr(sessionId)}" note="Pass agent_id and session_id explicitly on direct mcp__treedb__register_turn calls." />`;
 }
 
 function appendSystemContext(
@@ -729,14 +729,14 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
               ...(repo ? { repo } : {}),
               ...(branch ? { branch } : {}),
             },
-            AbortSignal.timeout(1500),
+            AbortSignal.timeout(10_000),
           );
         } catch {
           // Presence updates are best-effort and must never fail an agent turn.
         }
       };
-      // Serialize lifecycle heartbeats so an earlier online/working request can never
-      // commit after a later idle/offline heartbeat.
+      // Serialize lifecycle heartbeats so an earlier online/working request settles
+      // before a later idle/offline heartbeat starts.
       presenceQueue = presenceQueue.then(run, run);
       return presenceQueue;
     };
@@ -787,22 +787,33 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         initialBackoffMs: opts.pushInitialBackoffMs,
         maxBackoffMs: opts.pushMaxBackoffMs,
         onReconnectCatchUp: catchUpClient
-          ? async () => {
-              const res = await catchUpClient.callTool(
-                "agent_message",
-                {
-                  action: "inbox",
-                  agent_id: capturedAgentId,
-                  session_id: capturedSessionId,
-                  unread_only: true,
-                  limit: 200,
-                },
-                AbortSignal.timeout(5000),
-              );
-              if (res.isError || !res.parsed || !Array.isArray(res.parsed.messages)) {
-                return undefined;
+          ? async (_afterId, signal) => {
+              const SERVER_INBOX_LIMIT = 100;
+              const combinedSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+              try {
+                const res = await catchUpClient.callTool(
+                  "agent_message",
+                  {
+                    action: "inbox",
+                    agent_id: capturedAgentId,
+                    session_id: capturedSessionId,
+                    unread_only: true,
+                    limit: SERVER_INBOX_LIMIT,
+                  },
+                  combinedSignal,
+                );
+                if (res.isError || !res.parsed || !Array.isArray(res.parsed.messages)) {
+                  return { ok: false, messages: [], truncated: true };
+                }
+                const messages = res.parsed.messages as AgentMessageRecord[];
+                return {
+                  ok: true,
+                  messages,
+                  truncated: messages.length >= SERVER_INBOX_LIMIT,
+                };
+              } catch {
+                return { ok: false, messages: [], truncated: true };
               }
-              return res.parsed.messages as AgentMessageRecord[];
             }
           : undefined,
         onMessage: (msg, formatted, deliverAs) => {
@@ -1120,6 +1131,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       }
 
       // Auto-inject persistent agent_id and real Pi session UUID into coordination tools.
+      // Note: Pi validates required JSON-schema arguments on direct MCP tool calls (such as
+      // register_turn's agent_id & session_id) before tool_call runs, so before_agent_start
+      // also injects <treedb_session .../>; this middleware acts as defense-in-depth for
+      // optional-arg tools, codemode calls, and provenance fields.
       if (mcpToolName === "register_turn") {
         if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
         if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
@@ -1320,18 +1335,19 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         return appendSystemContext(event.systemPrompt, cachedSessionTag);
       }
 
-      const allowPinRef =
-        isAutoPinRef() &&
+      const workspaceMatchesTarget =
         targetInfo.workspaceMatched &&
         (!targetRepoName ||
           (Boolean(targetInfo.matchedRepoName) &&
             targetRepoName.toLowerCase() === targetInfo.matchedRepoName!.toLowerCase()));
+      const allowPinRef = isAutoPinRef() && workspaceMatchesTarget;
 
       const block = await memoryCache.getOrLoad({
         client,
         git,
         repoName: envRepo || (targetInfo.multiRepo ? targetInfo.matchedRepoName : undefined),
         allowPinRef,
+        workspaceMatchesTarget,
         maxChars: opts.maxMemoryChars,
         maxItems: opts.maxMemoryItems,
         signal: hookSignal,
@@ -1554,6 +1570,7 @@ export {
   TreeDBClient,
   deriveHttpBaseUrl,
   hasCredentialHeaders,
+  hasRequestCredentials,
   interpolateEnvString,
   isLoopbackHost,
   resolveBinaryPath,
@@ -1585,6 +1602,7 @@ export {
   type PushBridgeOptions,
   type PushBridgeState,
   type PushBridgeStatus,
+  type PushCatchUpResult,
   type PushDeliveryMode,
 } from "./push-bridge.js";
 export {

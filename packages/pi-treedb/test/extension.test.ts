@@ -1040,7 +1040,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(turn1.systemPrompt, turn2.systemPrompt);
     assert.match(
       turn1.systemPrompt,
-      new RegExp(`<treedb_session agent_id="${expectedAgentId}" session_id="${sessionUuid}" />`),
+      new RegExp(`<treedb_session agent_id="${expectedAgentId}" session_id="${sessionUuid}" note="[^"]+" />`),
     );
     assert.match(turn1.systemPrompt, /<treedb_memories>/);
     assert.match(turn1.systemPrompt, /\[HANDOFF\] \(handoff_1\)/);
@@ -1053,7 +1053,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(turnNoMem1.systemPrompt, turnNoMem2.systemPrompt);
     assert.equal(
       turnNoMem1.systemPrompt,
-      `BASE\n\n<treedb_session agent_id="${expectedAgentId}" session_id="${sessionUuid}" />`,
+      `BASE\n\n<treedb_session agent_id="${expectedAgentId}" session_id="${sessionUuid}" note="Pass agent_id and session_id explicitly on direct mcp__treedb__register_turn calls." />`,
     );
     harness.flags.set("treedb-no-auto-memory", false);
 
@@ -2395,7 +2395,9 @@ test("regression PR#501-coderabbit: CWE-319 plaintext credentials, URL case comp
     const slowClient = new TreeDBClient({ mode: "http", httpUrl: `http://127.0.0.1:${slowAddr.port}/mcp` });
 
     const savedPresence = process.env.TREEDB_PI_AUTO_PRESENCE;
+    const savedMcpRepo = process.env.TREEDB_MCP_REPO;
     delete process.env.TREEDB_PI_AUTO_PRESENCE;
+    delete process.env.TREEDB_MCP_REPO;
     try {
       const harness = createMockPiHarness();
       const ctx = makeMockContext({ cwd: "/workspace/fresh" });
@@ -2414,8 +2416,22 @@ test("regression PR#501-coderabbit: CWE-319 plaintext credentials, URL case comp
       })(harness.pi);
 
       // Start session_start (launches slow list_repos #1); fire /treedb-refresh while #1 is in flight!
+      // Guard against hangs if session_start finishes without calling list_repos.
       const startPromise = harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
-      await firstListReposStarted;
+      let waitTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          firstListReposStarted,
+          startPromise.then(() => {
+            throw new Error("session_start finished before list_repos was called");
+          }),
+          new Promise<never>((_, reject) => {
+            waitTimer = setTimeout(() => reject(new Error("timed out waiting for first list_repos")), 3000);
+          }),
+        ]);
+      } finally {
+        if (waitTimer) clearTimeout(waitTimer);
+      }
       await harness.commands.get("treedb-refresh")!.handler("", ctx);
       resolveStaleListRepos();
       await startPromise;
@@ -2441,8 +2457,11 @@ test("regression PR#501-coderabbit: CWE-319 plaintext credentials, URL case comp
         "presence heartbeats must commit strictly in lifecycle order",
       );
     } finally {
+      resolveStaleListRepos();
       if (savedPresence === undefined) delete process.env.TREEDB_PI_AUTO_PRESENCE;
       else process.env.TREEDB_PI_AUTO_PRESENCE = savedPresence;
+      if (savedMcpRepo === undefined) delete process.env.TREEDB_MCP_REPO;
+      else process.env.TREEDB_MCP_REPO = savedMcpRepo;
       await slowClient.close();
       await new Promise<void>((r, rej) => slowServer.close((e) => (e ? rej(e) : r())));
     }
@@ -2478,6 +2497,235 @@ test("package bundles all 5 official TreeDB skills with valid frontmatter and Pi
     if (name === "treedb-repo-mcp-search") {
       assert.match(content, /codemode/i);
       assert.match(content, /JSON\.parse\(r\.content\[0\]\.text\)/);
+      assert.match(content, /h\.qualified_name \?\? h\.name/);
     }
+  }
+});
+
+test("security & config parity: custom remote HTTP headers (CWE-319), credentialed redirects (CWE-201), explicit transport type, invalid user entry, and cross-repo memory_pack branch gating", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-parity-"));
+  try {
+    // 1. CWE-319: ANY custom operator header outside the public allowlist is rejected on remote plaintext http://,
+    //    while uncredentialed LAN http:// and loopback http:// with custom headers remain allowed!
+    assert.ok(
+      validateCredentialTransportSecurity("http://192.168.0.185:7337/mcp", { "X-Tenant-Token": "abc" }),
+      "custom operator header on non-loopback http:// must be rejected",
+    );
+    assert.ok(
+      validateCredentialTransportSecurity("http://192.168.0.185:7337/mcp", { "CF-Access-Client-Secret": "xyz" }),
+      "custom proxy header on non-loopback http:// must be rejected",
+    );
+    assert.equal(
+      validateCredentialTransportSecurity("http://192.168.0.185:7337/mcp", { Accept: "application/json" }),
+      undefined,
+      "public allowlisted headers on LAN http:// must be allowed",
+    );
+    assert.equal(
+      validateCredentialTransportSecurity("http://192.168.0.185:7337/mcp"),
+      undefined,
+      "uncredentialed LAN http:// must be allowed",
+    );
+    assert.equal(
+      validateCredentialTransportSecurity("http://127.0.0.1:7337/mcp", { "X-Tenant-Token": "abc" }),
+      undefined,
+      "loopback http:// with custom headers must be allowed",
+    );
+    assert.equal(
+      validateCredentialTransportSecurity("https://192.168.0.185:7337/mcp", { "X-Tenant-Token": "abc" }),
+      undefined,
+      "HTTPS with custom headers must be allowed",
+    );
+
+    const customHeaderMcp = join(dir, "custom-header-mcp.json");
+    writeFileSync(
+      customHeaderMcp,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: "http://192.168.0.185:7337/mcp",
+            headers: { "X-Custom-Auth": "secret-val" },
+          },
+        },
+      }),
+    );
+    const customDisc = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: customHeaderMcp,
+      env: {},
+    });
+    assert.match(customDisc.unsupportedAuthReason ?? "", /plaintext remote HTTP/i);
+    assert.equal(customDisc.httpBaseUrl, undefined);
+
+    // 2. CWE-201: credentialed TreeDBClient HTTP requests MUST NOT follow 302 redirects!
+    let targetHits = 0;
+    const targetServer = createServer((_req, res) => {
+      targetHits += 1;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));
+    });
+    await new Promise<void>((r) => targetServer.listen(0, "127.0.0.1", () => r()));
+    const targetAddr = targetServer.address();
+    assert.ok(targetAddr && typeof targetAddr === "object");
+
+    const redirectServer = createServer((_req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${targetAddr.port}/leaked` });
+      res.end();
+    });
+    await new Promise<void>((r) => redirectServer.listen(0, "127.0.0.1", () => r()));
+    const redirAddr = redirectServer.address();
+    assert.ok(redirAddr && typeof redirAddr === "object");
+
+    const credClient = new TreeDBClient({
+      mode: "http",
+      httpUrl: `http://127.0.0.1:${redirAddr.port}/mcp`,
+      headers: { Authorization: "Bearer top-secret" },
+    });
+    try {
+      await assert.rejects(
+        () => credClient.callTool("status", {}),
+        /Refusing to follow HTTP 302 redirect for credentialed request/i,
+      );
+      assert.equal(targetHits, 0, "credentialed HTTP redirect target must NEVER be contacted");
+    } finally {
+      await credClient.close();
+      await new Promise<void>((r, rej) => redirectServer.close((e) => (e ? rej(e) : r())));
+      await new Promise<void>((r, rej) => targetServer.close((e) => (e ? rej(e) : r())));
+    }
+
+    // 3. Explicit entry.type discriminator: type:"stdio" ignores co-present url; type:"http" ignores co-present command.
+    const typeStdioMcp = join(dir, "type-stdio.json");
+    writeFileSync(
+      typeStdioMcp,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            type: "stdio",
+            command: "/usr/local/bin/treedb-repo-mcp",
+            args: ["mcp"],
+            url: "https://ignored.example.com/mcp",
+          },
+        },
+      }),
+    );
+    const stdioDisc = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: typeStdioMcp,
+      env: {},
+    });
+    assert.equal(stdioDisc.transport?.mode, "stdio");
+    assert.equal(stdioDisc.transport?.binaryPath, "/usr/local/bin/treedb-repo-mcp");
+    assert.equal(stdioDisc.httpBaseUrl, undefined);
+
+    const typeHttpMcp = join(dir, "type-http.json");
+    writeFileSync(
+      typeHttpMcp,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            type: "streamable-http",
+            url: "https://mcp.example.com/mcp",
+            command: "/ignored/bin",
+          },
+        },
+      }),
+    );
+    const httpDisc = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: typeHttpMcp,
+      env: {},
+    });
+    assert.equal(httpDisc.transport?.mode, "http");
+    assert.equal(httpDisc.transport?.httpUrl, "https://mcp.example.com/mcp");
+    assert.equal(httpDisc.httpBaseUrl, "https://mcp.example.com");
+
+    // 4. Invalid user mcp.json entry (e.g. command: 42) is rejected/ignored, letting project or auto-registration win!
+    const badUserMcp = join(dir, "bad-user-mcp.json");
+    writeFileSync(badUserMcp, JSON.stringify({ mcpServers: { treedb: { command: 42 } } }));
+    const goodProjectMcp = join(dir, "good-project-mcp.json");
+    writeFileSync(
+      goodProjectMcp,
+      JSON.stringify({ mcpServers: { treedb: { url: "https://project.example.com/mcp" } } }),
+    );
+    const badUserWithProject = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: true,
+      userMcpJsonPath: badUserMcp,
+      projectMcpJsonPath: goodProjectMcp,
+      env: {},
+    });
+    assert.equal(badUserWithProject.source, "project-mcp.json");
+    assert.equal(badUserWithProject.transport?.httpUrl, "https://project.example.com/mcp");
+
+    const badUserAuto = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: badUserMcp,
+      env: { TREEDB_MCP_URL: "http://127.0.0.1:7337/mcp" },
+    });
+    assert.equal(badUserAuto.source, "env-url");
+    assert.equal(badUserAuto.shouldRegister, true);
+
+    // 5. Cross-repo memory_pack gating: do NOT pass local workspace branch when TREEDB_MCP_REPO targets repo B!
+    const mock = await startMockHttpMcp((call) => {
+      if (call.name === "list_repos") {
+        return {
+          text: JSON.stringify({
+            repos: [
+              { name: "org/repo-a", repo_dir: "/ws/repo-a", github_repo: "org/repo-a" },
+              { name: "org/repo-b", repo_dir: "/ws/repo-b", github_repo: "org/repo-b" },
+            ],
+          }),
+        };
+      }
+      if (call.name === "memory_pack") {
+        return {
+          text: JSON.stringify({
+            memories: [{ id: "m_b", kind: "fact", body: "Repo B invariant" }],
+          }),
+        };
+      }
+      return { text: "{}" };
+    });
+    const crossClient = new TreeDBClient({ mode: "http", httpUrl: mock.url });
+
+    const savedRepo = process.env.TREEDB_MCP_REPO;
+    const savedPresence = process.env.TREEDB_PI_AUTO_PRESENCE;
+    process.env.TREEDB_MCP_REPO = "org/repo-b";
+    process.env.TREEDB_PI_AUTO_PRESENCE = "0";
+    try {
+      const harness = createMockPiHarness();
+      const ctx = makeMockContext({ cwd: "/ws/repo-a" });
+      createPiTreeDBExtension({
+        client: crossClient,
+        enablePush: false,
+        userMcpJsonPath: join(dir, "none.json"),
+        gitResolver: async () => ({
+          repoRoot: "/ws/repo-a",
+          headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          isDirty: false,
+          repoSlug: "org/repo-a",
+          branch: "feature-only-in-a",
+        }),
+      })(harness.pi);
+
+      await harness.handlers.get("before_agent_start")![0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+      const packCall = mock.calls.find((c) => c.name === "memory_pack");
+      assert.ok(packCall, "expected memory_pack to be called");
+      assert.equal(packCall.arguments.repo, "org/repo-b");
+      assert.equal(packCall.arguments.branch, undefined, "must NOT send repo A's local branch when targeting repo B");
+      assert.equal(packCall.arguments.ref, undefined, "must NOT send repo A's HEAD SHA when targeting repo B");
+    } finally {
+      if (savedRepo === undefined) delete process.env.TREEDB_MCP_REPO;
+      else process.env.TREEDB_MCP_REPO = savedRepo;
+      if (savedPresence === undefined) delete process.env.TREEDB_PI_AUTO_PRESENCE;
+      else process.env.TREEDB_PI_AUTO_PRESENCE = savedPresence;
+      await crossClient.close();
+      await mock.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

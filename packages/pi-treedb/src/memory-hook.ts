@@ -245,6 +245,7 @@ export class FirstTurnMemoryCache {
     git?: GitWorkspaceContext;
     repoName?: string;
     allowPinRef: boolean;
+    workspaceMatchesTarget?: boolean;
     maxChars?: number;
     maxItems?: number;
     signal?: AbortSignal;
@@ -265,7 +266,12 @@ export class FirstTurnMemoryCache {
     if (params.repoName) {
       packArgs.repo = params.repoName;
     }
-    if (params.git?.branch) {
+    const includeLocalBranch =
+      params.workspaceMatchesTarget ??
+      (!params.repoName ||
+        (Boolean(params.git?.repoSlug) &&
+          params.repoName.toLowerCase() === params.git!.repoSlug!.toLowerCase()));
+    if (includeLocalBranch && params.git?.branch) {
       packArgs.branch = params.git.branch;
     }
     if (params.allowPinRef && params.git?.headSha) {
