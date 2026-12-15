@@ -31,12 +31,14 @@ type overviewCacheEntry struct {
 	payload   []byte
 	cachedAt  time.Time
 	expiresAt time.Time
+	gen       uint64
 }
 
 type overviewSWRStore struct {
 	mu          sync.Mutex
 	entries     map[overviewCacheKey]overviewCacheEntry
 	refreshing  map[overviewCacheKey]bool
+	nextGen     uint64
 	wg          sync.WaitGroup
 	nowFn       func() time.Time // optional test hook
 	bgRefreshFn func()           // optional test hook invoked on background refresh
@@ -53,22 +55,22 @@ func (s *overviewSWRStore) now() time.Time {
 }
 
 // get looks up key in the bounded SWR cache.
-//   - Fresh hit (now < expiresAt): returns (payload, true, false, false).
-//   - Stale hit (expiresAt <= now < expiresAt+maxStale): returns (payload, false, true, shouldRefresh),
+//   - Fresh hit (now < expiresAt): returns (payload, true, false, false, 0).
+//   - Stale hit (expiresAt <= now < expiresAt+maxStale): returns (payload, false, true, shouldRefresh, startGen),
 //     where shouldRefresh is true for at most one caller per key until clearRefreshing(key) runs.
-//   - Cold miss or expired beyond maxStale: returns (nil, false, false, false).
-func (s *overviewSWRStore) get(key overviewCacheKey, now time.Time) (payload []byte, fresh bool, stale bool, shouldRefresh bool) {
+//   - Cold miss or expired beyond maxStale: returns (nil, false, false, false, 0).
+func (s *overviewSWRStore) get(key overviewCacheKey, now time.Time) (payload []byte, fresh bool, stale bool, shouldRefresh bool, startGen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries == nil {
-		return nil, false, false, false
+		return nil, false, false, false, 0
 	}
 	e, ok := s.entries[key]
 	if !ok {
-		return nil, false, false, false
+		return nil, false, false, false, 0
 	}
 	if now.Before(e.expiresAt) {
-		return e.payload, true, false, false
+		return e.payload, true, false, false, 0
 	}
 	if now.Before(e.expiresAt.Add(overviewCacheMaxStale)) {
 		if s.refreshing == nil {
@@ -77,10 +79,11 @@ func (s *overviewSWRStore) get(key overviewCacheKey, now time.Time) (payload []b
 		if !s.refreshing[key] {
 			s.refreshing[key] = true
 			shouldRefresh = true
+			startGen = e.gen
 		}
-		return e.payload, false, true, shouldRefresh
+		return e.payload, false, true, shouldRefresh, startGen
 	}
-	return nil, false, false, false
+	return nil, false, false, false, 0
 }
 
 func (s *overviewSWRStore) clearRefreshing(key overviewCacheKey) {
@@ -89,9 +92,7 @@ func (s *overviewSWRStore) clearRefreshing(key overviewCacheKey) {
 	s.mu.Unlock()
 }
 
-func (s *overviewSWRStore) put(key overviewCacheKey, payload []byte, now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *overviewSWRStore) putLocked(key overviewCacheKey, payload []byte, now time.Time) {
 	if s.entries == nil {
 		s.entries = make(map[overviewCacheKey]overviewCacheEntry, maxOverviewCacheEntries)
 	}
@@ -110,11 +111,32 @@ func (s *overviewSWRStore) put(key overviewCacheKey, payload []byte, now time.Ti
 			delete(s.entries, oldestKey)
 		}
 	}
+	s.nextGen++
 	s.entries[key] = overviewCacheEntry{
 		payload:   payload,
 		cachedAt:  now,
 		expiresAt: now.Add(overviewCacheTTL),
+		gen:       s.nextGen,
 	}
+}
+
+func (s *overviewSWRStore) put(key overviewCacheKey, payload []byte, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.putLocked(key, payload, now)
+}
+
+// putIfGen publishes payload only if no newer entry has been stored for key
+// since expectedGen was observed (preventing an older background refresh from
+// clobbering a newer fresh=1 publication).
+func (s *overviewSWRStore) putIfGen(key overviewCacheKey, payload []byte, now time.Time, expectedGen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, exists := s.entries[key]; exists && cur.gen != expectedGen {
+		return false
+	}
+	s.putLocked(key, payload, now)
+	return true
 }
 
 func (s *overviewSWRStore) len() int {
@@ -211,7 +233,7 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := overviewCacheKey{repo: repoFilter, window: windowLabel}
 	if !fresh {
-		cached, isFresh, isStale, shouldRefresh := h.overviewCache.get(cacheKey, now)
+		cached, isFresh, isStale, shouldRefresh, startGen := h.overviewCache.get(cacheKey, now)
 		if isFresh {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
@@ -235,8 +257,11 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 					defer cancel()
 					bgNow := h.overviewCache.now()
 					resp := h.buildOverview(bgCtx, bgNow, repoFilter, windowLabel, windowDur)
+					if bgCtx.Err() != nil {
+						return
+					}
 					if encoded, err := jsoncodec.Marshal(resp); err == nil {
-						h.overviewCache.put(cacheKey, encoded, bgNow)
+						h.overviewCache.putIfGen(cacheKey, encoded, bgNow, startGen)
 					}
 				}()
 			}

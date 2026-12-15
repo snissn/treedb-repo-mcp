@@ -587,6 +587,112 @@ func TestOverviewAPI_TrueStaleWhileRevalidate(t *testing.T) {
 	}
 }
 
+func TestOverviewAPI_SWRBackgroundDoesNotClobberFresh(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	h.overviewCache.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{}, 2)
+	h.overviewCache.bgRefreshFn = func() {
+		startedCh <- struct{}{}
+		<-blockCh
+	}
+
+	// 1. Cold miss at T0.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("cold miss status=%d", rec1.Code)
+	}
+
+	// 2. Advance to T0+5s and trigger stale hit -> spawns background refresh (blocked on blockCh).
+	clockMu.Lock()
+	curTime = curTime.Add(5 * time.Second)
+	clockMu.Unlock()
+
+	recStale := httptest.NewRecorder()
+	h.ServeHTTP(recStale, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h", nil))
+	if recStale.Code != http.StatusOK {
+		t.Fatalf("stale hit status=%d", recStale.Code)
+	}
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for background refresh to start")
+	}
+
+	// 3. While background refresh is in-flight, advance to T0+10s and serve ?fresh=1,
+	//    which publishes a newer generation.
+	clockMu.Lock()
+	curTime = curTime.Add(5 * time.Second)
+	tFresh := curTime
+	clockMu.Unlock()
+
+	recFresh := httptest.NewRecorder()
+	h.ServeHTTP(recFresh, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h&fresh=1", nil))
+	if recFresh.Code != http.StatusOK {
+		t.Fatalf("fresh=1 status=%d", recFresh.Code)
+	}
+
+	// 4. Advance clock back to T0+6s (so if bg refresh overwrote, GeneratedAt would regress),
+	//    then unblock background refresh and wait for it to finish.
+	clockMu.Lock()
+	curTime = tFresh.Add(-4 * time.Second)
+	clockMu.Unlock()
+
+	close(blockCh)
+	h.overviewCache.wg.Wait()
+
+	// 5. Reset clock to T0+10s (within TTL of tFresh) and verify cache STILL holds tFresh!
+	clockMu.Lock()
+	curTime = tFresh
+	clockMu.Unlock()
+
+	recAfter := httptest.NewRecorder()
+	h.ServeHTTP(recAfter, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h", nil))
+	if recAfter.Code != http.StatusOK {
+		t.Fatalf("post-bg hit status=%d", recAfter.Code)
+	}
+	var pAfter overviewResponse
+	if err := json.Unmarshal(recAfter.Body.Bytes(), &pAfter); err != nil {
+		t.Fatalf("decode pAfter: %v", err)
+	}
+	if pAfter.GeneratedAt != tFresh.Format(time.RFC3339) {
+		t.Fatalf("older background refresh clobbered newer fresh=1 entry: got %q, want %q", pAfter.GeneratedAt, tFresh.Format(time.RFC3339))
+	}
+}
+
+func TestOverviewAPI_CanceledContextSkipsCounts(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	_, _ = svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "owner", ToAgentID: "w1", Repo: "tree-db/treedb", Priority: "urgent", Body: "hi",
+	})
+	_, _ = svc.AcquireLease(ctx, coord.AcquireLeaseInput{
+		Resource: "r1", Repo: "tree-db/treedb", AgentID: "w1", TTLSec: 600,
+	})
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := svc.CountMessagesSummary(canceledCtx, "tree-db/treedb", 0); got != (coord.MessageCountSummary{}) {
+		t.Fatalf("expected zero MessageCountSummary on canceled ctx, got %+v", got)
+	}
+	if got := svc.CountLeaseSummary(canceledCtx, "tree-db/treedb"); got != (coord.LeaseCountSummary{}) {
+		t.Fatalf("expected zero LeaseCountSummary on canceled ctx, got %+v", got)
+	}
+}
+
 func TestHandleTurns_RepoFallbackExcludesInactivePresence(t *testing.T) {
 	h, cleanup := newTestBatchHandler(t)
 	defer cleanup()

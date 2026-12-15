@@ -188,8 +188,8 @@ type MessageCountSummary struct {
 
 // CountMessagesSummary counts all non-expired messages matching repo and
 // sinceUnix without row limit truncation.
-func (s *Service) CountMessagesSummary(_ context.Context, repo string, sinceUnix int64) MessageCountSummary {
-	if s == nil {
+func (s *Service) CountMessagesSummary(ctx context.Context, repo string, sinceUnix int64) MessageCountSummary {
+	if s == nil || (ctx != nil && ctx.Err() != nil) {
 		return MessageCountSummary{}
 	}
 	repoKeys := s.repoMatchKeys(repo)
@@ -245,6 +245,9 @@ func (s *Service) CountMessagesSummary(_ context.Context, repo string, sinceUnix
 
 	var sum MessageCountSummary
 	for _, rec := range candidates {
+		if ctx != nil && ctx.Err() != nil {
+			return MessageCountSummary{}
+		}
 		if rec.ExpiresAt > 0 && nowUnix > rec.ExpiresAt {
 			continue
 		}
@@ -274,8 +277,8 @@ type LeaseCountSummary struct {
 
 // CountLeaseSummary counts all active and stale leases matching repo without
 // row limit truncation.
-func (s *Service) CountLeaseSummary(_ context.Context, repo string) LeaseCountSummary {
-	if s == nil {
+func (s *Service) CountLeaseSummary(ctx context.Context, repo string) LeaseCountSummary {
+	if s == nil || (ctx != nil && ctx.Err() != nil) {
 		return LeaseCountSummary{}
 	}
 	repoKeys := s.repoMatchKeys(repo)
@@ -319,6 +322,9 @@ func (s *Service) CountLeaseSummary(_ context.Context, repo string) LeaseCountSu
 
 	var sum LeaseCountSummary
 	for _, rec := range candidates {
+		if ctx != nil && ctx.Err() != nil {
+			return LeaseCountSummary{}
+		}
 		rec = hydrateLease(rec, now)
 		if rec.State == "pruned" {
 			continue
