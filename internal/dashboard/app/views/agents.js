@@ -1259,6 +1259,7 @@ function mount(ctx) {
 async function refresh(ctx, signal) {
   const myGen = mountGen;
   if (!vs.mounted || signal?.aborted) return;
+  const myRefGen = (vs.refreshGen = (vs.refreshGen || 0) + 1);
   vs.latestCtx = ctx;
   const sub = activeSubview(ctx);
 
@@ -1268,17 +1269,17 @@ async function refresh(ctx, signal) {
     try {
       const url = buildCheckpointsURL(ctx.state.window || '24h', ctx.state.repo || '');
       const data = await ctx.api.get(url, { signal });
-      if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
+      if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
       const turns = Array.isArray(data?.turns) ? data.turns : (Array.isArray(data) ? data : []);
       vs.checkpointsRaw = turns;
       vs.checkpointsItems = outcomes(turns);
       vs.checkpointsLoaded = true;
       vs.checkpointsError = null;
     } catch (err) {
-      if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
+      if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
       vs.checkpointsError = err?.message || 'Failed to load completed checkpoints';
     } finally {
-      if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
+      if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
       vs.checkpointsLoading = false;
       renderView(ctx);
     }
@@ -1289,16 +1290,16 @@ async function refresh(ctx, signal) {
   try {
     const url = buildLiveAgentsURL(ctx.state.repo || '');
     const data = await ctx.api.get(url, { signal });
-    if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
+    if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
     vs.liveAgents = Array.isArray(data?.agents) ? data.agents : [];
     vs.liveSummary = data?.summary || null;
     vs.liveLoaded = true;
     vs.liveError = null;
   } catch (err) {
-    if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
+    if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
     vs.liveError = err?.message || 'Failed to load active agents';
   }
-  if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
+  if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
   renderView(ctx);
 
   // Only refresh Inactive drawer if the user has already expanded it and scope changed
