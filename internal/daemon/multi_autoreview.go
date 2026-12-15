@@ -346,43 +346,84 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 		if eng == nil {
 			eng = search.NewEngine(mr.Store)
 		}
+		const mountedPageLimit = 200
+		const mountedMaxPages = 10
 		openOpts := search.GitHubOpenOptions{
 			Scope: "prs",
 			State: "open",
-			Limit: 200,
+			Limit: mountedPageLimit,
 		}
 		if !skipBefore.IsZero() {
 			openOpts.UpdatedAfter = skipBefore.UTC().Format(time.RFC3339)
 		}
-		resp, err := eng.ListGitHubOpen(ctx, openOpts)
-		if err != nil {
-			continue
-		}
-		for _, item := range resp.Items {
-			if item.Number <= 0 || strings.TrimSpace(item.HeadSHA) == "" {
-				continue
+		seenMountedPR := make(map[int]struct{})
+		for page := 0; page < mountedMaxPages; page++ {
+			if ctx.Err() != nil {
+				return submitted
 			}
-			cand := autoreview.PRCandidate{
-				Repo:      slug,
-				PRNumber:  item.Number,
-				BaseSHA:   strings.TrimSpace(item.BaseSHA),
-				HeadSHA:   strings.TrimSpace(item.HeadSHA),
-				PRTitle:   item.Title,
-				PRAuthor:  item.Author,
-				PRURL:     item.URL,
-				IsDraft:   item.IsDraft,
-				IsBot:     item.IsBot,
-				CreatedAt: parseRFC3339Loose(item.CreatedAt),
-				UpdatedAt: parseRFC3339Loose(item.UpdatedAt),
+			resp, err := eng.ListGitHubOpen(ctx, openOpts)
+			if err != nil {
+				break
 			}
-			if !candidatePassesFilters(cand, cfg, skipBefore) {
-				continue
+			newItems := 0
+			var newestUpdated, oldestUpdated time.Time
+			minNumber := 0
+			for _, item := range resp.Items {
+				if _, dup := seenMountedPR[item.Number]; dup {
+					continue
+				}
+				seenMountedPR[item.Number] = struct{}{}
+				newItems++
+				itemUpdated := parseRFC3339Loose(item.UpdatedAt)
+				if !itemUpdated.IsZero() {
+					if newestUpdated.IsZero() || itemUpdated.After(newestUpdated) {
+						newestUpdated = itemUpdated
+					}
+					if oldestUpdated.IsZero() || itemUpdated.Before(oldestUpdated) {
+						oldestUpdated = itemUpdated
+					}
+				}
+				if item.Number > 0 && (minNumber == 0 || item.Number < minNumber) {
+					minNumber = item.Number
+				}
+				if item.Number <= 0 || strings.TrimSpace(item.HeadSHA) == "" {
+					continue
+				}
+				cand := autoreview.PRCandidate{
+					Repo:      slug,
+					PRNumber:  item.Number,
+					BaseSHA:   strings.TrimSpace(item.BaseSHA),
+					HeadSHA:   strings.TrimSpace(item.HeadSHA),
+					PRTitle:   item.Title,
+					PRAuthor:  item.Author,
+					PRURL:     item.URL,
+					IsDraft:   item.IsDraft,
+					IsBot:     item.IsBot,
+					CreatedAt: parseRFC3339Loose(item.CreatedAt),
+					UpdatedAt: itemUpdated,
+				}
+				if !candidatePassesFilters(cand, cfg, skipBefore) {
+					continue
+				}
+				if m.autoReviewShouldSkipPoll(cand, cfg) {
+					continue
+				}
+				if mgr.Submit(cand) {
+					submitted++
+				}
 			}
-			if m.autoReviewShouldSkipPoll(cand, cfg) {
-				continue
+			if len(resp.Items) < mountedPageLimit || newItems == 0 || oldestUpdated.IsZero() {
+				break
 			}
-			if mgr.Submit(cand) {
-				submitted++
+			if oldestUpdated.Before(newestUpdated) {
+				openOpts.UpdatedBefore = oldestUpdated.UTC().Format(time.RFC3339)
+				openOpts.NumberMax = 0
+			} else if minNumber > 1 {
+				openOpts.UpdatedBefore = oldestUpdated.UTC().Format(time.RFC3339)
+				openOpts.NumberMax = minNumber - 1
+			} else {
+				openOpts.UpdatedBefore = oldestUpdated.UTC().Add(-time.Second).Format(time.RFC3339)
+				openOpts.NumberMax = 0
 			}
 		}
 	}
