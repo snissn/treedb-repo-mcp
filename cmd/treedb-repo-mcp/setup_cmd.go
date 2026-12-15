@@ -320,7 +320,16 @@ func isExecutableFile(p string) bool {
 	return fi.Mode().Perm()&0o111 != 0
 }
 
+func isGoTestBinary(exe string) bool {
+	base := strings.ToLower(filepath.Base(exe))
+	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
+}
+
 func resolveTreeDBBinaryPath(home string) string {
+	return resolveTreeDBBinaryPathWith(home, os.Executable)
+}
+
+func resolveTreeDBBinaryPathWith(home string, execFn func() (string, error)) string {
 	if lp, err := exec.LookPath("treedb-repo-mcp"); err == nil && lp != "" {
 		if abs, err := filepath.Abs(lp); err == nil {
 			return abs
@@ -333,8 +342,13 @@ func resolveTreeDBBinaryPath(home string) string {
 			return localBin
 		}
 	}
-	if exe, err := os.Executable(); err == nil && filepath.Base(exe) == "treedb-repo-mcp" && isExecutableFile(exe) {
-		return exe
+	if execFn != nil {
+		if exe, err := execFn(); err == nil && exe != "" && !isGoTestBinary(exe) && isExecutableFile(exe) {
+			if abs, err := filepath.Abs(exe); err == nil {
+				return abs
+			}
+			return exe
+		}
 	}
 	return "~/.local/bin/treedb-repo-mcp"
 }
@@ -383,7 +397,11 @@ func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun b
 		return err
 	}
 	root := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil && len(strings.TrimSpace(string(raw))) > 0 {
 		parsed, err := jsoncodec.DecodeMap(raw)
 		if err != nil {
 			return fmt.Errorf("parse %s: %w", path, err)
@@ -419,7 +437,11 @@ func upsertCodexTOMLMCP(path, httpURL, cfgPath string, dryRun bool) error {
 		return err
 	}
 	existing := ""
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil {
 		existing = string(raw)
 	}
 	var block string
@@ -480,7 +502,11 @@ func installBundledSkills(skillsDir string, force, dryRun bool) error {
 	for _, name := range names {
 		dst := filepath.Join(skillsDir, name, "SKILL.md")
 		content := bundled[name]
-		if existing, err := os.ReadFile(dst); err == nil {
+		existing, err := os.ReadFile(dst)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read %s: %w", dst, err)
+		}
+		if err == nil {
 			if !force && !strings.Contains(string(existing), skills.ManagedSkillMarker) {
 				if dryRun {
 					fmt.Printf("[dry-run] preserve custom skill %s (pass --force-skills to overwrite)\n", dst)
@@ -514,7 +540,11 @@ func ensureCursorRuleFile(path, directive string, dryRun bool) error {
 }
 
 func ensureCursorRuleContent(path, content string, dryRun bool) error {
-	if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
+	existing, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil && string(existing) == content {
 		return nil
 	}
 	if dryRun {
@@ -533,7 +563,11 @@ func ensureCursorRuleContent(path, content string, dryRun bool) error {
 
 func ensureDirectiveFile(path, directive string, dryRun bool) error {
 	existing := ""
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil {
 		existing = string(raw)
 	}
 	// Preserve custom multi-repo fleet directives verbatim.
@@ -1133,7 +1167,11 @@ func validateCodexTOML(raw string) error {
 
 func upsertCodexTOMLOTLP(path, otlpBase string, logPrompts, dryRun bool) error {
 	existing := ""
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if err == nil {
 		existing = string(raw)
 	} else if !os.IsNotExist(err) {
 		return err

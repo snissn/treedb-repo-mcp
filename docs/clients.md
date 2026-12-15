@@ -125,6 +125,8 @@ Pair with the native Pi extension for live SSE multi-agent coordination push, au
 pi install npm:@snissn/pi-treedb
 ```
 
+`@snissn/pi-treedb` `v0.3.0+` automatically reuses the `treedb` server `url` configured in `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`); older `0.2.x` versions required passing `TREEDB_MCP_URL` or `--treedb-url` explicitly.
+
 Or load directly from a local checkout:
 
 ```sh

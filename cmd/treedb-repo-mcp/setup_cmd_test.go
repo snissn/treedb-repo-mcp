@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -1115,14 +1116,35 @@ func TestRunSetupPiClient(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("PI_CODING_AGENT_DIR", "")
 
-		// 1. Neither PATH nor ~/.local/bin has executable -> fallback "~/.local/bin/treedb-repo-mcp".
+		// 1. Neither PATH nor ~/.local/bin has executable (and os.Executable is a .test binary) -> fallback "~/.local/bin/treedb-repo-mcp".
 		emptyBin := t.TempDir()
 		t.Setenv("PATH", emptyBin)
 		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != "~/.local/bin/treedb-repo-mcp" {
 			t.Fatalf("fallback command = %v, want ~/.local/bin/treedb-repo-mcp", got)
 		}
 
-		// 2. Non-executable ~/.local/bin/treedb-repo-mcp is ignored -> still fallback.
+		// 1b. Renamed/versioned executable outside PATH and ~/.local/bin is preserved.
+		optDir := t.TempDir()
+		renamedBin := filepath.Join(optDir, "treedb-v1")
+		if err := os.WriteFile(renamedBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return renamedBin, nil }); got != renamedBin {
+			t.Fatalf("renamed executable command = %q, want %q", got, renamedBin)
+		}
+
+		// 1c. Test binaries (.test / .test.exe) are still rejected in favor of the fallback.
+		for _, testBinName := range []string{"treedb-repo-mcp.test", "treedb-repo-mcp.test.exe"} {
+			fakeTestBin := filepath.Join(optDir, testBinName)
+			if err := os.WriteFile(fakeTestBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return fakeTestBin, nil }); got != "~/.local/bin/treedb-repo-mcp" {
+				t.Fatalf("test binary %q command = %q, want ~/.local/bin/treedb-repo-mcp", testBinName, got)
+			}
+		}
+
+		// 2. Non-executable ~/.local/bin/treedb-repo-mcp is ignored -> still fallback (or renamed executable).
 		localBin := filepath.Join(home, ".local", "bin", "treedb-repo-mcp")
 		if err := os.MkdirAll(filepath.Dir(localBin), 0o755); err != nil {
 			t.Fatal(err)
@@ -1133,13 +1155,19 @@ func TestRunSetupPiClient(t *testing.T) {
 		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != "~/.local/bin/treedb-repo-mcp" {
 			t.Fatalf("non-executable local bin command = %v, want ~/.local/bin/treedb-repo-mcp", got)
 		}
+		if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return renamedBin, nil }); got != renamedBin {
+			t.Fatalf("non-executable local bin should fall through to renamed executable = %q, want %q", got, renamedBin)
+		}
 
-		// 3. Executable ~/.local/bin/treedb-repo-mcp -> resolved absolute path.
+		// 3. Executable ~/.local/bin/treedb-repo-mcp -> resolved absolute path (takes precedence over os.Executable).
 		if err := os.Chmod(localBin, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != localBin {
 			t.Fatalf("executable local bin command = %v, want %s", got, localBin)
+		}
+		if got := resolveTreeDBBinaryPathWith(home, func() (string, error) { return renamedBin, nil }); got != localBin {
+			t.Fatalf("executable local bin should beat renamed executable: got %q, want %q", got, localBin)
 		}
 
 		// 4. Executable on PATH takes precedence over ~/.local/bin/treedb-repo-mcp.
@@ -1207,6 +1235,71 @@ func TestRunSetupPiClient(t *testing.T) {
 		_, err = resolveSetupClients(home, "bogus")
 		if err == nil || !strings.Contains(err.Error(), "pi") {
 			t.Fatalf("expected unsupported --client error mentioning pi, got %v", err)
+		}
+	})
+
+	t.Run("unreadable_existing_files_fail_closed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0200 read-permission check requires non-root POSIX environment")
+		}
+
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Unreadable mcp.json (0200) must fail closed without clobbering.
+		mcpPath := filepath.Join(piDir, "mcp.json")
+		const origMCP = `{"mcpServers":{"other":{"url":"http://keep.local"}}}`
+		if err := os.WriteFile(mcpPath, []byte(origMCP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(mcpPath, 0o200); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(mcpPath, 0o600) })
+
+		if err := runSetup([]string{"--client", "pi", "--no-directive", "--no-skills"}); err == nil {
+			t.Fatalf("expected error on unreadable mcp.json")
+		}
+		if err := os.Chmod(mcpPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotMCP, err := os.ReadFile(mcpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotMCP) != origMCP {
+			t.Fatalf("unreadable mcp.json was clobbered! got: %s", string(gotMCP))
+		}
+
+		// 2. Unreadable AGENTS.md (0200) must fail closed without clobbering.
+		agentsPath := filepath.Join(piDir, "AGENTS.md")
+		const origAgents = "# Keep Me\nimportant local instructions\n"
+		if err := os.WriteFile(agentsPath, []byte(origAgents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agentsPath, 0o200); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(agentsPath, 0o600) })
+
+		if err := runSetup([]string{"--client", "pi", "--no-skills"}); err == nil {
+			t.Fatalf("expected error on unreadable AGENTS.md")
+		}
+		if err := os.Chmod(agentsPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotAgents, err := os.ReadFile(agentsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotAgents) != origAgents {
+			t.Fatalf("unreadable AGENTS.md was clobbered! got: %s", string(gotAgents))
 		}
 	})
 }
