@@ -217,6 +217,13 @@ function initShell() {
       });
     }
 
+    const healthTone = (() => {
+      const h = String(overview.overall_health || '').toLowerCase();
+      if (storageAlerts.length > 0 || h === 'error' || h === 'degraded' || h === 'critical' || h === 'red') return 'danger';
+      if (h === 'stale' || h === 'warn' || h === 'warning' || h === 'indexing' || h === 'yellow') return 'warn';
+      return 'ok';
+    })();
+
     if (headerHealthPill) {
       if (alerts.length > 0) {
         headerHealthPill.hidden = false;
@@ -225,7 +232,7 @@ function initShell() {
         headerHealthPill.onclick = (ev) => { ev.preventDefault(); alerts[0].action(); };
       } else if (!standalone && overview.repo_count > 0) {
         headerHealthPill.hidden = false;
-        headerHealthPill.className = 'app-health-pill tone-ok';
+        headerHealthPill.className = `app-health-pill tone-${healthTone}`;
         headerHealthPill.textContent = `${overview.repo_count} repos · ${overview.overall_health || 'green'}`;
         headerHealthPill.onclick = (ev) => { ev.preventDefault(); store.navigate('repos', { subview: 'list' }); };
       } else {
@@ -300,20 +307,27 @@ function initShell() {
             value: String(overview.repo_count || 0),
             hint: `${(Number(overview.total_disk_mib || 0) / 1024).toFixed(1)} GiB · ${overview.overall_health || 'green'}`,
             view: 'repos',
-            tone: storageAlerts.length > 0 ? 'danger' : 'ok',
+            tone: healthTone,
           },
         );
       }
       fleetKpiBar.dataset.cols = String(kpiItems.length);
       const cards = kpiItems.map((k) => {
-        const href = buildURL(location.pathname, { ...store.getState(), view: k.view, subview: '' });
+        const dest = {
+          ...store.getState(),
+          view: k.view,
+          subview: k.subview || '',
+          anchor: k.anchor || '',
+          params: k.params ? { ...k.params } : {},
+        };
+        const href = buildURL(location.pathname, dest);
         return el('a', {
           class: `kpi-card tone-${k.tone}`,
           href,
           onClick: (ev) => {
             if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             ev.preventDefault();
-            store.navigate(k.view, { params: k.params || {} });
+            store.navigate(k.view, { subview: k.subview || '', anchor: k.anchor || '', params: k.params || {} });
           },
         },
           el('span', { class: 'kpi-label' }, k.label),
@@ -421,6 +435,10 @@ function initShell() {
           : 'Could not load view';
       }
       if (!lastUpdatedMs && viewRoot) {
+        if (activeModule && typeof activeModule.unmount === 'function') {
+          try { activeModule.unmount(buildCtx()); } catch {}
+        }
+        activeModule = null;
         clearAndAppend(viewRoot, components.errorState(err?.message || 'Request failed', () => poll.runNow()));
       }
     } finally {
