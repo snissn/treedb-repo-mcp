@@ -2047,7 +2047,7 @@ func TestScanPiCompleteLines_BoundsReadToInitialStatSize(t *testing.T) {
 	}
 
 	var seen []string
-	res1, err := scanPiCompleteLines(p, FileCursor{}, 0, "", DefaultTailerMaxLineBytes, nil, func(_ int64, line []byte) error {
+	res1, err := scanPiCompleteLines(p, FileCursor{}, 0, "", DefaultTailerMaxLineBytes, nil, func(_, _ int64, line []byte) error {
 		seen = append(seen, string(line))
 		// Concurrently append line2 AFTER initial f.Stat()!
 		f, aErr := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -2066,7 +2066,7 @@ func TestScanPiCompleteLines_BoundsReadToInitialStatSize(t *testing.T) {
 	}
 
 	// Scan 2 must pick up line2 cleanly with updated Stat metadata.
-	res2, err := scanPiCompleteLines(p, res1.Cursor, res1.PrefixLen, res1.PrefixSHA256, DefaultTailerMaxLineBytes, nil, func(_ int64, line []byte) error {
+	res2, err := scanPiCompleteLines(p, res1.Cursor, res1.PrefixLen, res1.PrefixSHA256, DefaultTailerMaxLineBytes, nil, func(_, _ int64, line []byte) error {
 		seen = append(seen, string(line))
 		return nil
 	})
@@ -2100,4 +2100,570 @@ func TestReadRegularFileLimited_RejectsTruncatedGitConfig(t *testing.T) {
 	if got := derivePiActiveRepo(repoDir); got != "oversized-gitconfig-repo" {
 		t.Fatalf("derivePiActiveRepo on oversized .git/config = %q, want fallback basename oversized-gitconfig-repo (never truncated slug)", got)
 	}
+}
+
+func TestPiTailer_DetectsInPlaceRewriteDuringBlockedOTLPPost(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionPath := filepath.Join(sessionsDir, "inflight.jsonl")
+
+	sidA := "01a27b31-8001-7000-8000-000000000001"
+	sidB := "01a27b31-8001-7000-8000-000000000002"
+	contentA := `{"type":"session","version":3,"id":"` + sidA + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"session-AAA"}]}}` + "\n"
+	contentB := `{"type":"session","version":3,"id":"` + sidB + `","timestamp":"2026-12-15T21:01:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T21:01:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":20,"output":6},"content":[{"type":"text","text":"session-BBB"}]}}` + "\n"
+	if len(contentA) != len(contentB) {
+		t.Fatalf("expected equal lengths: %d vs %d", len(contentA), len(contentB))
+	}
+	if err := os.WriteFile(sessionPath, []byte(contentA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		rewrote  atomic.Bool
+		mu       sync.Mutex
+		traceIDs []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			var req piOTLPJSONExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil && len(req.ResourceSpans) > 0 {
+				sp := req.ResourceSpans[0].ScopeSpans[0].Spans
+				if len(sp) > 0 {
+					mu.Lock()
+					traceIDs = append(traceIDs, sp[0].TraceID)
+					mu.Unlock()
+				}
+			}
+			// Rewrite the file IN-PLACE (same inode, same size, different session header)
+			// DURING the first OTLP POST before it returns!
+			if rewrote.CompareAndSwap(false, true) {
+				f, err := os.OpenFile(sessionPath, os.O_WRONLY|os.O_TRUNC, 0o644)
+				if err != nil {
+					t.Errorf("open for in-place rewrite: %v", err)
+				} else {
+					_, _ = f.WriteString(contentB)
+					_ = f.Close()
+				}
+			}
+		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	if stats1, err := tailer.ScanOnce(ctx); err != nil || stats1.SpansShipped != 1 {
+		t.Fatalf("ScanOnce(1): stats=%+v err=%v", stats1, err)
+	}
+
+	// Next scan MUST detect that the file on disk (contentB) differs from the prefix
+	// captured from actually-scanned contentA, rotate, and export session B!
+	if stats2, err := tailer.ScanOnce(ctx); err != nil || stats2.SpansShipped != 1 {
+		t.Fatalf("ScanOnce(2) failed to detect in-place rewrite during POST: stats=%+v err=%v", stats2, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(traceIDs) != 2 || traceIDs[0] != deriveTraceID(sidA) || traceIDs[1] != deriveTraceID(sidB) {
+		t.Fatalf("expected traces [%s, %s], got %v", deriveTraceID(sidA), deriveTraceID(sidB), traceIDs)
+	}
+}
+
+func TestPiTailer_CheckpointsPartialSplitOnEOFAndMidScanBatchFailure(t *testing.T) {
+	t.Parallel()
+
+	// Case 1: 2 buffered single-span assistant turns flushed at EOF hit HTTP 413 ->
+	// split sends Turn 1 (200) and Turn 2 (503). Next scan must send ONLY Turn 2.
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-8002-7000-8000-000000000001"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	header := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n"
+	turn1 := `{"type":"message","id":"t1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"turn1"}]}}` + "\n"
+	turn2 := `{"type":"message","id":"t2","timestamp":"2026-12-15T21:00:04Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":20,"output":6},"content":[{"type":"text","text":"turn2"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(header+turn1+turn2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		failSecondSingle atomic.Bool
+		singleCalls      atomic.Int32
+		mu               sync.Mutex
+		acceptedSpanIDs  []string
+	)
+	failSecondSingle.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			var req piOTLPJSONExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad", 400)
+				return
+			}
+			spans := req.ResourceSpans[0].ScopeSpans[0].Spans
+			if len(spans) > 1 {
+				http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			n := singleCalls.Add(1)
+			if failSecondSingle.Load() && n == 2 {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			mu.Lock()
+			acceptedSpanIDs = append(acceptedSpanIDs, spans[0].SpanID)
+			mu.Unlock()
+		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer1, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 8})
+	if err != nil {
+		t.Fatalf("NewPiTailer(1): %v", err)
+	}
+	if _, err := tailer1.ScanOnce(ctx); err == nil {
+		t.Fatalf("expected ScanOnce(1) error when split Turn 2 returned 503")
+	}
+
+	// Cursor must have advanced strictly past Turn 1!
+	cs := newPiCursorStore(cursorFile)
+	if err := cs.Load(); err != nil {
+		t.Fatalf("Load(1): %v", err)
+	}
+	cur1, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl")
+	if !ok || cur1.Offset != int64(len(header)+len(turn1)) || cur1.PartialSpansSent != 0 {
+		t.Fatalf("expected cursor advanced past Turn 1 (%d), got ok=%v cur=%+v", len(header)+len(turn1), ok, cur1)
+	}
+
+	// Retry: must ship ONLY Turn 2 (zero replay of Turn 1).
+	failSecondSingle.Store(false)
+	tailer2, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 8})
+	if err != nil {
+		t.Fatalf("NewPiTailer(2): %v", err)
+	}
+	stats2, err := tailer2.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+	if stats2.SpansShipped != 1 {
+		t.Fatalf("ScanOnce(2) SpansShipped = %d, want 1 (only Turn 2)", stats2.SpansShipped)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(acceptedSpanIDs) != 2 || acceptedSpanIDs[0] == acceptedSpanIDs[1] {
+		t.Fatalf("expected exactly 2 distinct accepted spans without replay, got %v", acceptedSpanIDs)
+	}
+
+	// Case 2: EOF multi-span flush where Turn 1 (1 span) + first span of Turn 2 (3 spans)
+	// succeed via split and Turn 2's remaining 2 spans fail with 503 -> must checkpoint
+	// PartialLineOffset = Turn 2 start, PartialSpansSent = 1, and retry ONLY remaining 2 spans!
+	sessionsDir2 := t.TempDir()
+	cursorFile2 := filepath.Join(t.TempDir(), "pi-cursors-2.json")
+	sid2 := "01a27b31-8002-7000-8000-000000000002"
+	path2 := filepath.Join(sessionsDir2, "2026-12-15_"+sid2+".jsonl")
+	hdr2 := `{"type":"session","version":3,"id":"` + sid2 + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n"
+	t2Turn1 := `{"type":"message","id":"t1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"one"}]}}` + "\n"
+	t2Turn2 := `{"type":"message","id":"t2","timestamp":"2026-12-15T21:00:04Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":100,"usage":{"input":20,"output":6},"content":[{"type":"toolCall","id":"c1","name":"read","arguments":{}},{"type":"toolCall","id":"c2","name":"grep","arguments":{}}]}}` + "\n"
+	if err := os.WriteFile(path2, []byte(hdr2+t2Turn1+t2Turn2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		failRightHalf atomic.Bool
+		twoSpanCalls  atomic.Int32
+		mu2           sync.Mutex
+		accepted2     []string
+	)
+	failRightHalf.Store(true)
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			var req piOTLPJSONExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad", 400)
+				return
+			}
+			spans := req.ResourceSpans[0].ScopeSpans[0].Spans
+			if len(spans) > 2 {
+				http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if failRightHalf.Load() && twoSpanCalls.Add(1) == 2 {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			mu2.Lock()
+			for _, sp := range spans {
+				accepted2 = append(accepted2, sp.SpanID)
+			}
+			mu2.Unlock()
+		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv2.Close()
+
+	pt1, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir2, Endpoint: srv2.URL, CursorFile: cursorFile2, BatchSize: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pt1.ScanOnce(ctx); err == nil {
+		t.Fatalf("expected ScanOnce(1) error on right half of 4-span EOF split")
+	}
+
+	cs2 := newPiCursorStore(cursorFile2)
+	if err := cs2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	c2, ok := cs2.Get("2026-12-15_" + sid2 + ".jsonl")
+	wantTurn2Off := int64(len(hdr2) + len(t2Turn1))
+	if !ok || c2.Offset != wantTurn2Off || c2.PartialLineOffset != wantTurn2Off || c2.PartialSpansSent != 1 || c2.PartialLineSHA256 == "" {
+		t.Fatalf("unexpected mid-line EOF split checkpoint: ok=%v cur=%+v", ok, c2)
+	}
+
+	failRightHalf.Store(false)
+	pt2, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir2, Endpoint: srv2.URL, CursorFile: cursorFile2, BatchSize: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := pt2.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(2) failed: %v", err)
+	}
+	if s2.SpansShipped != 2 {
+		t.Fatalf("ScanOnce(2) SpansShipped = %d, want 2 (only Turn 2's remaining 2 tool spans)", s2.SpansShipped)
+	}
+	mu2.Lock()
+	defer mu2.Unlock()
+	if len(accepted2) != 4 {
+		t.Fatalf("expected 4 unique accepted spans total, got %d: %v", len(accepted2), accepted2)
+	}
+	seenIDs := make(map[string]struct{}, 4)
+	for _, id := range accepted2 {
+		if _, dup := seenIDs[id]; dup {
+			t.Fatalf("duplicate span ID %q replayed on EOF split retry: %v", id, accepted2)
+		}
+		seenIDs[id] = struct{}{}
+	}
+}
+
+func TestPiTailer_PartialLineInPlaceReplacementBumpsGenerationAndResendsFromZero(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-8003-7000-8000-000000000003"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	buildTurn := func(tag string) string {
+		var tcs []string
+		for i := 0; i < 5; i++ {
+			tcs = append(tcs, `{"type":"toolCall","id":"`+tag+itoa(i)+`","name":"read","arguments":{"k":"`+tag+`"}}`)
+		}
+		return `{"type":"message","id":"` + tag + `","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":100,"usage":{"input":10,"output":5},"content":[` + strings.Join(tcs, ",") + `]}}` + "\n"
+	}
+
+	header := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n"
+	oldTurn := buildTurn("AAA")
+	newTurn := buildTurn("BBB")
+	if len(oldTurn) != len(newTurn) {
+		t.Fatalf("expected equal turn lengths: %d vs %d", len(oldTurn), len(newTurn))
+	}
+	if err := os.WriteFile(sessionPath, []byte(header+oldTurn), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		postNum    atomic.Int32
+		failAtPost atomic.Int32
+		mu         sync.Mutex
+		batches    [][]piOTLPJSONSpan
+	)
+	failAtPost.Store(2) // Accept chunk 1 (4 spans), fail chunk 2 (2 spans).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			var req piOTLPJSONExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad", 400)
+				return
+			}
+			spans := req.ResourceSpans[0].ScopeSpans[0].Spans
+			if postNum.Add(1) == failAtPost.Load() {
+				http.Error(w, "retry", http.StatusTooManyRequests)
+				return
+			}
+			mu.Lock()
+			batches = append(batches, spans)
+			mu.Unlock()
+		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	t1, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t1.ScanOnce(ctx); err == nil {
+		t.Fatalf("expected ScanOnce(1) to fail on chunk 2")
+	}
+
+	// Replace ONLY the partially-checkpointed line in place (keeping header identical so prefix hash matches!).
+	f, err := os.OpenFile(sessionPath, os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte(newTurn), int64(len(header))); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	// Scan 2 must detect PartialLineSHA256 mismatch, bump generation, and ship ALL 6 replacement
+	// spans from index 0 with fresh non-colliding span IDs!
+	failAtPost.Store(0)
+	t2, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats2, err := t2.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+	if stats2.SpansShipped != 6 {
+		t.Fatalf("ScanOnce(2) SpansShipped = %d, want all 6 replacement spans starting from index 0", stats2.SpansShipped)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 3 {
+		t.Fatalf("expected 3 accepted batches ([old 4], [new 4], [new 2]), got %d", len(batches))
+	}
+	oldIDs := make(map[string]struct{})
+	for _, sp := range batches[0] {
+		oldIDs[sp.SpanID] = struct{}{}
+	}
+	// First span of replacement must be the chat span (no ParentSpanID) and have a fresh ID.
+	if batches[1][0].Name != "chat" || batches[1][0].ParentSpanID != "" {
+		t.Fatalf("replacement did not start from span 0 (chat): %+v", batches[1][0])
+	}
+	for _, b := range batches[1:] {
+		for _, sp := range b {
+			if _, collided := oldIDs[sp.SpanID]; collided {
+				t.Fatalf("replacement span ID %q collided with old partial chunk span ID", sp.SpanID)
+			}
+		}
+	}
+}
+
+func TestPiTailer_DoesNotCarryPendingHeartbeatAcrossRotation(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionPath := filepath.Join(sessionsDir, "rotating.jsonl")
+
+	sidA := "01a27b31-8004-7000-8000-000000000001"
+	sidB := "01a27b31-8004-7000-8000-000000000002"
+	sessionA := `{"type":"session","version":3,"id":"` + sidA + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"error","errorMessage":"A failed","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{}}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(sessionA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		failHB      atomic.Bool
+		failTraceAt atomic.Int32
+		traceCalls  atomic.Int32
+	)
+	failHB.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.URL.Path {
+		case "/v1/traces":
+			if failTraceAt.Load() > 0 && traceCalls.Add(1) == failTraceAt.Load() {
+				http.Error(w, "retry", http.StatusTooManyRequests)
+				return
+			}
+		case "/api/agents/heartbeat":
+			if failHB.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	t1, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t1.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(1 session A): %v", err)
+	}
+
+	// Confirm session A has HeartbeatPending=true, PendingStatus="failed", PendingLastTool="bash".
+	cs1 := newPiCursorStore(cursorFile)
+	if err := cs1.Load(); err != nil {
+		t.Fatal(err)
+	}
+	cA, _ := cs1.Get("rotating.jsonl")
+	if !cA.HeartbeatPending || cA.PendingStatus != "failed" || cA.PendingLastTool != "bash" {
+		t.Fatalf("expected session A pending failed heartbeat, got %+v", cA)
+	}
+
+	// Rotate file to Session B with an oversized turn where chunk 1 succeeds and chunk 2 returns 429.
+	var tcsB []string
+	for i := 0; i < 5; i++ {
+		tcsB = append(tcsB, `{"type":"toolCall","id":"b`+itoa(i)+`","name":"read","arguments":{}}`)
+	}
+	sessionB := `{"type":"session","version":3,"id":"` + sidB + `","timestamp":"2026-12-15T21:05:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"b1","timestamp":"2026-12-15T21:05:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":100,"usage":{"input":20,"output":6},"content":[` + strings.Join(tcsB, ",") + `]}}` + "\n"
+	if err := os.WriteFile(sessionPath+".new", []byte(sessionB), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(sessionPath+".new", sessionPath); err != nil {
+		t.Fatal(err)
+	}
+
+	traceCalls.Store(0)
+	failTraceAt.Store(2) // Chunk 1 (4 spans) accepted, chunk 2 (2 spans) fails.
+	if _, err := t1.ScanOnce(ctx); err == nil {
+		t.Fatalf("expected ScanOnce(2 session B) to fail on chunk 2")
+	}
+
+	// Persisted cursor for Session B MUST NOT carry Session A's pending failed heartbeat!
+	cs2 := newPiCursorStore(cursorFile)
+	if err := cs2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	cB, _ := cs2.Get("rotating.jsonl")
+	if cB.SessionID != sidB {
+		t.Fatalf("expected rotated SessionID %q, got %q", sidB, cB.SessionID)
+	}
+	if cB.HeartbeatPending || cB.PendingStatus != "" || cB.PendingLastTool != "" {
+		t.Fatalf("session A's pending heartbeat leaked across rotation into session B: %+v", cB)
+	}
+}
+
+func TestPiTailer_StrictlyEnforcesMaxRequestBytesOnSingleSpan(t *testing.T) {
+	t.Parallel()
+
+	// (a) Oversized 2 KiB tool name with MaxRequestBytes=1024 must shrink cleanly under 1024 bytes.
+	t.Run("shrinks_oversized_tool_name_under_1024", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+		sessionID := "01a27b31-8005-7000-8000-000000000001"
+		sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+		longToolName := "tool_" + strings.Repeat("x", 2048)
+		lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+			`{"type":"message","id":"a1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"toolCall","id":"c1","name":"` + longToolName + `","arguments":{"a":"b"}}]}}` + "\n"
+		if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		const hardLimit = 1024
+		var (
+			maxSeen atomic.Int64
+			posts   atomic.Int32
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			if r.URL.Path == "/v1/traces" {
+				posts.Add(1)
+				if int64(len(body)) > maxSeen.Load() {
+					maxSeen.Store(int64(len(body)))
+				}
+				if len(body) > hardLimit {
+					t.Errorf("OTLP POST body (%d bytes) exceeded hard MaxRequestBytes (%d)", len(body), hardLimit)
+					http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		tailer, err := NewPiTailer(PiTailerOptions{
+			SessionsDir:     sessionsDir,
+			Endpoint:        srv.URL,
+			CursorFile:      cursorFile,
+			MaxRequestBytes: hardLimit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := tailer.ScanOnce(context.Background())
+		if err != nil {
+			t.Fatalf("ScanOnce failed: %v", err)
+		}
+		if stats.SpansShipped != 2 || posts.Load() == 0 {
+			t.Fatalf("expected 2 spans shipped within <= %d bytes, got stats=%+v posts=%d", hardLimit, stats, posts.Load())
+		}
+		if maxSeen.Load() > hardLimit {
+			t.Fatalf("max OTLP POST body = %d > %d", maxSeen.Load(), hardLimit)
+		}
+	})
+
+	// (b) MaxRequestBytes=64 (smaller than minimal valid OTLP envelope) must return a clear
+	// size error with 0 HTTP requests sent.
+	t.Run("rejects_impossible_64_byte_limit_without_sending", func(t *testing.T) {
+		sessionsDir := t.TempDir()
+		cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+		sessionID := "01a27b31-8005-7000-8000-000000000002"
+		sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+		lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+			`{"type":"message","id":"a1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"hi"}]}}` + "\n"
+		if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var tracePosts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if r.URL.Path == "/v1/traces" {
+				tracePosts.Add(1)
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		tailer, err := NewPiTailer(PiTailerOptions{
+			SessionsDir:     sessionsDir,
+			Endpoint:        srv.URL,
+			CursorFile:      cursorFile,
+			MaxRequestBytes: 64,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = tailer.ScanOnce(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "exceeds MaxRequestBytes") {
+			t.Fatalf("expected clear 'exceeds MaxRequestBytes' error, got: %v", err)
+		}
+		if tracePosts.Load() != 0 {
+			t.Fatalf("expected 0 OTLP HTTP requests when minimal span exceeds MaxRequestBytes=64, got %d", tracePosts.Load())
+		}
+	})
 }
