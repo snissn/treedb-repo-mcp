@@ -185,7 +185,21 @@ function normalizeSymbolLang(lang: string | undefined): string | undefined {
   return lower || undefined;
 }
 
+function isGlobalMemoryNamespace(
+  mcpToolName: string,
+  callArgs: Record<string, unknown>,
+): boolean {
+  return (
+    mcpToolName.startsWith("memory_") &&
+    typeof callArgs.namespace === "string" &&
+    callArgs.namespace.trim().toLowerCase() === "global"
+  );
+}
+
 function allowsAutoRefForCall(mcpToolName: string, callArgs: Record<string, unknown>): boolean {
+  if (isGlobalMemoryNamespace(mcpToolName, callArgs)) {
+    return false;
+  }
   if (mcpToolName === "search") {
     if (Array.isArray(callArgs.sources) && callArgs.sources.length > 0) {
       return callArgs.sources.some((s) => {
@@ -428,6 +442,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     let selfRegistered = false;
     let warnedMismatchKey: string | undefined;
     let warnedAuthKey: string | undefined;
+    let warnedProjectRejectKey: string | undefined;
 
     let mountedReposLoaded = false;
     let mountedRepos: MountedRepoEntry[] = [];
@@ -818,6 +833,16 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         }
       }
 
+      if (
+        discovered.projectRejectionWarning &&
+        warnedProjectRejectKey !== discovered.projectRejectionWarning
+      ) {
+        warnedProjectRejectKey = discovered.projectRejectionWarning;
+        if (ctx.hasUI) {
+          ctx.ui.notify(discovered.projectRejectionWarning, "warning");
+        }
+      }
+
       const client = getBackgroundClient(ctx, git);
       const envRepo = process.env.TREEDB_MCP_REPO?.trim();
       let targetRepo = envRepo || git?.repoSlug;
@@ -906,7 +931,8 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       } else if (
         AUTO_REPO_TOOLS.has(mcpToolName) &&
         !hasNonEmptyString(input.repo) &&
-        !hasNonEmptyArray(input.repos)
+        !hasNonEmptyArray(input.repos) &&
+        !isGlobalMemoryNamespace(mcpToolName, input)
       ) {
         const envRepo = process.env.TREEDB_MCP_REPO?.trim();
         if (envRepo) {
@@ -995,6 +1021,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       // Auto-link linked_commit_sha on memory_retain for workspace memories with paths/symbols.
       if (
         mcpToolName === "memory_retain" &&
+        !isGlobalMemoryNamespace(mcpToolName, input) &&
         !hasNonEmptyString(input.linked_commit_sha) &&
         git?.headSha &&
         targetingWorkspace &&
@@ -1288,6 +1315,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
                   : "disabled"
           }`,
         ];
+        if (discovered.projectRejectionWarning) {
+          headerLines.push(`  Project config note: ${discovered.projectRejectionWarning}`);
+        }
         if (discovered.unsupportedAuthReason) {
           headerLines.push(`  Note: ${discovered.unsupportedAuthReason}`);
         }
@@ -1416,7 +1446,9 @@ export default createPiTreeDBExtension();
 export {
   TreeDBClient,
   deriveHttpBaseUrl,
+  interpolateEnvString,
   resolveBinaryPath,
+  resolveEnvTemplate,
   resolveTransportConfig,
 } from "./client.js";
 export { parseGitHubSlug, resolveGitContext } from "./git.js";

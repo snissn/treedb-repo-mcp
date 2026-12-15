@@ -6,8 +6,8 @@ import {
   defaultRegistryPath,
   deriveHttpBaseUrl,
   expandHomePath,
-  interpolateEnvString,
   resolveBinaryPath,
+  resolveEnvTemplate,
   type TransportConfig,
 } from "./client.js";
 
@@ -62,6 +62,7 @@ export interface DiscoveredMcpConfig {
   serverConfig?: McpServerConfig;
   urlMismatchWarning?: string;
   unsupportedAuthReason?: string;
+  projectRejectionWarning?: string;
   mcpJsonPath?: string;
 }
 
@@ -143,16 +144,40 @@ function normalizeUrlForCompare(raw: string): string {
 function resolveStringMap(
   input: Record<string, string> | undefined,
   env: NodeJS.ProcessEnv,
-): Record<string, string> | undefined {
-  if (!input) return undefined;
+): { values?: Record<string, string>; unresolvedVars: string[] } {
+  if (!input) return { values: undefined, unresolvedVars: [] };
   const out: Record<string, string> = {};
+  const unresolvedVars: string[] = [];
+  const seenUnresolved = new Set<string>();
   for (const [k, v] of Object.entries(input)) {
     if (typeof v !== "string") continue;
     // Skip `!command` directives in direct client headers/env to avoid unexpected shell execution.
-    if (v.startsWith("!")) continue;
-    out[k] = interpolateEnvString(v, env);
+    if (v.trim().startsWith("!")) continue;
+    const res = resolveEnvTemplate(v, env);
+    for (const name of res.unresolved) {
+      if (!seenUnresolved.has(name)) {
+        seenUnresolved.add(name);
+        unresolvedVars.push(name);
+      }
+    }
+    out[k] = res.resolved;
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+  return {
+    values: Object.keys(out).length > 0 ? out : undefined,
+    unresolvedVars,
+  };
+}
+
+function getProjectRejectedAuthFields(entry: RawMcpServerEntry | undefined): string[] {
+  if (!entry) return [];
+  const rejected: string[] = [];
+  for (const field of ["auth", "oauth", "authProvider", "oauthClient"] as const) {
+    const val = entry[field];
+    if (val !== undefined && val !== null && val !== false) {
+      rejected.push(field);
+    }
+  }
+  return rejected;
 }
 
 function isNonEmptyAuthField(value: unknown): boolean {
@@ -216,7 +241,8 @@ function entryToTransport(
   env: NodeJS.ProcessEnv,
 ): { transport?: TransportConfig; httpBaseUrl?: string; unsupportedAuthReason?: string } {
   if (typeof entry.url === "string" && entry.url.trim() !== "") {
-    const httpUrl = interpolateEnvString(entry.url.trim(), env);
+    const urlRes = resolveEnvTemplate(entry.url.trim(), env);
+    const httpUrl = urlRes.resolved;
     const authCheck = detectUnsupportedHttpAuth(entry, env);
     if (authCheck.reason) {
       return {
@@ -228,7 +254,22 @@ function entryToTransport(
         unsupportedAuthReason: authCheck.reason,
       };
     }
-    const headers = resolveStringMap(entry.headers, env) ?? {};
+    const headerRes = resolveStringMap(entry.headers, env);
+    const unresolved = [...new Set([...urlRes.unresolved, ...headerRes.unresolvedVars])];
+    if (unresolved.length > 0) {
+      return {
+        transport: {
+          mode: "http",
+          httpUrl,
+        },
+        httpBaseUrl: undefined,
+        unsupportedAuthReason:
+          `@snissn/pi-treedb: unresolved environment variable(s) in MCP headers: ${unresolved.join(", ")}. ` +
+          `Background HTTP client and SSE push bridge are disabled to avoid broken or unauthenticated requests ` +
+          `(native Pi MCP tools and tool_call middleware remain active).`,
+      };
+    }
+    const headers = headerRes.values ? { ...headerRes.values } : {};
     if (authCheck.apiKeyOverride && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
       headers.Authorization = `Bearer ${authCheck.apiKeyOverride}`;
     }
@@ -246,12 +287,13 @@ function entryToTransport(
     const extraArgs = Array.isArray(entry.args)
       ? entry.args.map((a) => expandHomePath(String(a)))
       : [];
+    const envRes = resolveStringMap(entry.env, env);
     return {
       transport: {
         mode: "stdio",
         binaryPath,
         extraArgs,
-        env: resolveStringMap(entry.env, env),
+        env: envRes.values,
         cwd:
           typeof entry.cwd === "string" && entry.cwd.trim()
             ? resolve(cwd, expandHomePath(entry.cwd.trim()))
@@ -277,9 +319,26 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
   const projectPath = opts.projectMcpJsonPath ?? join(opts.cwd, ".pi", "mcp.json");
 
   const userEntry = readMcpJsonEntry(userPath, TREEDB_SERVER_NAME);
-  const projectEntry = opts.isProjectTrusted
+  const rawProjectEntry = opts.isProjectTrusted
     ? readMcpJsonEntry(projectPath, TREEDB_SERVER_NAME)
     : undefined;
+
+  // Match Pi's project-scope security rule: reject project-level MCP entries
+  // containing auth/oauth/authProvider/oauthClient so a project cannot direct
+  // stored credentials or TREEDB_API_KEY to an arbitrary project URL.
+  let projectEntry = rawProjectEntry;
+  let projectRejectionWarning: string | undefined;
+  if (rawProjectEntry) {
+    const rejectedFields = getProjectRejectedAuthFields(rawProjectEntry);
+    if (rejectedFields.length > 0) {
+      projectEntry = undefined;
+      projectRejectionWarning =
+        `@snissn/pi-treedb: rejected project ${projectPath} "treedb" entry containing disallowed project-scope auth field(s) (${rejectedFields.join(", ")}); ` +
+        (userEntry
+          ? `retaining user-level ${userPath} configuration.`
+          : `ignoring project entry (configure HTTP auth in user-level mcp.json instead).`);
+    }
+  }
 
   const merged = mergeMcpEntries(userEntry, projectEntry);
   if (merged.entry && merged.source) {
@@ -290,6 +349,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
         configuredInFile: true,
         shouldRegister: false,
         enabled: false,
+        projectRejectionWarning,
         mcpJsonPath,
       };
     }
@@ -320,6 +380,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
       httpBaseUrl,
       urlMismatchWarning,
       unsupportedAuthReason,
+      projectRejectionWarning,
       mcpJsonPath,
     };
   }
@@ -346,6 +407,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
         transport,
         httpBaseUrl,
         unsupportedAuthReason,
+        projectRejectionWarning,
       };
     }
   }
@@ -376,6 +438,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
       },
       httpBaseUrl: deriveHttpBaseUrl(effectiveUrl),
       serverConfig,
+      projectRejectionWarning,
     };
   }
 
@@ -413,5 +476,6 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
     },
     httpBaseUrl: undefined,
     serverConfig,
+    projectRejectionWarning,
   };
 }

@@ -61,14 +61,52 @@ export function expandHomePath(p: string): string {
   return p;
 }
 
+export interface EnvTemplateResolution {
+  resolved: string;
+  unresolved: string[];
+}
+
 /**
- * Interpolates `${ENV_VAR}` references in string values using the provided env map.
+ * Resolves Pi-compatible environment-variable templates in a single left-to-right pass:
+ * - `$$` -> literal `$` (escaped, never interpolated)
+ * - `${VAR}` and `$VAR` (`[A-Za-z_][A-Za-z0-9_]*`) -> lookup in `env`
+ * - Missing variables (`env[name] === undefined`) are recorded in `unresolved` rather
+ *   than silently substituted with `""`.
+ */
+export function resolveEnvTemplate(
+  value: string,
+  env: NodeJS.ProcessEnv = process.env,
+): EnvTemplateResolution {
+  const unresolved: string[] = [];
+  const seenUnresolved = new Set<string>();
+  const resolved = value.replace(
+    /\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (match, bracedName?: string, bareName?: string) => {
+      if (match === "$$") return "$";
+      const name = bracedName ?? bareName;
+      if (!name) return match;
+      const replacement = env[name];
+      if (replacement === undefined) {
+        if (!seenUnresolved.has(name)) {
+          seenUnresolved.add(name);
+          unresolved.push(name);
+        }
+        return match;
+      }
+      return replacement;
+    },
+  );
+  return { resolved, unresolved };
+}
+
+/**
+ * Interpolates Pi-compatible `$VAR` / `${VAR}` / `$$` templates using the provided env map.
  */
 export function interpolateEnvString(
   value: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => env[name] ?? "");
+  return resolveEnvTemplate(value, env).resolved;
 }
 
 /**
