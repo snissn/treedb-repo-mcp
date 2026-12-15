@@ -119,13 +119,13 @@ For a shared Streamable HTTP daemon, replace `"command"` and `"args"` with `"url
 
 ### Native Pi Extension (`@snissn/pi-treedb`)
 
-Pair with the native Pi extension for automatic `HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall, `/treedb-stats`, and `pi-otel`-compatible OpenTelemetry spans — with `@snissn/pi-treedb` `v0.3.0+` adding native `~/.pi/agent/mcp.json` reuse, live SSE multi-agent coordination push wakeups, and `/treedb-*` slash commands (while `0.2.x` only provides basic `treedb_*` search/memory wrappers and requires passing `TREEDB_MCP_URL` or `--treedb-url` explicitly):
+Pair with the native Pi extension for automatic `HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall, `/treedb-stats`, and `pi-otel`-compatible OpenTelemetry spans — with the upcoming `@snissn/pi-treedb` `v0.3.0+` release (tracked in [#495](https://github.com/tree-db/treedb-repo-mcp/issues/495)) adding native `~/.pi/agent/mcp.json` reuse, live SSE multi-agent coordination push wakeups, and `/treedb-*` slash commands. Note that `treedb-repo-mcp setup --client pi` already exposes all 34 native MCP tools immediately today via `~/.pi/agent/mcp.json`, while the prior `0.2.x` npm release (`0.2.0`) provides basic `treedb_*` search/memory wrappers, defaults to local stdio, and only requires `TREEDB_MCP_URL` or `--treedb-url` when connecting to a shared HTTP daemon:
 
 ```sh
 pi install npm:@snissn/pi-treedb
 ```
 
-Or load directly from a local checkout (`v0.3.0+` required for native `mcp.json` reuse and live SSE coordination push):
+Or load directly from a local checkout (upcoming `v0.3.0+`, tracked in [#495](https://github.com/tree-db/treedb-repo-mcp/issues/495), required for native `mcp.json` reuse and live SSE coordination push):
 
 ```sh
 pi -e ./packages/pi-treedb
