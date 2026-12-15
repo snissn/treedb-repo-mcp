@@ -125,10 +125,14 @@ Pair with the native Pi extension for automatic `HEAD` commit pinning, prompt-ca
 pi install npm:@snissn/pi-treedb
 ```
 
-Or load directly from a local checkout (upcoming `v0.3.0+`, tracked in [#495](https://github.com/tree-db/treedb-repo-mcp/issues/495), required for native `mcp.json` reuse and live SSE coordination push):
+Or load directly from the current local checkout (`packages/pi-treedb` `0.2.0`). Because `0.2.0` does not read `~/.pi/agent/mcp.json` (and does not yet include live SSE coordination — both arrive with `@snissn/pi-treedb` `0.3.0`, tracked in [#495](https://github.com/tree-db/treedb-repo-mcp/issues/495)), pass `--treedb-url` or set `TREEDB_MCP_URL` when using a shared HTTP daemon so the extension does not spawn a separate local stdio server:
 
 ```sh
+# Local stdio (default)
 pi -e ./packages/pi-treedb
+
+# Shared Streamable HTTP daemon (required in 0.2.0 to avoid spawning a separate stdio server)
+pi -e ./packages/pi-treedb --treedb-url http://127.0.0.1:7337/mcp
 ```
 
 See [`packages/pi-treedb/README.md`](../packages/pi-treedb/README.md) for flags (`--treedb-url`, `--treedb-config`, `--treedb-no-auto-ref`, `--treedb-no-auto-memory`) and environment variables.
