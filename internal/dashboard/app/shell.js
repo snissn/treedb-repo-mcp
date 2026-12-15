@@ -67,6 +67,7 @@ function initShell() {
   let activeController = null;
   let lastUpdatedMs = 0;
   let lastElapsedMs = 0;
+  let refreshPhase = 'idle';
   let editPauseDepth = 0;
 
   function emitToast(message, tone = 'info') {
@@ -115,7 +116,7 @@ function initShell() {
 
   function updateSyncLabel() {
     if (!syncStatus) return;
-    if (!lastUpdatedMs) return;
+    if (refreshPhase !== 'idle' || !lastUpdatedMs) return;
     const rel = relTime(lastUpdatedMs);
     syncStatus.textContent = `Updated ${rel}`;
     const local = new Date(lastUpdatedMs).toLocaleTimeString();
@@ -127,12 +128,19 @@ function initShell() {
     if (modeBadge) modeBadge.textContent = standalone ? 'Memory & Coordination' : 'Control Plane';
     document.title = `${activeModule?.title || 'Control Plane'} · TreeDB.ai`;
 
-    // Nav links
+    // Nav links (keep href in sync with current scope for Cmd/Ctrl-click new tabs)
     if (primaryNav) {
       for (const a of primaryNav.querySelectorAll('.app-nav-link')) {
         const v = a.dataset.view;
         const hidden = !isViewVisibleInMode(v, st.mode);
         a.hidden = hidden;
+        a.href = buildURL(location.pathname, {
+          ...st,
+          view: v,
+          subview: v === st.view ? st.subview : '',
+          anchor: '',
+          params: {},
+        });
         if (v === st.view) a.setAttribute('aria-current', 'page');
         else a.removeAttribute('aria-current');
       }
@@ -327,16 +335,12 @@ function initShell() {
   }
 
   async function refreshOverview(signal) {
-    try {
-      const ov = await get(buildOverviewPath(), { signal });
-      if (signal?.aborted) return null;
-      store.setOverview(ov);
-      populateRepoDropdown(ov);
-      renderTriageAndKPIs(ov);
-      return ov;
-    } catch {
-      return null;
-    }
+    const ov = await get(buildOverviewPath(), { signal });
+    if (signal?.aborted) return null;
+    store.setOverview(ov);
+    populateRepoDropdown(ov);
+    renderTriageAndKPIs(ov);
+    return ov;
   }
 
   function buildCtx() {
@@ -363,6 +367,7 @@ function initShell() {
 
     const st = store.getState();
     const started = performance.now();
+    refreshPhase = 'loading';
     if (syncStatus) {
       syncStatus.removeAttribute('data-error');
       syncStatus.textContent = lastUpdatedMs ? 'Refreshing…' : 'Loading…';
@@ -398,6 +403,7 @@ function initShell() {
       if (controller.signal.aborted) return;
       lastUpdatedMs = Date.now();
       lastElapsedMs = performance.now() - started;
+      refreshPhase = 'idle';
       updateSyncLabel();
 
       const anchor = store.getState().anchor;
@@ -407,6 +413,7 @@ function initShell() {
       }
     } catch (err) {
       if (controller.signal.aborted) return;
+      refreshPhase = 'error';
       if (syncStatus) {
         syncStatus.dataset.error = 'true';
         syncStatus.textContent = lastUpdatedMs
@@ -438,8 +445,10 @@ function initShell() {
     syncChromeFromState(st);
     if ('view' in changed) {
       viewChangedPending = true;
+      activeController?.abort();
       void poll.runNow();
     } else if ('subview' in changed || 'repo' in changed || 'window' in changed || 'params' in changed) {
+      activeController?.abort();
       void poll.runNow();
     } else if ('search' in changed) {
       if (activeModule && typeof activeModule.onSearch === 'function') {

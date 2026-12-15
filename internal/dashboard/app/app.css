@@ -60,6 +60,10 @@ body {
   padding-inline: clamp(14px, 2.2vw, 28px);
 }
 
+.skip-link:focus {
+  z-index: 60;
+}
+
 /* Sticky Top Chrome (explicitly overrides site.css @media (width < 1080px) body > header) */
 body > header.app-header {
   position: sticky;

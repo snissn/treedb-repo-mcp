@@ -73,6 +73,26 @@ test('buildURL and createStore sync view, subview, repo, window, search, and sta
   store.setOverview({ mode: 'memory-serve', allow_repo_admin: true });
   assert.equal(store.getState().mode, 'memory-serve');
   assert.equal(store.getState().allowRepoAdmin, true);
+  // Unsupported multi-repo view redirects cleanly to agents in standalone mode.
+  assert.equal(store.getState().view, 'agents');
+  assert.equal(store.getState().subview, '');
+
+  // Navigating to a hidden view in standalone mode stays on agents.
+  store.navigate('telemetry', { subview: 'traces', params: { agent_id: 'a1' } });
+  assert.equal(store.getState().view, 'agents');
+  assert.deepEqual(store.getState().params, {});
+
+  // View-specific params (e.g. status=stale) round-trip through buildURL & parseRoute.
+  store.setOverview({ mode: 'multi-repo', allow_repo_admin: false });
+  store.navigate('compute', { params: { status: 'stale' }, anchor: 'leasesPanel' });
+  const staleURL = buildURL('/dashboard/next', store.getState());
+  assert.equal(
+    staleURL,
+    '/dashboard/next?view=compute&repo=tree-db%2Ftreedb&window=7d&q=auto&status=stale#leasesPanel',
+  );
+  const parsedStale = parseRoute('/dashboard/next', staleURL.split('?')[1].split('#')[0], '#leasesPanel');
+  assert.equal(parsedStale.view, 'compute');
+  assert.equal(parsedStale.params.status, 'stale');
 });
 
 test('api get/post/del/batch handle JSON, errors, DELETE, and batch fallback', async () => {

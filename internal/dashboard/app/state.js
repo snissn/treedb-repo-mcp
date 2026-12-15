@@ -74,6 +74,13 @@ export function buildURL(pathname, state) {
   if (state.repo) sp.set('repo', state.repo);
   if (state.window && state.window !== '24h') sp.set('window', state.window);
   if (state.search) sp.set('q', state.search);
+  if (state.params && typeof state.params === 'object') {
+    for (const [k, v] of Object.entries(state.params)) {
+      if (!['view', 'subview', 'repo', 'window', 'q'].includes(k) && v !== undefined && v !== null && String(v) !== '') {
+        sp.set(k, String(v));
+      }
+    }
+  }
   const qs = sp.toString();
   return basePath + (qs ? '?' + qs : '') + (state.anchor ? '#' + state.anchor : '');
 }
@@ -124,12 +131,14 @@ export function createStore(initial = {}) {
   }
 
   function navigate(view, opts = {}) {
-    const targetView = VALID_VIEWS.includes(view) ? view : 'agents';
+    const requested = VALID_VIEWS.includes(view) ? view : 'agents';
+    const targetView = isViewVisibleInMode(requested, state.mode) ? requested : 'agents';
+    const sameView = targetView === state.view;
     const nextPatch = {
       view: targetView,
-      subview: opts.subview ?? (targetView === state.view ? state.subview : ''),
-      anchor: opts.anchor ?? '',
-      params: opts.params ? { ...opts.params } : {},
+      subview: targetView === requested ? (opts.subview ?? (sameView ? state.subview : '')) : '',
+      anchor: targetView === requested ? (opts.anchor ?? '') : '',
+      params: targetView === requested && opts.params ? { ...opts.params } : {},
     };
     if (opts.repo !== undefined) nextPatch.repo = opts.repo;
     if (opts.window !== undefined && VALID_WINDOWS.has(opts.window)) nextPatch.window = opts.window;
@@ -166,6 +175,12 @@ export function createStore(initial = {}) {
       mode,
       allowRepoAdmin: Boolean(overview.allow_repo_admin),
     };
+    if (!isViewVisibleInMode(state.view, mode)) {
+      patch.view = 'agents';
+      patch.subview = '';
+      patch.anchor = '';
+      patch.params = {};
+    }
     return update(patch);
   }
 
