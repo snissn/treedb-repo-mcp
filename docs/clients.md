@@ -119,15 +119,13 @@ For a shared Streamable HTTP daemon, replace `"command"` and `"args"` with `"url
 
 ### Native Pi Extension (`@snissn/pi-treedb`)
 
-Pair with the native Pi extension for live SSE multi-agent coordination push, automatic `HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall, `/treedb-*` slash commands (`/treedb-stats`, etc.), and `pi-otel`-compatible OpenTelemetry spans:
+Pair with the native Pi extension for automatic `HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall, `/treedb-stats`, and `pi-otel`-compatible OpenTelemetry spans — with `@snissn/pi-treedb` `v0.3.0+` adding native `~/.pi/agent/mcp.json` reuse, live SSE multi-agent coordination push wakeups, and `/treedb-*` slash commands (while `0.2.x` only provides basic `treedb_*` search/memory wrappers and requires passing `TREEDB_MCP_URL` or `--treedb-url` explicitly):
 
 ```sh
 pi install npm:@snissn/pi-treedb
 ```
 
-`@snissn/pi-treedb` `v0.3.0+` automatically reuses the `treedb` server `url` configured in `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`); older `0.2.x` versions required passing `TREEDB_MCP_URL` or `--treedb-url` explicitly.
-
-Or load directly from a local checkout:
+Or load directly from a local checkout (`v0.3.0+` required for native `mcp.json` reuse and live SSE coordination push):
 
 ```sh
 pi -e ./packages/pi-treedb
