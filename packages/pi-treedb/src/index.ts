@@ -916,30 +916,26 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         : { multiRepo: false, workspaceMatched: false };
 
       // Auto-select workspace repo in multi-repo mode (or TREEDB_MCP_REPO override).
-      // sync_now uses `target_repo` as the repo selector and `repo` as a boolean flag
-      // (repo: false = GitHub-only sync, repo: true = sync repo), so handle it separately
-      // and never overwrite an explicit boolean `repo`.
+      // - sync_now uses `target_repo` as the repo selector and `repo` as a boolean flag.
+      // - batch_query applies repo & ref selection per subquery below so global-namespace
+      //   memory subqueries are never overridden by a batch-wide workspace selector.
+      const defaultRepo =
+        process.env.TREEDB_MCP_REPO?.trim() ||
+        (targetInfo.multiRepo ? targetInfo.matchedRepoName : undefined);
+
       if (mcpToolName === "sync_now") {
-        if (!hasNonEmptyString(input.target_repo) && !hasNonEmptyString(input.repo)) {
-          const envRepo = process.env.TREEDB_MCP_REPO?.trim();
-          if (envRepo) {
-            input.target_repo = envRepo;
-          } else if (targetInfo.multiRepo && targetInfo.matchedRepoName) {
-            input.target_repo = targetInfo.matchedRepoName;
-          }
+        if (!hasNonEmptyString(input.target_repo) && !hasNonEmptyString(input.repo) && defaultRepo) {
+          input.target_repo = defaultRepo;
         }
       } else if (
+        mcpToolName !== "batch_query" &&
         AUTO_REPO_TOOLS.has(mcpToolName) &&
         !hasNonEmptyString(input.repo) &&
         !hasNonEmptyArray(input.repos) &&
-        !isGlobalMemoryNamespace(mcpToolName, input)
+        !isGlobalMemoryNamespace(mcpToolName, input) &&
+        defaultRepo
       ) {
-        const envRepo = process.env.TREEDB_MCP_REPO?.trim();
-        if (envRepo) {
-          input.repo = envRepo;
-        } else if (targetInfo.multiRepo && targetInfo.matchedRepoName) {
-          input.repo = targetInfo.matchedRepoName;
-        }
+        input.repo = defaultRepo;
       }
 
       const targetingWorkspace = isTargetingWorkspaceRepo(input, targetInfo);
@@ -952,6 +948,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           delete input.ref;
         }
         const hasExplicitBatchRef = hasNonEmptyString(input.ref);
+        const hasBatchSelector =
+          Object.prototype.hasOwnProperty.call(input, "repo") ||
+          Object.prototype.hasOwnProperty.call(input, "repos");
         const canPinSubqueries =
           !batchOptedOut &&
           !hasExplicitBatchRef &&
@@ -963,15 +962,51 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             if (!rawQuery || typeof rawQuery !== "object" || Array.isArray(rawQuery)) continue;
             const queryObj = rawQuery as Record<string, unknown>;
             const subTool = typeof queryObj.tool === "string" ? queryObj.tool.trim() : "";
-            if (!subTool || subTool === "batch_query" || !COMMIT_AWARE_TOOLS.has(subTool)) {
+            if (!subTool || subTool === "batch_query") {
               continue;
             }
-            const subArgs =
+            let subArgs =
               queryObj.arguments &&
               typeof queryObj.arguments === "object" &&
               !Array.isArray(queryObj.arguments)
                 ? (queryObj.arguments as Record<string, unknown>)
                 : undefined;
+
+            // Match server buildSubQueryArgs key-presence semantics: if either "repo" or
+            // "repos" key is present on the subquery arguments (even as "" or []), treat it
+            // as having its own explicit selector.
+            const hasSubSelector = Boolean(
+              subArgs &&
+                (Object.prototype.hasOwnProperty.call(subArgs, "repo") ||
+                  Object.prototype.hasOwnProperty.call(subArgs, "repos")),
+            );
+            const isGlobalMem = Boolean(subArgs && isGlobalMemoryNamespace(subTool, subArgs));
+
+            // Apply per-subquery repo selection when neither batch nor subquery sets a selector,
+            // skipping global-namespace memory subqueries so their routing is preserved.
+            if (!hasBatchSelector && !hasSubSelector && !isGlobalMem && defaultRepo) {
+              if (subTool === "sync_now") {
+                if (!hasNonEmptyString(subArgs?.target_repo) && !hasNonEmptyString(subArgs?.repo)) {
+                  if (!subArgs) {
+                    subArgs = { target_repo: defaultRepo };
+                    queryObj.arguments = subArgs;
+                  } else {
+                    subArgs.target_repo = defaultRepo;
+                  }
+                }
+              } else if (AUTO_REPO_TOOLS.has(subTool)) {
+                if (!subArgs) {
+                  subArgs = { repo: defaultRepo };
+                  queryObj.arguments = subArgs;
+                } else {
+                  subArgs.repo = defaultRepo;
+                }
+              }
+            }
+
+            if (!COMMIT_AWARE_TOOLS.has(subTool)) {
+              continue;
+            }
             if (subArgs?.ref === "") {
               // Preserve subArgs.ref="" verbatim when a non-empty top-level batch ref is set
               // so the server does not inherit the batch ref into this opted-out subquery.
@@ -980,17 +1015,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
               }
               continue;
             }
-            if (!canPinSubqueries || subArgs?.ref !== undefined) {
+            if (!canPinSubqueries || subArgs?.ref !== undefined || isGlobalMem) {
               continue;
             }
-            // Match server buildSubQueryArgs key-presence semantics: if either "repo" or
-            // "repos" key is present on the subquery arguments (even as "" or []), do not
-            // inherit the batch's workspace selector.
-            const hasSubSelector = Boolean(
-              subArgs &&
-                (Object.prototype.hasOwnProperty.call(subArgs, "repo") ||
-                  Object.prototype.hasOwnProperty.call(subArgs, "repos")),
-            );
             const effectiveArgs: Record<string, unknown> = {
               ...(subArgs ?? {}),
               ...(!hasSubSelector && hasNonEmptyString(input.repo) ? { repo: input.repo } : {}),

@@ -777,7 +777,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     await toolCall({ type: "tool_call", toolCallId: "tc-phr-gh", toolName: "mcp__treedb__phrase_search", input: ghPhraseInput }, ctx);
     assert.equal("ref" in ghPhraseInput, false);
 
-    // batch_query pins per-subquery only for commit-aware workspace subqueries (never batch-wide across foreign repos).
+    // batch_query selects repo and pins ref per-subquery (never batch-wide across foreign repos or global memory).
     const batchQueries = [
       { id: "q-ws", tool: "search_code", arguments: { query: "abc" } as Record<string, unknown> },
       { id: "q-foreign", tool: "search_code", arguments: { repo: "snissn/physics", query: "bell" } as Record<string, unknown> },
@@ -788,14 +788,39 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     ];
     const batchInput: Record<string, unknown> = { queries: batchQueries };
     await toolCall({ type: "tool_call", toolCallId: "tc-batch", toolName: "mcp__treedb__batch_query", input: batchInput }, ctx);
-    assert.equal(batchInput.repo, "tree-db/treedb-repo-mcp");
+    assert.equal("repo" in batchInput, false, "batch_query must not inject batch-wide repo");
     assert.equal("ref" in batchInput, false, "batch_query must not inject batch-wide ref");
+    assert.equal(batchQueries[0]!.arguments.repo, "tree-db/treedb-repo-mcp", "workspace subquery gets default repo");
     assert.equal(batchQueries[0]!.arguments.ref, headSha, "workspace subquery gets HEAD ref");
+    assert.equal(batchQueries[1]!.arguments.repo, "snissn/physics");
     assert.equal("ref" in batchQueries[1]!.arguments, false, "foreign-repo subquery must not receive workspace HEAD ref");
+    assert.equal(batchQueries[2]!.arguments.repo, "");
     assert.equal("ref" in batchQueries[2]!.arguments, false, "subquery with explicit empty repo:'' must not receive workspace HEAD ref");
+    assert.deepEqual(batchQueries[3]!.arguments.repos, []);
     assert.equal("ref" in batchQueries[3]!.arguments, false, "subquery with explicit empty repos:[] must not receive workspace HEAD ref");
+    assert.equal(batchQueries[4]!.arguments.repo, "tree-db/treedb-repo-mcp");
     assert.equal("ref" in batchQueries[4]!.arguments, false, "subquery ref='' opts out cleanly");
+    assert.equal(batchQueries[5]!.arguments.repo, "tree-db/treedb-repo-mcp");
     assert.equal("ref" in batchQueries[5]!.arguments, false, "non-commit-aware subquery must not receive ref");
+
+    // batch_query preserves global memory routing (memory_graph & memory_recall with namespace:"global") while still scoping search_code.
+    const batchGlobalMemQueries = [
+      { id: "g", tool: "memory_graph", arguments: { namespace: "global" } as Record<string, unknown> },
+      { id: "r", tool: "memory_recall", arguments: { namespace: "global", query: "hi" } as Record<string, unknown> },
+      { id: "s", tool: "search_code", arguments: { query: "foo" } as Record<string, unknown> },
+    ];
+    const batchGlobalMemInput: Record<string, unknown> = { queries: batchGlobalMemQueries };
+    await toolCall(
+      { type: "tool_call", toolCallId: "tc-batch-global-mem", toolName: "mcp__treedb__batch_query", input: batchGlobalMemInput },
+      ctx,
+    );
+    assert.equal("repo" in batchGlobalMemInput, false, "batch_query must not inject top-level repo");
+    assert.equal("repo" in batchGlobalMemQueries[0]!.arguments, false, "batched memory_graph(global) must have no repo");
+    assert.equal("ref" in batchGlobalMemQueries[0]!.arguments, false, "batched memory_graph(global) must have no ref");
+    assert.equal("repo" in batchGlobalMemQueries[1]!.arguments, false, "batched memory_recall(global) must have no repo");
+    assert.equal("ref" in batchGlobalMemQueries[1]!.arguments, false, "batched memory_recall(global) must have no ref");
+    assert.equal(batchGlobalMemQueries[2]!.arguments.repo, "tree-db/treedb-repo-mcp", "batched search_code gets workspace repo");
+    assert.equal(batchGlobalMemQueries[2]!.arguments.ref, headSha, "batched search_code gets workspace HEAD ref");
 
     // batch-level ref="" opts out of auto-pinning all subqueries.
     const batchOptOutQueries = [{ id: "q1", tool: "search_code", arguments: { query: "abc" } as Record<string, unknown> }];
