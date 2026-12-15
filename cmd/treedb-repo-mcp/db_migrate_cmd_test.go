@@ -24,6 +24,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 func seedMigrationRepoFixture(t *testing.T, withVectors bool) (config.Config, string) {
@@ -970,5 +971,57 @@ func TestDBCompact_JSONHumanAndMaintain(t *testing.T) {
 	var badOut, badErr bytes.Buffer
 	if err := execDBCompact([]string{"--db", t.TempDir()}, &badOut, &badErr); err == nil {
 		t.Fatalf("expected non-TreeDB dir to fail")
+	}
+}
+
+func TestDBCompact_EncryptedAtRest(t *testing.T) {
+	tmp := t.TempDir()
+	keyPath := filepath.Join(tmp, "tier3.key")
+	keyBytes := bytes.Repeat([]byte{0x42}, 32)
+	if err := os.WriteFile(keyPath, keyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyRing, err := resolveEncryptionKeyRing(true, keyPath, "")
+	if err != nil {
+		t.Fatalf("resolveEncryptionKeyRing: %v", err)
+	}
+
+	tracesDir := filepath.Join(tmp, "traces-db")
+	ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
+		EncryptionKeyRing: keyRing,
+		EnableBM25:        false,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	now := time.Now().UTC().UnixNano()
+	var spans []traces.SpanRecord
+	for i := 0; i < 64; i++ {
+		spans = append(spans, traces.SpanRecord{
+			TraceID:    fmt.Sprintf("trace-%04d", i),
+			SpanID:     fmt.Sprintf("span-%04d", i),
+			AgentID:    "agy-enc-test",
+			StartNs:    now + int64(i),
+			InputText:  strings.Repeat("encrypted trace payload sample ", 40),
+			OutputText: strings.Repeat("encrypted response payload ", 40),
+		})
+	}
+	if _, err := ts.WriteSpans(context.Background(), spans); err != nil {
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := ts.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := execDBCompact([]string{"--db", tracesDir, "--encrypt-key-file", keyPath, "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("execDBCompact encrypted: %v (stderr=%s)", err, errBuf.String())
+	}
+	var sum dbCompactSummary
+	if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
+		t.Fatalf("unmarshal json: %v (raw=%s)", err, out.String())
+	}
+	if sum.After.TotalBytes <= 0 {
+		t.Fatalf("expected positive after bytes, got %+v", sum.After)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -455,5 +456,45 @@ func TestStorageHygiene_LiveBackgroundCompactionStats(t *testing.T) {
 	}
 	if repoRep.BackgroundCompaction.IntervalMS <= 0 {
 		t.Fatalf("expected repoStore BackgroundCompaction.IntervalMS > 0, got %+v", repoRep.BackgroundCompaction)
+	}
+}
+
+func TestInspectStorageHygieneSnapshot_PreservesDiskUsageAndWarnsOnPlanTimeout(t *testing.T) {
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	snap := store.StorageHygieneSnapshot{
+		DataDir:          "/tmp/traces-db",
+		DBDir:            "/tmp/traces-db/db",
+		TotalBytes:       305 << 30,
+		IndexDBBytes:     206 << 30,
+		LeafLogBytes:     97 << 30,
+		ValueLogBytes:    2 << 30,
+		CompactPlanError: context.DeadlineExceeded.Error(),
+		BGCompactStats: map[string]string{
+			"treedb.bg_storage_compact.enabled":     "true",
+			"treedb.bg_storage_compact.interval_ms": "600000",
+		},
+	}
+
+	got := InspectStorageHygieneSnapshot(expiredCtx, "traces-db", snap)
+	if got.TotalBytes != snap.TotalBytes || got.IndexDBBytes != snap.IndexDBBytes || got.LeafLogBytes != snap.LeafLogBytes || got.ValueLogBytes != snap.ValueLogBytes {
+		t.Fatalf("expected disk sizes preserved on plan timeout, got %+v", got)
+	}
+	if got.BackgroundCompaction == nil || !got.BackgroundCompaction.Enabled {
+		t.Fatalf("expected BackgroundCompaction preserved on plan timeout, got %+v", got.BackgroundCompaction)
+	}
+	if len(got.Errors) == 0 {
+		t.Fatalf("expected compact_storage_plan error recorded, got none")
+	}
+	foundWarn := false
+	for _, w := range got.Warnings {
+		if w.Kind == "compact_plan_error" && w.Bytes == snap.TotalBytes {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected compact_plan_error warning for large DB with plan timeout, got warnings=%+v errors=%+v", got.Warnings, got.Errors)
 	}
 }

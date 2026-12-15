@@ -646,10 +646,17 @@ func openTreeDBRO(dbDir string) (*backenddb.DB, func() error, error) {
 }
 
 func openTreeDBRW(dbDir string, profile treedb.Profile) (*backenddb.DB, func() error, error) {
+	return openTreeDBRWWithKeyRing(dbDir, profile, nil)
+}
+
+func openTreeDBRWWithKeyRing(dbDir string, profile treedb.Profile, keyRing treedb.EncryptionKeyRing) (*backenddb.DB, func() error, error) {
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		return nil, nil, fmt.Errorf("create db dir %q: %w", dbDir, err)
 	}
 	opts := buildMigrationRWOptions(profile, dbDir)
+	if keyRing != nil {
+		opts.EncryptionKeyRing = keyRing
+	}
 	return treedb.OpenBackendWithCachedLeafLog(opts)
 }
 
@@ -1538,7 +1545,16 @@ func execDBCompact(args []string, stdout, stderr io.Writer) error {
 	dbPath := fs.String("db", "", "TreeDB directory (or parent store/control dir containing treedb/ or db/)")
 	maintain := fs.Bool("maintain", false, "Run full text-index maintenance + storage compaction instead of storage-only compaction")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON summary")
+	var secFlags tracesSecurityFlags
+	bindTracesSecurityFlags(fs, &secFlags)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !secFlags.encryptAtRest && (strings.TrimSpace(secFlags.encryptKeyFile) != "" || strings.TrimSpace(secFlags.encryptKeyEnv) != "") {
+		secFlags.encryptAtRest = true
+	}
+	keyRing, err := resolveEncryptionKeyRing(secFlags.encryptAtRest, secFlags.encryptKeyFile, secFlags.encryptKeyEnv)
+	if err != nil {
 		return err
 	}
 
@@ -1560,7 +1576,7 @@ func execDBCompact(args []string, stdout, stderr io.Writer) error {
 	if err := func() error {
 		ctx := context.Background()
 		profile := detectPersistedProfile(srcDir)
-		backend, cleanup, openErr := openTreeDBRW(srcDir, profile)
+		backend, cleanup, openErr := openTreeDBRWWithKeyRing(srcDir, profile, keyRing)
 		if openErr != nil {
 			return fmt.Errorf("open db %q: %w", srcDir, openErr)
 		}

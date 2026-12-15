@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	treedb "treedb.dev"
 	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
@@ -32,6 +31,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
+	treedb "treedb.dev"
 )
 
 // RepoSummary is a concise freshness and health snapshot for one mounted repository.
@@ -1426,6 +1426,27 @@ func (m *MultiDaemon) maintainControlStore(ctx context.Context, now time.Time, d
 	} else if mStats.IndexesRewritten > 0 {
 		m.logf("[telemetry] maintained control-db text indexes: collections=%d rewritten=%d", mStats.CollectionsScanned, mStats.IndexesRewritten)
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	releaseCompact, ok := m.acquireMaintainSlot(ctx)
+	if !ok {
+		return
+	}
+	cStats, cErr := m.control.CompactIfNeeded(ctx)
+	releaseCompact()
+	if cErr != nil {
+		if ctx.Err() == nil {
+			m.logf("[telemetry] compact control-db failed: %v", cErr)
+		}
+	} else if cStats.Compacted {
+		m.logf("[telemetry] compacted control-db: before=%.1fMiB after=%.1fMiB reclaimed=%.1fMiB duration=%dms deferred=%v",
+			float64(cStats.BeforeBytes)/(1024*1024),
+			float64(cStats.AfterBytes)/(1024*1024),
+			float64(cStats.ReclaimedBytes)/(1024*1024),
+			cStats.DurationMs,
+			cStats.Deferred)
+	}
 }
 
 func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doPrune bool) {
@@ -1484,6 +1505,30 @@ func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doP
 			m.logf("[traces] maintained traces-db text indexes: collections=%d rewritten=%d", mStats.CollectionsScanned, mStats.IndexesRewritten)
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	releaseCompact, ok := m.acquireMaintainSlot(ctx)
+	if !ok {
+		return
+	}
+	cStats, cErr := m.traces.CompactIfNeeded(ctx)
+	releaseCompact()
+	if cErr != nil {
+		if ctx.Err() == nil {
+			m.logf("[traces] compact traces-db failed: %v", cErr)
+		}
+	} else if cStats.Compacted {
+		m.logf("[traces] compacted traces-db: before=%.1fMiB after=%.1fMiB reclaimed=%.1fMiB duration=%dms deferred=%v",
+			float64(cStats.BeforeBytes)/(1024*1024),
+			float64(cStats.AfterBytes)/(1024*1024),
+			float64(cStats.ReclaimedBytes)/(1024*1024),
+			cStats.DurationMs,
+			cStats.Deferred)
+	} else if cStats.Deferred {
+		m.logf("[traces] compact traces-db deferred due to concurrent writes (before=%.1fMiB duration=%dms)",
+			float64(cStats.BeforeBytes)/(1024*1024), cStats.DurationMs)
+	}
 }
 
 func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
@@ -1517,6 +1562,7 @@ func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
 const (
 	storageTrendMinInterval    = time.Hour
 	storageTrendScanTimeout    = 15 * time.Second
+	storageTrendPerDBTimeout   = 4 * time.Second
 	storageTrendMaxHistoryDays = 30
 	storageTrendMaxSamples     = 720
 )
@@ -1531,21 +1577,33 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	scanCtx, cancel := context.WithTimeout(ctx, storageTrendScanTimeout)
 	defer cancel()
 
+	withPerDBTimeout := func(fn func(dbCtx context.Context) telemetry.DBStorageHygiene) telemetry.DBStorageHygiene {
+		dbCtx, dbCancel := context.WithTimeout(scanCtx, storageTrendPerDBTimeout)
+		defer dbCancel()
+		return fn(dbCtx)
+	}
+
 	var dbs []telemetry.DBStorageHygiene
 	if m.control != nil {
-		dbs = append(dbs, m.control.InspectStorageHygiene(scanCtx))
+		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
+			return m.control.InspectStorageHygiene(dbCtx)
+		}))
 	}
 	if scanCtx.Err() != nil {
 		return nil, scanCtx.Err()
 	}
 	if m.traces != nil {
-		dbs = append(dbs, telemetry.InspectStorageHygieneSnapshot(scanCtx, "traces-db", m.traces.InspectStorageHygiene(scanCtx)))
+		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
+			return telemetry.InspectStorageHygieneSnapshot(dbCtx, "traces-db", m.traces.InspectStorageHygiene(dbCtx))
+		}))
 	}
 	if scanCtx.Err() != nil {
 		return nil, scanCtx.Err()
 	}
 	if m.globalStore != nil {
-		dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, "global-memory", m.globalStore))
+		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
+			return telemetry.InspectStoreStorageHygiene(dbCtx, "global-memory", m.globalStore)
+		}))
 	}
 	if scanCtx.Err() != nil {
 		return nil, scanCtx.Err()
@@ -1558,12 +1616,21 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			return nil, scanCtx.Err()
 		}
 		if st := mr.ActiveStore(); st != nil {
-			dbs = append(dbs, telemetry.InspectStoreStorageHygiene(scanCtx, mr.Name, st))
+			s := st
+			name := mr.Name
+			dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
+				return telemetry.InspectStoreStorageHygiene(dbCtx, name, s)
+			}))
 			continue
 		}
 		cfg := mr.ActiveConfig()
 		if strings.TrimSpace(cfg.DataDir) != "" {
-			dbs = append(dbs, telemetry.InspectDirStorageHygieneContext(scanCtx, mr.Name, cfg.DataDir, cfg.DBDir()))
+			name := mr.Name
+			dataDir := cfg.DataDir
+			dbDir := cfg.DBDir()
+			dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
+				return telemetry.InspectDirStorageHygieneContext(dbCtx, name, dataDir, dbDir)
+			}))
 		}
 	}
 	if scanCtx.Err() != nil {

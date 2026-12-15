@@ -60,11 +60,11 @@ type OrphanedDirInfo struct {
 // StorageWarning represents one actionable storage hygiene warning across
 // control-db or a mounted repository database.
 type StorageWarning struct {
-	Target   string  `json:"target"`
-	Kind     string  `json:"kind"` // orphaned_dir | column_asset_segments | column_asset_gc_reclaimable | compact_storage_debt
-	Severity string  `json:"severity"`
-	Path     string  `json:"path,omitempty"`
-	Bytes    int64   `json:"bytes,omitempty"`
+	Target     string  `json:"target"`
+	Kind       string  `json:"kind"` // orphaned_dir | column_asset_segments | column_asset_gc_reclaimable | compact_storage_debt
+	Severity   string  `json:"severity"`
+	Path       string  `json:"path,omitempty"`
+	Bytes      int64   `json:"bytes,omitempty"`
 	Count      int     `json:"count,omitempty"`
 	Ratio      float64 `json:"ratio,omitempty"`
 	ObservedAt string  `json:"observed_at,omitempty"`
@@ -422,6 +422,20 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 			Ratio:    bloatRatio,
 			Message:  fmt.Sprintf("%s: CompactStoragePlan reports %s reclaimable debt (%.2fx bloat ratio)", db.Target, formatBytesMiB(db.CompactReclaimableBytes), bloatRatio),
 		})
+	} else if db.TotalBytes >= StorageWarnCompactDebtAbsBytes {
+		for _, errMsg := range db.Errors {
+			if strings.Contains(errMsg, "compact_storage_plan:") || strings.Contains(errMsg, "context deadline exceeded") {
+				db.Warnings = append(db.Warnings, StorageWarning{
+					Target:   db.Target,
+					Kind:     "compact_plan_error",
+					Severity: "warning",
+					Path:     db.DBDir,
+					Bytes:    db.TotalBytes,
+					Message:  fmt.Sprintf("%s: on-disk size is %s and CompactStoragePlan failed (%s)", db.Target, formatBytesMiB(db.TotalBytes), errMsg),
+				})
+				break
+			}
+		}
 	}
 	if len(db.Warnings) > 0 {
 		obs := time.Now().UTC().Format(time.RFC3339)
@@ -523,22 +537,10 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil {
-		return DBStorageHygiene{
-			Target:  target,
-			RootDir: filepath.Clean(snap.DataDir),
-			DBDir:   filepath.Clean(snap.DBDir),
-			Errors:  []string{ctx.Err().Error()},
-		}
-	}
-	orphans, orphErr := scanOrphanedDirsForDB(ctx, snap.DataDir, snap.DBDir)
-	if orphErr != nil {
-		return DBStorageHygiene{
-			Target:  target,
-			RootDir: filepath.Clean(snap.DataDir),
-			DBDir:   filepath.Clean(snap.DBDir),
-			Errors:  []string{orphErr.Error()},
-		}
+	var orphans []OrphanedDirInfo
+	var orphErr error
+	if ctx.Err() == nil {
+		orphans, orphErr = scanOrphanedDirsForDB(ctx, snap.DataDir, snap.DBDir)
 	}
 
 	totalBytes := snap.TotalBytes
@@ -549,34 +551,39 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 	}
 
 	out := DBStorageHygiene{
-		Target:                    target,
-		RootDir:                   filepath.Clean(snap.DataDir),
-		DBDir:                     filepath.Clean(snap.DBDir),
-		TotalBytes:                totalBytes,
-		IndexDBBytes:              snap.IndexDBBytes,
-		LeafLogBytes:              snap.LeafLogBytes,
-		ValueLogBytes:             snap.ValueLogBytes,
-		ColumnAssetsBytes:         snap.ColumnAssetsBytes,
-		ColumnAssetSegmentFiles:   snap.ColumnAssetSegmentFiles,
+		Target:                       target,
+		RootDir:                      filepath.Clean(snap.DataDir),
+		DBDir:                        filepath.Clean(snap.DBDir),
+		TotalBytes:                   totalBytes,
+		IndexDBBytes:                 snap.IndexDBBytes,
+		LeafLogBytes:                 snap.LeafLogBytes,
+		ValueLogBytes:                snap.ValueLogBytes,
+		ColumnAssetsBytes:            snap.ColumnAssetsBytes,
+		ColumnAssetSegmentFiles:      snap.ColumnAssetSegmentFiles,
 		ReclaimableColumnSegments:    snap.ReclaimableColumnSegments,
 		ReclaimableColumnBytes:       snap.ReclaimableColumnBytes,
 		UnknownColumnSegments:        snap.UnknownColumnSegments,
 		IncompleteColumnReachability: snap.IncompleteColumnReachability,
 		CompactReclaimableBytes:      snap.CompactReclaimableBytes,
-		LeafPackUnsupported:       snap.LeafPackUnsupported,
-		CompactDebt:               snap.CompactDebt,
-		TypedStorageDebt:          snap.TypedStorageDebt,
-		BackgroundCompaction:      ParseBackgroundCompactionStats(snap.BGCompactStats),
-		OrphanedDirs:              orphans,
+		LeafPackUnsupported:          snap.LeafPackUnsupported,
+		CompactDebt:                  snap.CompactDebt,
+		TypedStorageDebt:             snap.TypedStorageDebt,
+		BackgroundCompaction:         ParseBackgroundCompactionStats(snap.BGCompactStats),
+		OrphanedDirs:                 orphans,
 	}
 	if snap.ScanError != "" {
 		out.Errors = append(out.Errors, "dir_scan: "+snap.ScanError)
+	}
+	if orphErr != nil {
+		out.Errors = append(out.Errors, "orphan_scan: "+orphErr.Error())
 	}
 	if snap.ColumnAssetGCError != "" {
 		out.Errors = append(out.Errors, "column_asset_gc: "+snap.ColumnAssetGCError)
 	}
 	if snap.CompactPlanError != "" {
 		out.Errors = append(out.Errors, "compact_storage_plan: "+snap.CompactPlanError)
+	} else if ctx.Err() != nil {
+		out.Errors = append(out.Errors, ctx.Err().Error())
 	}
 	evaluateDBStorageWarnings(&out)
 	return out
