@@ -32,6 +32,8 @@ function createViewState() {
     // Storage UI state
     storageRangeDays: 7,
     schemaRefreshing: false,
+    // Monotonic request generation counters per subview
+    reqGen: { list: 0, reviews: 0, storage: 0 },
     // Cleanup disposers (e.g. pauseAutoRefreshWhileEditing)
     disposers: [],
   };
@@ -76,6 +78,14 @@ function registerDisposer(fn) {
 
 function flushDisposers() {
   if (!state) return;
+  // Blur any focused form element inside bodyEl before removing focusout listeners
+  // so shell editPauseDepth decrements cleanly on Enter-submit rerenders.
+  try {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && state.bodyEl && state.bodyEl.contains?.(active) && typeof active.blur === 'function') {
+      active.blur();
+    }
+  } catch {}
   for (const fn of state.disposers) {
     try { fn(); } catch {}
   }
@@ -1266,25 +1276,31 @@ function renderSchemaPanel(ctx, schemaData, query) {
     dataset: { action: 'refresh-schema' },
     disabled: state.schemaRefreshing,
     onClick: async () => {
-      state.schemaRefreshing = true;
+      const originState = state;
+      if (!originState) return;
+      originState.schemaRefreshing = true;
       renderStorageSubview(ctx);
       try {
         // Direct GET /api/schema-health?refresh=true (NEVER via /api/batch).
         const fresh = await ctx.api.get('/api/schema-health?refresh=true');
-        if (state.lastGood.storage) {
-          state.lastGood.storage = { ...state.lastGood.storage, schema: fresh };
+        if (state !== originState || !originState.mounted) return;
+        if (originState.lastGood.storage) {
+          originState.lastGood.storage = { ...originState.lastGood.storage, schema: fresh };
         } else {
-          state.lastGood.storage = { dash: {}, schema: fresh };
+          originState.lastGood.storage = { dash: {}, schema: fresh };
         }
-        state.lastError.storage = null;
+        originState.lastError.storage = null;
         ctx.ui.emitToast?.('Refreshed TreeDB schema & storage hygiene stats', 'ok');
       } catch (err) {
+        if (state !== originState || !originState.mounted) return;
         const msg = formatApiErr(err);
-        state.lastError.storage = msg;
+        originState.lastError.storage = msg;
         ctx.ui.emitToast?.(msg, 'danger');
       } finally {
-        state.schemaRefreshing = false;
-        renderStorageSubview(ctx);
+        originState.schemaRefreshing = false;
+        if (state === originState && originState.mounted && originState.subview === 'storage') {
+          renderStorageSubview(ctx);
+        }
       }
     },
   }, state.schemaRefreshing ? 'Refreshing…' : 'Refresh Index Stats');
@@ -1431,12 +1447,14 @@ async function refresh(ctx, signal) {
     return;
   }
 
+  const originState = state;
   const sub = normalizeSubview(ctx.state.subview);
-  state.subview = sub;
+  originState.subview = sub;
+  const myGen = ++originState.reqGen[sub];
   renderSubtabBar(ctx);
 
-  if (!state.lastGood[sub]) {
-    ctx.ui.clearAndAppend(state.bodyEl, ctx.ui.skeletonRows(5));
+  if (!originState.lastGood[sub]) {
+    ctx.ui.clearAndAppend(originState.bodyEl, ctx.ui.skeletonRows(5));
   }
 
   try {
@@ -1447,25 +1465,25 @@ async function refresh(ctx, signal) {
       sp.set('window', ctx.state.window || '24h');
       if (ctx.state.repo) sp.set('repo', ctx.state.repo);
       const data = await ctx.api.get(`/api/dashboard?${sp.toString()}`, { signal });
-      if (signal?.aborted) return;
-      state.lastGood.list = data || {};
-      state.lastError.list = null;
+      if (signal?.aborted || state !== originState || !originState.mounted || myGen !== originState.reqGen[sub]) return;
+      originState.lastGood.list = data || {};
+      originState.lastError.list = null;
     } else if (sub === 'reviews') {
       const sp = new URLSearchParams();
       sp.set('limit', '50');
-      const effectiveRepo = state.reviewRepoFilter || ctx.state.repo || '';
+      const effectiveRepo = originState.reviewRepoFilter || ctx.state.repo || '';
       if (effectiveRepo) sp.set('repo', effectiveRepo);
-      if (state.reviewStatusFilter) sp.set('status', state.reviewStatusFilter);
+      if (originState.reviewStatusFilter) sp.set('status', originState.reviewStatusFilter);
       const data = await ctx.api.get(`/api/auto-reviews?${sp.toString()}`, { signal });
-      if (signal?.aborted) return;
-      state.lastGood.reviews = data || {};
-      state.lastError.reviews = null;
+      if (signal?.aborted || state !== originState || !originState.mounted || myGen !== originState.reqGen[sub]) return;
+      originState.lastGood.reviews = data || {};
+      originState.lastError.reviews = null;
     } else if (sub === 'storage') {
       const batchRes = await ctx.api.batch([
         { id: 'dash', path: '/api/dashboard?compact=1&memory=skip' },
         { id: 'schema', path: '/api/schema-health' },
       ], { signal });
-      if (signal?.aborted) return;
+      if (signal?.aborted || state !== originState || !originState.mounted || myGen !== originState.reqGen[sub]) return;
       const dashSub = batchRes?.results?.dash;
       const schemaSub = batchRes?.results?.schema;
       const dashOK = dashSub && dashSub.status >= 200 && dashSub.status < 300;
@@ -1473,20 +1491,22 @@ async function refresh(ctx, signal) {
       if (!dashOK && !schemaOK) {
         throw new Error(dashSub?.body?.error || schemaSub?.body?.error || 'Failed to load storage telemetry');
       }
-      state.lastGood.storage = {
-        dash: dashOK ? dashSub.body : (state.lastGood.storage?.dash || {}),
-        schema: schemaOK ? schemaSub.body : (state.lastGood.storage?.schema || {}),
+      originState.lastGood.storage = {
+        dash: dashOK ? dashSub.body : (originState.lastGood.storage?.dash || {}),
+        schema: schemaOK ? schemaSub.body : (originState.lastGood.storage?.schema || {}),
       };
-      state.lastError.storage = (!dashOK || !schemaOK)
+      originState.lastError.storage = (!dashOK || !schemaOK)
         ? (dashSub?.body?.error || schemaSub?.body?.error || 'Partial storage telemetry error')
         : null;
     }
   } catch (err) {
-    if (signal?.aborted) return;
-    state.lastError[sub] = formatApiErr(err);
+    if (signal?.aborted || state !== originState || !originState.mounted || myGen !== originState.reqGen[sub]) return;
+    originState.lastError[sub] = formatApiErr(err);
   }
 
-  renderActiveSubview(ctx);
+  if (state === originState && originState.mounted && originState.subview === sub) {
+    renderActiveSubview(ctx);
+  }
 }
 
 function onSearch(ctx, query) {
