@@ -1116,3 +1116,75 @@ func TestComputeWaitlistMultiHostSelectorDrainAndOffer(t *testing.T) {
 		t.Fatalf("expected pending_ack exclusive offer on host171 for agy-flex, got err=%v leases=%+v", err, pending)
 	}
 }
+
+func TestComputeWaitlistSelectorPreservationAndPendingOfferTagCheck(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 15, 19, 30, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	for _, h := range []RegisterComputeHostInput{
+		{HostID: "host111", Kind: "lan", OS: "linux", Cores: 16, MemTotalGB: 29, MaxSlots: 1, Tags: []string{"linux", "gpu"}},
+		{HostID: "host171", Kind: "lan", OS: "linux", Cores: 10, MemTotalGB: 30, MaxSlots: 1, Tags: []string{"linux"}},
+		{HostID: "laptop", Kind: "local", OS: "darwin", Cores: 8, MemTotalGB: 16, MaxSlots: 1, Tags: []string{"macos"}},
+	} {
+		if _, err := svc.RegisterComputeHost(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Occupy host111 so agy-a queues specifically for host111.
+	h111Lease, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-111", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !h111Lease.Acquired {
+		t.Fatalf("holder-111 acquire: err=%v res=%+v", err, h111Lease)
+	}
+	q111, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "agy-a", Workload: "go-build", WaitIfBusy: true,
+	})
+	if err != nil || !q111.Queued {
+		t.Fatalf("expected agy-a queued on host111, got err=%v res=%+v", err, q111)
+	}
+
+	// agy-a also queues for require_any_tags=["gpu"] (matches host111 only).
+	qGPU, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, RequireAnyTags: []string{"gpu"}, AgentID: "agy-a", Workload: "go-build", WaitIfBusy: true,
+	})
+	if err != nil || !qGPU.Queued {
+		t.Fatalf("expected agy-a queued for gpu tag, got err=%v res=%+v", err, qGPU)
+	}
+
+	// agy-a directly acquires host171 via host_ids=["host111","host171"].
+	// Neither the host111 waiter nor the gpu waiter is satisfied by host171, so BOTH must stay queued!
+	got171, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostIDs: []string{"host111", "host171"}, AgentID: "agy-a", Workload: "go-build",
+	})
+	if err != nil || !got171.Acquired || got171.Host == nil || got171.Host.HostID != "host171" {
+		t.Fatalf("expected agy-a to acquire host171, got err=%v res=%+v", err, got171)
+	}
+	snap, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.WaitlistCount != 2 {
+		t.Fatalf("expected both host111 and gpu waiters preserved after non-matching host171 grant, got waitlist_count=%d (%+v)", snap.WaitlistCount, snap.Waitlist)
+	}
+
+	// 2. Release holder-111 -> agy-a receives a pending_ack offer on host111 (linux,gpu).
+	//    When agy-a submits a new wait_if_busy request with require_any_tags=["macos"],
+	//    it MUST NOT reuse the linux host111 pending offer; it must acquire laptop instead!
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: h111Lease.Lease.LeaseID, AgentID: "holder-111",
+	}); err != nil {
+		t.Fatalf("release holder-111: %v", err)
+	}
+	gotMac, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, RequireAnyTags: []string{"macos"}, AgentID: "agy-a", Workload: "go-build", WaitIfBusy: true,
+	})
+	if err != nil || !gotMac.Acquired || gotMac.Host == nil || gotMac.Host.HostID != "laptop" {
+		t.Fatalf("expected macos request to acquire laptop rather than reusing linux pending offer, got err=%v res=%+v", err, gotMac)
+	}
+}

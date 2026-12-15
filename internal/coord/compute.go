@@ -355,6 +355,9 @@ func resolveHostSelector(hostID string, hostIDs, excludeHosts []string) (explici
 	explicitHost = normalizeHostID(hostID)
 	allowHosts = normalizeHostIDs(hostIDs)
 	denyHosts = normalizeHostIDs(excludeHosts)
+	if len(hostIDs) > 0 && len(allowHosts) == 0 {
+		return "", nil, nil, errors.New("host_ids must contain at least one non-empty host ID")
+	}
 	if explicitHost != "" && len(allowHosts) > 0 {
 		if !containsString(allowHosts, explicitHost) {
 			return "", nil, nil, fmt.Errorf("host_id %q is not in host_ids %v", explicitHost, allowHosts)
@@ -1120,6 +1123,8 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 	allowHosts := normalizeHostIDs(req.HostIDs)
 	denyHosts := normalizeHostIDs(req.ExcludeHosts)
 	reqHostID := normalizeHostID(req.HostID)
+	reqTags := normalizeTags(req.RequireTags)
+	reqAnyTags := normalizeTags(req.RequireAnyTags)
 
 	activeByHost := make(map[string][]ComputeLeaseRecord)
 	staleByHost := make(map[string][]ComputeLeaseRecord)
@@ -1257,13 +1262,13 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 			} else {
 				st.SkipReason = fmt.Sprintf("unreachable (%d consecutive probe failures)", health.ConsecutiveFailures)
 			}
-		case h.Kind == "cloud" && !req.AllowCloud && len(req.RequireTags) == 0 && len(req.RequireAnyTags) == 0 && !explicitlyTargetsHost:
+		case h.Kind == "cloud" && !req.AllowCloud && len(reqTags) == 0 && len(reqAnyTags) == 0 && !explicitlyTargetsHost:
 			st.Eligible = false
 			st.SkipReason = "cloud host requires allow_cloud=true or require_tags"
-		case !hasAllTags(h.Tags, req.RequireTags):
+		case !hasAllTags(h.Tags, reqTags):
 			st.Eligible = false
 			st.SkipReason = "missing required tags"
-		case !hasAnyTag(h.Tags, req.RequireAnyTags):
+		case !hasAnyTag(h.Tags, reqAnyTags):
 			st.Eligible = false
 			st.SkipReason = "missing any of require_any_tags"
 		case st.ExclusiveHeld && !req.Force:
@@ -1399,6 +1404,8 @@ func (s *Service) RecommendComputeHost(_ context.Context, in ComputeAcquireInput
 	in.HostID = explicitHost
 	in.HostIDs = allowHosts
 	in.ExcludeHosts = denyHosts
+	in.RequireTags = normalizeTags(in.RequireTags)
+	in.RequireAnyTags = normalizeTags(in.RequireAnyTags)
 
 	now := s.nowFn()
 	s.mu.Lock()
@@ -1481,6 +1488,8 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	in.HostID = explicitHost
 	in.HostIDs = allowHosts
 	in.ExcludeHosts = denyHosts
+	in.RequireTags = normalizeTags(in.RequireTags)
+	in.RequireAnyTags = normalizeTags(in.RequireAnyTags)
 	if !in.AutoPick && explicitHost == "" && len(allowHosts) == 0 {
 		return ComputeLeaseResult{}, errors.New("host_id, host_ids, or auto_pick=true is required")
 	}
@@ -1522,7 +1531,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
 	if in.WaitIfBusy {
-		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, now); existingOffer != nil {
+		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, in.RequireTags, in.RequireAnyTags, now); existingOffer != nil {
 			s.mu.Unlock()
 			return ComputeLeaseResult{
 				Acquired: false,
@@ -1610,7 +1619,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	}
 	// Atomically remove any matching queued waiter or expired pending_ack offer
 	// now fulfilled by this direct grant.
-	s.removeMatchingWaitersLocked(agentID, wd.Name, explicitHost, allowHosts, chosen.Host.HostID, now)
+	s.removeMatchingWaitersForGrantLocked(agentID, wd.Name, chosen.Host, now)
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
 	if s.computeShadows == nil {
 		s.computeShadows = make(map[string][]computeShadowEntry)

@@ -448,4 +448,29 @@ func TestComputeLocalLeastPreferredAndMultiHostSelectors(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "excluded by exclude_hosts") {
 		t.Fatalf("expected excluded error for host_ids vs exclude_hosts, got %v", err)
 	}
+	// Blank-only host_ids must be rejected instead of degrading to unrestricted auto_pick.
+	if _, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, HostIDs: []string{" ", ""}, AgentID: "agy-blank-ids",
+	}); err == nil || !strings.Contains(err.Error(), "host_ids must contain at least one non-empty host ID") {
+		t.Fatalf("expected blank host_ids error, got %v", err)
+	}
+	// Blank-only require_any_tags must NOT unlock cloud hosts when allow_cloud=false.
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "ec2-1", Kind: "cloud", OS: "linux", Cores: 16, MemTotalGB: 32, MaxSlots: 4,
+		Tags: []string{"ec2", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recBlankAny, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick:       true,
+		Workload:       "go-build",
+		ExcludeHosts:   []string{"host111", "host171", "host185", "laptop"},
+		RequireAnyTags: []string{" ", "\t"},
+	})
+	if err != nil {
+		t.Fatalf("recommend blank require_any_tags err: %v", err)
+	}
+	if recBlankAny.Recommended != nil {
+		t.Fatalf("expected blank require_any_tags not to unlock cloud host when allow_cloud=false, got %+v", recBlankAny.Recommended)
+	}
 }

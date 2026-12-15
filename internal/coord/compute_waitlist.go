@@ -224,37 +224,22 @@ func (s *Service) isAgentActiveOnlineLocked(agentID string, nowUnix int64) bool 
 	return false
 }
 
-func waiterHostConstraintMatches(wHostID string, wHostIDs []string, explicitHost string, allowHosts []string, chosenHostID string) bool {
-	wh := normalizeHostID(wHostID)
-	wAllow := normalizeHostIDs(wHostIDs)
-	if wh != "" {
-		if wh == explicitHost || (chosenHostID != "" && wh == chosenHostID) {
-			return true
-		}
-		return len(allowHosts) > 0 && containsString(allowHosts, wh)
-	}
-	if len(wAllow) > 0 {
-		if chosenHostID != "" && containsString(wAllow, chosenHostID) {
-			return true
-		}
-		if explicitHost != "" && containsString(wAllow, explicitHost) {
-			return true
-		}
-		if len(allowHosts) > 0 && stringSlicesEqual(wAllow, allowHosts) {
-			return true
-		}
-		return false
-	}
-	return true
+func waiterSelectorMatches(w ComputeWaiterRecord, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string) bool {
+	return normalizeHostID(w.HostID) == explicitHost &&
+		stringSlicesEqual(normalizeHostIDs(w.HostIDs), allowHosts) &&
+		stringSlicesEqual(normalizeHostIDs(w.ExcludeHosts), denyHosts) &&
+		stringSlicesEqual(normalizeTags(w.RequireTags), reqTags) &&
+		stringSlicesEqual(normalizeTags(w.RequireAnyTags), reqAnyTags)
 }
 
 // findMatchingPendingOfferLocked returns an existing live pending_ack offer
-// matching (agent_id, workload, host selector) so wait_if_busy retries do not create
-// duplicate waitlist entries after an offer has already been issued.
+// matching (agent_id, workload, host/tag selector) so wait_if_busy retries do
+// not create duplicate waitlist entries after an offer has already been issued.
 // Caller must hold s.mu.Lock() or s.mu.RLock().
-func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, allowHosts, denyHosts []string, now time.Time) *ComputeLeaseRecord {
+func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, now time.Time) *ComputeLeaseRecord {
 	nowUnix := now.Unix()
 	leases := s.loadComputeLeasesLocked(now)
+	var hostsByID map[string]ComputeHostRecord
 	for i := range leases {
 		l := leases[i]
 		if l.State != "pending_ack" {
@@ -280,17 +265,36 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 		} else if len(allowHosts) > 0 && !containsString(allowHosts, l.HostID) {
 			continue
 		}
+		if l.WaiterMeta != nil {
+			if !stringSlicesEqual(normalizeTags(l.WaiterMeta.RequireTags), reqTags) ||
+				!stringSlicesEqual(normalizeTags(l.WaiterMeta.RequireAnyTags), reqAnyTags) {
+				continue
+			}
+		}
+		if len(reqTags) > 0 || len(reqAnyTags) > 0 {
+			if hostsByID == nil {
+				hosts := s.loadComputeHostsLocked()
+				hostsByID = make(map[string]ComputeHostRecord, len(hosts))
+				for _, h := range hosts {
+					hostsByID[h.HostID] = h
+				}
+			}
+			h, ok := hostsByID[l.HostID]
+			if !ok || !hasAllTags(h.Tags, reqTags) || !hasAnyTag(h.Tags, reqAnyTags) {
+				continue
+			}
+		}
 		cp := l
 		return &cp
 	}
 	return nil
 }
 
-// removeExpiredMatchingOffersLocked deletes any expired pending_ack offers for
-// (agentID, workload) whose host constraint matches explicitHost/allowHosts or chosenHostID,
-// so the sweeper cannot later requeue a request that was already retried/fulfilled.
-// Caller must hold s.mu.Lock().
-func (s *Service) removeExpiredMatchingOffersLocked(agentID, workload, explicitHost string, allowHosts []string, chosenHostID string, now time.Time) {
+// removeExpiredMatchingOffersForSelectorLocked deletes any expired pending_ack
+// offers for (agentID, workload) whose persisted waiter selector matches the
+// incoming retry selector, so the sweeper cannot later requeue the old
+// WaiterMeta alongside this newly queued waiter. Caller must hold s.mu.Lock().
+func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, now time.Time) {
 	if s.computeLeaseCol == nil {
 		return
 	}
@@ -303,37 +307,55 @@ func (s *Service) removeExpiredMatchingOffersLocked(agentID, workload, explicitH
 		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
 			continue
 		}
-		wh := ""
-		var wAllow []string
 		if l.WaiterMeta != nil {
-			wh = l.WaiterMeta.HostID
-			wAllow = l.WaiterMeta.HostIDs
-		}
-		if !waiterHostConstraintMatches(wh, wAllow, explicitHost, allowHosts, chosenHostID) && (chosenHostID == "" || l.HostID != chosenHostID) {
+			if !waiterSelectorMatches(*l.WaiterMeta, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags) {
+				continue
+			}
+		} else if explicitHost != "" && l.HostID != explicitHost {
 			continue
 		}
 		_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
 	}
 }
 
-// removeMatchingWaitersLocked deletes any queued waiters AND any matching expired
-// pending_ack offers for (agentID, workload) whose host constraint is satisfied by
-// a direct acquisition on chosenHostID, so the sweeper cannot later requeue a
-// fulfilled request. Caller must hold s.mu.Lock().
-func (s *Service) removeMatchingWaitersLocked(agentID, workload, explicitHost string, allowHosts []string, chosenHostID string, now time.Time) {
+// removeMatchingWaitersForGrantLocked deletes any queued waiters AND any
+// expired pending_ack offers for (agentID, workload) whose complete constraints
+// are satisfied by the actually granted chosenHost. Waiters for other hosts,
+// excluded hosts, or unsatisfied tag constraints remain queued.
+// Caller must hold s.mu.Lock().
+func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, chosenHost ComputeHostRecord, now time.Time) {
 	if s.computeWaiterCol != nil {
 		all := s.loadAllComputeWaitersRawLocked()
 		for _, w := range all {
 			if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
 				continue
 			}
-			if !waiterHostConstraintMatches(w.HostID, w.HostIDs, explicitHost, allowHosts, chosenHostID) {
+			if !waiterMatchesHost(w, chosenHost) {
 				continue
 			}
 			_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
 		}
 	}
-	s.removeExpiredMatchingOffersLocked(agentID, workload, explicitHost, allowHosts, chosenHostID, now)
+	if s.computeLeaseCol != nil {
+		nowUnix := now.Unix()
+		leases := s.loadComputeLeasesLocked(now)
+		for _, l := range leases {
+			if l.State != "pending_ack" || l.AckDeadline <= 0 || nowUnix <= l.AckDeadline {
+				continue
+			}
+			if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
+				continue
+			}
+			if l.WaiterMeta != nil {
+				if !waiterMatchesHost(*l.WaiterMeta, chosenHost) {
+					continue
+				}
+			} else if l.HostID != chosenHost.HostID {
+				continue
+			}
+			_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
+		}
+	}
 }
 
 // enqueueComputeWaiterLocked deduplicates or inserts a FIFO waiter record.
@@ -357,7 +379,7 @@ func (s *Service) enqueueComputeWaiterLocked(in ComputeAcquireInput, wd workload
 
 	// Reconcile any matching expired pending_ack offers so a subsequent sweep
 	// cannot requeue the old WaiterMeta alongside this newly queued waiter.
-	s.removeExpiredMatchingOffersLocked(agentID, wd.Name, explicitHost, allowHosts, "", now)
+	s.removeExpiredMatchingOffersForSelectorLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags, now)
 
 	existing := s.loadComputeWaitersLocked(now)
 	var rec ComputeWaiterRecord
@@ -365,11 +387,7 @@ func (s *Service) enqueueComputeWaiterLocked(in ComputeAcquireInput, wd workload
 	for _, w := range existing {
 		if strings.EqualFold(w.AgentID, agentID) &&
 			strings.EqualFold(w.Workload, wd.Name) &&
-			normalizeHostID(w.HostID) == explicitHost &&
-			stringSlicesEqual(normalizeHostIDs(w.HostIDs), allowHosts) &&
-			stringSlicesEqual(normalizeHostIDs(w.ExcludeHosts), denyHosts) &&
-			stringSlicesEqual(normalizeTags(w.RequireTags), reqTags) &&
-			stringSlicesEqual(normalizeTags(w.RequireAnyTags), reqAnyTags) {
+			waiterSelectorMatches(w, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags) {
 			rec = w
 			found = true
 			break
