@@ -238,7 +238,10 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	if status <= 0 {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, map[string]any{
 		"id":       rec.ID,
 		"status":   rec.Status,
 		"repo":     rec.Repo,
