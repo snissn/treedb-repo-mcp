@@ -173,9 +173,10 @@ type RecallOptions struct {
 	Kind                    string  `json:"kind,omitempty"`
 	Tier                    string  `json:"tier,omitempty"`
 	VerificationStatus      string  `json:"verification_status,omitempty"`
-	Tag                     string  `json:"tag,omitempty"`
-	LinkedPath              string  `json:"linked_path,omitempty"`
-	Ref                     string  `json:"ref,omitempty"`
+	Tag                     string   `json:"tag,omitempty"`
+	LinkedPath              string   `json:"linked_path,omitempty"`
+	LinkedPaths             []string `json:"linked_paths,omitempty"`
+	Ref                     string   `json:"ref,omitempty"`
 	AsOf                    string  `json:"as_of,omitempty"`
 	MinConfidence           float64 `json:"min_confidence,omitempty"`
 	IncludeInactive         bool    `json:"include_inactive,omitempty"`
@@ -1250,16 +1251,35 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		return RecallResponse{}, fmt.Errorf("unsupported verification_status %q", opts.VerificationStatus)
 	}
 	tagFilter := strings.ToLower(strings.TrimSpace(opts.Tag))
-	linkedPathFilter := ""
-	linkedPathFilterBase := ""
-	linkedPathFilterAnchor := ""
-	if strings.TrimSpace(opts.LinkedPath) != "" {
-		normPath, err := normalizeOnePathStrict(opts.LinkedPath)
-		if err != nil {
-			return RecallResponse{}, fmt.Errorf("invalid linked_path: %w", err)
+	type parsedLinkedPathFilter struct {
+		full   string
+		base   string
+		anchor string
+	}
+	var linkedPathFilters []parsedLinkedPathFilter
+	addLinkedPathFilter := func(raw, fieldName string) error {
+		if strings.TrimSpace(raw) == "" {
+			return nil
 		}
-		linkedPathFilter = normPath
-		linkedPathFilterBase, linkedPathFilterAnchor = SplitPathPageAnchor(normPath)
+		normPath, err := normalizeOnePathStrict(raw)
+		if err != nil {
+			return fmt.Errorf("invalid %s: %w", fieldName, err)
+		}
+		base, anchor := SplitPathPageAnchor(normPath)
+		linkedPathFilters = append(linkedPathFilters, parsedLinkedPathFilter{
+			full:   normPath,
+			base:   base,
+			anchor: anchor,
+		})
+		return nil
+	}
+	if err := addLinkedPathFilter(opts.LinkedPath, "linked_path"); err != nil {
+		return RecallResponse{}, err
+	}
+	for _, rawP := range opts.LinkedPaths {
+		if err := addLinkedPathFilter(rawP, "linked_paths"); err != nil {
+			return RecallResponse{}, err
+		}
 	}
 
 	nowUnix := time.Now().UTC().Unix()
@@ -1351,18 +1371,18 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 				return false
 			}
 		}
-		if linkedPathFilter != "" {
+		if len(linkedPathFilters) > 0 {
 			found := false
 			for _, lp := range rec.displayLinkedPaths() {
-				if lp == linkedPathFilter {
-					found = true
-					break
-				}
-				if linkedPathFilterAnchor == "" {
-					if lpBase, _ := SplitPathPageAnchor(lp); lpBase == linkedPathFilterBase {
+				lpBase, _ := SplitPathPageAnchor(lp)
+				for _, f := range linkedPathFilters {
+					if lp == f.full || (f.anchor == "" && lpBase == f.base) {
 						found = true
 						break
 					}
+				}
+				if found {
+					break
 				}
 			}
 			if !found {
@@ -1415,8 +1435,8 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		if tagFilter != "" && hasCollectionIndex(s.store.AgentMemories, "tags") {
 			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "tags", Value: tagFilter})
 		}
-		if linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths") {
-			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "linked_paths", Value: linkedPathFilter})
+		if len(linkedPathFilters) == 1 && hasCollectionIndex(s.store.AgentMemories, "linked_paths") {
+			leaves = append(leaves, collections.HybridScalarFilter{IndexName: "linked_paths", Value: linkedPathFilters[0].base})
 		}
 		var filter *collections.HybridScalarFilter
 		if len(leaves) == 1 {
@@ -1635,8 +1655,23 @@ func (s *Service) Recall(ctx context.Context, opts RecallOptions) (RecallRespons
 		var candIDs [][]byte
 		var idxErr error
 		switch {
-		case linkedPathFilter != "" && hasCollectionIndex(s.store.AgentMemories, "linked_paths"):
-			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("linked_paths", linkedPathFilter)
+		case len(linkedPathFilters) > 0 && hasCollectionIndex(s.store.AgentMemories, "linked_paths"):
+			seenCand := make(map[string]struct{}, 16)
+			for _, f := range linkedPathFilters {
+				ids, fErr := s.store.AgentMemories.FindByIndexValue("linked_paths", f.base)
+				if fErr != nil {
+					idxErr = fErr
+					break
+				}
+				for _, id := range ids {
+					k := string(id)
+					if _, dup := seenCand[k]; dup {
+						continue
+					}
+					seenCand[k] = struct{}{}
+					candIDs = append(candIDs, id)
+				}
+			}
 		case tagFilter != "" && hasCollectionIndex(s.store.AgentMemories, "tags"):
 			candIDs, idxErr = s.store.AgentMemories.FindByIndexValue("tags", tagFilter)
 		case nsFilter != "" && hasCollectionIndex(s.store.AgentMemories, "namespace"):
