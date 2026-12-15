@@ -74,6 +74,18 @@ export function buildSessionsQuery(state, filters) {
   return '/api/sessions?' + sp.toString();
 }
 
+export function buildSessionCallsQuery(state, sessionId) {
+  const sp = new URLSearchParams();
+  sp.set('session_id', sessionId);
+  if (state?.window && state.window !== 'all') {
+    sp.set('window', state.window);
+  }
+  if (state?.repo) {
+    sp.set('repo', state.repo);
+  }
+  return '/api/sessions/calls?' + sp.toString();
+}
+
 export function buildTracesQuery(state, filters) {
   const { window: win } = clampTraceWindow(state.window);
   const sp = new URLSearchParams();
@@ -181,6 +193,7 @@ async function fetchBatchOrParallel(api, requests, signal) {
 
 function createInitialState() {
   return {
+    mounted: false,
     ctx: null,
     sectionEl: null,
     subtabBarEl: null,
@@ -189,11 +202,21 @@ function createInitialState() {
     searchTimer: null,
     activeSub: 'calls',
     prevSub: '',
+    // Monotonic per-loader request generation counters
+    coreReqGen: 0,
+    sessionsReqGen: 0,
+    tracesReqGen: 0,
+    sessionDrawerGen: 0,
+    traceDetailGen: 0,
     // Core batch cache (calls / health / failures / clients)
     coreLoaded: false,
     coreKey: '',
     coreError: '',
+    eventsKey: '',
+    eventsError: '',
     eventsData: null,
+    dashKey: '',
+    dashError: '',
     dashboardData: null,
     callsLimitShown: CALLS_PAGE_SIZE,
     expandedEvents: new Set(),
@@ -210,6 +233,7 @@ function createInitialState() {
     healthSort: { col: 'count', dir: 'desc' },
     // Sessions cache
     sessionsLoaded: false,
+    sessionsKey: '',
     sessionsError: '',
     sessionsData: null,
     sessionsFilters: {
@@ -224,8 +248,11 @@ function createInitialState() {
     expandedSessionCalls: new Set(),
     // Traces cache
     tracesLoaded: false,
+    tracesKey: '',
     tracesError: '',
     tracesData: null,
+    rollupsKey: '',
+    rollupsError: '',
     rollupsData: null,
     tracesFilters: {
       client: '',
@@ -265,6 +292,22 @@ function coreCacheKey(state, filters) {
     filters.errors_only,
     filters.zero_hits,
   ]);
+}
+
+function dashScopeKey(state) {
+  return JSON.stringify([state.repo || '', state.window || '24h']);
+}
+
+function sessionsScopeKey(state, filters) {
+  return buildSessionsQuery(state, filters);
+}
+
+function tracesScopeKey(state, filters) {
+  return buildTracesQuery(state, filters);
+}
+
+function rollupsScopeKey(state, filters) {
+  return buildTraceRollupsQuery(state, filters);
 }
 
 function renderStandaloneNotice(ctx) {
@@ -358,11 +401,23 @@ function renderCallInspectorBlock(ctx, ev) {
 }
 
 function renderCallsTab(ctx) {
-  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, renderPagination } = ctx.ui;
+  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState, renderPagination } = ctx.ui;
   const nodes = [];
+  const evScope = coreCacheKey(ctx.state, st.callsFilters);
+  const dbScope = dashScopeKey(ctx.state);
+  const hasEventsForScope = Boolean(st.eventsData && st.eventsKey === evScope);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
 
-  if (st.coreError && st.eventsData) {
-    nodes.push(renderInlineErrorBanner(ctx, st.coreError));
+  if (st.eventsError && !hasEventsForScope && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.eventsError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+
+  if (st.eventsError && hasEventsForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.eventsError));
+  } else if (st.dashError) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
   }
 
   // Calm top-6 clickable tool summary cards from authoritative server-computed tool_health / tool_breakdown
@@ -496,11 +551,18 @@ function renderCallsTab(ctx) {
     renderCallsTable(ctx),
   ));
 
-  const shown = Math.min(events.length, st.callsLimitShown);
-  ctx.ui.setSearchSummary(shown, events.length, 'calls');
+  if (st.eventsError && !hasEventsForScope) {
+    ctx.ui.setSearchSummary(0, null);
+  } else {
+    const shown = Math.min(events.length, st.callsLimitShown);
+    ctx.ui.setSearchSummary(shown, events.length, 'calls');
+  }
   clearAndAppend(st.bodyEl, nodes);
 
   function renderCallsTable() {
+    if (st.eventsError && !hasEventsForScope) {
+      return errorState(st.eventsError, () => void loadCoreBatch(ctx));
+    }
     if (events.length === 0) {
       return emptyState('No MCP calls match the current filters', 'Try widening the time window or clearing filters.');
     }
@@ -554,6 +616,9 @@ function renderCallsTab(ctx) {
       st.callsLimitShown += CALLS_PAGE_SIZE;
       renderActiveTab(ctx);
     });
+    const limitCaption = !pager && events.length >= 100
+      ? el('div', { class: 'pagination-bar muted text-xs' }, 'Showing latest 100 matching calls — refine filters or Export CSV for more.')
+      : null;
 
     return el('div', null,
       el('div', { class: 'table-wrap' },
@@ -575,16 +640,24 @@ function renderCallsTab(ctx) {
         ),
       ),
       pager,
+      limitCaption,
     );
   }
 }
 
 function renderHealthTab(ctx) {
-  const { el, clearAndAppend, fmtDur, fmtTokens, emptyState } = ctx.ui;
+  const { el, clearAndAppend, fmtDur, fmtTokens, emptyState, errorState } = ctx.ui;
   const nodes = [];
+  const dbScope = dashScopeKey(ctx.state);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
 
-  if (st.coreError && st.dashboardData) {
-    nodes.push(renderInlineErrorBanner(ctx, st.coreError));
+  if (st.dashError && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.dashError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+  if (st.dashError && hasDashForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
   }
 
   const allTools = getToolHealthList(st.dashboardData);
@@ -680,11 +753,18 @@ function renderHealthTab(ctx) {
 }
 
 function renderFailuresTab(ctx) {
-  const { el, clearAndAppend, relTime, fmtLocalTime, emptyState } = ctx.ui;
+  const { el, clearAndAppend, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
   const nodes = [];
+  const dbScope = dashScopeKey(ctx.state);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
 
-  if (st.coreError && st.dashboardData) {
-    nodes.push(renderInlineErrorBanner(ctx, st.coreError));
+  if (st.dashError && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.dashError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+  if (st.dashError && hasDashForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
   }
 
   const allGroups = Array.isArray(st.dashboardData?.overview?.failure_groups)
@@ -749,11 +829,18 @@ function renderFailuresTab(ctx) {
 }
 
 function renderClientsTab(ctx) {
-  const { el, clearAndAppend, fmtDur, fmtTokens, emptyState } = ctx.ui;
+  const { el, clearAndAppend, fmtDur, fmtTokens, emptyState, errorState } = ctx.ui;
   const nodes = [];
+  const dbScope = dashScopeKey(ctx.state);
+  const hasDashForScope = Boolean(st.dashboardData && st.dashKey === dbScope);
 
-  if (st.coreError && st.dashboardData) {
-    nodes.push(renderInlineErrorBanner(ctx, st.coreError));
+  if (st.dashError && !hasDashForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.dashError, () => void loadCoreBatch(ctx)));
+    return;
+  }
+  if (st.dashError && hasDashForScope) {
+    nodes.push(renderInlineErrorBanner(ctx, st.dashError));
   }
 
   const allClients = Array.isArray(st.dashboardData?.overview?.client_breakdown)
@@ -932,10 +1019,17 @@ function renderSessionDrawer(ctx) {
 }
 
 function renderSessionsTab(ctx) {
-  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState } = ctx.ui;
+  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
   const nodes = [];
+  const sessScope = sessionsScopeKey(ctx.state, st.sessionsFilters);
+  const hasSessForScope = Boolean(st.sessionsData && st.sessionsKey === sessScope);
 
-  if (st.sessionsError && st.sessionsData) {
+  if (st.sessionsError && !hasSessForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.sessionsError, () => void loadSessions(ctx)));
+    return;
+  }
+  if (st.sessionsError && hasSessForScope) {
     nodes.push(renderInlineErrorBanner(ctx, st.sessionsError));
   }
 
@@ -1162,11 +1256,23 @@ function renderWaterfallPanel(ctx) {
 }
 
 function renderTracesTab(ctx) {
-  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState } = ctx.ui;
+  const { el, clearAndAppend, fmtDur, fmtTokens, relTime, fmtLocalTime, emptyState, errorState } = ctx.ui;
   const nodes = [];
+  const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
+  const roScope = rollupsScopeKey(ctx.state, st.tracesFilters);
+  const hasTracesForScope = Boolean(st.tracesData && st.tracesKey === trScope);
+  const hasRollupsForScope = Boolean(st.rollupsData && st.rollupsKey === roScope);
 
-  if (st.tracesError && (st.tracesData || st.rollupsData)) {
+  if (st.tracesError && !hasTracesForScope && !hasRollupsForScope) {
+    ctx.ui.setSearchSummary(0, null);
+    clearAndAppend(st.bodyEl, errorState(st.tracesError, () => void loadTraces(ctx)));
+    return;
+  }
+
+  if (st.tracesError && hasTracesForScope) {
     nodes.push(renderInlineErrorBanner(ctx, st.tracesError));
+  } else if (st.rollupsError) {
+    nodes.push(renderInlineErrorBanner(ctx, st.rollupsError));
   }
 
   // Disabled state (enabled === false)
@@ -1317,7 +1423,9 @@ function renderTracesTab(ctx) {
         dataset: { action: 'apply-traces-filters' },
       }, 'Apply'),
     ),
-    traces.length === 0
+    (st.tracesError && !hasTracesForScope)
+      ? errorState(st.tracesError, () => void loadTraces(ctx))
+      : traces.length === 0
       ? emptyState('No traces matched in this window', 'Try widening the window or clearing filters.')
       : el('div', { class: 'table-wrap' },
         el('table', { class: 'data-table traces-table' },
@@ -1401,8 +1509,11 @@ function renderActiveTab(ctx) {
 }
 
 async function loadCoreBatch(ctx, signal) {
-  const { clearAndAppend, skeletonRows, errorState } = ctx.ui;
-  const nextKey = coreCacheKey(ctx.state, st.callsFilters);
+  const { clearAndAppend, skeletonRows } = ctx.ui;
+  const stateRef = st;
+  const gen = ++st.coreReqGen;
+  const evScope = coreCacheKey(ctx.state, st.callsFilters);
+  const dbScope = dashScopeKey(ctx.state);
   if (!st.coreLoaded && st.bodyEl) {
     clearAndAppend(st.bodyEl, skeletonRows(5));
   }
@@ -1411,69 +1522,80 @@ async function loadCoreBatch(ctx, signal) {
       { id: 'events', path: buildEventsQuery(ctx.state, st.callsFilters) },
       { id: 'dashboard', path: buildDashboardQuery(ctx.state) },
     ], signal);
-    if (signal?.aborted) return;
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.coreReqGen) return;
 
     const evSub = res?.results?.events;
     const dbSub = res?.results?.dashboard;
-    if (!isSubOK(evSub) && !isSubOK(dbSub)) {
-      throw new Error(evSub?.body?.error || dbSub?.body?.error || 'Failed to load telemetry data');
+    if (isSubOK(evSub)) {
+      st.eventsData = evSub.body;
+      st.eventsKey = evScope;
+      st.eventsError = '';
+    } else {
+      st.eventsError = evSub?.body?.error || 'Failed to load MCP call events';
     }
-    if (isSubOK(evSub)) st.eventsData = evSub.body;
-    if (isSubOK(dbSub)) st.dashboardData = dbSub.body;
-    st.coreLoaded = true;
-    st.coreKey = nextKey;
-    st.coreError = (!isSubOK(evSub) ? evSub?.body?.error : (!isSubOK(dbSub) ? dbSub?.body?.error : '')) || '';
+    if (isSubOK(dbSub)) {
+      st.dashboardData = dbSub.body;
+      st.dashKey = dbScope;
+      st.dashError = '';
+    } else {
+      st.dashError = dbSub?.body?.error || 'Failed to load telemetry summary';
+    }
+
+    if (isSubOK(evSub) || isSubOK(dbSub)) {
+      st.coreLoaded = true;
+      st.coreKey = evScope;
+    }
+    st.coreError = st.eventsError || st.dashError || '';
     renderActiveTab(ctx);
   } catch (err) {
-    if (signal?.aborted) return;
-    st.coreError = err?.message || 'Failed to load telemetry';
-    if (st.coreLoaded) {
-      renderActiveTab(ctx);
-    } else if (st.bodyEl) {
-      renderSubtabBar(ctx);
-      clearAndAppend(st.bodyEl, errorState(st.coreError, () => void loadCoreBatch(ctx)));
-    }
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.coreReqGen) return;
+    const msg = err?.message || 'Failed to load telemetry';
+    st.coreError = msg;
+    st.eventsError = msg;
+    st.dashError = msg;
+    renderActiveTab(ctx);
   }
 }
 
 async function loadSessions(ctx, signal) {
-  const { clearAndAppend, skeletonRows, errorState } = ctx.ui;
+  const { clearAndAppend, skeletonRows } = ctx.ui;
+  const stateRef = st;
+  const gen = ++st.sessionsReqGen;
+  const sessScope = sessionsScopeKey(ctx.state, st.sessionsFilters);
   if (!st.sessionsLoaded && st.bodyEl) {
     clearAndAppend(st.bodyEl, skeletonRows(5));
   }
   try {
     const data = await ctx.api.get(buildSessionsQuery(ctx.state, st.sessionsFilters), { signal });
-    if (signal?.aborted) return;
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.sessionsReqGen) return;
     st.sessionsData = data;
+    st.sessionsKey = sessScope;
     st.sessionsLoaded = true;
     st.sessionsError = '';
     renderActiveTab(ctx);
   } catch (err) {
-    if (signal?.aborted) return;
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.sessionsReqGen) return;
     st.sessionsError = err?.message || 'Failed to load sessions';
-    if (st.sessionsLoaded) {
-      renderActiveTab(ctx);
-    } else if (st.bodyEl) {
-      renderSubtabBar(ctx);
-      clearAndAppend(st.bodyEl, errorState(st.sessionsError, () => void loadSessions(ctx)));
-    }
+    renderActiveTab(ctx);
   }
 }
 
 async function loadSessionCalls(ctx, sessionId) {
+  const stateRef = st;
+  const gen = ++st.sessionDrawerGen;
   st.activeSessionId = sessionId;
   st.sessionCallsLoading = true;
   st.sessionCallsError = '';
   st.expandedSessionCalls.clear();
   renderActiveTab(ctx);
   try {
-    const data = await ctx.api.get(`/api/sessions/calls?session_id=${encodeURIComponent(sessionId)}`);
-    if (st.activeSessionId !== sessionId) return;
+    const data = await ctx.api.get(buildSessionCallsQuery(ctx.state, sessionId));
+    if (st !== stateRef || !st.mounted || gen !== st.sessionDrawerGen || st.activeSessionId !== sessionId) return;
     st.sessionCallsData = data;
     st.sessionCallsLoading = false;
     renderActiveTab(ctx);
   } catch (err) {
-    if (st.activeSessionId !== sessionId) return;
+    if (st !== stateRef || !st.mounted || gen !== st.sessionDrawerGen || st.activeSessionId !== sessionId) return;
     st.sessionCallsLoading = false;
     st.sessionCallsError = err?.message || 'Failed to load session calls';
     renderActiveTab(ctx);
@@ -1481,7 +1603,11 @@ async function loadSessionCalls(ctx, sessionId) {
 }
 
 async function loadTraces(ctx, signal) {
-  const { clearAndAppend, skeletonRows, errorState } = ctx.ui;
+  const { clearAndAppend, skeletonRows } = ctx.ui;
+  const stateRef = st;
+  const gen = ++st.tracesReqGen;
+  const trScope = tracesScopeKey(ctx.state, st.tracesFilters);
+  const roScope = rollupsScopeKey(ctx.state, st.tracesFilters);
   if (!st.tracesLoaded && st.bodyEl) {
     clearAndAppend(st.bodyEl, skeletonRows(5));
   }
@@ -1490,31 +1616,40 @@ async function loadTraces(ctx, signal) {
       { id: 'traces', path: buildTracesQuery(ctx.state, st.tracesFilters) },
       { id: 'rollups', path: buildTraceRollupsQuery(ctx.state, st.tracesFilters) },
     ], signal);
-    if (signal?.aborted) return;
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.tracesReqGen) return;
 
     const trSub = res?.results?.traces;
     const roSub = res?.results?.rollups;
-    if (!isSubOK(trSub) && !isSubOK(roSub)) {
-      throw new Error(trSub?.body?.error || roSub?.body?.error || 'Failed to load traces');
+    if (isSubOK(trSub)) {
+      st.tracesData = trSub.body;
+      st.tracesKey = trScope;
+      st.tracesError = '';
+    } else {
+      st.tracesError = trSub?.body?.error || 'Failed to load traces';
     }
-    if (isSubOK(trSub)) st.tracesData = trSub.body;
-    if (isSubOK(roSub)) st.rollupsData = roSub.body;
-    st.tracesLoaded = true;
-    st.tracesError = (!isSubOK(trSub) ? trSub?.body?.error : (!isSubOK(roSub) ? roSub?.body?.error : '')) || '';
+    if (isSubOK(roSub)) {
+      st.rollupsData = roSub.body;
+      st.rollupsKey = roScope;
+      st.rollupsError = '';
+    } else {
+      st.rollupsError = roSub?.body?.error || 'Failed to load trace rollups';
+    }
+    if (isSubOK(trSub) || isSubOK(roSub)) {
+      st.tracesLoaded = true;
+    }
     renderActiveTab(ctx);
   } catch (err) {
-    if (signal?.aborted) return;
-    st.tracesError = err?.message || 'Failed to load traces';
-    if (st.tracesLoaded) {
-      renderActiveTab(ctx);
-    } else if (st.bodyEl) {
-      renderSubtabBar(ctx);
-      clearAndAppend(st.bodyEl, errorState(st.tracesError, () => void loadTraces(ctx)));
-    }
+    if (st !== stateRef || !st.mounted || signal?.aborted || gen !== st.tracesReqGen) return;
+    const msg = err?.message || 'Failed to load traces';
+    st.tracesError = msg;
+    st.rollupsError = msg;
+    renderActiveTab(ctx);
   }
 }
 
 async function loadTraceTree(ctx, traceId) {
+  const stateRef = st;
+  const gen = ++st.traceDetailGen;
   st.activeTraceId = traceId;
   st.traceTreeLoading = true;
   st.traceTreeError = '';
@@ -1522,12 +1657,12 @@ async function loadTraceTree(ctx, traceId) {
   renderActiveTab(ctx);
   try {
     const data = await ctx.api.get(`/api/traces/${encodeURIComponent(traceId)}`);
-    if (st.activeTraceId !== traceId) return;
+    if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeData = data;
     st.traceTreeLoading = false;
     renderActiveTab(ctx);
   } catch (err) {
-    if (st.activeTraceId !== traceId) return;
+    if (st !== stateRef || !st.mounted || gen !== st.traceDetailGen || st.activeTraceId !== traceId) return;
     st.traceTreeLoading = false;
     st.traceTreeError = err?.message || 'Failed to load trace tree';
     renderActiveTab(ctx);
@@ -1585,6 +1720,17 @@ function applyDeepLinkParams(ctx) {
   }
 }
 
+function clearTraceDeepLinkParams(ctx) {
+  st.deepLinkSig = '';
+  st.deepLinkActive = { session_id: '', agent_id: '' };
+  const nextParams = { ...(ctx.state?.params || {}) };
+  delete nextParams.agent_id;
+  delete nextParams.session_id;
+  if (typeof ctx.ui?.navigate === 'function') {
+    ctx.ui.navigate('telemetry', { subview: 'traces', params: nextParams });
+  }
+}
+
 function handleDelegatedClick(ev) {
   const ctx = st.ctx;
   if (!ctx) return;
@@ -1632,6 +1778,7 @@ function handleDelegatedClick(ev) {
       return;
     }
     if (act === 'close-session-drawer') {
+      st.sessionDrawerGen += 1;
       st.activeSessionId = '';
       st.sessionCallsData = null;
       st.sessionCallsError = '';
@@ -1645,22 +1792,19 @@ function handleDelegatedClick(ev) {
     }
     if (act === 'clear-traces-filters') {
       st.tracesFilters = { client: '', tool_name: '', model: '', status: '', agent_id: '', session_id: '' };
-      st.deepLinkActive = { session_id: '', agent_id: '' };
+      clearTraceDeepLinkParams(ctx);
       void loadTraces(ctx);
       return;
     }
     if (act === 'clear-trace-deeplink') {
       st.tracesFilters.session_id = '';
       st.tracesFilters.agent_id = '';
-      st.deepLinkActive = { session_id: '', agent_id: '' };
-      if (ctx.state?.params) {
-        delete ctx.state.params.session_id;
-        delete ctx.state.params.agent_id;
-      }
+      clearTraceDeepLinkParams(ctx);
       void loadTraces(ctx);
       return;
     }
     if (act === 'close-waterfall') {
+      st.traceDetailGen += 1;
       st.activeTraceId = '';
       st.traceTreeData = null;
       st.traceTreeError = '';
@@ -1795,6 +1939,7 @@ export default {
 
   mount(ctx) {
     st = createInitialState();
+    st.mounted = true;
     st.ctx = ctx;
 
     if (isStandaloneMode(ctx)) {
@@ -1839,7 +1984,11 @@ export default {
 
     if (CORE_SUBVIEWS.has(nextSub)) {
       const nextKey = coreCacheKey(ctx.state, st.callsFilters);
-      if (st.coreLoaded && st.coreKey === nextKey && prevSub && CORE_SUBVIEWS.has(prevSub) && prevSub !== nextSub) {
+      const dbScope = dashScopeKey(ctx.state);
+      const targetReady = nextSub === 'calls'
+        ? Boolean(st.eventsData && st.eventsKey === nextKey && !st.eventsError)
+        : Boolean(st.dashboardData && st.dashKey === dbScope && !st.dashError);
+      if (st.coreLoaded && st.coreKey === nextKey && targetReady && prevSub && CORE_SUBVIEWS.has(prevSub) && prevSub !== nextSub) {
         st.prevSub = nextSub;
         renderActiveTab(ctx);
         return;
@@ -1869,6 +2018,7 @@ export default {
     if (st.searchTimer) clearTimeout(st.searchTimer);
     st.searchTimer = setTimeout(() => {
       st.searchTimer = null;
+      if (!st.mounted) return;
       if (st.activeSub === 'calls') void loadCoreBatch(ctx);
       else if (st.activeSub === 'sessions') void loadSessions(ctx);
       else if (st.activeSub === 'traces') void loadTraces(ctx);
@@ -1876,6 +2026,7 @@ export default {
   },
 
   unmount() {
+    st.mounted = false;
     if (st.searchTimer) {
       clearTimeout(st.searchTimer);
       st.searchTimer = null;

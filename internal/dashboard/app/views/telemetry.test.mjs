@@ -228,6 +228,7 @@ function makeCtx(overrides = {}) {
   const root = document.createElement('div');
   const calls = [];
   const subviewHistory = [];
+  const navigateCalls = [];
   const searchSummaries = [];
   const toasts = [];
   const state = {
@@ -276,13 +277,17 @@ function makeCtx(overrides = {}) {
         subviewHistory.push(sub);
         state.subview = sub;
       },
-      navigate: () => {},
+      navigate: (view, opts) => {
+        navigateCalls.push({ view, opts });
+        if (opts && opts.params) state.params = { ...opts.params };
+        if (opts && opts.subview) state.subview = opts.subview;
+      },
       refreshOverview: async () => {},
       pauseAutoRefreshWhileEditing: () => () => {},
     },
   };
 
-  return { ctx, calls, subviewHistory, searchSummaries, toasts };
+  return { ctx, calls, subviewHistory, navigateCalls, searchSummaries, toasts };
 }
 
 function sampleDashboardPayload() {
@@ -911,6 +916,215 @@ test('Call Log supports expandable safe-DOM JSON inspector, 30-row pagination, a
   const pre = ctx.root.querySelector('.call-inspector-box').querySelector('pre.json-pre');
   assert.ok(pre);
   assert.match(pre.textContent, /"query": "query-0"/);
+
+  telemetryView.unmount(ctx);
+});
+
+test('out-of-order filter response is discarded by monotonic request generation counter', async () => {
+  let resolveSlow;
+  let resolveFast;
+  let reqNum = 0;
+
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      if (path.startsWith('/api/events')) {
+        reqNum += 1;
+        if (reqNum === 1) {
+          return sampleEventsPayload();
+        }
+        if (reqNum === 2) {
+          // Slow filter response (search_code)
+          return new Promise((r) => { resolveSlow = r; });
+        }
+        // Fast newer filter response (find_symbol)
+        return new Promise((r) => { resolveFast = r; });
+      }
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // Trigger slow request (#2)
+  const toolInput = ctx.root.querySelector('[data-filter="calls-tool"]');
+  toolInput.value = 'search_code';
+  ctx.root.querySelector('[data-action="apply-calls-filters"]').click();
+  await new Promise((r) => setTimeout(r, 5));
+
+  // Trigger newer request (#3) before #2 resolves
+  toolInput.value = 'find_symbol';
+  ctx.root.querySelector('[data-action="apply-calls-filters"]').click();
+  await new Promise((r) => setTimeout(r, 5));
+
+  // Resolve newer (#3) first
+  resolveFast({
+    count: 1,
+    events: [{ id: 'ev-new', tool: 'find_symbol', query_preview: 'NEWER_RESULT', latency_ms: 5, hits: 1, created_at: 1734000200 }],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(ctx.root.textContent, /NEWER_RESULT/);
+
+  // Now resolve stale (#2) — MUST be discarded!
+  resolveSlow({
+    count: 1,
+    events: [{ id: 'ev-stale', tool: 'search_code', query_preview: 'STALE_OVERWRITE', latency_ms: 5, hits: 1, created_at: 1734000100 }],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.match(ctx.root.textContent, /NEWER_RESULT/);
+  assert.doesNotMatch(ctx.root.textContent, /STALE_OVERWRITE/);
+
+  telemetryView.unmount(ctx);
+});
+
+test('partial batch failure on /api/events surfaces retryable error state instead of empty state', async () => {
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) {
+        const err = new Error('events storage timeout');
+        err.status = 500;
+        throw err;
+      }
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  const errBox = ctx.root.querySelector('.error-state');
+  assert.ok(errBox, 'retryable error state must render when /api/events fails with no valid snapshot');
+  assert.match(errBox.textContent, /events storage timeout/);
+  assert.ok(errBox.querySelector('button'), 'error state must include a Retry button');
+  assert.doesNotMatch(ctx.root.textContent, /No MCP calls match the current filters/);
+
+  telemetryView.unmount(ctx);
+});
+
+test('clearing trace deep-link and trace filters syncs URL via ctx.ui.navigate without agent_id or session_id', async () => {
+  const { ctx, navigateCalls } = makeCtx({
+    state: {
+      subview: 'traces',
+      window: '24h',
+      params: { session_id: 'sess-deep-1', agent_id: 'agent-deep-1', keep_me: 'yes' },
+    },
+    responder: (path) => {
+      if (path.startsWith('/api/traces/rollups')) return { enabled: true, window: '24h', total_spans: 1, total_traces: 1, top_errors: [] };
+      if (path.startsWith('/api/traces')) return { enabled: true, traces: [], total_traces: 0 };
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  const clearChipBtn = ctx.root.querySelector('[data-action="clear-trace-deeplink"]');
+  assert.ok(clearChipBtn);
+  clearChipBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(navigateCalls.length, 1, 'clear-trace-deeplink must call ctx.ui.navigate');
+  assert.equal(navigateCalls[0].view, 'telemetry');
+  assert.equal(navigateCalls[0].opts.subview, 'traces');
+  assert.deepEqual(navigateCalls[0].opts.params, { keep_me: 'yes' });
+
+  // Re-apply deep-link params and test general Clear filters button
+  ctx.state.params = { session_id: 'sess-deep-2', agent_id: 'agent-deep-2', keep_me: 'yes' };
+  await telemetryView.refresh(ctx);
+  const clearAllBtn = ctx.root.querySelector('[data-action="clear-traces-filters"]');
+  assert.ok(clearAllBtn);
+  clearAllBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(navigateCalls.length, 2, 'clear-traces-filters must also call ctx.ui.navigate');
+  assert.deepEqual(navigateCalls[1].opts.params, { keep_me: 'yes' });
+
+  telemetryView.unmount(ctx);
+});
+
+test('/api/sessions/calls forwards window (when not all) and repo', async () => {
+  const { ctx, calls } = makeCtx({
+    state: { subview: 'sessions', window: '30d', repo: 'tree-db/treedb' },
+    responder: (path) => {
+      if (path.startsWith('/api/sessions/calls')) return { session_id: 'sess-30d', count: 0, calls: [] };
+      if (path.startsWith('/api/sessions')) {
+        return {
+          count: 1,
+          sessions: [{ session_id: 'sess-30d', agent_id: 'w1', client_name: 'codex', call_count: 2, last_seen_at: 1734000100 }],
+        };
+      }
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  ctx.root.querySelector('[data-session-id="sess-30d"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const callUrl = calls.find((p) => p.startsWith('/api/sessions/calls?'));
+  assert.ok(callUrl, 'should fetch /api/sessions/calls');
+  const sp = new URL(callUrl, 'http://localhost').searchParams;
+  assert.equal(sp.get('session_id'), 'sess-30d');
+  assert.equal(sp.get('window'), '30d');
+  assert.equal(sp.get('repo'), 'tree-db/treedb');
+
+  // When window === 'all', omit window param
+  calls.length = 0;
+  ctx.state.window = 'all';
+  ctx.state.repo = '';
+  ctx.root.querySelector('[data-session-id="sess-30d"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+
+  const callAllUrl = calls.find((p) => p.startsWith('/api/sessions/calls?'));
+  const spAll = new URL(callAllUrl, 'http://localhost').searchParams;
+  assert.equal(spAll.get('session_id'), 'sess-30d');
+  assert.equal(spAll.get('window'), null);
+  assert.equal(spAll.get('repo'), null);
+
+  telemetryView.unmount(ctx);
+});
+
+test('Call Log renders honest bounded-list caption when all 100 rows are revealed', async () => {
+  const hundredEvents = Array.from({ length: 100 }, (_, i) => ({
+    id: `ev-${i}`,
+    tool: 'search_code',
+    repo: 'tree-db/treedb',
+    query_preview: `q-${i}`,
+    latency_ms: 10,
+    hits: 1,
+    created_at: 1734000000 - i,
+  }));
+
+  const { ctx } = makeCtx({
+    state: { subview: 'calls', window: '24h' },
+    responder: (path) => {
+      if (path.startsWith('/api/events')) return { count: 100, events: hundredEvents };
+      if (path.startsWith('/api/dashboard')) return sampleDashboardPayload();
+      return {};
+    },
+  });
+
+  await telemetryView.mount(ctx);
+  await telemetryView.refresh(ctx);
+
+  // Initially 30 shown -> pagination button visible, caption NOT yet shown
+  assert.doesNotMatch(ctx.root.textContent, /Showing latest 100 matching calls/);
+
+  // Click Show more until all 100 are revealed (30 -> 60 -> 90 -> 100)
+  for (let i = 0; i < 3; i++) {
+    const btn = ctx.root.querySelector('.pagination-bar')?.querySelector('button');
+    assert.ok(btn, `Show more button should exist on step ${i}`);
+    btn.click();
+  }
+
+  assert.match(ctx.root.textContent, /Showing latest 100 matching calls — refine filters or Export CSV for more\./);
 
   telemetryView.unmount(ctx);
 });
