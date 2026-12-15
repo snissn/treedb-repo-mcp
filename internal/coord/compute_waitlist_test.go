@@ -1425,4 +1425,33 @@ func TestComputeWaitlistRejectsUnfillableRequestsAndAutoEvictsOnHostResize(t *te
 	if err != nil || !qOffline.Queued {
 		t.Fatalf("expected transient offline host to still allow queuing, got err=%v res=%+v", err, qOffline)
 	}
+
+	// 11. Malformed host record (missing host_id) causes loadComputeHostsStrictLocked to fail;
+	//     advanceWaitlistLocked must skip destructive eviction so valid waiters are preserved!
+	svc.mu.Lock()
+	putErr := svc.putDoc(svc.computeHostCol, []byte("zzz-corrupt"), []byte(`{"kind":"lan"}`))
+	svc.mu.Unlock()
+	if putErr != nil {
+		t.Fatalf("insert corrupt host record: %v", putErr)
+	}
+	if err := svc.AdvanceComputeWaitlist(ctx); err != nil {
+		t.Fatalf("advance waitlist with corrupt host record: %v", err)
+	}
+	snapAfterCorrupt, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOffline := false
+	for _, w := range snapAfterCorrupt.Waitlist {
+		if w.AgentID == "agy-wait-offline" {
+			foundOffline = true
+		}
+	}
+	if !foundOffline {
+		t.Fatalf("expected valid waiter agy-wait-offline preserved when host registry scan fails, waitlist=%+v", snapAfterCorrupt.Waitlist)
+	}
+	offlineInbox, err := svc.Inbox(ctx, InboxOptions{AgentID: "agy-wait-offline"})
+	if err != nil || len(offlineInbox.Messages) != 0 {
+		t.Fatalf("expected no false eviction notice when host registry scan fails, got err=%v msgs=%+v", err, offlineInbox.Messages)
+	}
 }

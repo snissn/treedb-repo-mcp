@@ -1010,6 +1010,34 @@ func (s *Service) shadowMemGBLocked(hostID string, nowUnix int64) float64 {
 	return math.Round(total*100) / 100
 }
 
+func (s *Service) loadComputeHostsStrictLocked() ([]ComputeHostRecord, error) {
+	if s.computeHostCol == nil {
+		return nil, errors.New("coord: compute host collection not initialized")
+	}
+	var hosts []ComputeHostRecord
+	err := forEachDoc(s.computeHostCol, func(_, doc []byte) error {
+		var h ComputeHostRecord
+		if decErr := DecodeComputeHostRecord(doc, &h); decErr != nil {
+			return fmt.Errorf("coord: decode compute host record: %w", decErr)
+		}
+		if h.HostID == "" {
+			return errors.New("coord: compute host record missing host_id")
+		}
+		hosts = append(hosts, h)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		if hosts[i].Kind != hosts[j].Kind {
+			return kindOrder(hosts[i].Kind) < kindOrder(hosts[j].Kind)
+		}
+		return hosts[i].HostID < hosts[j].HostID
+	})
+	return hosts, nil
+}
+
 func (s *Service) loadComputeHostsLocked() []ComputeHostRecord {
 	if s.computeHostCol == nil {
 		return nil
