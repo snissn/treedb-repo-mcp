@@ -791,32 +791,40 @@ function createViewInstance() {
 
   async function handleVerifyRow(mem) {
     if (!ctxRef) return;
+    const myGen = mountGen;
+    const myCtx = ctxRef;
     try {
-      await ctxRef.api.post('/api/memories/verify', {
+      await myCtx.api.post('/api/memories/verify', {
         repo: mem.repo || 'global',
         id: mem.id,
         verification_status: 'owner_confirmed',
       });
+      if (myGen !== mountGen || !ctxRef) return;
       ctxRef.ui.emitToast('Memory marked owner_confirmed', 'ok');
       await fetchActiveTab(ctxRef);
     } catch (err) {
+      if (myGen !== mountGen || !ctxRef) return;
       ctxRef.ui.emitToast(err?.message || 'Failed to verify memory', 'danger');
     }
   }
 
   async function handleInvalidateRow(mem, rawReason) {
     if (!ctxRef) return;
+    const myGen = mountGen;
+    const myCtx = ctxRef;
     const reason = String(rawReason || '').trim() || 'invalidated_via_dashboard';
     try {
-      await ctxRef.api.post('/api/memories/invalidate', {
+      await myCtx.api.post('/api/memories/invalidate', {
         repo: mem.repo || 'global',
         id: mem.id,
         reason,
       });
+      if (myGen !== mountGen || !ctxRef) return;
       kbInvalidating.delete(String(mem.id || ''));
       ctxRef.ui.emitToast('Memory invalidated', 'ok');
       await fetchActiveTab(ctxRef);
     } catch (err) {
+      if (myGen !== mountGen || !ctxRef) return;
       ctxRef.ui.emitToast(err?.message || 'Failed to invalidate memory', 'danger');
     }
   }
