@@ -189,8 +189,33 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read gemini settings.json: %v", err)
 	}
-	if !strings.Contains(string(settingsRaw), `"httpUrl":"http://127.0.0.1:7337/mcp?profile=review"`) {
+	if !strings.Contains(string(settingsRaw), `"httpUrl":"http://127.0.0.1:7337/mcp?profile=review"`) ||
+		!strings.Contains(string(settingsRaw), `"autoAllowInHeadless":true`) {
 		t.Fatalf("unexpected gemini settings.json: %s", settingsRaw)
+	}
+
+	// Verify Gemini OAuth selection is preserved when real ~/.gemini/oauth_creds.json exists.
+	fakeRealHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(fakeRealHome, ".gemini"), 0o700); err != nil {
+		t.Fatalf("mkdir fakeRealHome/.gemini: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeRealHome, ".gemini", "oauth_creds.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write oauth_creds.json: %v", err)
+	}
+	gOAuthCmd, err := gHarness.BuildCommand(&CLIRunner{
+		Runner:   config.AutoReviewRunnerGemini,
+		RealHome: fakeRealHome,
+	}, ReviewRequest{}, "check diff", "http://127.0.0.1:7337/mcp?profile=review")
+	if err != nil {
+		t.Fatalf("gemini oauth BuildCommand: %v", err)
+	}
+	defer os.RemoveAll(gOAuthCmd.CleanupDir)
+	oauthSettings, err := os.ReadFile(filepath.Join(gOAuthCmd.CleanupDir, ".gemini", "settings.json"))
+	if err != nil {
+		t.Fatalf("read gemini oauth settings.json: %v", err)
+	}
+	if !strings.Contains(string(oauthSettings), `"selectedType":"oauth-personal"`) {
+		t.Fatalf("expected oauth-personal auth selection in gemini settings.json: %s", oauthSettings)
 	}
 
 	ocHarness, ok := LookupHarness(config.AutoReviewRunnerOpenCode)
@@ -210,21 +235,47 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read opencode.json: %v", err)
 	}
-	if !strings.Contains(string(ocRaw), `"url":"http://127.0.0.1:7337/mcp?profile=review"`) {
+	if !strings.Contains(string(ocRaw), `"url":"http://127.0.0.1:7337/mcp?profile=review"`) ||
+		!strings.Contains(string(ocRaw), `"edit":"deny"`) ||
+		!strings.Contains(string(ocRaw), `"bash":"deny"`) {
 		t.Fatalf("unexpected opencode.json: %s", ocRaw)
 	}
 
-	// Verify OpenCode JSONL (`part.text` + `step_finish` `part.tokens`) parses end-to-end.
+	// Verify OpenCode JSONL (`part.text` + `step_finish` `part.tokens` incl. cache) parses end-to-end.
 	ocJSONL := strings.Join([]string{
 		`{"type":"step_start","part":{"type":"step-start"}}`,
 		`{"type":"text","part":{"type":"text","text":"{\"summary\":\"OpenCode clean.\",\"findings\":[]}"}}`,
-		`{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":910,"output":42}}}`,
+		`{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":910,"output":42,"cache":{"read":300,"write":50}}}}`,
 	}, "\n")
 	ocOut, err := ParseRunnerOutput([]byte(ocJSONL))
 	if err != nil {
 		t.Fatalf("ParseRunnerOutput opencode JSONL: %v", err)
 	}
-	if ocOut.Summary != "OpenCode clean." || ocOut.InputTokens != 910 || ocOut.OutputTokens != 42 {
+	if ocOut.Summary != "OpenCode clean." || ocOut.InputTokens != 1260 || ocOut.OutputTokens != 42 {
 		t.Fatalf("unexpected opencode parsed output: %+v", ocOut)
+	}
+
+	// Terminal OpenCode error after earlier text must fail closed (not return stale text).
+	ocErrJSONL := strings.Join([]string{
+		`{"type":"text","part":{"type":"text","text":"{\"summary\":\"partial\",\"findings\":[]}"}}`,
+		`{"type":"error","error":{"data":{"message":"provider stream aborted"}}}`,
+	}, "\n")
+	if _, err := ParseRunnerOutput([]byte(ocErrJSONL)); err == nil || !strings.Contains(err.Error(), "provider stream aborted") {
+		t.Fatalf("expected terminal OpenCode error to fail closed, got: %v", err)
+	}
+
+	// Verify codex prefix-arg sandbox override suppresses default -s read-only.
+	cxHarness, _ := LookupHarness(config.AutoReviewRunnerCodex)
+	cxCmd, err := cxHarness.BuildCommand(&CLIRunner{
+		Runner:     config.AutoReviewRunnerCodex,
+		PrefixArgs: []string{"--dangerously-bypass-approvals-and-sandbox", "--no-daemon"},
+	}, ReviewRequest{}, "check", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("codex prefix sandbox BuildCommand: %v", err)
+	}
+	for i := 0; i < len(cxCmd.Args)-1; i++ {
+		if cxCmd.Args[i] == "-s" && cxCmd.Args[i+1] == "read-only" {
+			t.Fatalf("expected prefix sandbox override to suppress -s read-only, got args=%v", cxCmd.Args)
+		}
 	}
 }

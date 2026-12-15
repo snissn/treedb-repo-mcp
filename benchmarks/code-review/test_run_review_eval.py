@@ -9,12 +9,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 import run_review_eval as rre
 
 
 class TestCodexHarnesses(unittest.TestCase):
     def test_codex_alpha_invocation_flag_order_and_path(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
             td_path = Path(td)
             workdir = td_path / "repo"
             workdir.mkdir()

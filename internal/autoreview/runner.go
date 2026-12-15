@@ -747,6 +747,9 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		return out, nil
 	}
 
+	if anyJSONLine && codexError != "" {
+		return ReviewOutput{}, errors.New(codexError)
+	}
 	if anyJSONLine && strings.TrimSpace(lastAssistant) != "" {
 		if extracted, ok := extractJSONObjectFromText([]byte(lastAssistant)); ok {
 			out, err := decodeReviewPayload(extracted)
@@ -760,9 +763,6 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 				return out, nil
 			}
 		}
-	}
-	if anyJSONLine && codexError != "" {
-		return ReviewOutput{}, errors.New(codexError)
 	}
 
 	// 3. Last-resort fallback: extract a fenced or raw JSON review object from plain text (e.g. codex).
@@ -1107,12 +1107,13 @@ func extractOpenCodePart(partObj []byte) (text string, inputTokens, outputTokens
 			}
 		case "tokens":
 			if dt == jsonparser.Object {
+				var baseIn, cacheRead, cacheWrite int64
 				_ = jsoncodec.DecodeObject(val, func(tk, tv []byte, tdt jsonparser.ValueType) error {
 					switch string(tk) {
 					case "input":
 						if tdt == jsonparser.Number {
 							if v, err := jsoncodec.Int64(tv, tdt); err == nil {
-								inputTokens = v
+								baseIn = v
 							}
 						}
 					case "output":
@@ -1121,9 +1122,29 @@ func extractOpenCodePart(partObj []byte) (text string, inputTokens, outputTokens
 								outputTokens = v
 							}
 						}
+					case "cache":
+						if tdt == jsonparser.Object {
+							_ = jsoncodec.DecodeObject(tv, func(ck, cv []byte, cdt jsonparser.ValueType) error {
+								if cdt != jsonparser.Number {
+									return nil
+								}
+								switch string(ck) {
+								case "read":
+									if v, err := jsoncodec.Int64(cv, cdt); err == nil {
+										cacheRead = v
+									}
+								case "write":
+									if v, err := jsoncodec.Int64(cv, cdt); err == nil {
+										cacheWrite = v
+									}
+								}
+								return nil
+							})
+						}
 					}
 					return nil
 				})
+				inputTokens = baseIn + cacheRead + cacheWrite
 			}
 		}
 		return nil
@@ -1138,8 +1159,20 @@ func extractNestedErrorMessage(errObj []byte) string {
 	var msg string
 	var scratch []byte
 	_ = jsoncodec.DecodeObject(errObj, func(key, val []byte, dt jsonparser.ValueType) error {
-		if string(key) == "message" && dt == jsonparser.String {
-			msg, _ = jsoncodec.String(val, dt, &scratch)
+		switch string(key) {
+		case "message":
+			if dt == jsonparser.String && msg == "" {
+				msg, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "data":
+			if dt == jsonparser.Object && msg == "" {
+				_ = jsoncodec.DecodeObject(val, func(dk, dv []byte, ddt jsonparser.ValueType) error {
+					if string(dk) == "message" && ddt == jsonparser.String && msg == "" {
+						msg, _ = jsoncodec.String(dv, ddt, &scratch)
+					}
+					return nil
+				})
+			}
 		}
 		return nil
 	})

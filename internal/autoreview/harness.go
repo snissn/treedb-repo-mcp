@@ -187,14 +187,8 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 	hasSandboxOverride := false
 	hasIgnoreUserConfig := false
 	hasProfile := false
-	for _, arg := range r.Args {
+	scanCodexFlags := func(arg string) {
 		switch {
-		case arg == "--no-daemon":
-			if !hasNoDaemon {
-				preExec = append(preExec, "--no-daemon")
-				hasNoDaemon = true
-			}
-			continue
 		case arg == "--dangerously-bypass-approvals-and-sandbox" ||
 			arg == "-s" || arg == "--sandbox" ||
 			strings.HasPrefix(arg, "--sandbox=") || strings.HasPrefix(arg, "-s="):
@@ -204,6 +198,19 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 		case arg == "-p" || arg == "--profile" || strings.HasPrefix(arg, "--profile="):
 			hasProfile = true
 		}
+	}
+	for _, arg := range preExec {
+		scanCodexFlags(arg)
+	}
+	for _, arg := range r.Args {
+		if arg == "--no-daemon" {
+			if !hasNoDaemon {
+				preExec = append(preExec, "--no-daemon")
+				hasNoDaemon = true
+			}
+			continue
+		}
+		scanCodexFlags(arg)
 		execExtra = append(execExtra, arg)
 	}
 
@@ -232,9 +239,24 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 
 type geminiMCPServerEntry struct {
 	HTTPURL string `json:"httpUrl"`
+	Trust   bool   `json:"trust,omitempty"`
+}
+
+type geminiMCPGlobalSettings struct {
+	AutoAllowInHeadless bool `json:"autoAllowInHeadless,omitempty"`
+}
+
+type geminiAuthSettings struct {
+	SelectedType string `json:"selectedType,omitempty"`
+}
+
+type geminiSecuritySettings struct {
+	Auth *geminiAuthSettings `json:"auth,omitempty"`
 }
 
 type geminiSettingsFile struct {
+	MCP        *geminiMCPGlobalSettings        `json:"mcp,omitempty"`
+	Security   *geminiSecuritySettings         `json:"security,omitempty"`
 	MCPServers map[string]geminiMCPServerEntry `json:"mcpServers"`
 }
 
@@ -287,11 +309,15 @@ func (r *CLIRunner) prepareGeminiTempHome(mcpURL string) (string, error) {
 		return "", fmt.Errorf("autoreview: create gemini config dir: %w", err)
 	}
 	realHome := r.effectiveRealHome()
+	hasOAuthCreds := false
 	if realHome != "" {
 		for _, authFile := range []string{"oauth_creds.json", "google_accounts.json"} {
 			src := filepath.Join(realHome, ".gemini", authFile)
 			if _, statErr := os.Stat(src); statErr == nil {
 				_ = os.Symlink(src, filepath.Join(gemDir, authFile))
+				if authFile == "oauth_creds.json" {
+					hasOAuthCreds = true
+				}
 			}
 		}
 	}
@@ -299,7 +325,13 @@ func (r *CLIRunner) prepareGeminiTempHome(mcpURL string) (string, error) {
 		MCPServers: map[string]geminiMCPServerEntry{},
 	}
 	if mcpURL != "" {
-		cfg.MCPServers["treedb"] = geminiMCPServerEntry{HTTPURL: mcpURL}
+		cfg.MCP = &geminiMCPGlobalSettings{AutoAllowInHeadless: true}
+		cfg.MCPServers["treedb"] = geminiMCPServerEntry{HTTPURL: mcpURL, Trust: true}
+	}
+	if hasOAuthCreds {
+		cfg.Security = &geminiSecuritySettings{
+			Auth: &geminiAuthSettings{SelectedType: "oauth-personal"},
+		}
 	}
 	data, err := marshalNoEscapeHTML(cfg)
 	if err != nil {
@@ -321,7 +353,8 @@ type opencodeMCPServerEntry struct {
 }
 
 type opencodeConfigFile struct {
-	MCP map[string]opencodeMCPServerEntry `json:"mcp"`
+	Permission map[string]string                 `json:"permission,omitempty"`
+	MCP        map[string]opencodeMCPServerEntry `json:"mcp"`
 }
 
 type opencodeHarness struct{}
@@ -368,6 +401,16 @@ func (r *CLIRunner) prepareOpenCodeConfig(mcpURL string) (string, string, error)
 		return "", "", fmt.Errorf("autoreview: create opencode temp dir: %w", err)
 	}
 	cfg := opencodeConfigFile{
+		Permission: map[string]string{
+			"edit":     "deny",
+			"write":    "deny",
+			"bash":     "deny",
+			"webfetch": "deny",
+			"read":     "allow",
+			"grep":     "allow",
+			"glob":     "allow",
+			"list":     "allow",
+		},
 		MCP: map[string]opencodeMCPServerEntry{},
 	}
 	if mcpURL != "" {

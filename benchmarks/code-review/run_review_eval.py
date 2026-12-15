@@ -384,6 +384,15 @@ def _prepare_agy_sandbox_home(td_path: Path, mcp_url: str, mcp_profile: str) -> 
     return sandbox_home
 
 
+def _resolve_runner_bin(runner_bin: str, default_name: str) -> str:
+    raw = (runner_bin or "").strip()
+    if raw:
+        if os.sep in raw or "/" in raw:
+            return str(Path(raw).resolve())
+        return shutil.which(raw) or raw
+    return shutil.which(default_name) or default_name
+
+
 def _ensure_bin_dir_in_path(env: dict[str, str], bin_path: str) -> None:
     if os.sep not in bin_path and "/" not in bin_path:
         return
@@ -420,7 +429,7 @@ def build_backend_invocation(
     if backend == "agy":
         sandbox_home = _prepare_agy_sandbox_home(td_path, mcp_url=mcp_url, mcp_profile=mcp_profile)
         env["HOME"] = str(sandbox_home)
-        bin_path = runner_bin or shutil.which("agy") or "agy"
+        bin_path = _resolve_runner_bin(runner_bin, "agy")
         _ensure_bin_dir_in_path(env, bin_path)
         cmd = [
             bin_path,
@@ -438,7 +447,7 @@ def build_backend_invocation(
 
     if backend == "claude":
         effective_model = model or "claude-sonnet-5-5"
-        bin_path = runner_bin or shutil.which("claude") or "claude"
+        bin_path = _resolve_runner_bin(runner_bin, "claude")
         _ensure_bin_dir_in_path(env, bin_path)
         cmd = [
             bin_path,
@@ -501,10 +510,10 @@ def build_backend_invocation(
 
     if backend in ("codex", "codex-alpha"):
         if backend == "codex-alpha":
-            bin_path = runner_bin or shutil.which("npx") or "npx"
+            bin_path = _resolve_runner_bin(runner_bin, "npx")
             cmd = [bin_path, "--yes", "@openai/codex@alpha", "--no-daemon", "exec"]
         else:
-            bin_path = runner_bin or shutil.which("codex") or "codex"
+            bin_path = _resolve_runner_bin(runner_bin, "codex")
             cmd = [bin_path, "--no-daemon", "exec"]
         _ensure_bin_dir_in_path(env, bin_path)
         cmd.extend(
@@ -1096,6 +1105,7 @@ def trial_matches_resume_identity(
     backend: str,
     model: str,
     treedb_bin: str = "",
+    runner_bin: str = "",
     reasoning_effort: str = "",
 ) -> bool:
     """Return True only if a cached trial succeeded under the exact same experiment identity."""
@@ -1106,6 +1116,8 @@ def trial_matches_resume_identity(
     if cached_trial.get("backend") != backend:
         return False
     if (cached_trial.get("model") or "") != (model or ""):
+        return False
+    if (cached_trial.get("runner_bin") or "") != (runner_bin or ""):
         return False
     if (cached_trial.get("reasoning_effort") or "") != (reasoning_effort or ""):
         return False
@@ -1227,6 +1239,7 @@ def run_single_trial(
             "arm": arm,
             "backend": backend,
             "model": model,
+            "runner_bin": runner_bin,
             "reasoning_effort": reasoning_effort,
             "treedb_bin": treedb_bin if arm in TREEDB_ARMS else "",
             "treedb_bin_fp": treedb_bin_fingerprint(treedb_bin) if arm in TREEDB_ARMS else "",
@@ -1323,6 +1336,7 @@ def main(argv: list[str] | None = None) -> int:
                 backend=args.backend,
                 model=args.model,
                 treedb_bin=args.treedb_bin,
+                runner_bin=args.runner_bin,
                 reasoning_effort=args.reasoning_effort,
             ):
                 results_by_arm[arm].append(cached)
