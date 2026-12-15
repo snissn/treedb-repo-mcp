@@ -220,8 +220,10 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 	// so finite jobs (snapshot, import, bulk sync) run compaction deterministically
 	// via explicit Maintain() -> CompactStorage.
 	opts.BackgroundIndexVacuumInterval = -1
-	// Disable background generational value-log maintenance so compaction
-	// runs deterministically inside explicit Maintain() -> CompactStorage.
+	// Disable autonomous background storage compaction and generational value-log
+	// maintenance so compaction runs deterministically inside explicit
+	// Maintain() -> CompactStorage without racing concurrent root publication.
+	opts.BackgroundStorageCompactionInterval = -1
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if bulkSync {
 		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
@@ -1996,6 +1998,19 @@ func isRetryableVectorIndexRebuildError(err error) bool {
 		strings.Contains(msg, "diff=manifest_progress")
 }
 
+func isRetryableOrderedRootPublishConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, backenddb.ErrConcurrentModification) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "durable-root candidate base changed:") ||
+		strings.Contains(msg, "concurrent modification detected during ordered root publish") ||
+		strings.Contains(msg, "concurrent modification detected during ordered root group publish")
+}
+
 func isRetryableMaintainError(err error) bool {
 	if err == nil ||
 		backenddb.CommitPublicationAccepted(err) ||
@@ -2019,6 +2034,7 @@ func isRetryableMaintainError(err error) bool {
 	}
 	return isRetryableVectorIndexRebuildError(err) ||
 		isRetryableColumnAssetGCError(err) ||
+		isRetryableOrderedRootPublishConflict(err) ||
 		errors.Is(err, backenddb.ErrCompactStorageAuditStale)
 }
 

@@ -16,15 +16,24 @@ func TestBuildRWTreeDBOptionsBackgroundIndexVacuumInterval(t *testing.T) {
 	if daemonOpts.BackgroundIndexVacuumInterval != 5*time.Minute {
 		t.Fatalf("daemon BackgroundIndexVacuumInterval = %v, want %v", daemonOpts.BackgroundIndexVacuumInterval, 5*time.Minute)
 	}
+	if daemonOpts.BackgroundStorageCompactionInterval != -1 {
+		t.Fatalf("daemon BackgroundStorageCompactionInterval = %v, want -1", daemonOpts.BackgroundStorageCompactionInterval)
+	}
 
 	oneShotOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, false)
 	if oneShotOpts.BackgroundIndexVacuumInterval != -1 {
 		t.Fatalf("one-shot RW BackgroundIndexVacuumInterval = %v, want -1", oneShotOpts.BackgroundIndexVacuumInterval)
 	}
+	if oneShotOpts.BackgroundStorageCompactionInterval != -1 {
+		t.Fatalf("one-shot RW BackgroundStorageCompactionInterval = %v, want -1", oneShotOpts.BackgroundStorageCompactionInterval)
+	}
 
 	bulkOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), true, true, false)
 	if bulkOpts.BackgroundIndexVacuumInterval != -1 {
 		t.Fatalf("bulkSync BackgroundIndexVacuumInterval = %v, want -1", bulkOpts.BackgroundIndexVacuumInterval)
+	}
+	if bulkOpts.BackgroundStorageCompactionInterval != -1 {
+		t.Fatalf("bulkSync BackgroundStorageCompactionInterval = %v, want -1", bulkOpts.BackgroundStorageCompactionInterval)
 	}
 
 	lowMemOpts := buildRWTreeDBOptions(treedb.ProfileCommandWALDurable, t.TempDir(), false, false, true)
