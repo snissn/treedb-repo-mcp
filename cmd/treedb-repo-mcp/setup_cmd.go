@@ -27,10 +27,27 @@ func buildSetupDirective(httpURL string) string {
 	return buildIDEDirective("", httpURL)
 }
 
+func sanitizeDirectiveURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
 func buildIDEDirective(client, httpURL string) string {
 	endpointNote := "the local `treedb` MCP server"
-	if strings.TrimSpace(httpURL) != "" {
-		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", strings.TrimSpace(httpURL))
+	if safeURL := sanitizeDirectiveURL(httpURL); safeURL != "" {
+		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", safeURL)
 	}
 	agentIDExamples := "`agy-wave5-coordinator`, `codex-es-compat`, `claude-dashboard-ui`, `cursor-vlog-gc`"
 	piCodemodeTip := ""
@@ -227,7 +244,7 @@ func runSetup(args []string) error {
 				return err
 			}
 			if !*noDirective {
-				if err := ensureDirectiveFile(filepath.Join(piDir, "AGENTS.md"), buildIDEDirective("pi", url), *dryRun); err != nil {
+				if err := ensureDirectiveFile(filepath.Join(piDir, "AGENTS.md"), buildIDEDirective("pi", sanitizeDirectiveURL(url)), *dryRun); err != nil {
 					return err
 				}
 			}

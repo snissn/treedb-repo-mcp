@@ -1776,4 +1776,45 @@ func TestRunSetupPiClient(t *testing.T) {
 			t.Fatalf("expected memory_* before * in raw mcp.json:\n%s", rawStr)
 		}
 	})
+
+	t.Run("strip_url_credentials_query_and_fragment_from_agents_md", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		const fullURL = "https://alice:s3cr3t@example.org:7337/mcp?token=topsecret#frag"
+		if err := runSetup([]string{"--client", "pi", "--url", fullURL, "--no-skills"}); err != nil {
+			t.Fatalf("runSetup with credentialed URL failed: %v", err)
+		}
+
+		// mcp.json retains the complete URL verbatim.
+		rawMCP, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(rawMCP, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		treedb := cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		if treedb["url"] != fullURL {
+			t.Fatalf("mcp.json url = %v, want %q", treedb["url"], fullURL)
+		}
+
+		// AGENTS.md must contain only the sanitized URL and NEVER leak userinfo, query, or fragment.
+		agentsRaw, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentsStr := string(agentsRaw)
+		if !strings.Contains(agentsStr, "https://example.org:7337/mcp") {
+			t.Fatalf("AGENTS.md missing sanitized URL https://example.org:7337/mcp:\n%s", agentsStr)
+		}
+		for _, secret := range []string{"alice", "s3cr3t", "token=topsecret", "frag"} {
+			if strings.Contains(agentsStr, secret) {
+				t.Fatalf("AGENTS.md leaked %q from --url:\n%s", secret, agentsStr)
+			}
+		}
+	})
 }
