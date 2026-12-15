@@ -384,21 +384,29 @@ function renderRepositoriesSubview(ctx) {
       ev.preventDefault();
       const slug = String(addSlugInput.value || '').trim();
       if (!slug) return;
+      const originState = state;
       try {
         await ctx.api.post('/api/repos', {
           github_repo: slug,
           pinned: Boolean(addPinInput.checked),
           wait_lexical_sec: 15,
         });
-        state.repoActionFeedback = { tone: 'ok', text: `Added ${slug}` };
-        state.showAddRepo = false;
-        ctx.ui.emitToast?.(`Added repository ${slug}`, 'ok');
-        await Promise.all([refresh(ctx), ctx.ui.refreshOverview?.()]);
+        if (state !== originState || !originState?.mounted) return;
+        const curCtx = originState.ctx || ctx;
+        originState.repoActionFeedback = { tone: 'ok', text: `Added ${slug}` };
+        originState.showAddRepo = false;
+        curCtx.ui.emitToast?.(`Added repository ${slug}`, 'ok');
+        await Promise.all([
+          originState.subview === 'list' ? refresh(curCtx) : Promise.resolve(),
+          curCtx.ui.refreshOverview?.(),
+        ]);
       } catch (err) {
+        if (state !== originState || !originState?.mounted) return;
+        const curCtx = originState.ctx || ctx;
         const msg = formatApiErr(err);
-        state.repoActionFeedback = { tone: 'danger', text: msg };
-        ctx.ui.emitToast?.(msg, 'danger');
-        renderRepositoriesSubview(ctx);
+        originState.repoActionFeedback = { tone: 'danger', text: msg };
+        curCtx.ui.emitToast?.(msg, 'danger');
+        if (originState.subview === 'list') renderRepositoriesSubview(curCtx);
       }
     },
   },
@@ -437,6 +445,7 @@ function renderRepositoriesSubview(ctx) {
       const folderPath = String(mountPathInput.value || '').trim();
       if (!folderPath) return;
       const corpusName = String(mountNameInput.value || '').trim();
+      const originState = state;
       try {
         await ctx.api.post('/api/repos', {
           path: folderPath,
@@ -446,15 +455,22 @@ function renderRepositoriesSubview(ctx) {
           index_rich_docs: true,
           pdf_ocr: 'auto',
         });
-        state.repoActionFeedback = { tone: 'ok', text: `Mounted local folder ${corpusName || folderPath}` };
-        state.showMountLocal = false;
-        ctx.ui.emitToast?.(`Mounted local corpus ${corpusName || folderPath}`, 'ok');
-        await Promise.all([refresh(ctx), ctx.ui.refreshOverview?.()]);
+        if (state !== originState || !originState?.mounted) return;
+        const curCtx = originState.ctx || ctx;
+        originState.repoActionFeedback = { tone: 'ok', text: `Mounted local folder ${corpusName || folderPath}` };
+        originState.showMountLocal = false;
+        curCtx.ui.emitToast?.(`Mounted local corpus ${corpusName || folderPath}`, 'ok');
+        await Promise.all([
+          originState.subview === 'list' ? refresh(curCtx) : Promise.resolve(),
+          curCtx.ui.refreshOverview?.(),
+        ]);
       } catch (err) {
+        if (state !== originState || !originState?.mounted) return;
+        const curCtx = originState.ctx || ctx;
         const msg = formatApiErr(err);
-        state.repoActionFeedback = { tone: 'danger', text: msg };
-        ctx.ui.emitToast?.(msg, 'danger');
-        renderRepositoriesSubview(ctx);
+        originState.repoActionFeedback = { tone: 'danger', text: msg };
+        curCtx.ui.emitToast?.(msg, 'danger');
+        if (originState.subview === 'list') renderRepositoriesSubview(curCtx);
       }
     },
   },
@@ -523,16 +539,21 @@ function renderRepositoriesSubview(ctx) {
           class: 'btn btn-ghost btn-sm',
           dataset: { action: 'sync-repo', repo: name },
           onClick: async () => {
+            const originState = state;
             try {
               await ctx.api.post('/api/repos/sync', { repo: name });
-              state.repoActionFeedback = { tone: 'ok', text: `Synced ${name}` };
-              ctx.ui.emitToast?.(`Synced ${name}`, 'ok');
-              await refresh(ctx);
+              if (state !== originState || !originState?.mounted) return;
+              const curCtx = originState.ctx || ctx;
+              originState.repoActionFeedback = { tone: 'ok', text: `Synced ${name}` };
+              curCtx.ui.emitToast?.(`Synced ${name}`, 'ok');
+              if (originState.subview === 'list') await refresh(curCtx);
             } catch (err) {
+              if (state !== originState || !originState?.mounted) return;
+              const curCtx = originState.ctx || ctx;
               const msg = formatApiErr(err);
-              state.repoActionFeedback = { tone: 'danger', text: msg };
-              ctx.ui.emitToast?.(msg, 'danger');
-              renderRepositoriesSubview(ctx);
+              originState.repoActionFeedback = { tone: 'danger', text: msg };
+              curCtx.ui.emitToast?.(msg, 'danger');
+              if (originState.subview === 'list') renderRepositoriesSubview(curCtx);
             }
           },
         }, 'Sync'),
@@ -543,16 +564,21 @@ function renderRepositoriesSubview(ctx) {
           disabled: !adminOK,
           title: adminOK ? (r.pinned ? 'Unpin repository' : 'Pin repository') : ADMIN_DISABLED_TIP,
           onClick: async () => {
+            const originState = state;
             try {
               await ctx.api.post('/api/repos/pin', { repo: name, pinned: !r.pinned });
-              state.repoActionFeedback = { tone: 'ok', text: `${r.pinned ? 'Unpinned' : 'Pinned'} ${name}` };
-              ctx.ui.emitToast?.(`${r.pinned ? 'Unpinned' : 'Pinned'} ${name}`, 'ok');
-              await refresh(ctx);
+              if (state !== originState || !originState?.mounted) return;
+              const curCtx = originState.ctx || ctx;
+              originState.repoActionFeedback = { tone: 'ok', text: `${r.pinned ? 'Unpinned' : 'Pinned'} ${name}` };
+              curCtx.ui.emitToast?.(`${r.pinned ? 'Unpinned' : 'Pinned'} ${name}`, 'ok');
+              if (originState.subview === 'list') await refresh(curCtx);
             } catch (err) {
+              if (state !== originState || !originState?.mounted) return;
+              const curCtx = originState.ctx || ctx;
               const msg = formatApiErr(err);
-              state.repoActionFeedback = { tone: 'danger', text: msg };
-              ctx.ui.emitToast?.(msg, 'danger');
-              renderRepositoriesSubview(ctx);
+              originState.repoActionFeedback = { tone: 'danger', text: msg };
+              curCtx.ui.emitToast?.(msg, 'danger');
+              if (originState.subview === 'list') renderRepositoriesSubview(curCtx);
             }
           },
         }, r.pinned ? 'Unpin' : 'Pin'),
@@ -620,20 +646,28 @@ function renderRepositoriesSubview(ctx) {
                 class: 'btn btn-danger btn-sm',
                 dataset: { action: 'confirm-remove', repo: name },
                 onClick: async () => {
+                  const originState = state;
                   const force = Boolean(forceCb.checked);
                   const deleteData = Boolean(deleteDataCb.checked);
                   const path = `/api/repos?repo=${encodeURIComponent(name)}&force=${force}&delete_data=${deleteData}`;
                   try {
                     await ctx.api.del(path);
-                    state.removingRepo = '';
-                    state.repoActionFeedback = { tone: 'ok', text: `Removed ${name}` };
-                    ctx.ui.emitToast?.(`Removed ${name}`, 'ok');
-                    await Promise.all([refresh(ctx), ctx.ui.refreshOverview?.()]);
+                    if (state !== originState || !originState?.mounted) return;
+                    const curCtx = originState.ctx || ctx;
+                    originState.removingRepo = '';
+                    originState.repoActionFeedback = { tone: 'ok', text: `Removed ${name}` };
+                    curCtx.ui.emitToast?.(`Removed ${name}`, 'ok');
+                    await Promise.all([
+                      originState.subview === 'list' ? refresh(curCtx) : Promise.resolve(),
+                      curCtx.ui.refreshOverview?.(),
+                    ]);
                   } catch (err) {
+                    if (state !== originState || !originState?.mounted) return;
+                    const curCtx = originState.ctx || ctx;
                     const msg = formatApiErr(err);
-                    state.repoActionFeedback = { tone: 'danger', text: msg };
-                    ctx.ui.emitToast?.(msg, 'danger');
-                    renderRepositoriesSubview(ctx);
+                    originState.repoActionFeedback = { tone: 'danger', text: msg };
+                    curCtx.ui.emitToast?.(msg, 'danger');
+                    if (originState.subview === 'list') renderRepositoriesSubview(curCtx);
                   }
                 },
               }, 'Confirm Remove'),
@@ -872,20 +906,25 @@ function renderAutoReviewsSubview(ctx) {
       }
       const payload = { repo, pr };
       if (mode) payload.mode = mode;
+      const originState = state;
       try {
         const res = await ctx.api.post('/api/auto-reviews/run', payload);
+        if (state !== originState || !originState?.mounted) return;
+        const curCtx = originState.ctx || ctx;
         const st = String(res?.status || 'queued').toLowerCase();
         const text = st === 'already_queued'
           ? `Review already queued for ${res?.repo || repo}#${res?.pr || pr} (${res?.mode || mode || 'default'}).`
           : `Review queued (${st}) for ${res?.repo || repo}#${res?.pr || pr} (${res?.mode || mode || 'default'}).`;
-        state.triggerFeedback = { tone: 'ok', text };
-        ctx.ui.emitToast?.(text, 'ok');
-        await refresh(ctx);
+        originState.triggerFeedback = { tone: 'ok', text };
+        curCtx.ui.emitToast?.(text, 'ok');
+        if (originState.subview === 'reviews') await refresh(curCtx);
       } catch (err) {
+        if (state !== originState || !originState?.mounted) return;
+        const curCtx = originState.ctx || ctx;
         const msg = formatApiErr(err);
-        state.triggerFeedback = { tone: 'danger', text: msg };
-        ctx.ui.emitToast?.(msg, 'danger');
-        renderAutoReviewsSubview(ctx);
+        originState.triggerFeedback = { tone: 'danger', text: msg };
+        curCtx.ui.emitToast?.(msg, 'danger');
+        if (originState.subview === 'reviews') renderAutoReviewsSubview(curCtx);
       }
     },
   },
