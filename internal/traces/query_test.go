@@ -1273,4 +1273,28 @@ func TestListTraces_PageLimitNotTruncatedNegativeStartNsAndCompletionBudget(t *t
 			t.Fatalf("truncated completion lost discovered newest span metadata: %+v", res.Traces[0])
 		}
 	})
+
+	t.Run("SingleMultiSpanTraceLimit1HasMoreFalse", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		spans := []SpanRecord{
+			{TraceID: "tr-only", SpanID: "sp-new", OpName: "tool", Status: "ok", StartNs: 100, DurationMs: 5},
+			{TraceID: "tr-only", SpanID: "sp-old", OpName: "root", Status: "ok", StartNs: 90, DurationMs: 15},
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 1})
+		if err != nil {
+			t.Fatalf("ListTraces: %v", err)
+		}
+		if len(res.Traces) != 1 || res.Traces[0].TraceID != "tr-only" || res.Traces[0].SpanCount != 2 {
+			t.Fatalf("unexpected single-trace result: %+v", res.Traces)
+		}
+		if res.HasMore {
+			t.Fatalf("expected HasMore=false when only 1 distinct trace exists (with 2 spans) and Limit=1")
+		}
+		if res.Truncated {
+			t.Fatalf("expected Truncated=false for single 2-span trace")
+		}
+	})
 }

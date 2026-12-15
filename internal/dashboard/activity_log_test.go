@@ -20,6 +20,7 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
 
 func TestKnowledgeBaseVsActivityLogAndPurge(t *testing.T) {
@@ -431,6 +432,66 @@ func TestActivityLog_HandoffsQueryRetainsNewerMatchesWithSmallLimit(t *testing.T
 	}
 	if len(actResp.Entries) != 1 || actResp.Entries[0].ID != newest.ID {
 		t.Fatalf("expected newest matching handoff %q with limit=1 and q!=empty, got %+v", newest.ID, actResp.Entries)
+	}
+}
+
+func TestHandleListTraces_ForwardsHasMore(t *testing.T) {
+	ts, err := traces.OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	ctx := context.Background()
+	if _, err := ts.WriteSpans(ctx, []traces.SpanRecord{
+		{TraceID: "tr-1", SpanID: "sp-1-a", OpName: "root", Status: "ok", StartNs: 100, DurationMs: 10},
+		{TraceID: "tr-1", SpanID: "sp-1-b", OpName: "tool", Status: "ok", StartNs: 90, DurationMs: 5},
+	}); err != nil {
+		t.Fatalf("WriteSpans 1: %v", err)
+	}
+
+	h := NewStandalone(nil, nil)
+	h.SetTraceStore(ts)
+
+	// 1 distinct trace with 2 spans, limit=1 -> has_more=false.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/traces?limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/traces code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp1 struct {
+		HasMore   bool                  `json:"has_more"`
+		Truncated bool                  `json:"truncated"`
+		Traces    []traces.TraceSummary `json:"traces"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp1.Traces) != 1 || resp1.HasMore || resp1.Truncated {
+		t.Fatalf("expected 1 trace with has_more=false truncated=false, got %+v", resp1)
+	}
+
+	// Add a 2nd distinct trace -> limit=1 must report has_more=true, truncated=false.
+	if _, err := ts.WriteSpans(ctx, []traces.SpanRecord{
+		{TraceID: "tr-2", SpanID: "sp-2-a", OpName: "root", Status: "ok", StartNs: 200, DurationMs: 10},
+	}); err != nil {
+		t.Fatalf("WriteSpans 2: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/traces?limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/traces code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp2 struct {
+		HasMore   bool                  `json:"has_more"`
+		Truncated bool                  `json:"truncated"`
+		Traces    []traces.TraceSummary `json:"traces"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp2.Traces) != 1 || resp2.Traces[0].TraceID != "tr-2" || !resp2.HasMore || resp2.Truncated {
+		t.Fatalf("expected tr-2 with has_more=true truncated=false, got %+v", resp2)
 	}
 }
 

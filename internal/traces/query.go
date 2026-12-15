@@ -523,11 +523,17 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	// the same s.mu.RLock() and pinned read snapshot, bounded by maxScan.
 	earlyStopped := false
 	hasCutoff := false
+	sawExtraDistinctTrace := false
 	var cutoffDescKey int64
 	visitSpanOrdered := func(rec *SpanRecord, orderedByStartDesc bool) bool {
 		if canEarlyStop && orderedByStartDesc && hasCutoff && startNsDesc(rec.StartNs) > cutoffDescKey {
-			earlyStopped = true
-			return false
+			if _, exists := byTrace[rec.TraceID]; !exists || len(byTrace) > limit {
+				sawExtraDistinctTrace = true
+			}
+			if sawExtraDistinctTrace {
+				earlyStopped = true
+				return false
+			}
 		}
 		visitSpan(rec)
 		if canEarlyStop && orderedByStartDesc && !hasCutoff && len(byTrace) >= limit {
@@ -681,7 +687,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	if offset < len(all) {
 		end := min(offset+limit, len(all))
 		res.Traces = all[offset:end]
-		res.HasMore = earlyStopped || end < len(all)
+		res.HasMore = sawExtraDistinctTrace || end < len(all)
 	}
 	return res, nil
 }
