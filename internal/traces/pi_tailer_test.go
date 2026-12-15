@@ -2047,7 +2047,7 @@ func TestScanPiCompleteLines_BoundsReadToInitialStatSize(t *testing.T) {
 	}
 
 	var seen []string
-	res1, err := scanPiCompleteLines(p, FileCursor{}, 0, "", DefaultTailerMaxLineBytes, nil, func(_, _ int64, line []byte) error {
+	res1, err := scanPiCompleteLines(p, FileCursor{}, piCursorFingerprint{}, DefaultTailerMaxLineBytes, nil, func(_ piScannedLineMeta, line []byte) error {
 		seen = append(seen, string(line))
 		// Concurrently append line2 AFTER initial f.Stat()!
 		f, aErr := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -2066,7 +2066,13 @@ func TestScanPiCompleteLines_BoundsReadToInitialStatSize(t *testing.T) {
 	}
 
 	// Scan 2 must pick up line2 cleanly with updated Stat metadata.
-	res2, err := scanPiCompleteLines(p, res1.Cursor, res1.PrefixLen, res1.PrefixSHA256, DefaultTailerMaxLineBytes, nil, func(_, _ int64, line []byte) error {
+	fp1 := piCursorFingerprint{
+		PrefixLen:    res1.PrefixLen,
+		PrefixSHA256: res1.PrefixSHA256,
+		TailLen:      res1.TailLen,
+		TailSHA256:   res1.TailSHA256,
+	}
+	res2, err := scanPiCompleteLines(p, res1.Cursor, fp1, DefaultTailerMaxLineBytes, nil, func(_ piScannedLineMeta, line []byte) error {
 		seen = append(seen, string(line))
 		return nil
 	})
@@ -2666,4 +2672,352 @@ func TestPiTailer_StrictlyEnforcesMaxRequestBytesOnSingleSpan(t *testing.T) {
 			t.Fatalf("expected 0 OTLP HTTP requests when minimal span exceeds MaxRequestBytes=64, got %d", tracePosts.Load())
 		}
 	})
+}
+
+func TestPiTailer_RejectsOTLPPartialSuccessAndHoldsCursor(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		respBody string
+		wantErr  bool
+	}{
+		{
+			name:     "numeric_rejectedSpans_holds_cursor",
+			respBody: `{"partialSuccess":{"rejectedSpans":1,"errorMessage":"queue full"}}`,
+			wantErr:  true,
+		},
+		{
+			name:     "string_rejectedSpans_holds_cursor",
+			respBody: `{"partialSuccess":{"rejectedSpans":"2","errorMessage":"invalid span id"}}`,
+			wantErr:  true,
+		},
+		{
+			name:     "zero_rejectedSpans_succeeds",
+			respBody: `{"partialSuccess":{"rejectedSpans":0}}`,
+			wantErr:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sessionsDir := t.TempDir()
+			cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+			sessionID := "01a27b31-9002-7000-8000-000000000001"
+			sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+			lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+				`{"type":"message","id":"a1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"hello"}]}}` + "\n"
+			if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var mode atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v1/traces" && mode.Load() == 0 {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.respBody))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer srv.Close()
+
+			tailer, err := NewPiTailer(PiTailerOptions{
+				SessionsDir: sessionsDir,
+				Endpoint:    srv.URL,
+				CursorFile:  cursorFile,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			stats1, err := tailer.ScanOnce(context.Background())
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "partialSuccess") {
+					t.Fatalf("expected partialSuccess error, got: %v", err)
+				}
+				if stats1.SpansShipped != 0 {
+					t.Fatalf("expected 0 spans counted as shipped on partialSuccess rejection, got %d", stats1.SpansShipped)
+				}
+				// Cursor must NOT have advanced past the rejected turn.
+				if cur, ok := tailer.cursors.Get("2026-12-15_" + sessionID + ".jsonl"); ok && cur.Offset > 0 {
+					t.Fatalf("cursor advanced despite partialSuccess rejection: %+v", cur)
+				}
+
+				// Once server accepts cleanly, next scan ships the turn and advances cursor.
+				mode.Store(1)
+				stats2, err := tailer.ScanOnce(context.Background())
+				if err != nil {
+					t.Fatalf("ScanOnce(2) after recovery failed: %v", err)
+				}
+				if stats2.SpansShipped != 1 {
+					t.Fatalf("expected 1 span shipped after recovery, got %d", stats2.SpansShipped)
+				}
+				if cur, ok := tailer.cursors.Get("2026-12-15_" + sessionID + ".jsonl"); !ok || cur.Offset != int64(len(lines)) {
+					t.Fatalf("expected cursor at %d after recovery, got ok=%v cur=%+v", len(lines), ok, cur)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("expected success for %s, got: %v", tc.name, err)
+				}
+				if stats1.SpansShipped != 1 {
+					t.Fatalf("expected 1 span shipped, got %d", stats1.SpansShipped)
+				}
+			}
+		})
+	}
+}
+
+func TestPiTailer_DetectsSameInodeRewriteBeyondFirst4096Bytes(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-9003-7000-8000-000000000001"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	// Build a shared prefix strictly > 4096 bytes so PrefixSHA256 covers ONLY the unchanged prefix.
+	sharedPrefix := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"u0","timestamp":"2026-12-15T21:00:01Z","message":{"role":"user","content":[{"type":"text","text":"` + strings.Repeat("p", 4500) + `"}]}}` + "\n"
+	if int64(len(sharedPrefix)) <= piCursorPrefixMaxBytes {
+		t.Fatalf("test setup bug: sharedPrefix len=%d <= %d", len(sharedPrefix), piCursorPrefixMaxBytes)
+	}
+
+	turnV1 := `{"type":"message","id":"a1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"ORIGINAL_TRAILING_TURN_AAAA"}]}}` + "\n"
+	// Same exact byte length as turnV1!
+	turnV2Equal := `{"type":"message","id":"a1","timestamp":"2026-12-15T21:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"REWRITTEN_EQUAL_LENGTH_BBBB"}]}}` + "\n"
+	if len(turnV1) != len(turnV2Equal) {
+		t.Fatalf("test setup bug: turnV1 (%d) != turnV2Equal (%d)", len(turnV1), len(turnV2Equal))
+	}
+	// Strictly greater byte length than turnV2Equal!
+	turnV3Greater := `{"type":"message","id":"a2","timestamp":"2026-12-15T21:00:05Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":120,"usage":{"input":15,"output":8},"content":[{"type":"text","text":"REWRITTEN_GREATER_LENGTH_CCCC_EXTRA_PAYLOAD"}]}}` + "\n"
+
+	if err := os.WriteFile(sessionPath, []byte(sharedPrefix+turnV1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origStat, err := os.Stat(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origInode := statInode(origStat)
+
+	var (
+		mu          sync.Mutex
+		completions []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/v1/traces" {
+			var req struct {
+				ResourceSpans []struct {
+					ScopeSpans []struct {
+						Spans []struct {
+							Attributes []struct {
+								Key   string `json:"key"`
+								Value struct {
+									StringValue string `json:"stringValue"`
+								} `json:"value"`
+							} `json:"attributes"`
+						} `json:"spans"`
+					} `json:"scopeSpans"`
+				} `json:"resourceSpans"`
+			}
+			if err := json.Unmarshal(body, &req); err == nil {
+				mu.Lock()
+				for _, rs := range req.ResourceSpans {
+					for _, ss := range rs.ScopeSpans {
+						for _, sp := range ss.Spans {
+							for _, attr := range sp.Attributes {
+								if attr.Key == "gen_ai.completion" {
+									completions = append(completions, attr.Value.StringValue)
+								}
+							}
+						}
+					}
+				}
+				mu.Unlock()
+			}
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	if _, err := tailer.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(1): %v", err)
+	}
+
+	// Verify cursor persisted both PrefixSHA256 and TailSHA256.
+	curKey := "2026-12-15_" + sessionID + ".jsonl"
+	cur1, ok := tailer.cursors.Get(curKey)
+	if !ok || cur1.PrefixLen != piCursorPrefixMaxBytes || cur1.TailLen != piCursorTailMaxBytes || cur1.TailSHA256 == "" {
+		t.Fatalf("expected persisted 4096-byte prefix & tail fingerprints, got ok=%v cur=%+v", ok, cur1)
+	}
+
+	// Case 1: Same-inode in-place rewrite preserving first >4096 bytes with EQUAL total size.
+	rewriteInPlace := func(content string) {
+		t.Helper()
+		f, err := os.OpenFile(sessionPath, os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(content); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if origInode != 0 && statInode(st) != origInode {
+			t.Fatalf("expected same inode after O_TRUNC rewrite: orig=%d now=%d", origInode, statInode(st))
+		}
+	}
+
+	rewriteInPlace(sharedPrefix + turnV2Equal)
+	stats2, err := tailer.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(2 equal-size rewrite): %v", err)
+	}
+	if stats2.SpansShipped != 1 {
+		t.Fatalf("expected 1 replacement span shipped on equal-size tail rewrite, got %d", stats2.SpansShipped)
+	}
+
+	// Case 2: Same-inode in-place rewrite preserving first >4096 bytes with GREATER total size.
+	rewriteInPlace(sharedPrefix + turnV3Greater)
+	stats3, err := tailer.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(3 greater-size rewrite): %v", err)
+	}
+	if stats3.SpansShipped != 1 {
+		t.Fatalf("expected 1 replacement span shipped on greater-size tail rewrite, got %d", stats3.SpansShipped)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), completions...)
+	mu.Unlock()
+	want := []string{
+		"ORIGINAL_TRAILING_TURN_AAAA",
+		"REWRITTEN_EQUAL_LENGTH_BBBB",
+		"REWRITTEN_GREATER_LENGTH_CCCC_EXTRA_PAYLOAD",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("completions = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("completions[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestPiTailer_AbortedStopReasonReportsFailedPresence(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-9004-7000-8000-000000000001"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	now := time.Now().UTC()
+	ts0 := now.Add(-2 * time.Second).Format(time.RFC3339)
+	ts1 := now.Add(-1 * time.Second).Format(time.RFC3339)
+
+	// Assistant turn with stopReason="aborted" and NO errorMessage.
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"` + ts0 + `","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"` + ts1 + `","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"aborted","durationMs":150,"usage":{"input":40,"output":12},"content":[{"type":"text","text":"Partial before abort"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu             sync.Mutex
+		gotHB          map[string]any
+		gotSpanStatus  int
+		gotSpanMessage string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/v1/traces":
+			var req struct {
+				ResourceSpans []struct {
+					ScopeSpans []struct {
+						Spans []struct {
+							Status struct {
+								Code    int    `json:"code"`
+								Message string `json:"message"`
+							} `json:"status"`
+						} `json:"spans"`
+					} `json:"scopeSpans"`
+				} `json:"resourceSpans"`
+			}
+			if err := json.Unmarshal(body, &req); err == nil {
+				mu.Lock()
+				for _, rs := range req.ResourceSpans {
+					for _, ss := range rs.ScopeSpans {
+						for _, sp := range ss.Spans {
+							gotSpanStatus = sp.Status.Code
+							gotSpanMessage = sp.Status.Message
+						}
+					}
+				}
+				mu.Unlock()
+			}
+		case "/api/agents/heartbeat":
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				mu.Lock()
+				gotHB = m
+				mu.Unlock()
+			}
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tailer.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("ScanOnce failed: %v", err)
+	}
+
+	mu.Lock()
+	hb := gotHB
+	spanCode := gotSpanStatus
+	spanMsg := gotSpanMessage
+	mu.Unlock()
+
+	if spanCode != 2 || spanMsg != "aborted" {
+		t.Fatalf("expected error span status (code=2, msg='aborted'), got code=%d msg=%q", spanCode, spanMsg)
+	}
+	if hb == nil {
+		t.Fatalf("expected presence heartbeat for recent aborted turn")
+	}
+	if hb["status"] != "failed" {
+		t.Fatalf("presence heartbeat status = %v, want 'failed' for stopReason='aborted'", hb["status"])
+	}
 }

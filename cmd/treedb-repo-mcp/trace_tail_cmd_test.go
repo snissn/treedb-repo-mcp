@@ -409,6 +409,100 @@ func TestTraceTailCLI_DisablePiAndRejectCollidingCursorFiles(t *testing.T) {
 	}
 }
 
+func TestTraceTailCLI_PiOptInFlagAndDefaultDisabled(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	// Populate a valid Pi session under default $HOME/.pi/agent/sessions.
+	defaultPiDir := traces.DefaultPiSessionsDir()
+	if err := os.MkdirAll(defaultPiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	piSessionID := "01a27b31-9001-7000-8000-000000000001"
+	piLines := `{"type":"session","version":3,"id":"` + piSessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb-repo-mcp"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":300,"usage":{"input":120,"output":30,"cacheRead":400},"content":[{"type":"text","text":"Opt-in check"}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(defaultPiDir, "2026-12-15_"+piSessionID+".jsonl"), []byte(piLines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts, err := traces.OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), traces.TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	otlpHandler := traces.NewOTLPHandler(ts, traces.OTLPOptions{
+		BatchSize:     8,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	defer func() { _ = otlpHandler.Shutdown(context.Background()) }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/traces":
+			otlpHandler.ServeHTTP(w, r)
+		case "/api/agents/heartbeat":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	brainDir := filepath.Join(t.TempDir(), "empty-brain")
+	agyCursor := filepath.Join(t.TempDir(), "agy-cursors.json")
+
+	// 1. Default invocation without --pi or --pi-sessions-dir MUST NOT ingest Pi sessions.
+	if err := runTraceTail([]string{
+		"--brain-dir", brainDir,
+		"--cursor-file", agyCursor,
+		"--endpoint", srv.URL,
+		"--once",
+	}); err != nil {
+		t.Fatalf("default runTraceTail --once failed: %v", err)
+	}
+
+	// Wait briefly for any async OTLP flush (should be none).
+	time.Sleep(40 * time.Millisecond)
+	piResBefore, err := ts.ListTraces(context.Background(), traces.ListTracesQuery{Client: "pi", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces(pi before --pi): %v", err)
+	}
+	if len(piResBefore.Traces) != 0 {
+		t.Fatalf("expected 0 Pi traces when neither --pi nor --pi-sessions-dir is set, got %d", len(piResBefore.Traces))
+	}
+	if _, err := os.Stat(agyCursor + ".pi.json"); !os.IsNotExist(err) {
+		t.Fatalf("expected no Pi cursor file created when Pi is disabled by default, stat err=%v", err)
+	}
+
+	// 2. Explicit --pi opt-in enables tailing on traces.DefaultPiSessionsDir() and persists derived cursor.
+	if err := runTraceTail([]string{
+		"--brain-dir", brainDir,
+		"--pi",
+		"--cursor-file", agyCursor,
+		"--endpoint", srv.URL,
+		"--once",
+	}); err != nil {
+		t.Fatalf("runTraceTail --pi --once failed: %v", err)
+	}
+
+	if err := otlpHandler.Shutdown(context.Background()); err != nil {
+		t.Fatalf("otlpHandler.Shutdown: %v", err)
+	}
+
+	piResAfter, err := ts.ListTraces(context.Background(), traces.ListTracesQuery{Client: "pi", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListTraces(pi after --pi): %v", err)
+	}
+	if len(piResAfter.Traces) != 1 {
+		t.Fatalf("expected 1 Pi trace after explicit --pi opt-in, got %d", len(piResAfter.Traces))
+	}
+	if _, err := os.Stat(agyCursor + ".pi.json"); err != nil {
+		t.Fatalf("expected derived Pi cursor file at %s after --pi opt-in: %v", agyCursor+".pi.json", err)
+	}
+}
+
 func TestTraceTailCLI_ContinuousRunCancelsCleanly(t *testing.T) {
 	brainDir := filepath.Join(t.TempDir(), "missing-brain")
 	piSessionsDir := t.TempDir()

@@ -17,10 +17,9 @@ import (
 )
 
 const (
-	defaultTraceTailBrainDir      = "~/.gemini/antigravity-cli/brain"
-	defaultTraceTailCursorFile    = "~/.local/share/treedb-repo-mcp/trace-tail-cursors.json"
-	defaultTraceTailPiSessionsDir = "~/.pi/agent/sessions"
-	defaultTraceTailPiCursorFile  = "~/.local/share/treedb-repo-mcp/trace-tail-pi-cursors.json"
+	defaultTraceTailBrainDir     = "~/.gemini/antigravity-cli/brain"
+	defaultTraceTailCursorFile   = "~/.local/share/treedb-repo-mcp/trace-tail-cursors.json"
+	defaultTraceTailPiCursorFile = "~/.local/share/treedb-repo-mcp/trace-tail-pi-cursors.json"
 )
 
 func runTraceTail(args []string) error {
@@ -37,7 +36,8 @@ func runTraceTailWithContext(ctx context.Context, args []string) error {
 	}
 
 	brainDir := fs.String("brain-dir", defaultTraceTailBrainDir, "Path to AGY brain directory containing <conv-id>/.system_generated/logs/transcript.jsonl (empty disables AGY tailer)")
-	piSessionsDir := fs.String("pi-sessions-dir", defaultTraceTailPiSessionsDir, "Path to Pi v3 sessions directory containing recursive *.jsonl session logs (empty disables Pi tailer)")
+	enablePi := fs.Bool("pi", false, "Opt in to Pi v3 session JSONL tailing using the default sessions directory (~/.pi/agent/sessions) unless --pi-sessions-dir is set")
+	piSessionsDir := fs.String("pi-sessions-dir", "", "Path to Pi v3 sessions directory containing recursive *.jsonl session logs (opt-in; empty disables unless --pi is set)")
 	endpoint := fs.String("endpoint", defaultEndpoint, "TreeDB HTTP base URL (ships OTLP JSON to <endpoint>/v1/traces and presence to <endpoint>/api/agents/heartbeat)")
 	cursorFile := fs.String("cursor-file", defaultTraceTailCursorFile, "Path to persisted AGY incremental byte-offset/inode cursor JSON file")
 	piCursorFile := fs.String("pi-cursor-file", defaultTraceTailPiCursorFile, "Path to persisted Pi incremental byte-offset/inode cursor JSON file (defaults to <cursor-file>.pi.json when --cursor-file is customized)")
@@ -60,19 +60,24 @@ func runTraceTailWithContext(ctx context.Context, args []string) error {
 
 	resolvedBrain := config.ExpandHomePath(strings.TrimSpace(*brainDir))
 	resolvedPiSessions := config.ExpandHomePath(strings.TrimSpace(*piSessionsDir))
+	if resolvedPiSessions == "" && *enablePi {
+		resolvedPiSessions = config.ExpandHomePath(traces.DefaultPiSessionsDir())
+	}
 	if resolvedBrain == "" && resolvedPiSessions == "" {
-		return errors.New("trace-tail: at least one of --brain-dir or --pi-sessions-dir must be non-empty")
+		return errors.New("trace-tail: at least one of --brain-dir, --pi, or --pi-sessions-dir must be enabled")
 	}
 
 	resolvedCursor := config.ExpandHomePath(strings.TrimSpace(*cursorFile))
 	var resolvedPiCursor string
-	switch {
-	case piCursorFlagSet:
-		resolvedPiCursor = config.ExpandHomePath(strings.TrimSpace(*piCursorFile))
-	case cursorFlagSet && resolvedCursor != "":
-		resolvedPiCursor = resolvedCursor + ".pi.json"
-	default:
-		resolvedPiCursor = config.ExpandHomePath(defaultTraceTailPiCursorFile)
+	if resolvedPiSessions != "" {
+		switch {
+		case piCursorFlagSet:
+			resolvedPiCursor = config.ExpandHomePath(strings.TrimSpace(*piCursorFile))
+		case cursorFlagSet && resolvedCursor != "":
+			resolvedPiCursor = resolvedCursor + ".pi.json"
+		default:
+			resolvedPiCursor = config.ExpandHomePath(defaultTraceTailPiCursorFile)
+		}
 	}
 
 	if resolvedBrain != "" && resolvedPiSessions != "" && resolvedCursor != "" && resolvedPiCursor != "" &&
