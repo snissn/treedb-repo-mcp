@@ -1020,3 +1020,126 @@ func BenchmarkListTraces_LargeStore(b *testing.B) {
 		})
 	}
 }
+
+func TestListTraces_EarlyStopEncryptedMetadataOnlyAndDescFieldOrder(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "traces-enc-order-db")
+	cipher := xorQueryTestCipher{key: 0x3c}
+
+	// Write encrypted multi-span traces: newest trace has older span with
+	// Model="old-model" / Provider="old-provider" / ErrorType="old-error" and
+	// newer span with Model="new-model" / Provider="new-provider" / ErrorType="new-error".
+	writer, err := OpenTraceStore(dir, TraceStoreOptions{
+		PayloadCipher:   cipher,
+		PayloadEncAlg:   "xor-test",
+		PayloadKeyID:    "k1",
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore writer: %v", err)
+	}
+	base := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	spans := []SpanRecord{
+		// Older filler traces so Limit=1 triggers early stop.
+		{
+			TraceID:    "tr-older-1",
+			SpanID:     "sp-older-1",
+			OpName:     "llm.chat",
+			Model:      "filler-model",
+			Status:     "ok",
+			StartNs:    base.Add(-30 * time.Minute).UnixNano(),
+			DurationMs: 100,
+			InputText:  "secret filler 1",
+			TenantID:   "tenant-a",
+		},
+		{
+			TraceID:    "tr-older-2",
+			SpanID:     "sp-older-2",
+			OpName:     "llm.chat",
+			Model:      "filler-model",
+			Status:     "ok",
+			StartNs:    base.Add(-20 * time.Minute).UnixNano(),
+			DurationMs: 100,
+			InputText:  "secret filler 2",
+			TenantID:   "tenant-a",
+		},
+		// Target newest multi-span trace: root span is older than filler-2!
+		{
+			TraceID:      "tr-newest",
+			SpanID:       "sp-newest-root",
+			OpName:       "agent.turn",
+			SessionID:    "sess-old",
+			Provider:     "old-provider",
+			Model:        "old-model",
+			Status:       "error",
+			ErrorType:    "old-error",
+			ErrorMessage: "encrypted old error",
+			StartNs:      base.Add(-25 * time.Minute).UnixNano(),
+			DurationMs:   100,
+			InputText:    "encrypted root prompt",
+			TenantID:     "tenant-a",
+		},
+		{
+			TraceID:      "tr-newest",
+			SpanID:       "sp-newest-child",
+			ParentSpanID: "sp-newest-root",
+			OpName:       "llm.chat",
+			SessionID:    "sess-new",
+			Provider:     "new-provider",
+			Model:        "new-model",
+			Status:       "error",
+			ErrorType:    "new-error",
+			ErrorMessage: "encrypted new error",
+			StartNs:      base.Add(-1 * time.Minute).UnixNano(),
+			DurationMs:   200,
+			InputText:    "encrypted child prompt",
+			TenantID:     "tenant-a",
+		},
+	}
+	if _, err := writer.WriteSpans(ctx, spans); err != nil {
+		_ = writer.Close()
+		t.Fatalf("WriteSpans: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+
+	// Reopen WITHOUT PayloadCipher: ListTraces must succeed on early-stopped
+	// encrypted multi-span traces without attempting payload decryption!
+	readerNoCipher, err := OpenTraceStore(dir, TraceStoreOptions{
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore without cipher: %v", err)
+	}
+	defer readerNoCipher.Close()
+
+	earlyRes, err := readerNoCipher.ListTraces(ctx, ListTracesQuery{
+		Limit: 1,
+		Scope: &SecurityContext{RedactPayloads: true},
+	})
+	if err != nil {
+		t.Fatalf("ListTraces early-stop without cipher: %v", err)
+	}
+	fullRes, err := readerNoCipher.ListTraces(ctx, ListTracesQuery{
+		Limit:        1,
+		MaxScanSpans: 100,
+		Scope:        &SecurityContext{RedactPayloads: true},
+	})
+	if err != nil {
+		t.Fatalf("ListTraces full-scan without cipher: %v", err)
+	}
+	if len(earlyRes.Traces) != 1 || len(fullRes.Traces) != 1 {
+		t.Fatalf("expected 1 trace in both results, got early=%d full=%d", len(earlyRes.Traces), len(fullRes.Traces))
+	}
+	got, want := earlyRes.Traces[0], fullRes.Traces[0]
+	if got.TraceID != "tr-newest" || got.SpanCount != 2 || got.RootOpName != "agent.turn" {
+		t.Fatalf("unexpected early-stop summary: %+v", got)
+	}
+	if got.Model != "new-model" || got.Provider != "new-provider" || got.SessionID != "sess-new" || got.ErrorType != "new-error" {
+		t.Fatalf("expected newest-span fields (desc order), got Model=%q Provider=%q SessionID=%q ErrorType=%q", got.Model, got.Provider, got.SessionID, got.ErrorType)
+	}
+	if got.Model != want.Model || got.Provider != want.Provider || got.SessionID != want.SessionID || got.ErrorType != want.ErrorType || got.SpanCount != want.SpanCount || got.DurationMs != want.DurationMs || got.ErrorCount != want.ErrorCount {
+		t.Fatalf("early-stop summary diverged from full-scan summary:\nearly=%+v\nfull =%+v", got, want)
+	}
+}

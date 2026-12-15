@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/coord"
@@ -368,6 +369,68 @@ func TestActivityLog_HandoffsSkipDriftAndRespectLimit(t *testing.T) {
 	}
 	if b, err := os.ReadFile(logFile); err == nil && strings.TrimSpace(string(b)) != "" {
 		t.Fatalf("expected zero git diff-tree calls during /api/activity-log, got:\n%s", string(b))
+	}
+}
+
+func TestActivityLog_HandoffsQueryRetainsNewerMatchesWithSmallLimit(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "mem-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	memSvc := memory.NewService(st)
+	ctx := context.Background()
+
+	// Retain several older handoffs with high BM25 density for "flakyflush".
+	for i := 0; i < 4; i++ {
+		if _, err := memSvc.Retain(ctx, memory.RetainInput{
+			Kind:          "fact",
+			Tier:          "handoff",
+			Title:         fmt.Sprintf("flakyflush flakyflush old #%d", i),
+			Body:          "flakyflush flakyflush flakyflush repeated term for higher BM25 score",
+			SourceAgentID: "agy-old",
+			DedupeMode:    "off",
+		}); err != nil {
+			t.Fatalf("Retain older %d: %v", i, err)
+		}
+	}
+	// Ensure strictly newer UpdatedAt (1-second Unix granularity).
+	time.Sleep(1100 * time.Millisecond)
+
+	// Retain a newer handoff with a single occurrence of "flakyflush" (lower BM25
+	// score than the older dense handoffs, so TopK=1 would drop it unless
+	// collectHandoffsForActivityLog keeps TopK >= 100 headroom for q != "").
+	newest, err := memSvc.Retain(ctx, memory.RetainInput{
+		Kind:          "fact",
+		Tier:          "handoff",
+		Title:         "Latest checkpoint",
+		Body:          "Single mention of flakyflush in latest work",
+		SourceAgentID: "agy-new",
+		DedupeMode:    "off",
+	})
+	if err != nil {
+		t.Fatalf("Retain newest: %v", err)
+	}
+
+	h := NewStandalone(memSvc, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/activity-log?type=handoff&q=flakyflush&limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/activity-log code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var actResp struct {
+		Entries []ActivityLogEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(actResp.Entries) != 1 || actResp.Entries[0].ID != newest.ID {
+		t.Fatalf("expected newest matching handoff %q with limit=1 and q!=empty, got %+v", newest.ID, actResp.Entries)
 	}
 }
 

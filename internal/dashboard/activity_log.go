@@ -395,14 +395,18 @@ func (h *Handler) collectHandoffsForActivityLog(
 		}
 	}
 
+	trimmedQuery := strings.TrimSpace(textFilter)
 	topK := limit
 	if topK <= 0 {
+		topK = 100
+	}
+	if trimmedQuery != "" && topK < 100 {
 		topK = 100
 	}
 	opts := memory.RecallOptions{
 		Tier:            "handoff",
 		Mode:            "lexical",
-		Query:           strings.TrimSpace(textFilter),
+		Query:           trimmedQuery,
 		IncludeInactive: true,
 		SkipDriftCheck:  true,
 		SinceUnix:       sinceUnix,
