@@ -16,6 +16,8 @@ import (
 
 const (
 	overviewCacheTTL        = 3 * time.Second
+	overviewCacheMaxStale   = 30 * time.Second
+	overviewRefreshTimeout  = 5 * time.Second
 	maxOverviewCacheEntries = 16
 	overviewStatusCacheAge  = 30 * time.Second
 )
@@ -32,21 +34,59 @@ type overviewCacheEntry struct {
 }
 
 type overviewSWRStore struct {
-	mu      sync.Mutex
-	entries map[overviewCacheKey]overviewCacheEntry
+	mu          sync.Mutex
+	entries     map[overviewCacheKey]overviewCacheEntry
+	refreshing  map[overviewCacheKey]bool
+	wg          sync.WaitGroup
+	nowFn       func() time.Time // optional test hook
+	bgRefreshFn func()           // optional test hook invoked on background refresh
 }
 
-func (s *overviewSWRStore) get(key overviewCacheKey, now time.Time) ([]byte, bool) {
+func (s *overviewSWRStore) now() time.Time {
+	s.mu.Lock()
+	fn := s.nowFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now().UTC()
+}
+
+// get looks up key in the bounded SWR cache.
+//   - Fresh hit (now < expiresAt): returns (payload, true, false, false).
+//   - Stale hit (expiresAt <= now < expiresAt+maxStale): returns (payload, false, true, shouldRefresh),
+//     where shouldRefresh is true for at most one caller per key until clearRefreshing(key) runs.
+//   - Cold miss or expired beyond maxStale: returns (nil, false, false, false).
+func (s *overviewSWRStore) get(key overviewCacheKey, now time.Time) (payload []byte, fresh bool, stale bool, shouldRefresh bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.entries == nil {
-		return nil, false
+		return nil, false, false, false
 	}
 	e, ok := s.entries[key]
-	if !ok || !now.Before(e.expiresAt) {
-		return nil, false
+	if !ok {
+		return nil, false, false, false
 	}
-	return e.payload, true
+	if now.Before(e.expiresAt) {
+		return e.payload, true, false, false
+	}
+	if now.Before(e.expiresAt.Add(overviewCacheMaxStale)) {
+		if s.refreshing == nil {
+			s.refreshing = make(map[overviewCacheKey]bool, maxOverviewCacheEntries)
+		}
+		if !s.refreshing[key] {
+			s.refreshing[key] = true
+			shouldRefresh = true
+		}
+		return e.payload, false, true, shouldRefresh
+	}
+	return nil, false, false, false
+}
+
+func (s *overviewSWRStore) clearRefreshing(key overviewCacheKey) {
+	s.mu.Lock()
+	delete(s.refreshing, key)
+	s.mu.Unlock()
 }
 
 func (s *overviewSWRStore) put(key overviewCacheKey, payload []byte, now time.Time) {
@@ -162,7 +202,7 @@ func (h *Handler) overviewAutoReviewSummary() map[string]any {
 }
 
 func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
-	now := time.Now().UTC()
+	now := h.overviewCache.now()
 	q := r.URL.Query()
 	repoFilter := h.canonicalRepoFilter(q.Get("repo"))
 	windowLabel, windowDur := parseWindowParam(q.Get("window"))
@@ -171,7 +211,35 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := overviewCacheKey{repo: repoFilter, window: windowLabel}
 	if !fresh {
-		if cached, ok := h.overviewCache.get(cacheKey, now); ok {
+		cached, isFresh, isStale, shouldRefresh := h.overviewCache.get(cacheKey, now)
+		if isFresh {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cached)
+			return
+		}
+		if isStale {
+			if shouldRefresh {
+				h.overviewCache.wg.Add(1)
+				go func() {
+					defer h.overviewCache.wg.Done()
+					defer h.overviewCache.clearRefreshing(cacheKey)
+					h.overviewCache.mu.Lock()
+					hook := h.overviewCache.bgRefreshFn
+					h.overviewCache.mu.Unlock()
+					if hook != nil {
+						hook()
+					}
+					bgCtx, cancel := context.WithTimeout(context.Background(), overviewRefreshTimeout)
+					defer cancel()
+					bgNow := h.overviewCache.now()
+					resp := h.buildOverview(bgCtx, bgNow, repoFilter, windowLabel, windowDur)
+					if encoded, err := jsoncodec.Marshal(resp); err == nil {
+						h.overviewCache.put(cacheKey, encoded, bgNow)
+					}
+				}()
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
@@ -243,11 +311,11 @@ func (h *Handler) buildOverview(
 		}()
 	}
 
-	// Leg 3: Compute pool snapshot + leases + messages summary.
+	// Leg 3: Compute pool snapshot + exact lease & message counts (no row truncation).
 	var compSnap coord.ComputePoolSnapshot
 	var compOK bool
-	var lSum leaseSummary
-	var mSum messageSummary
+	var lSum coord.LeaseCountSummary
+	var mSum coord.MessageCountSummary
 	if coordSvc != nil {
 		wg.Add(1)
 		go func() {
@@ -256,22 +324,12 @@ func (h *Handler) buildOverview(
 				compSnap = snap
 				compOK = true
 			}
-			allLeases := coordSvc.ListLeases(ctx, coord.LeaseFilter{
-				Repo:   repoFilter,
-				Status: "all",
-				Limit:  200,
-			})
-			lSum = summarizeLeases(allLeases)
+			lSum = coordSvc.CountLeaseSummary(ctx, repoFilter)
 			var msgSince int64
 			if windowDur > 0 {
 				msgSince = now.Add(-windowDur).Unix()
 			}
-			msgs := coordSvc.ListMessages(ctx, coord.MessageListOptions{
-				Repo:      repoFilter,
-				SinceUnix: msgSince,
-				Limit:     100,
-			})
-			mSum = summarizeMessages(msgs)
+			mSum = coordSvc.CountMessagesSummary(ctx, repoFilter, msgSince)
 		}()
 	}
 
@@ -296,9 +354,13 @@ func (h *Handler) buildOverview(
 		go func() {
 			defer wg.Done()
 			sinceMin := int(windowDur.Minutes())
-			csess, cturns := coordSvc.ListTurnsAndSessions(repoFilter, "", "", sinceMin, 100)
+			csess, _ := coordSvc.ListTurnsAndSessions(repoFilter, "", "", sinceMin, 1)
+			turnsWindow := 0
+			for _, s := range csess {
+				turnsWindow += s.TurnCount
+			}
 			act = overviewActivitySummary{
-				TurnsWindow:   len(cturns),
+				TurnsWindow:   turnsWindow,
 				SessionsCount: len(csess),
 			}
 		}()

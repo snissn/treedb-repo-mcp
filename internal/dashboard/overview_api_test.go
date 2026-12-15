@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -281,29 +283,372 @@ func TestBatchAPI_OverviewAllowed(t *testing.T) {
 	}
 }
 
-func TestCollectMemories_TopKBoundedByLimit(t *testing.T) {
+func TestCollectMemories_StaleOnlyPreservesOlderStaleMemory(t *testing.T) {
+	h, md, cleanup := newOverviewTestMultiHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	mr, err := md.GetRepo("tree-db/treedb-repo-mcp")
+	if err != nil {
+		t.Fatalf("GetRepo: %v", err)
+	}
+	memSvc := mr.ActiveMemory()
+	if memSvc == nil {
+		t.Fatalf("expected ActiveMemory on mounted repo")
+	}
+
+	// Retain an older memory linked to README.md (captures current HEAD SHA),
+	// then modify and commit README.md so git drift marks it StaleCodeWarning=true.
+	staleMem, err := memSvc.Retain(ctx, memory.RetainInput{
+		Namespace:   "repo",
+		Kind:        "fact",
+		Title:       "Older stale invariant",
+		Body:        "This older memory links to README.md before it changed.",
+		LinkedPaths: []string{"README.md"},
+	})
+	if err != nil {
+		t.Fatalf("Retain(stale): %v", err)
+	}
+	repoDir := mr.ActiveConfig().RepoDir
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# Test Repo\nUpdated content causing drift\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(README.md): %v", err)
+	}
+	for _, args := range [][]string{{"add", "README.md"}, {"commit", "-q", "-m", "update readme"}} {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, string(out))
+		}
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	// Retain 3 newer non-stale memories so a naive TopK=limit=1 would miss staleMem.
+	for i := 0; i < 3; i++ {
+		if _, err := memSvc.Retain(ctx, memory.RetainInput{
+			Namespace: "repo",
+			Kind:      "fact",
+			Title:     fmt.Sprintf("Newer fresh fact %d", i),
+			Body:      fmt.Sprintf("Fresh body %d", i),
+		}); err != nil {
+			t.Fatalf("Retain(fresh %d): %v", i, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/memories?repo=tree-db/treedb-repo-mcp&stale_only=true&limit=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/memories?stale_only=true&limit=1 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Memories []memory.MemoryView `json:"memories"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/memories: %v", err)
+	}
+	if len(payload.Memories) != 1 || payload.Memories[0].ID != staleMem.ID || !payload.Memories[0].StaleCodeWarning {
+		t.Fatalf("expected older stale memory %q to be returned with stale_only=true&limit=1, got %+v", staleMem.ID, payload.Memories)
+	}
+}
+
+func TestOverviewAPI_StandaloneTurnsExceeds100(t *testing.T) {
 	h, cleanup := newTestBatchHandler(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	for i := 0; i < 12; i++ {
-		if _, err := h.standaloneMem.Retain(ctx, memory.RetainInput{
-			Namespace: "global",
-			Kind:      "fact",
-			Title:     fmt.Sprintf("Fact %02d", i),
-			Body:      fmt.Sprintf("Memory body number %d", i),
+	svc := h.coordService()
+	const totalTurns = 105
+	for i := 0; i < totalTurns; i++ {
+		if _, err := svc.RecordTurn(ctx, coord.TurnInput{
+			AgentID:   fmt.Sprintf("sa-agent-%d", i%5),
+			SessionID: fmt.Sprintf("sa-sess-%d", i%5),
+			Status:    "working",
+			Summary:   fmt.Sprintf("turn %d", i),
 		}); err != nil {
-			t.Fatalf("Retain(%d): %v", i, err)
+			t.Fatalf("RecordTurn(%d): %v", i, err)
 		}
 	}
-	mems, sum := h.collectMemories(ctx, "", "", "", false, "", false, 5)
-	if len(mems) != 5 {
-		t.Fatalf("len(mems)=%d, want 5", len(mems))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h&fresh=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	// Because opts.TopK is bounded to min(limit, 100)=5, Recall returns at most 5 rows per target,
-	// so sum.Total should also be bounded to 5 (not 12!).
-	if sum.Total != 5 {
-		t.Fatalf("sum.Total=%d, want 5 (proving opts.TopK was bounded to min(limit, 100))", sum.Total)
+	var payload overviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/overview: %v", err)
+	}
+	if payload.Activity.TurnsWindow != totalTurns {
+		t.Fatalf("standalone activity.turns_window=%d, want %d", payload.Activity.TurnsWindow, totalTurns)
+	}
+	if payload.Activity.SessionsCount != 5 {
+		t.Fatalf("standalone activity.sessions_count=%d, want 5", payload.Activity.SessionsCount)
+	}
+}
+
+func TestOverviewAPI_ExactMessageCountsPast100(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc := h.coordService()
+
+	// Send 1 older unacked urgent message first (will sit past row 100 in newest-first order).
+	if _, err := svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "owner",
+		ToAgentID:   "worker-1",
+		Repo:        "tree-db/treedb-repo-mcp",
+		Priority:    "urgent",
+		Body:        "Older unacked urgent alert",
+	}); err != nil {
+		t.Fatalf("SendMessage(urgent): %v", err)
+	}
+
+	// Send 104 newer normal messages and ack all 104 of them.
+	const newerCount = 104
+	ackIDs := make([]string, 0, newerCount)
+	for i := 0; i < newerCount; i++ {
+		msg, err := svc.SendMessage(ctx, coord.SendMessageInput{
+			FromAgentID: "owner",
+			ToAgentID:   "worker-1",
+			Repo:        "tree-db/treedb-repo-mcp",
+			Priority:    "normal",
+			Body:        fmt.Sprintf("msg %d", i),
+		})
+		if err != nil {
+			t.Fatalf("SendMessage(%d): %v", i, err)
+		}
+		ackIDs = append(ackIDs, msg.ID)
+	}
+	if _, err := svc.AckMessages(ctx, coord.AckInput{
+		AgentID:    "worker-1",
+		MessageIDs: ackIDs,
+	}); err != nil {
+		t.Fatalf("AckMessages: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview?repo=tree-db/treedb-repo-mcp&window=24h&fresh=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload overviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/overview: %v", err)
+	}
+	if payload.Messages.TotalCount != 105 || payload.Messages.UnackedCount != 1 || payload.Messages.UrgentCount != 1 {
+		t.Fatalf("messages summary=%+v, want total=105 unacked=1 urgent=1", payload.Messages)
+	}
+}
+
+func TestOverviewAPI_ExactLeaseCountsPast200(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc := h.coordService()
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	})
+
+	// Acquire 1 short-lived lease that will become stale after advancing clock.
+	if _, err := svc.AcquireLease(ctx, coord.AcquireLeaseInput{
+		Resource: "res-stale-0",
+		Repo:     "tree-db/treedb-repo-mcp",
+		AgentID:  "agent-stale",
+		TTLSec:   15,
+	}); err != nil {
+		t.Fatalf("AcquireLease(stale): %v", err)
+	}
+
+	// Advance clock by 60s so res-stale-0 is stale, then acquire 205 active leases.
+	clockMu.Lock()
+	curTime = curTime.Add(60 * time.Second)
+	clockMu.Unlock()
+
+	const activeLeases = 205
+	for i := 0; i < activeLeases; i++ {
+		if _, err := svc.AcquireLease(ctx, coord.AcquireLeaseInput{
+			Resource: fmt.Sprintf("res-active-%03d", i),
+			Repo:     "tree-db/treedb-repo-mcp",
+			AgentID:  fmt.Sprintf("agent-%03d", i),
+			TTLSec:   600,
+		}); err != nil {
+			t.Fatalf("AcquireLease(%d): %v", i, err)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview?repo=tree-db/treedb-repo-mcp&window=24h&fresh=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload overviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/overview: %v", err)
+	}
+	if payload.Leases.ActiveCount != activeLeases || payload.Leases.StaleCount != 1 {
+		t.Fatalf("leases summary=%+v, want active=%d stale=1", payload.Leases, activeLeases)
+	}
+}
+
+func TestOverviewAPI_TrueStaleWhileRevalidate(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	h.overviewCache.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	var bgCount atomic.Int32
+	blockCh := make(chan struct{})
+	startedCh := make(chan struct{}, 4)
+	h.overviewCache.bgRefreshFn = func() {
+		bgCount.Add(1)
+		startedCh <- struct{}{}
+		<-blockCh
+	}
+
+	// 1. Cold miss at T0 populates cache synchronously.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("cold miss status=%d", rec1.Code)
+	}
+	var p1 overviewResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &p1); err != nil {
+		t.Fatalf("decode p1: %v", err)
+	}
+	if p1.GeneratedAt != curTime.Format(time.RFC3339) {
+		t.Fatalf("p1.GeneratedAt=%q, want %q", p1.GeneratedAt, curTime.Format(time.RFC3339))
+	}
+
+	// 2. Advance clock by 5s (> 3s TTL, < 30s maxStale). Two stale hits must both
+	//    return the stale T0 payload immediately while spawning at most 1 background refresh.
+	clockMu.Lock()
+	curTime = curTime.Add(5 * time.Second)
+	tStale := curTime
+	clockMu.Unlock()
+
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h", nil))
+	if rec2.Code != http.StatusOK || rec2.Body.String() != rec1.Body.String() {
+		t.Fatalf("first stale hit should immediately return stale T0 payload")
+	}
+
+	// Wait until background refresh goroutine has started and is blocked.
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for background SWR refresh to start")
+	}
+
+	// Second stale hit while refresh is in-flight must also return stale payload immediately
+	// and MUST NOT spawn a second background refresh.
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h", nil))
+	if rec3.Code != http.StatusOK || rec3.Body.String() != rec1.Body.String() {
+		t.Fatalf("second stale hit should immediately return stale T0 payload")
+	}
+
+	// Unblock background refresh and wait for completion.
+	close(blockCh)
+	h.overviewCache.wg.Wait()
+
+	if got := bgCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 background SWR refresh, got %d", got)
+	}
+
+	// 3. Subsequent hit now serves the refreshed T0+5s payload.
+	rec4 := httptest.NewRecorder()
+	h.ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "/api/overview?window=24h", nil))
+	if rec4.Code != http.StatusOK {
+		t.Fatalf("post-refresh hit status=%d", rec4.Code)
+	}
+	var p4 overviewResponse
+	if err := json.Unmarshal(rec4.Body.Bytes(), &p4); err != nil {
+		t.Fatalf("decode p4: %v", err)
+	}
+	if p4.GeneratedAt != tStale.Format(time.RFC3339) {
+		t.Fatalf("expected refreshed GeneratedAt=%q, got %q", tStale.Format(time.RFC3339), p4.GeneratedAt)
+	}
+}
+
+func TestHandleTurns_RepoFallbackExcludesInactivePresence(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc := h.coordService()
+
+	if _, err := svc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:   "agent-inactive",
+		SessionID: "sess-inactive",
+		Status:    "done",
+		Summary:   "turn-inactive",
+	}); err != nil {
+		t.Fatalf("RecordTurn(inactive): %v", err)
+	}
+	if _, err := svc.RecordTurn(ctx, coord.TurnInput{
+		AgentID:   "agent-active",
+		SessionID: "sess-active",
+		Status:    "done",
+		Summary:   "turn-active",
+	}); err != nil {
+		t.Fatalf("RecordTurn(active): %v", err)
+	}
+
+	// Inactive/done agent presence (not active) vs active working agent presence.
+	if _, err := svc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:   "agent-inactive",
+		SessionID: "sess-inactive",
+		Repo:      "tree-db/stale-repo",
+		Status:    "done",
+	}); err != nil {
+		t.Fatalf("TouchPresence(inactive): %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, coord.TouchPresenceInput{
+		AgentID:   "agent-active",
+		SessionID: "sess-active",
+		Repo:      "tree-db/live-repo",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence(active): %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/turns?limit=50", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/turns status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Turns []coord.TurnRecord `json:"turns"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/turns: %v", err)
+	}
+	bySummary := map[string]string{}
+	for _, tr := range payload.Turns {
+		bySummary[tr.Summary] = tr.Repo
+	}
+	if bySummary["turn-inactive"] != "" {
+		t.Fatalf("expected inactive presence NOT to attribute repo, got %q", bySummary["turn-inactive"])
+	}
+	if bySummary["turn-active"] != "tree-db/live-repo" {
+		t.Fatalf("expected active presence to attribute tree-db/live-repo, got %q", bySummary["turn-active"])
 	}
 }
 
@@ -316,26 +661,6 @@ func TestHandleTurns_RepoFallbackDeterministic(t *testing.T) {
 		cs := md.ControlStore()
 		coordSvc := cs.Coord()
 
-		// Seed presence:
-		// 1) exact session match -> snissn/treedb-repo-mcp (alias -> canonical tree-db/treedb-repo-mcp)
-		_, _ = coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
-			AgentID: "agent-sess", SessionID: "sess-exact-1", Repo: "snissn/treedb-repo-mcp", Status: "working",
-		})
-		// 2) unambiguous agent match -> tree-db/treedb
-		_, _ = coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
-			AgentID: "agent-unambig", SessionID: "sess-unambig-other", Repo: "tree-db/treedb", Status: "working",
-		})
-		// 3) ambiguous agent (two different sessions with different repos)
-		_, _ = coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
-			AgentID: "agent-ambig", SessionID: "sess-ambig-a", Repo: "tree-db/treedb", Status: "working",
-		})
-		_, _ = coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
-			AgentID: "agent-ambig-2", SessionID: "sess-ambig-b", Repo: "tree-db/other", Status: "working",
-		})
-		// To make agent-ambig truly have 2 repos in active presence, use a second presence entry with same AgentID?
-		// Presence is keyed by agent_lower, so an agent with two sessions sharing one agent_lower only keeps the latest.
-		// Test unambiguous vs unknown agent instead (unknown agent has no presence -> stays empty).
-
 		// Record turns with empty Repo:
 		// (a1) TaskRef owner/repo#N (alias -> canonicalized)
 		_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
@@ -345,9 +670,9 @@ func TestHandleTurns_RepoFallbackDeterministic(t *testing.T) {
 		_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
 			AgentID: "agent-url", SessionID: "sess-url-1", TaskRef: "https://github.com/tree-db/treedb/pull/123", Status: "done", Summary: "t2",
 		})
-		// (b) SessionID match
+		// (b) SessionID match (active working session)
 		_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
-			AgentID: "agent-other-name", SessionID: "sess-exact-1", Status: "done", Summary: "t3",
+			AgentID: "agent-other-name", SessionID: "sess-exact-1", Status: "working", Summary: "t3",
 		})
 		// (c) Unambiguous AgentID match
 		_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
@@ -356,6 +681,16 @@ func TestHandleTurns_RepoFallbackDeterministic(t *testing.T) {
 		// (d) Unknown -> remains empty
 		_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
 			AgentID: "agent-unknown", SessionID: "sess-unknown", Status: "done", Summary: "t5",
+		})
+
+		// Seed active presence AFTER recording done turns so presence remains active:
+		// 1) exact session match -> snissn/treedb-repo-mcp (alias -> canonical tree-db/treedb-repo-mcp)
+		_, _ = coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
+			AgentID: "agent-sess", SessionID: "sess-exact-1", Repo: "snissn/treedb-repo-mcp", Status: "working",
+		})
+		// 2) unambiguous agent match -> tree-db/treedb
+		_, _ = coordSvc.TouchPresence(ctx, coord.TouchPresenceInput{
+			AgentID: "agent-unambig", SessionID: "sess-unambig-other", Repo: "tree-db/treedb", Status: "working",
 		})
 
 		// JSON response
@@ -440,14 +775,14 @@ func TestHandleTurns_RepoFallbackDeterministic(t *testing.T) {
 
 		ctx := context.Background()
 		svc := h.coordService()
-		_, _ = svc.TouchPresence(ctx, coord.TouchPresenceInput{
-			AgentID: "sa-agent", SessionID: "sa-sess-1", Repo: "tree-db/treedb", Status: "working",
-		})
 		_, _ = svc.RecordTurn(ctx, coord.TurnInput{
 			AgentID: "sa-other", SessionID: "sa-sess-1", Status: "done", Summary: "sa-from-sess",
 		})
 		_, _ = svc.RecordTurn(ctx, coord.TurnInput{
 			AgentID: "sa-tr", SessionID: "sa-sess-2", TaskRef: "tree-db/treedb-repo-mcp#466", Status: "done", Summary: "sa-from-taskref",
+		})
+		_, _ = svc.TouchPresence(ctx, coord.TouchPresenceInput{
+			AgentID: "sa-agent", SessionID: "sa-sess-1", Repo: "tree-db/treedb", Status: "working",
 		})
 
 		rec := httptest.NewRecorder()

@@ -1510,6 +1510,7 @@ func (h *Handler) buildTurnPresenceRepoMaps(ctx context.Context) (bySession map[
 		return nil, nil
 	}
 	agents, _ := coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
+		State:        "active_only",
 		PresenceOnly: true,
 		Limit:        500,
 	})
@@ -2057,10 +2058,6 @@ func (h *Handler) collectMemories(
 		}
 	}
 
-	topK := 100
-	if limit > 0 && limit < topK {
-		topK = limit
-	}
 	results := make([][]memory.MemoryView, len(targets))
 	opts := memory.RecallOptions{
 		Query:              strings.TrimSpace(query),
@@ -2069,7 +2066,7 @@ func (h *Handler) collectMemories(
 		VerificationStatus: strings.TrimSpace(verFilter),
 		IncludeInactive:    includeInactive,
 		ExcludeHandoffs:    strings.TrimSpace(tierFilter) == "",
-		TopK:               topK,
+		TopK:               100,
 	}
 	if len(targets) <= 1 {
 		for i, t := range targets {
