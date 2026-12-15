@@ -696,7 +696,7 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 			if env.assistantText != "" {
 				lastAssistant = env.assistantText
 			}
-			if env.typ == "turn.completed" {
+			if env.typ == "turn.completed" || env.typ == "step_finish" {
 				codexInputTokens += env.inputTokens
 				codexOutputTokens += env.outputTokens
 				if env.model != "" && codexModel == "" {
@@ -936,6 +936,19 @@ func decodeEnvelopeMeta(data []byte) (parsedEnvelope, error) {
 					env.assistantText = txt
 				}
 			}
+		case "part":
+			if dt == jsonparser.Object {
+				txt, inTok, outTok := extractOpenCodePart(val)
+				if txt != "" {
+					env.assistantText = txt
+				}
+				if inTok > 0 {
+					env.inputTokens = inTok
+				}
+				if outTok > 0 {
+					env.outputTokens = outTok
+				}
+			}
 		case "usage", "stats":
 			if dt == jsonparser.Object {
 				inTok, outTok, durMs, mdl := decodeUsageObject(val)
@@ -1077,6 +1090,48 @@ func extractCodexItemAgentText(itemObj []byte) string {
 		return itemText
 	}
 	return ""
+}
+
+func extractOpenCodePart(partObj []byte) (text string, inputTokens, outputTokens int64) {
+	var partType, partText string
+	var scratch []byte
+	_ = jsoncodec.DecodeObject(partObj, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "type":
+			if dt == jsonparser.String {
+				partType, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "text":
+			if dt == jsonparser.String {
+				partText, _ = jsoncodec.String(val, dt, &scratch)
+			}
+		case "tokens":
+			if dt == jsonparser.Object {
+				_ = jsoncodec.DecodeObject(val, func(tk, tv []byte, tdt jsonparser.ValueType) error {
+					switch string(tk) {
+					case "input":
+						if tdt == jsonparser.Number {
+							if v, err := jsoncodec.Int64(tv, tdt); err == nil {
+								inputTokens = v
+							}
+						}
+					case "output":
+						if tdt == jsonparser.Number {
+							if v, err := jsoncodec.Int64(tv, tdt); err == nil {
+								outputTokens = v
+							}
+						}
+					}
+					return nil
+				})
+			}
+		}
+		return nil
+	})
+	if (partType == "" || partType == "text") && partText != "" {
+		text = partText
+	}
+	return text, inputTokens, outputTokens
 }
 
 func extractNestedErrorMessage(errObj []byte) string {

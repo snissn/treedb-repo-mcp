@@ -213,4 +213,18 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 	if !strings.Contains(string(ocRaw), `"url":"http://127.0.0.1:7337/mcp?profile=review"`) {
 		t.Fatalf("unexpected opencode.json: %s", ocRaw)
 	}
+
+	// Verify OpenCode JSONL (`part.text` + `step_finish` `part.tokens`) parses end-to-end.
+	ocJSONL := strings.Join([]string{
+		`{"type":"step_start","part":{"type":"step-start"}}`,
+		`{"type":"text","part":{"type":"text","text":"{\"summary\":\"OpenCode clean.\",\"findings\":[]}"}}`,
+		`{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":910,"output":42}}}`,
+	}, "\n")
+	ocOut, err := ParseRunnerOutput([]byte(ocJSONL))
+	if err != nil {
+		t.Fatalf("ParseRunnerOutput opencode JSONL: %v", err)
+	}
+	if ocOut.Summary != "OpenCode clean." || ocOut.InputTokens != 910 || ocOut.OutputTokens != 42 {
+		t.Fatalf("unexpected opencode parsed output: %+v", ocOut)
+	}
 }
