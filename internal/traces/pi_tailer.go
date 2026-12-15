@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -410,6 +411,9 @@ func (t *PiTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		if d.IsDir() {
 			if path != walkRoot && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
@@ -420,7 +424,7 @@ func (t *PiTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".jsonl") {
 			return nil
 		}
-		info, statErr := os.Stat(path)
+		info, statErr := os.Lstat(path)
 		if statErr != nil {
 			if os.IsNotExist(statErr) {
 				return nil
@@ -530,6 +534,9 @@ type piPresenceState struct {
 
 func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCursor) (TailerScanStats, piCursor, bool, error) {
 	var stats TailerScanStats
+	if lfi, err := os.Lstat(sessionPath); err != nil || !lfi.Mode().IsRegular() {
+		return stats, cur, false, nil
+	}
 
 	fallbackSessionID := piFallbackSessionID(sessionPath)
 	sessionID := cur.SessionID
@@ -1083,7 +1090,14 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 		maxLineBytes = DefaultTailerMaxLineBytes
 	}
 	res := ScanCompleteLinesResult{Cursor: cur}
-	f, err := os.Open(path)
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return res, err
+	}
+	if !lfi.Mode().IsRegular() {
+		return res, nil
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return res, err
 	}
@@ -1092,6 +1106,9 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 	fi, err := f.Stat()
 	if err != nil {
 		return res, err
+	}
+	if !fi.Mode().IsRegular() {
+		return res, nil
 	}
 	size := fi.Size()
 	inode := statInode(fi)
@@ -1607,7 +1624,7 @@ func (t *PiTailer) postPresenceHeartbeat(ctx context.Context, sessionID, agentID
 		DisplayName:         pres.DisplayName,
 		LatestPromptPreview: pres.LatestPromptPreview,
 		ActiveRepo:          pres.ActiveRepo,
-		ResumeCommand:       "pi --session " + sessionID,
+		ResumeCommand:       piResumeCommand(sessionID),
 	}
 	raw, err := jsoncodec.Marshal(payload)
 	if err != nil {
@@ -1896,6 +1913,33 @@ func parsePiInt64Flex(val []byte, dt jsonparser.ValueType) (int64, error) {
 	}
 }
 
+func isValidPiSessionID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	if id[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func piResumeCommand(sessionID string) string {
+	if !isValidPiSessionID(sessionID) {
+		return ""
+	}
+	return "pi --session " + sessionID
+}
+
 func piAgentID(sessionID string) string {
 	clean := strings.TrimSpace(sessionID)
 	if clean == "" {
@@ -1965,10 +2009,12 @@ func derivePiActiveRepo(cwd string) string {
 	dir := clean
 	for depth := 0; depth < 16; depth++ {
 		gitPath := filepath.Join(dir, ".git")
-		if fi, err := os.Stat(gitPath); err == nil {
-			if remoteURL := readGitOriginURL(dir, gitPath, fi.IsDir()); remoteURL != "" {
-				if slug := parseGitHubSlugFromRemoteURL(remoteURL); slug != "" {
-					return slug
+		if fi, err := os.Lstat(gitPath); err == nil {
+			if fi.IsDir() || fi.Mode().IsRegular() {
+				if remoteURL := readGitOriginURL(dir, gitPath, fi.IsDir()); remoteURL != "" {
+					if slug := parseGitHubSlugFromRemoteURL(remoteURL); slug != "" {
+						return slug
+					}
 				}
 			}
 			base := filepath.Base(dir)
@@ -2016,13 +2062,41 @@ func derivePiActiveRepo(cwd string) string {
 	return last
 }
 
+const maxPiGitMetaFileBytes = 64 << 10
+
+// readRegularFileLimited safely reads at most maxBytes from path only when path
+// is a regular file (never following symlinks or blocking on FIFOs/devices).
+func readRegularFileLimited(path string, maxBytes int64) ([]byte, bool) {
+	if maxBytes <= 0 {
+		maxBytes = maxPiGitMetaFileBytes
+	}
+	lfi, err := os.Lstat(path)
+	if err != nil || !lfi.Mode().IsRegular() {
+		return nil, false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
 func readGitOriginURL(repoDir, gitPath string, isDir bool) string {
 	var configPaths []string
 	if isDir {
 		configPaths = append(configPaths, filepath.Join(gitPath, "config"))
 	} else {
-		raw, err := os.ReadFile(gitPath)
-		if err != nil {
+		raw, ok := readRegularFileLimited(gitPath, maxPiGitMetaFileBytes)
+		if !ok {
 			return ""
 		}
 		line := strings.TrimSpace(string(raw))
@@ -2037,7 +2111,7 @@ func readGitOriginURL(repoDir, gitPath string, isDir bool) string {
 			gitDir = filepath.Join(repoDir, gitDir)
 		}
 		configPaths = append(configPaths, filepath.Join(gitDir, "config"))
-		if commonRaw, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if commonRaw, ok := readRegularFileLimited(filepath.Join(gitDir, "commondir"), maxPiGitMetaFileBytes); ok {
 			common := strings.TrimSpace(string(commonRaw))
 			if common != "" {
 				if !filepath.IsAbs(common) {
@@ -2056,8 +2130,8 @@ func readGitOriginURL(repoDir, gitPath string, isDir bool) string {
 }
 
 func parseOriginURLFromGitConfig(cfgPath string) string {
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil {
+	raw, ok := readRegularFileLimited(cfgPath, maxPiGitMetaFileBytes)
+	if !ok {
 		return ""
 	}
 	inOrigin := false

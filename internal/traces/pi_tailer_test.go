@@ -1484,3 +1484,183 @@ func TestPiTailer_OldMtimeWithTimestamplessAssistantDoesNotSendHeartbeat(t *test
 		t.Fatalf("expected 0 heartbeats for old-mtime file with timestamp-less assistant message, got stats=%+v hbPosts=%d", stats, hbPosts.Load())
 	}
 }
+
+func TestPiResumeCommand_ValidatesSessionID(t *testing.T) {
+	t.Parallel()
+
+	validIDs := []string{
+		"01a27b31-b594-7272-a909-c6f94f00269c", // UUIDv7
+		"22222222-3333-4444-5555-666666666666", // UUIDv4
+		"session_1.2-abcXYZ",
+	}
+	for _, id := range validIDs {
+		if !isValidPiSessionID(id) {
+			t.Fatalf("expected valid session ID %q", id)
+		}
+		if got := piResumeCommand(id); got != "pi --session "+id {
+			t.Fatalf("piResumeCommand(%q) = %q, want %q", id, got, "pi --session "+id)
+		}
+	}
+
+	invalidIDs := []string{
+		"",
+		"-leading-dash",
+		"--exec=sh",
+		"abc;id",
+		"abc$(whoami)",
+		"abc`id`",
+		"abc def",
+		"abc\nid",
+		"../etc/passwd",
+		strings.Repeat("a", 129),
+	}
+	for _, id := range invalidIDs {
+		if isValidPiSessionID(id) {
+			t.Fatalf("expected invalid session ID %q to be rejected", id)
+		}
+		if got := piResumeCommand(id); got != "" {
+			t.Fatalf("piResumeCommand(%q) = %q, want empty", id, got)
+		}
+	}
+
+	// End-to-end: crafted session ID in JSONL must omit resume_command in heartbeat.
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionPath := filepath.Join(sessionsDir, "crafted.jsonl")
+	craftedID := "abc;echo pwned"
+	lines := `{"type":"session","version":3,"id":"` + craftedID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"hi"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu         sync.Mutex
+		heartbeats []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/agents/heartbeat" {
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				mu.Lock()
+				heartbeats = append(heartbeats, m)
+				mu.Unlock()
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	if _, err := tailer.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(heartbeats) != 1 {
+		t.Fatalf("expected 1 heartbeat, got %d", len(heartbeats))
+	}
+	if got, exists := heartbeats[0]["resume_command"]; exists && got != "" {
+		t.Fatalf("crafted session ID must omit resume_command, got %v", got)
+	}
+}
+
+func TestPiTailer_RejectsJSONLSymlinkPointingOutsideSessionsDir(t *testing.T) {
+	t.Parallel()
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret-outside.jsonl")
+	sessionID := "01a27b31-6001-7000-8000-000000000001"
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"outside secret"}]}}` + "\n"
+	if err := os.WriteFile(outsideFile, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	realSessionsDir := filepath.Join(t.TempDir(), "real-sessions")
+	if err := os.MkdirAll(realSessionsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside sessionsDir pointing to a valid .jsonl outside sessionsDir must be rejected.
+	if err := os.Symlink(outsideFile, filepath.Join(realSessionsDir, "escape.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked sessionsDir root itself must remain supported.
+	symRoot := filepath.Join(t.TempDir(), "sym-sessions-root")
+	if err := os.Symlink(realSessionsDir, symRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	var tracePosts, hbPosts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.URL.Path {
+		case "/v1/traces":
+			tracePosts.Add(1)
+		case "/api/agents/heartbeat":
+			hbPosts.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: symRoot, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+
+	stats1, err := tailer.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ScanOnce(1): %v", err)
+	}
+	if stats1.FilesScanned != 0 || stats1.SpansShipped != 0 || stats1.PresenceSent != 0 || tracePosts.Load() != 0 || hbPosts.Load() != 0 {
+		t.Fatalf("symlink .jsonl inside sessionsDir must not be scanned/exported, got stats=%+v traces=%d hb=%d", stats1, tracePosts.Load(), hbPosts.Load())
+	}
+
+	// Place a real regular .jsonl inside the symlinked sessions root and confirm it still works.
+	if err := os.WriteFile(filepath.Join(realSessionsDir, "legit.jsonl"), []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stats2, err := tailer.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+	if stats2.FilesScanned != 1 || stats2.SpansShipped != 1 || tracePosts.Load() != 1 {
+		t.Fatalf("expected regular .jsonl under symlinked sessions root to ship, got stats=%+v traces=%d", stats2, tracePosts.Load())
+	}
+}
+
+func TestDerivePiActiveRepo_DoesNotBlockOnGitMetadataFIFOs(t *testing.T) {
+	t.Parallel()
+
+	// 1. FIFO directly at <repo>/.git must not block derivePiActiveRepo.
+	fifoGitDir := filepath.Join(t.TempDir(), "fifo-dotgit-repo")
+	if err := os.MkdirAll(fifoGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(fifoGitDir, ".git"), 0o644); err != nil {
+		t.Skipf("mkfifo unsupported on this platform: %v", err)
+	}
+	if got := derivePiActiveRepo(fifoGitDir); got != "fifo-dotgit-repo" {
+		t.Fatalf("derivePiActiveRepo(fifo .git) = %q, want fifo-dotgit-repo", got)
+	}
+
+	// 2. FIFO at <repo>/.git/config must not block derivePiActiveRepo.
+	fifoCfgDir := filepath.Join(t.TempDir(), "fifo-gitconfig-repo")
+	if err := os.MkdirAll(filepath.Join(fifoCfgDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(fifoCfgDir, ".git", "config"), 0o644); err != nil {
+		t.Skipf("mkfifo unsupported on this platform: %v", err)
+	}
+	if got := derivePiActiveRepo(fifoCfgDir); got != "fifo-gitconfig-repo" {
+		t.Fatalf("derivePiActiveRepo(fifo .git/config) = %q, want fifo-gitconfig-repo", got)
+	}
+}
