@@ -5,9 +5,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
-	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (
@@ -510,31 +507,14 @@ func resolveSubagentLinks(agents []*AgentSummary, includeChildren string) {
 	}
 }
 
-func mergePresenceTokenCounters(dst *AgentPresenceRecord, src AgentPresenceRecord) bool {
-	if dst == nil {
-		return false
-	}
-	changed := false
-	if src.TokenTotal > dst.TokenTotal ||
-		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal > dst.TokenInputTotal) ||
-		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal == dst.TokenInputTotal && src.TokenCacheRead > dst.TokenCacheRead) ||
-		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal == dst.TokenInputTotal && src.TokenCacheRead == dst.TokenCacheRead && src.TokenCacheWrite > dst.TokenCacheWrite) ||
-		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal == dst.TokenInputTotal && src.TokenCacheRead == dst.TokenCacheRead && src.TokenCacheWrite == dst.TokenCacheWrite && src.TokenOutputTotal > dst.TokenOutputTotal) {
-		dst.TokenInputTotal = src.TokenInputTotal
-		dst.TokenCacheRead = src.TokenCacheRead
-		dst.TokenCacheWrite = src.TokenCacheWrite
-		dst.TokenOutputTotal = src.TokenOutputTotal
-		dst.TokenTotal = src.TokenTotal
-		dst.TokenCacheHitPct = src.TokenCacheHitPct
-		changed = true
-	}
-	if src.LLMCalls > dst.LLMCalls || (src.LLMCalls == dst.LLMCalls && src.LLMCacheHits > dst.LLMCacheHits) {
-		dst.LLMCalls = src.LLMCalls
-		dst.LLMCacheHits = src.LLMCacheHits
-		dst.LLMCacheHitPct = src.LLMCacheHitPct
-		changed = true
-	}
-	return changed
+func hasPresenceUsage(rec AgentPresenceRecord) bool {
+	return rec.TokenInputTotal > 0 ||
+		rec.TokenCacheRead > 0 ||
+		rec.TokenCacheWrite > 0 ||
+		rec.TokenOutputTotal > 0 ||
+		rec.TokenTotal > 0 ||
+		rec.LLMCalls > 0 ||
+		rec.LLMCacheHits > 0
 }
 
 // PruneStalePresence deletes expired inactive presence records (older than
@@ -632,12 +612,12 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			sortByFresh(hookRows)
 			sortByFresh(friendlyRows)
 			for _, dup := range hookRows[min(1, len(hookRows)):] {
-				if !protected[dup.AgentLower] && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > 3600 {
+				if !protected[dup.AgentLower] && !hasPresenceUsage(dup) && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > 3600 {
 					toDelete[dup.AgentLower] = true
 				}
 			}
 			for _, dup := range friendlyRows[min(1, len(friendlyRows)):] {
-				if !protected[dup.AgentLower] && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > deadNoTurnExpirySec {
+				if !protected[dup.AgentLower] && !hasPresenceUsage(dup) && dup.LastSeenAt > 0 && nowUnix-dup.LastSeenAt > deadNoTurnExpirySec {
 					toDelete[dup.AgentLower] = true
 				}
 			}
@@ -648,73 +628,8 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		return 0, nil
 	}
 
-	// 3. Before deleting any pruned alias in a canonical session that still has
-	//    a surviving member, plan survivor validation and monotonic token/LLM
-	//    counter carryover onto the retained row so duplicate/stale hook pruning
-	//    never drops session/fleet token totals or deletes the last row of a
-	//    session whose selected survivor was concurrently rebound.
-	carryPlans := make(map[string]pruneCarryPlan)
-	bySessionAll := make(map[string][]AgentPresenceRecord)
-	for _, rec := range all {
-		if !isCanonicalSessionID(rec.SessionID) {
-			continue
-		}
-		key := normalizePresenceSessionKey(rec.SessionID)
-		bySessionAll[key] = append(bySessionAll[key], rec)
-	}
-	for sessionKey, members := range bySessionAll {
-		var survivors, pruned []AgentPresenceRecord
-		for _, m := range members {
-			if toDelete[m.AgentLower] {
-				pruned = append(pruned, m)
-			} else {
-				survivors = append(survivors, m)
-			}
-		}
-		if len(survivors) == 0 || len(pruned) == 0 {
-			continue
-		}
-		sort.Slice(survivors, func(i, j int) bool {
-			iGen := isGeneratedHookAgentID(survivors[i].AgentID, survivors[i].SessionID)
-			jGen := isGeneratedHookAgentID(survivors[j].AgentID, survivors[j].SessionID)
-			if iGen != jGen {
-				return !iGen
-			}
-			if survivors[i].LastSeenAt != survivors[j].LastSeenAt {
-				return survivors[i].LastSeenAt > survivors[j].LastSeenAt
-			}
-			if survivors[i].TokenTotal != survivors[j].TokenTotal {
-				return survivors[i].TokenTotal > survivors[j].TokenTotal
-			}
-			return survivors[i].AgentLower < survivors[j].AgentLower
-		})
-		target := survivors[0]
-		merged := target
-		needsCarry := false
-		dependentRows := make([]string, 0, len(pruned))
-		for _, p := range pruned {
-			dependentRows = append(dependentRows, p.AgentLower)
-			if mergePresenceTokenCounters(&merged, p) {
-				needsCarry = true
-			}
-		}
-		carryPlans[target.AgentLower] = pruneCarryPlan{
-			sessionKey:    sessionKey,
-			carry:         merged,
-			needsCarry:    needsCarry,
-			dependentRows: dependentRows,
-		}
-	}
-
 	s.presenceWriteMu.Lock()
-	updatedRecords, closed := s.applyPruneCarryUpdatesLocked(carryPlans, toDelete)
-	if closed {
-		s.presenceWriteMu.Unlock()
-		return 0, nil
-	}
-
 	deleted := 0
-	deletedLow := make(map[string]bool, len(toDelete))
 	for low := range toDelete {
 		const maxPruneDeleteAttempts = 16
 		for attempt := 0; attempt < maxPruneDeleteAttempts; attempt++ {
@@ -737,7 +652,6 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			ok, dErr := s.presenceCol.DeleteDocument([]byte(low))
 			if dErr == nil && ok {
 				deleted++
-				deletedLow[low] = true
 				s.presenceCount.Add(-1)
 			}
 			unlock()
@@ -750,116 +664,16 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		}
 	}
 	s.presenceWriteMu.Unlock()
-	if deleted > 0 || len(updatedRecords) > 0 {
+	if deleted > 0 {
 		_ = s.flushUnlocked()
 	}
 
-	if deleted > 0 || len(updatedRecords) > 0 {
-		s.syncPruneCacheUpdates(updatedRecords, deletedLow, nowUnix)
+	if deleted > 0 {
+		s.presence.cacheMu.Lock()
+		for low := range toDelete {
+			delete(s.presence.cache, low)
+		}
+		s.presence.cacheMu.Unlock()
 	}
 	return deleted, nil
-}
-
-type pruneCarryPlan struct {
-	sessionKey    string
-	carry         AgentPresenceRecord
-	needsCarry    bool
-	dependentRows []string
-}
-
-func (s *Service) syncPruneCacheUpdates(updatedRecords map[string]AgentPresenceRecord, deletedLow map[string]bool, nowUnix int64) {
-	s.presence.cacheMu.Lock()
-	for low, rec := range updatedRecords {
-		// Only refresh an existing cache entry whose normalized session key
-		// still matches. Never populate a cache miss from an earlier carry
-		// record after releasing presenceWriteMu, so the next heartbeat reads
-		// the authoritative stored row from TreeDB.
-		if existing, ok := s.presence.cache[low]; ok {
-			if normalizePresenceSessionKey(existing.rec.SessionID) == normalizePresenceSessionKey(rec.SessionID) && mergePresenceTokenCounters(&existing.rec, rec) {
-				existing.lastPersisted = nowUnix
-				s.presence.putCacheLocked(low, existing, nowUnix)
-			}
-		}
-	}
-	for low := range deletedLow {
-		delete(s.presence.cache, low)
-	}
-	s.presence.cacheMu.Unlock()
-}
-
-// applyPruneCarryUpdatesLocked validates every planned surviving session row
-// (including no-op carry targets) and persists monotonic token/LLM counter
-// carryovers while holding s.presenceWriteMu. If a retained target row
-// disappeared or was concurrently rebound to a different normalized session
-// key, its counters are not modified and its dependent source rows are removed
-// from toDelete so the original session's row and counters are preserved.
-func (s *Service) applyPruneCarryUpdatesLocked(
-	carryPlans map[string]pruneCarryPlan,
-	toDelete map[string]bool,
-) (map[string]AgentPresenceRecord, bool) {
-	updatedRecords := make(map[string]AgentPresenceRecord, len(carryPlans))
-	for targetLow, plan := range carryPlans {
-		preserved := false
-		const maxPruneCarryAttempts = 16
-		for attempt := 0; attempt < maxPruneCarryAttempts; attempt++ {
-			var unlock func()
-			if attempt >= 2 {
-				unlock = s.lockWriteExclusive()
-			} else {
-				unlock = s.lockWrite()
-			}
-			if s.closed || s.presenceCol == nil {
-				unlock()
-				return updatedRecords, true
-			}
-			if attempt > 0 && s.manager != nil {
-				if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
-					s.presenceCol = reopened
-				}
-			}
-			curRaw, gErr := doccodec.GetJSON(s.presenceCol, []byte(targetLow))
-			if gErr != nil || len(curRaw) == 0 {
-				unlock()
-				break
-			}
-			var latest AgentPresenceRecord
-			if DecodeAgentPresenceRecord(curRaw, &latest) != nil {
-				unlock()
-				break
-			}
-			if normalizePresenceSessionKey(latest.SessionID) != plan.sessionKey {
-				unlock()
-				break
-			}
-			if !plan.needsCarry || !mergePresenceTokenCounters(&latest, plan.carry) {
-				unlock()
-				preserved = true
-				break
-			}
-			encoded, mErr := jsoncodec.Marshal(latest)
-			if mErr != nil {
-				unlock()
-				break
-			}
-			_, uErr := doccodec.UpsertJSON(s.presenceCol, []byte(targetLow), encoded)
-			unlock()
-			if uErr == nil {
-				updatedRecords[targetLow] = latest
-				preserved = true
-				break
-			}
-			if !isRetriableRootPublishErr(uErr) {
-				break
-			}
-			if attempt+1 < maxPruneCarryAttempts {
-				time.Sleep(retryBackoff(attempt))
-			}
-		}
-		if !preserved {
-			for _, depLow := range plan.dependentRows {
-				delete(toDelete, depLow)
-			}
-		}
-	}
-	return updatedRecords, false
 }
