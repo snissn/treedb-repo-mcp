@@ -1,14 +1,35 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
-import { trace, type Span, type SpanContext, type SpanOptions, type Tracer, type TracerProvider } from "@opentelemetry/api";
-import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { fileURLToPath } from "node:url";
+import {
+  trace,
+  type Span,
+  type SpanContext,
+  type SpanOptions,
+  type Tracer,
+  type TracerProvider,
+} from "@opentelemetry/api";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  McpServerConfig,
+  RegisteredMcpServer,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import {
   createPiTreeDBExtension,
+  DEFAULT_TREEDB_EXPOSURE,
+  DEFAULT_TREEDB_TOOL_EXPOSURE,
+  deriveDefaultAgentId,
+  deriveHttpBaseUrl,
+  discoverMcpConfig,
   formatMemoryBlock,
+  formatMemoryPackBlock,
+  INSTRUMENTATION_VERSION,
   parseGitHubSlug,
   SessionTelemetry,
   TreeDBClient,
@@ -19,12 +40,20 @@ interface RecordedCall {
   arguments: Record<string, unknown>;
 }
 
+interface RecordedSentMessage {
+  message: { customType: string; content: string; display: boolean; details?: unknown };
+  options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" };
+}
+
 interface MockPiHarness {
   pi: ExtensionAPI;
   tools: Map<string, ToolDefinition<any, any>>;
   handlers: Map<string, Array<(event: any, ctx: any) => any>>;
   commands: Map<string, { description?: string; handler: (args: string, ctx: any) => Promise<void> }>;
   flags: Map<string, unknown>;
+  registeredMcpServers: Map<string, McpServerConfig>;
+  externalMcpServers: RegisteredMcpServer[];
+  sentMessages: RecordedSentMessage[];
 }
 
 function createMockPiHarness(): MockPiHarness {
@@ -32,6 +61,9 @@ function createMockPiHarness(): MockPiHarness {
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
   const commands = new Map<string, { description?: string; handler: (args: string, ctx: any) => Promise<void> }>();
   const flags = new Map<string, unknown>();
+  const registeredMcpServers = new Map<string, McpServerConfig>();
+  const externalMcpServers: RegisteredMcpServer[] = [];
+  const sentMessages: RecordedSentMessage[] = [];
 
   const pi = {
     registerFlag(name: string, options: { default?: unknown }) {
@@ -45,8 +77,30 @@ function createMockPiHarness(): MockPiHarness {
     registerTool(tool: ToolDefinition<any, any>) {
       tools.set(tool.name, tool);
     },
-    registerCommand(name: string, options: { description?: string; handler: (args: string, ctx: any) => Promise<void> }) {
+    registerCommand(
+      name: string,
+      options: { description?: string; handler: (args: string, ctx: any) => Promise<void> },
+    ) {
       commands.set(name, options);
+    },
+    registerMcpServer(name: string, config: McpServerConfig) {
+      registeredMcpServers.set(name, config);
+    },
+    unregisterMcpServer(name: string) {
+      registeredMcpServers.delete(name);
+    },
+    getMcpServers(): RegisteredMcpServer[] {
+      const list: RegisteredMcpServer[] = [...externalMcpServers];
+      for (const [name, config] of registeredMcpServers.entries()) {
+        list.push({ name, config, extensionPath: "pi-treedb" });
+      }
+      return list;
+    },
+    sendMessage(
+      message: { customType: string; content: string; display: boolean; details?: unknown },
+      options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+    ) {
+      sentMessages.push({ message, options });
     },
     on(event: string, handler: (event: any, ctx: any) => any) {
       const list = handlers.get(event) ?? [];
@@ -62,24 +116,50 @@ function createMockPiHarness(): MockPiHarness {
     },
   } as unknown as ExtensionAPI;
 
-  return { pi, tools, handlers, commands, flags };
+  return {
+    pi,
+    tools,
+    handlers,
+    commands,
+    flags,
+    registeredMcpServers,
+    externalMcpServers,
+    sentMessages,
+  };
 }
 
-function makeMockContext(cwd: string, notifications: Array<{ msg: string; level: string }> = []): ExtensionToolContext {
+function makeMockContext(opts: {
+  cwd: string;
+  sessionId?: string;
+  isProjectTrusted?: boolean;
+  model?: { provider?: string; id: string };
+  notifications?: Array<{ msg: string; level: string }>;
+  statuses?: Map<string, string | undefined>;
+}): ExtensionContext {
+  const notifications = opts.notifications ?? [];
+  const statuses = opts.statuses ?? new Map<string, string | undefined>();
   return {
-    cwd,
+    cwd: opts.cwd,
     hasUI: true,
+    model: opts.model,
+    isProjectTrusted: () => Boolean(opts.isProjectTrusted),
+    sessionManager: {
+      getSessionId: () => opts.sessionId ?? "11223344-5566-7788-99aa-bbccddeeff00",
+    },
     ui: {
-      notify(msg: string, level: string) {
+      notify(msg: string, level = "info") {
         notifications.push({ msg, level });
       },
+      setStatus(key: string, text: string | undefined) {
+        statuses.set(key, text);
+      },
     },
-  } as unknown as ExtensionToolContext;
+  } as unknown as ExtensionContext;
 }
 
 async function startMockHttpMcp(
   responder: (call: RecordedCall) => { text: string; isError?: boolean },
-): Promise<{ url: string; calls: RecordedCall[]; close: () => Promise<void> }> {
+): Promise<{ url: string; baseUrl: string; calls: RecordedCall[]; close: () => Promise<void> }> {
   const calls: RecordedCall[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
@@ -98,7 +178,7 @@ async function startMockHttpMcp(
             result: {
               protocolVersion: "2025-03-26",
               capabilities: { tools: {} },
-              serverInfo: { name: "treedb-repo-mcp", version: "0.2.0" },
+              serverInfo: { name: "treedb-repo-mcp", version: "0.20.0" },
             },
           }),
         );
@@ -136,20 +216,35 @@ async function startMockHttpMcp(
   assert.ok(addr && typeof addr === "object");
   return {
     url: `http://127.0.0.1:${addr.port}/mcp`,
+    baseUrl: `http://127.0.0.1:${addr.port}`,
     calls,
     close: () => new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
   };
 }
 
-test("parseGitHubSlug handles SSH and HTTPS origin URLs and rejects file://", () => {
-  assert.equal(parseGitHubSlug("git@github.com:snissn/treedb-repo-mcp.git"), "snissn/treedb-repo-mcp");
+test("parseGitHubSlug, deriveHttpBaseUrl, and deriveDefaultAgentId behave deterministically", () => {
+  assert.equal(parseGitHubSlug("git@github.com:tree-db/treedb-repo-mcp.git"), "tree-db/treedb-repo-mcp");
   assert.equal(parseGitHubSlug("https://github.com/snissn/gomap.git"), "snissn/gomap");
   assert.equal(parseGitHubSlug("ssh://git@github.com/snissn/physics"), "snissn/physics");
   assert.equal(parseGitHubSlug("file:///Users/alice/repo"), undefined);
   assert.equal(parseGitHubSlug("not-a-remote"), undefined);
+
+  assert.equal(deriveHttpBaseUrl("http://192.168.0.185:7337/mcp"), "http://192.168.0.185:7337");
+  assert.equal(deriveHttpBaseUrl("https://mcp.treedb.ai/v1/mcp/"), "https://mcp.treedb.ai/v1");
+  assert.equal(deriveHttpBaseUrl("http://127.0.0.1:7337/"), "http://127.0.0.1:7337");
+  assert.equal(deriveHttpBaseUrl("not-a-url"), undefined);
+
+  assert.equal(
+    deriveDefaultAgentId("a1b2c3d4-5566-7788-99aa-bbccddeeff00", "tree-db/treedb-repo-mcp"),
+    "pi-treedb-repo-mcp-a1b2c3d4",
+  );
+  assert.equal(
+    deriveDefaultAgentId("DEAD-BEEF-1234", undefined, "/workspace/My_Repo"),
+    "pi-my-repo-deadbeef",
+  );
 });
 
-test("formatMemoryBlock preserves stale warnings under tight truncation and enforces char cap", () => {
+test("formatMemoryBlock and formatMemoryPackBlock preserve handoff, stale warnings, and char cap", () => {
   const longBody = "A".repeat(3000);
   const block = formatMemoryBlock(
     [
@@ -172,44 +267,214 @@ test("formatMemoryBlock preserves stale warnings under tight truncation and enfo
   assert.match(block, /\[STALE CODE: internal\/store\/store\.go modified since deadbeef\]/);
   assert.match(block, /\.\.\./);
   assert.match(block, /<\/treedb_memories>/);
+
+  const packBlock = formatMemoryPackBlock(
+    {
+      handoff: {
+        id: "mem_h1",
+        title: "Branch handoff",
+        body: "Working on Pi 1.9.0 native MCP migration.",
+      },
+      memories: [
+        {
+          id: "mem_2",
+          kind: "gotcha",
+          title: "Strict JSON",
+          body: "agent_activity uses DecodeObjectStrict.",
+          linked_paths: ["internal/mcpserver/json_decode.go"],
+        },
+      ],
+    },
+    { maxChars: 1200, maxItems: 5 },
+  );
+  assert.ok(packBlock);
+  assert.match(packBlock, /\[HANDOFF\] \(mem_h1\)/);
+  assert.match(packBlock, /\[GOTCHA\] \(mem_2\)/);
+  assert.match(packBlock, /DecodeObjectStrict/);
 });
 
-test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on compact, and records OTel spans", async () => {
+test("discoverMcpConfig & session_start reuse mcp.json with zero split-brain and auto-register when absent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-mcpcfg-"));
+  const userMcpPath = join(dir, "user-mcp.json");
+  const projDir = join(dir, "workspace");
+  const projMcpDir = join(projDir, ".pi");
+  mkdirSync(projMcpDir, { recursive: true });
+  const projMcpPath = join(projMcpDir, "mcp.json");
+
+  try {
+    // 1. User mcp.json already configures HTTP treedb -> MUST NOT call registerMcpServer, warns on --treedb-url mismatch.
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: "http://127.0.0.1:1/mcp",
+            exposure: "codemode",
+          },
+        },
+      }),
+    );
+
+    const harness1 = createMockPiHarness();
+    harness1.flags.set("treedb-url", "http://127.0.0.1:9999/mcp");
+    const notifications1: Array<{ msg: string; level: string }> = [];
+    const ctx1 = makeMockContext({
+      cwd: projDir,
+      isProjectTrusted: false,
+      notifications: notifications1,
+    });
+
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => undefined,
+    })(harness1.pi);
+
+    // Zero stale manual treedb_* wrapper tools registered!
+    assert.equal(harness1.tools.size, 0);
+
+    await harness1.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx1);
+    assert.equal(harness1.registeredMcpServers.size, 0, "must not call registerMcpServer when mcp.json has treedb");
+    assert.ok(
+      notifications1.some((n) => n.level === "warning" && n.msg.includes("differs from") && n.msg.includes("127.0.0.1:1")),
+      "must warn once when --treedb-url differs from mcp.json",
+    );
+
+    // Second session_start with same mismatch does not spam duplicate warning.
+    const warnCountBefore = notifications1.filter((n) => n.level === "warning").length;
+    await harness1.handlers.get("session_start")![0]!({ type: "session_start", reason: "reload" }, ctx1);
+    assert.equal(notifications1.filter((n) => n.level === "warning").length, warnCountBefore);
+    await harness1.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx1);
+
+    // 2. Trusted project .pi/mcp.json overrides user mcp.json; untrusted project .pi/mcp.json is ignored.
+    writeFileSync(
+      projMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: "http://127.0.0.1:7444/mcp",
+          },
+        },
+      }),
+    );
+    const untrusted = discoverMcpConfig({
+      cwd: projDir,
+      isProjectTrusted: false,
+      userMcpJsonPath: userMcpPath,
+    });
+    assert.equal(untrusted.source, "user-mcp.json");
+    assert.equal(untrusted.httpBaseUrl, "http://127.0.0.1:1");
+
+    const trusted = discoverMcpConfig({
+      cwd: projDir,
+      isProjectTrusted: true,
+      userMcpJsonPath: userMcpPath,
+    });
+    assert.equal(trusted.source, "project-mcp.json");
+    assert.equal(trusted.httpBaseUrl, "http://127.0.0.1:7444");
+    assert.equal(trusted.shouldRegister, false);
+
+    // 3. Project override without command/url/type merges enabled=false onto user entry.
+    writeFileSync(
+      projMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: { enabled: false },
+        },
+      }),
+    );
+    const disabled = discoverMcpConfig({
+      cwd: projDir,
+      isProjectTrusted: true,
+      userMcpJsonPath: userMcpPath,
+    });
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.shouldRegister, false);
+
+    // 4. When mcp.json has NO treedb entry, auto-register via pi.registerMcpServer with hybrid codemode exposure!
+    const emptyUserMcp = join(dir, "empty-mcp.json");
+    writeFileSync(emptyUserMcp, JSON.stringify({ mcpServers: {} }));
+
+    const harness2 = createMockPiHarness();
+    harness2.flags.set("treedb-url", "http://127.0.0.1:1/mcp");
+    const ctx2 = makeMockContext({ cwd: projDir, isProjectTrusted: false });
+    createPiTreeDBExtension({
+      userMcpJsonPath: emptyUserMcp,
+      enablePush: false,
+      gitResolver: async () => undefined,
+    })(harness2.pi);
+
+    await harness2.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx2);
+    const reg = harness2.registeredMcpServers.get("treedb") as {
+      url?: string;
+      exposure?: string;
+      toolExposure?: Record<string, string>;
+      description?: string;
+    };
+    assert.ok(reg, "must register treedb via pi.registerMcpServer when absent from mcp.json");
+    assert.equal(reg.url, "http://127.0.0.1:1/mcp");
+    assert.equal(reg.exposure, DEFAULT_TREEDB_EXPOSURE);
+    assert.deepEqual(reg.toolExposure, DEFAULT_TREEDB_TOOL_EXPOSURE);
+    assert.ok(reg.description && reg.description.length > 10);
+    await harness2.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx2);
+
+    // 5. Auto-stdio discovery with explicit --treedb-bin and --treedb-config (ignores env TREEDB_MCP_URL when env empty).
+    const stdioDisc = discoverMcpConfig({
+      cwd: projDir,
+      repoRoot: projDir,
+      isProjectTrusted: false,
+      userMcpJsonPath: emptyUserMcp,
+      flagBin: "/usr/local/bin/treedb-repo-mcp",
+      flagConfig: "/tmp/repos.toml",
+      env: {},
+    });
+    assert.equal(stdioDisc.source, "auto-stdio");
+    assert.equal(stdioDisc.shouldRegister, true);
+    assert.equal(stdioDisc.transport?.mode, "stdio");
+    const stdioCfg = stdioDisc.serverConfig as { command?: string; args?: string[]; exposure?: string; toolExposure?: Record<string, string> };
+    assert.equal(stdioCfg.exposure, DEFAULT_TREEDB_EXPOSURE);
+    assert.deepEqual(stdioCfg.toolExposure, DEFAULT_TREEDB_TOOL_EXPOSURE);
+    assert.deepEqual(stdioCfg.args, ["mcp", "--config", "/tmp/repos.toml"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tool_call + tool_result middleware (direct & codemode), memory_pack cache, presence, OTel v0.3.0, and all 5 slash commands", async () => {
   const headSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const baseSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const sessionUuid = "deadbeef-1234-5678-90ab-cdef12345678";
 
+  let packCount = 0;
+  let packShouldFail = false;
   let recallCount = 0;
+
   const mock = await startMockHttpMcp((call) => {
     if (call.name === "list_repos") {
       return {
         text: JSON.stringify({
           repos: [
-            { name: "snissn/gomap", repo_dir: "/workspace/gomap", github_repo: "snissn/gomap" },
+            { name: "tree-db/treedb-repo-mcp", repo_dir: "/workspace/treedb-repo-mcp", github_repo: "tree-db/treedb-repo-mcp" },
             { name: "snissn/physics", repo_dir: "/workspace/physics", github_repo: "snissn/physics" },
           ],
         }),
       };
     }
-    if (call.name === "search") {
+    if (call.name === "memory_pack") {
+      packCount += 1;
+      if (packShouldFail) {
+        return { text: "unknown tool memory_pack", isError: true };
+      }
       return {
         text: JSON.stringify({
-          snapshot: {
-            verified_commit: call.arguments.ref ?? baseSha,
-            base_commit: baseSha,
-            overlay_files: call.arguments.ref ? 3 : 0,
-            drift: false,
+          handoff: {
+            id: `handoff_${packCount}`,
+            title: "Pi v0.3.0",
+            body: "Migrating to native MCP + SSE push.",
           },
-          hits: [{ path: "TreeDB/db/wal.go", score: 9.2 }],
-        }),
-      };
-    }
-    if (call.name === "memory_recall") {
-      recallCount += 1;
-      return {
-        text: JSON.stringify({
           memories: [
             {
-              id: `mem_${recallCount}`,
+              id: `mem_${packCount}`,
               kind: "gotcha",
               title: "Prefix compression",
               body: "Verify LeafPrefixCompression propagation.",
@@ -222,24 +487,80 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
         }),
       };
     }
-    if (call.name === "memory_retain") {
+    if (call.name === "memory_recall") {
+      recallCount += 1;
       return {
-        text: JSON.stringify({ id: "mem_new", linked_commit_sha: call.arguments.linked_commit_sha }),
+        text: JSON.stringify({
+          memories: [
+            {
+              id: `recall_${recallCount}`,
+              kind: "fact",
+              title: "Fallback recall",
+              body: "Loaded via memory_recall fallback.",
+            },
+          ],
+        }),
       };
     }
     if (call.name === "status") {
       return { text: JSON.stringify({ health: "green", repos: 2 }) };
     }
+    if (call.name === "agent_message" && call.arguments.action === "inbox") {
+      return {
+        text: JSON.stringify({
+          messages: [
+            {
+              id: "msg_101",
+              from_agent_id: "peer-coordinator",
+              to_agent_id: call.arguments.agent_id,
+              priority: "normal",
+              subject: "PR ready",
+              body: "Please review PR #495.",
+              repo: "tree-db/treedb-repo-mcp",
+            },
+          ],
+        }),
+      };
+    }
+    if (call.name === "agent_activity" && !call.arguments.heartbeat) {
+      return {
+        text: JSON.stringify({
+          agents: [
+            {
+              agent_id: "peer-worker",
+              status: "working",
+              client: "codex",
+              repo: "tree-db/treedb-repo-mcp",
+              branch: "main",
+              current_work: "Indexing symbols",
+            },
+          ],
+          active_leases: [
+            { resource: "packages/pi-treedb", agent_id: "peer-worker", repo: "tree-db/treedb-repo-mcp" },
+          ],
+        }),
+      };
+    }
     return { text: JSON.stringify({ ok: true }) };
   });
 
-  // Register a lightweight in-memory OTel TracerProvider to assert span attributes.
-  const recordedSpans: Array<{ name: string; attributes: Record<string, unknown>; ended: boolean }> = [];
+  // In-memory OTel TracerProvider to assert v0.3.0 spans from tool_result middleware.
+  const recordedSpans: Array<{
+    tracerVersion?: string;
+    name: string;
+    attributes: Record<string, unknown>;
+    ended: boolean;
+  }> = [];
   const fakeProvider: TracerProvider = {
-    getTracer(): Tracer {
+    getTracer(_name: string, version?: string): Tracer {
       return {
         startSpan(name: string, options?: SpanOptions): Span {
-          const rec = { name, attributes: { ...(options?.attributes ?? {}) }, ended: false };
+          const rec = {
+            tracerVersion: version,
+            name,
+            attributes: { ...(options?.attributes ?? {}) },
+            ended: false,
+          };
           recordedSpans.push(rec);
           return {
             spanContext: (): SpanContext => ({ traceId: "1", spanId: "1", traceFlags: 1 }),
@@ -292,148 +613,269 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
     TREEDB_PI_AUTO_PIN_REF: process.env.TREEDB_PI_AUTO_PIN_REF,
     TREEDB_PI_AUTO_MEMORY: process.env.TREEDB_PI_AUTO_MEMORY,
     TREEDB_MCP_REPO: process.env.TREEDB_MCP_REPO,
+    TREEDB_AGENT_ID: process.env.TREEDB_AGENT_ID,
   };
   delete process.env.TREEDB_PI_AUTO_PIN_REF;
   delete process.env.TREEDB_PI_AUTO_MEMORY;
   delete process.env.TREEDB_MCP_REPO;
+  delete process.env.TREEDB_AGENT_ID;
+
+  const emptyMcpDir = mkdtempSync(join(tmpdir(), "pi-treedb-ext-"));
+  const emptyUserMcp = join(emptyMcpDir, "mcp.json");
+  writeFileSync(emptyUserMcp, JSON.stringify({ mcpServers: {} }));
 
   let gitResolveCalls = 0;
   try {
     createPiTreeDBExtension({
       client,
       telemetry,
+      enablePush: false,
+      userMcpJsonPath: emptyUserMcp,
       gitResolver: async () => {
         gitResolveCalls += 1;
         return {
-          repoRoot: "/workspace/gomap",
+          repoRoot: "/workspace/treedb-repo-mcp",
           headSha,
           isDirty: false,
-          repoSlug: "snissn/gomap",
+          repoSlug: "tree-db/treedb-repo-mcp",
+          branch: "feat/pi-495",
         };
       },
     })(harness.pi);
 
-    assert.equal(harness.tools.size, 11);
-    assert.ok(harness.tools.has("treedb_code_graph"));
-    assert.ok(harness.tools.has("treedb_memory_pack"));
-    assert.ok(harness.tools.has("treedb_memory_handoff"));
+    // Zero manual treedb_* wrapper tools; all 5 slash commands registered.
+    assert.equal(harness.tools.size, 0);
     assert.ok(harness.commands.has("treedb-stats"));
     assert.ok(harness.commands.has("treedb-status"));
+    assert.ok(harness.commands.has("treedb-inbox"));
+    assert.ok(harness.commands.has("treedb-peers"));
     assert.ok(harness.commands.has("treedb-refresh"));
 
     const notifications: Array<{ msg: string; level: string }> = [];
-    const ctx = makeMockContext("/workspace/gomap", notifications);
+    const statuses = new Map<string, string | undefined>();
+    const ctx = makeMockContext({
+      cwd: "/workspace/treedb-repo-mcp",
+      sessionId: sessionUuid,
+      model: { provider: "anthropic", id: "claude-sonnet-4" },
+      notifications,
+      statuses,
+    });
 
-    // 1. treedb_search auto-pins ref=HEAD, auto-selects repo=snissn/gomap, defaults response_mode="passage".
-    const searchTool = harness.tools.get("treedb_search")!;
-    const res1 = await searchTool.execute("call-1", { query: "wal" }, undefined, undefined, ctx);
-    const firstBlock = res1.content[0];
-    assert.ok(firstBlock && firstBlock.type === "text");
-    assert.match(firstBlock.text, /\[verified_commit=aaaaaaaaaaaa overlay=3 file\(s\)\]/);
-    const searchCall = mock.calls.find((c) => c.name === "search");
-    assert.ok(searchCall);
-    assert.equal(searchCall.arguments.ref, headSha);
-    assert.equal(searchCall.arguments.repo, "snissn/gomap");
-    assert.equal(searchCall.arguments.response_mode, "passage");
+    await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
 
-    // 2. Explicit ref="" opts out of auto-pinning cleanly.
-    await searchTool.execute("call-2", { query: "wal", ref: "" }, undefined, undefined, ctx);
-    const unpinnedCall = mock.calls.filter((c) => c.name === "search")[1];
-    assert.ok(unpinnedCall);
-    assert.equal("ref" in unpinnedCall.arguments, false);
+    const expectedAgentId = "pi-treedb-repo-mcp-deadbeef";
+    const toolCall = harness.handlers.get("tool_call")![0]!;
+    const toolResult = harness.handlers.get("tool_result")![0]!;
 
-    // 2b. Foreign repo query (repo or single-element repos) MUST NOT inherit workspace HEAD ref.
-    await searchTool.execute("call-2b", { query: "bell", repo: "snissn/physics" }, undefined, undefined, ctx);
-    const foreignCall = mock.calls.filter((c) => c.name === "search")[2];
-    assert.ok(foreignCall);
-    assert.equal(foreignCall.arguments.repo, "snissn/physics");
-    assert.equal("ref" in foreignCall.arguments, false);
+    // 1. Direct mcp__treedb__search_code mutates input in place: injects repo & ref=HEAD.
+    const searchInput: Record<string, unknown> = { query: "wal" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-1", toolName: "mcp__treedb__search_code", input: searchInput }, ctx);
+    assert.equal(searchInput.repo, "tree-db/treedb-repo-mcp");
+    assert.equal(searchInput.ref, headSha);
 
-    // 2c. GitHub-only search and gh_items phrase search MUST NOT inject ref.
-    await searchTool.execute("call-2c", { query: "issue", sources: ["issues", "prs"] }, undefined, undefined, ctx);
-    const ghOnlySearch = mock.calls.filter((c) => c.name === "search")[3];
-    assert.ok(ghOnlySearch);
-    assert.equal("ref" in ghOnlySearch.arguments, false);
-
-    const phraseTool = harness.tools.get("treedb_phrase_search")!;
-    await phraseTool.execute("call-2d", { phrase: "exact phrase", collection: "gh_items" }, undefined, undefined, ctx);
-    const ghPhrase = mock.calls.find((c) => c.name === "phrase_search");
-    assert.ok(ghPhrase);
-    assert.equal("ref" in ghPhrase.arguments, false);
-
-    // 2e. treedb_find_symbol normalizes lang alias "ts" -> "typescript".
-    const symTool = harness.tools.get("treedb_find_symbol")!;
-    await symTool.execute("call-2e", { name: "TreeDBClient", lang: "ts" }, undefined, undefined, ctx);
-    const symCall = mock.calls.find((c) => c.name === "find_symbol");
-    assert.ok(symCall);
-    assert.equal(symCall.arguments.lang, "typescript");
-    assert.equal(symCall.arguments.ref, headSha);
-
-    // 3. treedb_memory_retain auto-links linked_commit_sha = HEAD for workspace repo,
-    //    but MUST NOT link workspace HEAD when retaining to a foreign repo.
-    const retainTool = harness.tools.get("treedb_memory_retain")!;
-    await retainTool.execute(
-      "call-3",
-      { body: "Keep WAL sync durable", linked_paths: ["TreeDB/db/wal.go"] },
-      undefined,
-      undefined,
+    toolResult(
+      {
+        type: "tool_result",
+        toolCallId: "tc-1",
+        toolName: "mcp__treedb__search_code",
+        input: searchInput,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              snapshot: { verified_commit: headSha, base_commit: baseSha, overlay_files: 3, drift: false },
+              hits: [{ path: "src/index.ts" }],
+            }),
+          },
+        ],
+        isError: false,
+      },
       ctx,
     );
-    await retainTool.execute(
-      "call-3b",
-      { repo: "snissn/physics", body: "Foreign note", linked_paths: ["paper.md"] },
-      undefined,
-      undefined,
+
+    // 2. Codemode-nested mcp__treedb__find_symbol (with parentToolCallId) mutates input & records codemode_nested span!
+    const symInput: Record<string, unknown> = { name: "TreeDBClient", lang: "ts" };
+    await toolCall(
+      {
+        type: "tool_call",
+        toolCallId: "cm-9/1",
+        parentToolCallId: "cm-9",
+        toolName: "mcp__treedb__find_symbol",
+        input: symInput,
+      },
       ctx,
     );
-    const retainCalls = mock.calls.filter((c) => c.name === "memory_retain");
-    assert.equal(retainCalls.length, 2);
-    assert.equal(retainCalls[0]!.arguments.linked_commit_sha, headSha);
-    assert.equal(retainCalls[0]!.arguments.repo, "snissn/gomap");
-    assert.equal(retainCalls[1]!.arguments.repo, "snissn/physics");
-    assert.equal("linked_commit_sha" in retainCalls[1]!.arguments, false);
+    assert.equal(symInput.lang, "typescript");
+    assert.equal(symInput.repo, "tree-db/treedb-repo-mcp");
+    assert.equal(symInput.ref, headSha);
+    toolResult(
+      {
+        type: "tool_result",
+        toolCallId: "cm-9/1",
+        parentToolCallId: "cm-9",
+        toolName: "mcp__treedb__find_symbol",
+        input: symInput,
+        content: [{ type: "text", text: JSON.stringify({ symbols: [{ name: "TreeDBClient" }] }) }],
+        isError: false,
+      },
+      ctx,
+    );
 
-    // 4. before_agent_start recalls memories once, stays byte-identical across turns,
-    //    and skips gitResolver completely on cached turns.
-    const beforeHandlers = harness.handlers.get("before_agent_start") ?? [];
-    assert.equal(beforeHandlers.length, 1);
-    const turn1 = await beforeHandlers[0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    // 3. Explicit ref="" opts out cleanly; foreign repo does not inherit workspace HEAD ref; GitHub-only search does not inject ref.
+    const optOutInput: Record<string, unknown> = { query: "wal", ref: "" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-optout", toolName: "mcp__treedb__search", input: optOutInput }, ctx);
+    assert.equal("ref" in optOutInput, false);
+
+    const foreignInput: Record<string, unknown> = { query: "bell", repo: "snissn/physics" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-foreign", toolName: "mcp__treedb__search_code", input: foreignInput }, ctx);
+    assert.equal(foreignInput.repo, "snissn/physics");
+    assert.equal("ref" in foreignInput, false);
+
+    const ghOnlyInput: Record<string, unknown> = { query: "issue", sources: ["issues", "prs"] };
+    await toolCall({ type: "tool_call", toolCallId: "tc-gh", toolName: "mcp__treedb__search", input: ghOnlyInput }, ctx);
+    assert.equal("ref" in ghOnlyInput, false);
+
+    const reviewInput: Record<string, unknown> = { base_ref: "main" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-rev", toolName: "mcp__treedb__review_context", input: reviewInput }, ctx);
+    assert.equal(reviewInput.repo, "tree-db/treedb-repo-mcp");
+    assert.equal(reviewInput.ref, headSha);
+
+    const ghPhraseInput: Record<string, unknown> = { phrase: "exact", collection: "gh_items" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-phr-gh", toolName: "mcp__treedb__phrase_search", input: ghPhraseInput }, ctx);
+    assert.equal("ref" in ghPhraseInput, false);
+
+    const batchInput: Record<string, unknown> = { queries: [{ id: "q1", tool: "search_code", arguments: { query: "abc" } }] };
+    await toolCall({ type: "tool_call", toolCallId: "tc-batch", toolName: "mcp__treedb__batch_query", input: batchInput }, ctx);
+    assert.equal(batchInput.repo, "tree-db/treedb-repo-mcp");
+    assert.equal(batchInput.ref, headSha);
+
+    // --treedb-no-auto-ref disables ref auto-pinning.
+    harness.flags.set("treedb-no-auto-ref", true);
+    const noPinInput: Record<string, unknown> = { path: "src/index.ts" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-nopin", toolName: "mcp__treedb__get_file_context", input: noPinInput }, ctx);
+    assert.equal("ref" in noPinInput, false);
+    harness.flags.set("treedb-no-auto-ref", false);
+
+    // 4. memory_retain auto-links linked_commit_sha for workspace repo, NOT foreign repo.
+    const retainWs: Record<string, unknown> = { body: "Keep strict JSON", linked_paths: ["src/index.ts"] };
+    await toolCall({ type: "tool_call", toolCallId: "tc-ret1", toolName: "mcp__treedb__memory_retain", input: retainWs }, ctx);
+    assert.equal(retainWs.repo, "tree-db/treedb-repo-mcp");
+    assert.equal(retainWs.linked_commit_sha, headSha);
+
+    const retainForeign: Record<string, unknown> = { repo: "snissn/physics", body: "Note", linked_paths: ["a.md"] };
+    await toolCall({ type: "tool_call", toolCallId: "tc-ret2", toolName: "mcp__treedb__memory_retain", input: retainForeign }, ctx);
+    assert.equal("linked_commit_sha" in retainForeign, false);
+
+    // 5. Coordination tools auto-inject persistent agent_id and real Pi session UUID.
+    const regTurnInput: Record<string, unknown> = { status: "working", summary: "testing" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-rt", toolName: "mcp__treedb__register_turn", input: regTurnInput }, ctx);
+    assert.equal(regTurnInput.agent_id, expectedAgentId);
+    assert.equal(regTurnInput.session_id, sessionUuid);
+    assert.equal(regTurnInput.branch, "feat/pi-495");
+    assert.equal(regTurnInput.head_sha, headSha);
+
+    const sendMsgInput: Record<string, unknown> = { action: "send", to_agent_id: "peer", body: "hello" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-msg1", toolName: "mcp__treedb__agent_message", input: sendMsgInput }, ctx);
+    assert.equal(sendMsgInput.from_agent_id, expectedAgentId);
+    assert.equal(sendMsgInput.session_id, sessionUuid);
+
+    const inboxMsgInput: Record<string, unknown> = { action: "inbox" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-msg2", toolName: "mcp__treedb__agent_message", input: inboxMsgInput }, ctx);
+    assert.equal(inboxMsgInput.agent_id, expectedAgentId);
+    assert.equal(inboxMsgInput.session_id, sessionUuid);
+
+    const leaseInput: Record<string, unknown> = { action: "acquire", auto_pick: true };
+    await toolCall({ type: "tool_call", toolCallId: "tc-cl", toolName: "mcp__treedb__compute_lease", input: leaseInput }, ctx);
+    assert.equal(leaseInput.agent_id, expectedAgentId);
+    assert.equal(leaseInput.session_id, sessionUuid);
+
+    const agentLeaseInput: Record<string, unknown> = { action: "acquire", resource: "packages/pi-treedb" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-al", toolName: "mcp__treedb__agent_lease", input: agentLeaseInput }, ctx);
+    assert.equal(agentLeaseInput.agent_id, expectedAgentId);
+    assert.equal(agentLeaseInput.session_id, sessionUuid);
+    assert.equal(agentLeaseInput.repo, "tree-db/treedb-repo-mcp");
+
+    const actInput: Record<string, unknown> = { heartbeat: true, status: "working" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-act", toolName: "mcp__treedb__agent_activity", input: actInput }, ctx);
+    assert.equal(actInput.agent_id, expectedAgentId);
+    assert.equal(actInput.session_id, sessionUuid);
+    assert.equal(actInput.client, "pi");
+
+    // TREEDB_AGENT_ID env override takes precedence over deterministic pi-<repo>-<sid8>.
+    process.env.TREEDB_AGENT_ID = "custom-pi-override";
+    const overrideInput: Record<string, unknown> = { action: "list" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-ovr", toolName: "mcp__treedb__compute_lease", input: overrideInput }, ctx);
+    assert.equal(overrideInput.agent_id, "custom-pi-override");
+    delete process.env.TREEDB_AGENT_ID;
+
+    // 6. before_agent_start loads via memory_pack once, stays byte-identical on turn 2 with 0 extra git calls,
+    //    invalidates on session_compact, and falls back to memory_recall if memory_pack errors.
+    const beforeStart = harness.handlers.get("before_agent_start")![0]!;
+    const turn1 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
     const gitCallsAfterTurn1 = gitResolveCalls;
-    const turn2 = await beforeHandlers[0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
-    assert.equal(recallCount, 1);
+    const turn2 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    assert.equal(packCount, 1);
     assert.equal(gitResolveCalls, gitCallsAfterTurn1, "cached before_agent_start must not invoke gitResolver");
     assert.equal(turn1.systemPrompt, turn2.systemPrompt);
     assert.match(turn1.systemPrompt, /<treedb_memories>/);
+    assert.match(turn1.systemPrompt, /\[HANDOFF\] \(handoff_1\)/);
     assert.match(turn1.systemPrompt, /STALE CODE/);
 
-    // 5. session_compact invalidates memory cache so next turn reloads fresh memories.
-    const compactHandlers = harness.handlers.get("session_compact") ?? [];
-    compactHandlers[0]!({ type: "session_compact" }, ctx);
-    const turn3 = await beforeHandlers[0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
-    assert.equal(recallCount, 2);
-    assert.match(turn3.systemPrompt, /mem_2/);
+    const packCall = mock.calls.find((c) => c.name === "memory_pack");
+    assert.ok(packCall);
+    assert.equal(packCall.arguments.branch, "feat/pi-495");
+    assert.equal(packCall.arguments.ref, headSha);
 
-    // 5b. agent_end marks presence inactive (status="idle") after before_agent_start marked active ("working").
-    const endHandlers = harness.handlers.get("agent_end") ?? [];
-    assert.equal(endHandlers.length, 1);
-    await endHandlers[0]!({ type: "agent_end" }, ctx);
-    const presenceCalls = mock.calls.filter((c) => c.name === "agent_activity" && c.arguments.heartbeat === true);
-    assert.ok(presenceCalls.some((c) => c.arguments.status === "working"));
-    assert.ok(presenceCalls.some((c) => c.arguments.status === "idle"));
+    // Compaction triggers fresh memory_pack; if memory_pack errors, falls back to memory_recall.
+    packShouldFail = true;
+    harness.handlers.get("session_compact")![0]!({ type: "session_compact" }, ctx);
+    const turn3 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    assert.equal(packCount, 2);
+    assert.equal(recallCount, 1);
+    assert.match(turn3.systemPrompt, /recall_1/);
 
-    // 6. Verify OTel span attributes recorded for treedb.mcp.search.
-    const searchSpan = recordedSpans.find((s) => s.name === "treedb.mcp.search");
+    // 7. Verify OTel spans carry v0.3.0 version + commit & codemode attributes.
+    const searchSpan = recordedSpans.find((s) => s.name === "treedb.mcp.search_code");
     assert.ok(searchSpan);
+    assert.equal(searchSpan.tracerVersion, INSTRUMENTATION_VERSION);
+    assert.equal(searchSpan.tracerVersion, "0.3.0");
     assert.equal(searchSpan.ended, true);
-    assert.equal(searchSpan.attributes["gen_ai.tool.name"], "treedb_search");
+    assert.equal(searchSpan.attributes["gen_ai.tool.name"], "mcp__treedb__search_code");
     assert.equal(searchSpan.attributes["treedb.auto_pinned_ref"], true);
+    assert.equal(searchSpan.attributes["treedb.codemode_nested"], false);
     assert.equal(searchSpan.attributes["treedb.verified_commit"], headSha);
     assert.equal(searchSpan.attributes["treedb.overlay_files"], 3);
-    assert.equal(searchSpan.attributes["treedb.drift"], false);
 
-    // 7. Verify /treedb-stats slash command outputs telemetry summary.
+    const symSpan = recordedSpans.find((s) => s.name === "treedb.mcp.find_symbol");
+    assert.ok(symSpan);
+    assert.equal(symSpan.attributes["treedb.codemode_nested"], true);
+
+    // 8. Verify all 5 slash commands!
     await harness.commands.get("treedb-stats")!.handler("", ctx);
-    assert.ok(notifications.some((n) => n.msg.includes("TreeDB Session Telemetry") && n.msg.includes("Calls: 8")));
+    assert.ok(notifications.some((n) => n.msg.includes("TreeDB Session Telemetry") && n.msg.includes("Calls: 2")));
+
+    await harness.commands.get("treedb-status")!.handler("", ctx);
+    assert.ok(notifications.some((n) => n.msg.includes("v0.3.0") && n.msg.includes(sessionUuid) && n.msg.includes('"health":"green"')));
+
+    await harness.commands.get("treedb-inbox")!.handler("", ctx);
+    assert.ok(notifications.some((n) => n.msg.includes("TreeDB Inbox (1 message)") && n.msg.includes("peer-coordinator")));
+
+    await harness.commands.get("treedb-peers")!.handler("", ctx);
+    assert.ok(notifications.some((n) => n.msg.includes("TreeDB Peers (1 agent, 1 active lease)") && n.msg.includes("peer-worker")));
+
+    await harness.commands.get("treedb-refresh")!.handler("", ctx);
+    assert.ok(notifications.some((n) => n.msg.includes("memory & repo cache cleared")));
+
+    // 9. Lifecycle presence: session_start ("online"), before_agent_start ("working"), agent_end ("idle"), session_shutdown ("offline").
+    await harness.handlers.get("agent_end")![0]!({ type: "agent_end" }, ctx);
+    await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+
+    const presenceCalls = mock.calls.filter((c) => c.name === "agent_activity" && c.arguments.heartbeat === true);
+    assert.ok(presenceCalls.some((c) => c.arguments.status === "online" && c.arguments.session_id === sessionUuid));
+    assert.ok(presenceCalls.some((c) => c.arguments.status === "working" && c.arguments.branch === "feat/pi-495"));
+    assert.ok(presenceCalls.some((c) => c.arguments.status === "idle" && c.arguments.client === "pi"));
+    assert.ok(presenceCalls.some((c) => c.arguments.status === "offline" && String(c.arguments.summary).includes("claude-sonnet-4")));
+    assert.equal(statuses.get("treedb"), undefined, "session_shutdown must clear TUI status bar");
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
@@ -442,6 +884,7 @@ test("extension auto-pins HEAD ref, caches first-turn memories, refreshes on com
     trace.disable();
     await client.close();
     await mock.close();
+    rmSync(emptyMcpDir, { recursive: true, force: true });
   }
 });
 
@@ -488,5 +931,36 @@ rl.on("line", (line) => {
   } finally {
     await client.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("package bundles all 5 official TreeDB skills with valid frontmatter and Pi codemode tip", () => {
+  // dist/test/extension.test.js -> package root is two levels up
+  const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const pkgJson = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8")) as {
+    version: string;
+    files: string[];
+    pi: { extensions: string[]; skills: string[] };
+  };
+  assert.equal(pkgJson.version, "0.3.0");
+  assert.ok(pkgJson.files.includes("skills"));
+  assert.deepEqual(pkgJson.pi.skills, ["./skills"]);
+
+  const expectedSkills = [
+    "treedb-repo-mcp-search",
+    "treedb-agent-memory",
+    "treedb-code-review",
+    "treedb-doc-corpus",
+    "treedb-dependency-search",
+  ];
+  for (const name of expectedSkills) {
+    const skillPath = join(pkgRoot, "skills", name, "SKILL.md");
+    assert.ok(existsSync(skillPath), `missing bundled skill ${skillPath}`);
+    const content = readFileSync(skillPath, "utf8");
+    assert.match(content, new RegExp(`^---\\nname: ${name}\\ndescription: `), `invalid frontmatter in ${name}`);
+    if (name === "treedb-repo-mcp-search") {
+      assert.match(content, /codemode/i);
+      assert.match(content, /JSON\.parse\(r\.content\[0\]\.text\)/);
+    }
   }
 });

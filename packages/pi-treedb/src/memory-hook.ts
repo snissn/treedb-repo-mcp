@@ -1,10 +1,11 @@
-import type { TreeDBClient } from "./client.js";
+import { countStaleMemories, type TreeDBClient } from "./client.js";
 import type { GitWorkspaceContext } from "./git.js";
 
 export interface MemoryItem {
   id?: string;
   namespace?: string;
   kind?: string;
+  tier?: string;
   title?: string;
   body?: string;
   tags?: string[];
@@ -14,6 +15,13 @@ export interface MemoryItem {
   changed_paths?: string[];
 }
 
+export interface MemoryPackPayload {
+  handoff?: MemoryItem | null;
+  memories?: MemoryItem[];
+  drift_warnings?: string[];
+  packed_markdown?: string;
+}
+
 export interface MemoryBlockOptions {
   maxChars?: number;
   maxItems?: number;
@@ -21,6 +29,38 @@ export interface MemoryBlockOptions {
 
 const DEFAULT_MAX_CHARS = 2400;
 const DEFAULT_MAX_ITEMS = 8;
+
+function formatEntryLine(
+  mem: MemoryItem,
+  remainingChars: number,
+  forcedKind?: string,
+): string | undefined {
+  const kind = (forcedKind || mem.kind || "fact").toUpperCase();
+  const title = mem.title?.trim() ? `${mem.title.trim()}: ` : "";
+  const body = (mem.body ?? "").replace(/\s+/g, " ").trim();
+  if (!body) return undefined;
+
+  let badge = "";
+  if (mem.stale_code_warning) {
+    const changed =
+      Array.isArray(mem.changed_paths) && mem.changed_paths.length > 0
+        ? mem.changed_paths.slice(0, 3).join(", ")
+        : "linked files";
+    const sha = mem.linked_commit_sha ? ` since ${mem.linked_commit_sha.slice(0, 8)}` : "";
+    badge = ` [STALE CODE: ${changed} modified${sha}]`;
+  } else if (Array.isArray(mem.linked_paths) && mem.linked_paths.length > 0) {
+    badge = ` [links: ${mem.linked_paths.slice(0, 2).join(", ")}]`;
+  }
+
+  const idTag = mem.id ? ` (${mem.id})` : "";
+  const prefix = `- [${kind}]${idTag}${badge} ${title}`;
+  // Never truncate away the stale-code warning or header; skip entry if header+body excerpt won't fit.
+  if (remainingChars < prefix.length + 12) return undefined;
+  const maxBodyLen = remainingChars - prefix.length;
+  const renderedBody =
+    body.length > maxBodyLen ? `${body.slice(0, Math.max(0, maxBodyLen - 3))}...` : body;
+  return `${prefix}${renderedBody}`;
+}
 
 /**
  * Formats recalled TreeDB memories into a compact, deterministic XML block
@@ -43,31 +83,12 @@ export function formatMemoryBlock(
   let included = 0;
 
   for (const mem of memories.slice(0, maxItems)) {
-    const kind = (mem.kind || "fact").toUpperCase();
-    const title = mem.title?.trim() ? `${mem.title.trim()}: ` : "";
-    const body = (mem.body ?? "").replace(/\s+/g, " ").trim();
-    if (!body) continue;
-
-    let badge = "";
-    if (mem.stale_code_warning) {
-      const changed = Array.isArray(mem.changed_paths) && mem.changed_paths.length > 0
-        ? mem.changed_paths.slice(0, 3).join(", ")
-        : "linked files";
-      const sha = mem.linked_commit_sha ? ` since ${mem.linked_commit_sha.slice(0, 8)}` : "";
-      badge = ` [STALE CODE: ${changed} modified${sha}]`;
-    } else if (Array.isArray(mem.linked_paths) && mem.linked_paths.length > 0) {
-      badge = ` [links: ${mem.linked_paths.slice(0, 2).join(", ")}]`;
-    }
-
-    const idTag = mem.id ? ` (${mem.id})` : "";
-    const prefix = `- [${kind}]${idTag}${badge} ${title}`;
     const remaining = maxChars - usedChars - 1;
-    // Never truncate away the stale-code warning or header; skip entry if header+body excerpt won't fit.
-    if (remaining < prefix.length + 12) break;
-    const maxBodyLen = remaining - prefix.length;
-    const renderedBody =
-      body.length > maxBodyLen ? `${body.slice(0, Math.max(0, maxBodyLen - 3))}...` : body;
-    const entry = `${prefix}${renderedBody}`;
+    const entry = formatEntryLine(mem, remaining);
+    if (!entry) {
+      if ((mem.body ?? "").trim()) break;
+      continue;
+    }
 
     lines.push(entry);
     usedChars += entry.length + 1;
@@ -80,15 +101,79 @@ export function formatMemoryBlock(
 }
 
 /**
+ * Formats a `memory_pack` response (active branch handoff + ranked memories +
+ * optional packed_markdown fallback) into a compact, deterministic XML block.
+ */
+export function formatMemoryPackBlock(
+  pack: MemoryPackPayload,
+  opts: MemoryBlockOptions = {},
+): string | undefined {
+  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
+  const maxItems = opts.maxItems ?? DEFAULT_MAX_ITEMS;
+
+  const items: Array<{ mem: MemoryItem; forcedKind?: string }> = [];
+  if (pack.handoff && typeof pack.handoff === "object" && (pack.handoff.body ?? "").trim()) {
+    items.push({ mem: pack.handoff, forcedKind: "HANDOFF" });
+  }
+  if (Array.isArray(pack.memories)) {
+    for (const mem of pack.memories.slice(0, maxItems)) {
+      if (mem && typeof mem === "object") {
+        items.push({ mem });
+      }
+    }
+  }
+
+  if (items.length > 0) {
+    const lines: string[] = [
+      "<treedb_memories>",
+      "Active project handoff & memories packed from TreeDB (verify items marked [STALE CODE] before relying on them):",
+    ];
+    let usedChars = lines.join("\n").length + "\n</treedb_memories>".length;
+    let included = 0;
+
+    for (const { mem, forcedKind } of items) {
+      const remaining = maxChars - usedChars - 1;
+      const entry = formatEntryLine(mem, remaining, forcedKind);
+      if (!entry) {
+        if ((mem.body ?? "").trim()) break;
+        continue;
+      }
+      lines.push(entry);
+      usedChars += entry.length + 1;
+      included += 1;
+    }
+
+    if (included > 0) {
+      lines.push("</treedb_memories>");
+      return lines.join("\n");
+    }
+  }
+
+  const markdown = typeof pack.packed_markdown === "string" ? pack.packed_markdown.trim() : "";
+  if (!markdown) return undefined;
+
+  const openTag = "<treedb_memories>\n";
+  const closeTag = "\n</treedb_memories>";
+  const maxBody = Math.max(0, maxChars - openTag.length - closeTag.length);
+  if (maxBody < 16) return undefined;
+  const body =
+    markdown.length > maxBody ? `${markdown.slice(0, Math.max(0, maxBody - 3))}...` : markdown;
+  return `${openTag}${body}${closeTag}`;
+}
+
+/**
  * Manages prompt-cache-safe first-turn memory recall:
- * - Recalls active memories once on the first agent turn (or after compaction / manual refresh).
+ * - Prefers `memory_pack` (handoff + top memories + drift warnings) and falls back
+ *   to `memory_recall` if unsupported by an older server.
  * - Reuses the exact cached string on subsequent turns so the system prompt prefix
- *   stays byte-identical and preserves LLM prompt-cache hits.
+ *   stays byte-identical and preserves LLM prompt-cache hits until `session_compact`
+ *   or `/treedb-refresh`.
  */
 export class FirstTurnMemoryCache {
   private loaded = false;
   private cachedBlock?: string;
   private staleCount = 0;
+  private sourceTool?: "memory_pack" | "memory_recall";
 
   isLoaded(): boolean {
     return this.loaded;
@@ -98,16 +183,22 @@ export class FirstTurnMemoryCache {
     return this.cachedBlock;
   }
 
+  getSourceTool(): "memory_pack" | "memory_recall" | undefined {
+    return this.sourceTool;
+  }
+
   markEmpty(): void {
     this.loaded = true;
     this.cachedBlock = undefined;
     this.staleCount = 0;
+    this.sourceTool = undefined;
   }
 
   invalidate(): void {
     this.loaded = false;
     this.cachedBlock = undefined;
     this.staleCount = 0;
+    this.sourceTool = undefined;
   }
 
   getStaleCount(): number {
@@ -128,28 +219,60 @@ export class FirstTurnMemoryCache {
     }
     this.loaded = true;
 
-    const callArgs: Record<string, unknown> = {
-      top_k: params.maxItems ?? DEFAULT_MAX_ITEMS,
+    const maxChars = params.maxChars ?? DEFAULT_MAX_CHARS;
+    const maxItems = params.maxItems ?? DEFAULT_MAX_ITEMS;
+
+    // 1. Prefer memory_pack (includes active branch handoff + top memories + drift checks).
+    const packArgs: Record<string, unknown> = {
+      max_tokens: Math.max(200, Math.floor(maxChars / 4)),
+      include_handoff: true,
     };
     if (params.repoName) {
-      callArgs.repo = params.repoName;
+      packArgs.repo = params.repoName;
+    }
+    if (params.git?.branch) {
+      packArgs.branch = params.git.branch;
     }
     if (params.allowPinRef && params.git?.headSha) {
-      callArgs.ref = params.git.headSha;
+      packArgs.ref = params.git.headSha;
     }
 
     try {
-      const res = await params.client.callTool("memory_recall", callArgs, params.signal);
+      const packRes = await params.client.callTool("memory_pack", packArgs, params.signal);
+      if (!packRes.isError && packRes.parsed) {
+        const pack = packRes.parsed as unknown as MemoryPackPayload;
+        const handoffStale = pack.handoff?.stale_code_warning ? 1 : 0;
+        const driftLen = Array.isArray(pack.drift_warnings) ? pack.drift_warnings.length : 0;
+        this.staleCount = Math.max(countStaleMemories(packRes.parsed) + handoffStale, driftLen);
+        this.sourceTool = "memory_pack";
+        this.cachedBlock = formatMemoryPackBlock(pack, { maxChars, maxItems });
+        return this.cachedBlock;
+      }
+    } catch {
+      // Fall through to memory_recall when memory_pack is unavailable.
+    }
+
+    // 2. Fallback to memory_recall for older servers.
+    const recallArgs: Record<string, unknown> = {
+      top_k: maxItems,
+    };
+    if (params.repoName) {
+      recallArgs.repo = params.repoName;
+    }
+    if (params.allowPinRef && params.git?.headSha) {
+      recallArgs.ref = params.git.headSha;
+    }
+
+    try {
+      const res = await params.client.callTool("memory_recall", recallArgs, params.signal);
       if (res.isError || !res.parsed || !Array.isArray(res.parsed.memories)) {
         this.cachedBlock = undefined;
         return undefined;
       }
       const memories = res.parsed.memories as MemoryItem[];
       this.staleCount = res.staleMemories;
-      this.cachedBlock = formatMemoryBlock(memories, {
-        maxChars: params.maxChars,
-        maxItems: params.maxItems,
-      });
+      this.sourceTool = "memory_recall";
+      this.cachedBlock = formatMemoryBlock(memories, { maxChars, maxItems });
       return this.cachedBlock;
     } catch {
       // Never block an agent turn if treedb-repo-mcp is unavailable or not yet synced.

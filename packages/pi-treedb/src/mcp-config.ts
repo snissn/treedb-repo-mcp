@@ -1,0 +1,334 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { McpServerConfig, RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
+import {
+  defaultRegistryPath,
+  deriveHttpBaseUrl,
+  expandHomePath,
+  interpolateEnvString,
+  resolveBinaryPath,
+  type TransportConfig,
+} from "./client.js";
+
+export const TREEDB_SERVER_NAME = "treedb";
+
+export const DEFAULT_TREEDB_EXPOSURE = "codemode" as const;
+
+export const DEFAULT_TREEDB_TOOL_EXPOSURE: Record<string, "direct" | "codemode" | "deferred" | "hidden"> = {
+  batch_query: "direct",
+  find_symbol: "direct",
+  search_code: "direct",
+  code_graph: "direct",
+  memory_pack: "direct",
+};
+
+export const DEFAULT_TREEDB_DESCRIPTION =
+  "Commit-pinned code search, AST symbols, call graphs, GitHub history, code-linked agent memory, traces, and multi-agent coordination.";
+
+export interface RawMcpServerEntry {
+  url?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  type?: string;
+  exposure?: string;
+  toolExposure?: Record<string, string>;
+  description?: string;
+}
+
+export type McpDiscoverySource =
+  | "project-mcp.json"
+  | "user-mcp.json"
+  | "external-extension"
+  | "flag-url"
+  | "env-url"
+  | "auto-stdio";
+
+export interface DiscoveredMcpConfig {
+  source: McpDiscoverySource;
+  configuredInFile: boolean;
+  shouldRegister: boolean;
+  enabled: boolean;
+  transport?: TransportConfig;
+  httpBaseUrl?: string;
+  serverConfig?: McpServerConfig;
+  urlMismatchWarning?: string;
+  mcpJsonPath?: string;
+}
+
+export interface DiscoverMcpConfigOptions {
+  cwd: string;
+  repoRoot?: string;
+  isProjectTrusted: boolean;
+  flagUrl?: string;
+  flagConfig?: string;
+  flagBin?: string;
+  userMcpJsonPath?: string;
+  projectMcpJsonPath?: string;
+  registeredServers?: readonly RegisteredMcpServer[];
+  selfRegistered?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export function defaultUserMcpJsonPath(env: NodeJS.ProcessEnv = process.env): string {
+  const agentDir = env.PI_CODING_AGENT_DIR?.trim();
+  if (agentDir) {
+    return join(expandHomePath(agentDir), "mcp.json");
+  }
+  return join(homedir(), ".pi", "agent", "mcp.json");
+}
+
+function readMcpJsonEntry(filePath: string, serverName: string): RawMcpServerEntry | undefined {
+  if (!existsSync(filePath)) return undefined;
+  try {
+    const raw = readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const servers = (parsed as Record<string, unknown>).mcpServers;
+    if (!servers || typeof servers !== "object" || Array.isArray(servers)) return undefined;
+    const entry = (servers as Record<string, unknown>)[serverName];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+    return entry as RawMcpServerEntry;
+  } catch {
+    return undefined;
+  }
+}
+
+function mergeMcpEntries(
+  userEntry?: RawMcpServerEntry,
+  projectEntry?: RawMcpServerEntry,
+): { entry?: RawMcpServerEntry; source?: "user-mcp.json" | "project-mcp.json" } {
+  if (!userEntry && !projectEntry) return {};
+  if (userEntry && !projectEntry) return { entry: userEntry, source: "user-mcp.json" };
+  if (!userEntry && projectEntry) return { entry: projectEntry, source: "project-mcp.json" };
+
+  // Match Pi's mcp.json override semantics: a project entry without command/url/type
+  // overrides only enabled/exposure/toolExposure on the user-level entry.
+  const hasTransportOverride = Boolean(
+    projectEntry!.url || projectEntry!.command || projectEntry!.type,
+  );
+  if (hasTransportOverride) {
+    return { entry: projectEntry, source: "project-mcp.json" };
+  }
+  return {
+    entry: {
+      ...userEntry,
+      ...(projectEntry!.enabled !== undefined ? { enabled: projectEntry!.enabled } : {}),
+      ...(projectEntry!.exposure !== undefined ? { exposure: projectEntry!.exposure } : {}),
+      ...(projectEntry!.toolExposure !== undefined ? { toolExposure: projectEntry!.toolExposure } : {}),
+    },
+    source: "project-mcp.json",
+  };
+}
+
+function normalizeUrlForCompare(raw: string): string {
+  try {
+    const parsed = new URL(raw.trim());
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`.toLowerCase();
+  } catch {
+    return raw.trim().replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+function resolveStringMap(
+  input: Record<string, string> | undefined,
+  env: NodeJS.ProcessEnv,
+): Record<string, string> | undefined {
+  if (!input) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (typeof v !== "string") continue;
+    // Skip `!command` directives in direct client headers/env to avoid unexpected shell execution.
+    if (v.startsWith("!")) continue;
+    out[k] = interpolateEnvString(v, env);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function entryToTransport(
+  entry: RawMcpServerEntry,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): { transport?: TransportConfig; httpBaseUrl?: string } {
+  if (typeof entry.url === "string" && entry.url.trim() !== "") {
+    const httpUrl = interpolateEnvString(entry.url.trim(), env);
+    return {
+      transport: {
+        mode: "http",
+        httpUrl,
+        headers: resolveStringMap(entry.headers, env),
+      },
+      httpBaseUrl: deriveHttpBaseUrl(httpUrl),
+    };
+  }
+  if (typeof entry.command === "string" && entry.command.trim() !== "") {
+    const binaryPath = expandHomePath(entry.command.trim());
+    const extraArgs = Array.isArray(entry.args)
+      ? entry.args.map((a) => expandHomePath(String(a)))
+      : [];
+    return {
+      transport: {
+        mode: "stdio",
+        binaryPath,
+        extraArgs,
+        env: resolveStringMap(entry.env, env),
+        cwd: typeof entry.cwd === "string" && entry.cwd.trim() ? expandHomePath(entry.cwd.trim()) : cwd,
+      },
+      httpBaseUrl: undefined,
+    };
+  }
+  return {};
+}
+
+/**
+ * Discovers TreeDB MCP configuration following Pi 1.9.0 precedence rules with zero split-brain:
+ * 1. If user or trusted project `mcp.json` defines `"treedb"`, reuse it directly and do NOT
+ *    call `pi.registerMcpServer` (Pi gives `mcp.json` precedence over registered servers).
+ * 2. If another extension already registered `"treedb"`, reuse its transport and do NOT re-register.
+ * 3. Otherwise build a native Pi 1.9.0 `McpServerConfig` with hybrid `codemode` + direct core tools
+ *    using `--treedb-url` / `TREEDB_MCP_URL` or resolved local stdio `treedb-repo-mcp`.
+ */
+export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcpConfig {
+  const env = opts.env ?? process.env;
+  const userPath = opts.userMcpJsonPath ?? defaultUserMcpJsonPath(env);
+  const projectPath = opts.projectMcpJsonPath ?? join(opts.cwd, ".pi", "mcp.json");
+
+  const userEntry = readMcpJsonEntry(userPath, TREEDB_SERVER_NAME);
+  const projectEntry = opts.isProjectTrusted
+    ? readMcpJsonEntry(projectPath, TREEDB_SERVER_NAME)
+    : undefined;
+
+  const merged = mergeMcpEntries(userEntry, projectEntry);
+  if (merged.entry && merged.source) {
+    const mcpJsonPath = merged.source === "project-mcp.json" ? projectPath : userPath;
+    if (merged.entry.enabled === false) {
+      return {
+        source: merged.source,
+        configuredInFile: true,
+        shouldRegister: false,
+        enabled: false,
+        mcpJsonPath,
+      };
+    }
+
+    const { transport, httpBaseUrl } = entryToTransport(merged.entry, opts.cwd, env);
+    let urlMismatchWarning: string | undefined;
+    const flagUrl = opts.flagUrl?.trim();
+    if (flagUrl) {
+      if (transport?.mode === "http" && transport.httpUrl) {
+        if (normalizeUrlForCompare(flagUrl) !== normalizeUrlForCompare(transport.httpUrl)) {
+          urlMismatchWarning =
+            `@snissn/pi-treedb: --treedb-url (${flagUrl}) differs from ${mcpJsonPath} (${transport.httpUrl}). ` +
+            `Pi gives mcp.json precedence; reusing ${transport.httpUrl} to avoid split-brain.`;
+        }
+      } else if (transport?.mode === "stdio") {
+        urlMismatchWarning =
+          `@snissn/pi-treedb: --treedb-url (${flagUrl}) ignored because ${mcpJsonPath} already configures stdio "treedb". ` +
+          `Pi gives mcp.json precedence; reusing mcp.json to avoid split-brain.`;
+      }
+    }
+
+    return {
+      source: merged.source,
+      configuredInFile: true,
+      shouldRegister: false,
+      enabled: true,
+      transport,
+      httpBaseUrl,
+      urlMismatchWarning,
+      mcpJsonPath,
+    };
+  }
+
+  // Check if another extension already registered "treedb".
+  if (!opts.selfRegistered && Array.isArray(opts.registeredServers)) {
+    const existing = opts.registeredServers.find((s) => s.name === TREEDB_SERVER_NAME);
+    if (existing) {
+      const cfg = existing.config as RawMcpServerEntry;
+      if (cfg.enabled === false) {
+        return {
+          source: "external-extension",
+          configuredInFile: false,
+          shouldRegister: false,
+          enabled: false,
+        };
+      }
+      const { transport, httpBaseUrl } = entryToTransport(cfg, opts.cwd, env);
+      return {
+        source: "external-extension",
+        configuredInFile: false,
+        shouldRegister: false,
+        enabled: true,
+        transport,
+        httpBaseUrl,
+      };
+    }
+  }
+
+  // Auto-register via pi.registerMcpServer("treedb", ...).
+  const flagUrl = opts.flagUrl?.trim();
+  const envUrl = env.TREEDB_MCP_URL?.trim();
+  const effectiveUrl = flagUrl || envUrl;
+
+  if (effectiveUrl) {
+    const serverConfig: McpServerConfig = {
+      url: effectiveUrl,
+      exposure: DEFAULT_TREEDB_EXPOSURE,
+      toolExposure: { ...DEFAULT_TREEDB_TOOL_EXPOSURE },
+      description: DEFAULT_TREEDB_DESCRIPTION,
+    };
+    return {
+      source: flagUrl ? "flag-url" : "env-url",
+      configuredInFile: false,
+      shouldRegister: true,
+      enabled: true,
+      transport: {
+        mode: "http",
+        httpUrl: effectiveUrl,
+      },
+      httpBaseUrl: deriveHttpBaseUrl(effectiveUrl),
+      serverConfig,
+    };
+  }
+
+  const configPath =
+    opts.flagConfig?.trim() ||
+    env.TREEDB_MCP_CONFIG?.trim() ||
+    (existsSync(defaultRegistryPath()) ? defaultRegistryPath() : undefined);
+  const explicitBin = opts.flagBin?.trim() || env.TREEDB_MCP_BIN?.trim();
+  const repoDir = opts.repoRoot || opts.cwd;
+
+  const resolvedBin = resolveBinaryPath(explicitBin);
+  const command = resolvedBin ?? (explicitBin ? expandHomePath(explicitBin) : "treedb-repo-mcp");
+  const args = configPath
+    ? ["mcp", "--config", expandHomePath(configPath)]
+    : ["mcp", "--repo", repoDir];
+
+  const serverConfig: McpServerConfig = {
+    command,
+    args,
+    exposure: DEFAULT_TREEDB_EXPOSURE,
+    toolExposure: { ...DEFAULT_TREEDB_TOOL_EXPOSURE },
+    description: DEFAULT_TREEDB_DESCRIPTION,
+  };
+
+  return {
+    source: "auto-stdio",
+    configuredInFile: false,
+    shouldRegister: true,
+    enabled: true,
+    transport: {
+      mode: "stdio",
+      binaryPath: resolvedBin ?? (explicitBin ? expandHomePath(explicitBin) : undefined),
+      configPath: configPath ? expandHomePath(configPath) : undefined,
+      repoDir,
+    },
+    httpBaseUrl: undefined,
+    serverConfig,
+  };
+}

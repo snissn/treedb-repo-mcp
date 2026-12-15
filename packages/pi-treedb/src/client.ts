@@ -7,10 +7,13 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 export interface TransportConfig {
   mode: "http" | "stdio";
   httpUrl?: string;
+  headers?: Record<string, string>;
   binaryPath?: string;
   configPath?: string;
   repoDir?: string;
   extraArgs?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
   timeoutMs?: number;
 }
 
@@ -47,7 +50,45 @@ interface PendingRequest {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const INSTALL_HINT =
-  "Install treedb-repo-mcp via:\n  curl -fsSL https://treedb.dev/install.sh | sh";
+  "Install treedb-repo-mcp via:\n  curl -fsSL https://treedb.ai/install.sh | sh";
+
+/**
+ * Expands a leading `~/` to the user's home directory.
+ */
+export function expandHomePath(p: string): string {
+  if (p === "~") return homedir();
+  if (p.startsWith("~/")) return join(homedir(), p.slice(2));
+  return p;
+}
+
+/**
+ * Interpolates `${ENV_VAR}` references in string values using the provided env map.
+ */
+export function interpolateEnvString(
+  value: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => env[name] ?? "");
+}
+
+/**
+ * Derives the TreeDB HTTP server base URL (for `/api/messages/stream` etc.) by
+ * stripping any trailing `/mcp` path segment and trailing slash from an HTTP MCP URL.
+ */
+export function deriveHttpBaseUrl(mcpUrl?: string): string | undefined {
+  const trimmed = mcpUrl?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\/mcp$/i, "");
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return undefined;
+  }
+}
 
 export function defaultRegistryPath(): string {
   return join(homedir(), ".config", "treedb-mcp", "repos.toml");
@@ -65,8 +106,8 @@ function isExecutable(p: string): boolean {
 
 export function resolveBinaryPath(explicit?: string): string | undefined {
   const candidates: string[] = [];
-  if (explicit?.trim()) candidates.push(explicit.trim());
-  if (process.env.TREEDB_MCP_BIN?.trim()) candidates.push(process.env.TREEDB_MCP_BIN.trim());
+  if (explicit?.trim()) candidates.push(expandHomePath(explicit.trim()));
+  if (process.env.TREEDB_MCP_BIN?.trim()) candidates.push(expandHomePath(process.env.TREEDB_MCP_BIN.trim()));
 
   const pathEnv = process.env.PATH ?? "";
   for (const dir of pathEnv.split(process.platform === "win32" ? ";" : ":")) {
@@ -286,7 +327,7 @@ export class TreeDBClient {
       {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: "@snissn/pi-treedb", version: "0.2.0" },
+        clientInfo: { name: "@snissn/pi-treedb", version: "0.3.0" },
       },
       signal,
     );
@@ -308,7 +349,8 @@ export class TreeDBClient {
 
     const child = spawn(bin, args, {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      cwd: this.cfg.cwd ? expandHomePath(this.cfg.cwd) : undefined,
+      env: this.cfg.env ? { ...process.env, ...this.cfg.env } : process.env,
     });
     this.child = child;
     this.stderrTail = [];
@@ -396,6 +438,7 @@ export class TreeDBClient {
     if (this.cfg.mode === "http") {
       if (!this.cfg.httpUrl || signal?.aborted) return;
       const headers: Record<string, string> = {
+        ...(this.cfg.headers ?? {}),
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
       };
@@ -488,6 +531,7 @@ export class TreeDBClient {
     }
     const id = this.nextId++;
     const headers: Record<string, string> = {
+      ...(this.cfg.headers ?? {}),
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     };

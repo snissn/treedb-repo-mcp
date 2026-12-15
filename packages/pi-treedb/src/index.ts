@@ -1,16 +1,41 @@
-import { hostname } from "node:os";
 import { realpathSync } from "node:fs";
+import { hostname } from "node:os";
+import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import {
+  countStaleMemories,
+  deriveHttpBaseUrl,
+  extractSnapshotMeta,
+  resolveBinaryPath,
   resolveTransportConfig,
   TreeDBClient,
   type SnapshotMeta,
   type TransportConfig,
 } from "./client.js";
-import { resolveGitContext, type GitWorkspaceContext } from "./git.js";
-import { FirstTurnMemoryCache } from "./memory-hook.js";
-import { SessionTelemetry } from "./telemetry.js";
+import { parseGitHubSlug, resolveGitContext, type GitWorkspaceContext } from "./git.js";
+import {
+  DEFAULT_TREEDB_DESCRIPTION,
+  DEFAULT_TREEDB_EXPOSURE,
+  DEFAULT_TREEDB_TOOL_EXPOSURE,
+  defaultUserMcpJsonPath,
+  discoverMcpConfig,
+  TREEDB_SERVER_NAME,
+  type DiscoveredMcpConfig,
+} from "./mcp-config.js";
+import { FirstTurnMemoryCache, formatMemoryBlock, formatMemoryPackBlock } from "./memory-hook.js";
+import {
+  classifyPushDelivery,
+  formatPushMessage,
+  TreeDBPushBridge,
+  type AgentMessageRecord,
+  type PushBridgeStatus,
+} from "./push-bridge.js";
+import {
+  estimateTokens,
+  INSTRUMENTATION_NAME,
+  INSTRUMENTATION_VERSION,
+  SessionTelemetry,
+} from "./telemetry.js";
 
 export interface PiTreeDBOptions {
   client?: TreeDBClient;
@@ -18,17 +43,13 @@ export interface PiTreeDBOptions {
   telemetry?: SessionTelemetry;
   autoPinRef?: boolean;
   autoMemoryRecall?: boolean;
+  enablePush?: boolean;
   maxMemoryChars?: number;
   maxMemoryItems?: number;
-}
-
-export interface TreeDBToolDetails {
-  mcpTool: string;
-  autoPinnedRef: boolean;
-  workingTreeDirty?: boolean;
-  snapshot?: SnapshotMeta;
-  staleMemories?: number;
-  responseBytes: number;
+  userMcpJsonPath?: string;
+  projectMcpJsonPath?: string;
+  pushInitialBackoffMs?: number;
+  pushMaxBackoffMs?: number;
 }
 
 interface MountedRepoEntry {
@@ -42,6 +63,50 @@ interface WorkspaceTargetInfo {
   multiRepo: boolean;
   workspaceMatched: boolean;
 }
+
+interface PendingToolCall {
+  piToolName: string;
+  mcpToolName: string;
+  startedPerfMs: number;
+  startEpochMs: number;
+  autoPinnedRef: boolean;
+  codemodeNested: boolean;
+}
+
+const MCP_TOOL_PREFIX = `mcp__${TREEDB_SERVER_NAME}__`;
+
+const COMMIT_AWARE_TOOLS = new Set([
+  "search",
+  "search_code",
+  "find_symbol",
+  "phrase_search",
+  "code_graph",
+  "get_file_context",
+  "memory_recall",
+  "memory_pack",
+  "review_context",
+  "batch_query",
+]);
+
+const AUTO_REPO_TOOLS = new Set([
+  ...COMMIT_AWARE_TOOLS,
+  "search_github",
+  "list_github_open",
+  "get_github_thread",
+  "doc_graph",
+  "query_facts",
+  "memory_retain",
+  "memory_link",
+  "memory_graph",
+  "memory_handoff",
+  "memory_consolidate",
+  "memory_invalidate",
+  "register_turn",
+  "agent_lease",
+  "compute_lease",
+  "status",
+  "sync_now",
+]);
 
 function canonicalizePath(p: string | undefined): string {
   if (!p) return "";
@@ -108,64 +173,190 @@ function envFlagDisabled(envKey: string): boolean {
   return v === "0" || v === "false" || v === "no" || v === "off";
 }
 
-function formatCommitBanner(snapshot?: SnapshotMeta, dirty?: boolean): string {
-  if (!snapshot?.verified_commit) return "";
-  const shortSha = snapshot.verified_commit.slice(0, 12);
-  const overlayPart =
-    typeof snapshot.overlay_files === "number" && snapshot.overlay_files > 0
-      ? ` overlay=${snapshot.overlay_files} file(s)`
-      : "";
-  const dirtyPart = dirty ? " [working tree has uncommitted edits outside HEAD]" : "";
-  return `[verified_commit=${shortSha}${overlayPart}${dirtyPart}]\n`;
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function hasNonEmptyArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0;
 }
 
 /**
- * Factory for testing and custom wiring of the @snissn/pi-treedb extension.
+ * Derives a deterministic, URL-safe default TreeDB agent_id (`pi-<repo>-<sid8>`)
+ * from the persistent Pi session UUID and workspace repo name.
+ */
+export function deriveDefaultAgentId(
+  sessionId: string,
+  repoSlug?: string,
+  fallbackPath?: string,
+): string {
+  const rawRepo =
+    repoSlug?.split("/").filter(Boolean).pop() ||
+    (fallbackPath ? basename(fallbackPath) : "") ||
+    "workspace";
+  const cleanRepo =
+    rawRepo
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "ws";
+  const sid8 =
+    sessionId
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .slice(0, 8)
+      .toLowerCase() || String(process.pid);
+  return `pi-${cleanRepo}-${sid8}`;
+}
+
+function resolveSessionId(ctx?: Partial<ExtensionContext>): string {
+  try {
+    const sid = ctx?.sessionManager?.getSessionId?.();
+    if (typeof sid === "string" && sid.trim()) {
+      return sid.trim();
+    }
+  } catch {
+    // Fallback below if sessionManager is absent in a mock harness.
+  }
+  return `pi-${process.pid}`;
+}
+
+function formatModelLabel(ctx?: Partial<ExtensionContext>): string | undefined {
+  const model = ctx?.model as { provider?: string; id?: string } | undefined;
+  if (!model?.id) return undefined;
+  return model.provider ? `${model.provider}/${model.id}` : model.id;
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (
+      item &&
+      typeof item === "object" &&
+      (item as Record<string, unknown>).type === "text" &&
+      typeof (item as Record<string, unknown>).text === "string"
+    ) {
+      parts.push((item as Record<string, unknown>).text as string);
+    }
+  }
+  return parts.join("\n");
+}
+
+function tryParseObject(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Non-JSON text output.
+  }
+  return undefined;
+}
+
+function emitOutput(
+  ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+  text: string,
+  level: "info" | "warning" | "error" = "info",
+): void {
+  if (ctx.hasUI) {
+    ctx.ui.notify(text, level);
+  } else if (level === "error") {
+    process.stderr.write(`${text}\n`);
+  } else {
+    process.stdout.write(`${text}\n`);
+  }
+}
+
+function formatInboxReport(parsed?: Record<string, unknown>, rawText?: string): string {
+  if (!parsed) return rawText || "No messages.";
+  const messages = Array.isArray(parsed.messages)
+    ? (parsed.messages as AgentMessageRecord[])
+    : [];
+  if (messages.length === 0) {
+    return "TreeDB Inbox: no unread messages.";
+  }
+  const lines = [`TreeDB Inbox (${messages.length} message${messages.length === 1 ? "" : "s"}):`];
+  for (const m of messages) {
+    const prio = (m.priority || "normal").toUpperCase();
+    const subj = m.subject ? ` "${m.subject}"` : "";
+    const repo = m.repo ? ` [${m.repo}]` : "";
+    const preview = (m.body ?? "").replace(/\s+/g, " ").trim().slice(0, 140);
+    lines.push(`- [${prio}] ${m.from_agent_id || "?"}${subj}${repo} (${m.id}): ${preview}`);
+  }
+  return lines.join("\n");
+}
+
+function formatPeersReport(parsed?: Record<string, unknown>, rawText?: string): string {
+  if (!parsed) return rawText || "No peer activity.";
+  const agents = Array.isArray(parsed.agents)
+    ? (parsed.agents as Array<Record<string, unknown>>)
+    : [];
+  const activeLeases = Array.isArray(parsed.active_leases)
+    ? (parsed.active_leases as Array<Record<string, unknown>>)
+    : [];
+  const lines: string[] = [
+    `TreeDB Peers (${agents.length} agent${agents.length === 1 ? "" : "s"}, ${activeLeases.length} active lease${activeLeases.length === 1 ? "" : "s"}):`,
+  ];
+  if (agents.length === 0) {
+    lines.push("  (no active peer agents)");
+  } else {
+    for (const a of agents) {
+      const id = String(a.agent_id ?? "unknown");
+      const status = String(a.status ?? a.state ?? "online");
+      const repo = a.repo ? ` repo=${String(a.repo)}` : "";
+      const branch = a.branch ? ` branch=${String(a.branch)}` : "";
+      const client = a.client ? ` client=${String(a.client)}` : "";
+      const work = a.current_work || a.summary ? ` — ${String(a.current_work || a.summary).slice(0, 100)}` : "";
+      lines.push(`- ${id} [${status}]${client}${repo}${branch}${work}`);
+    }
+  }
+  if (activeLeases.length > 0) {
+    lines.push("Active Leases:");
+    for (const l of activeLeases) {
+      lines.push(
+        `- ${String(l.resource ?? l.lease_id ?? "lease")} by ${String(l.agent_id ?? "?")} (${String(l.repo ?? "*")})`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Factory for the `@snissn/pi-treedb` v0.3.0 Pi 1.9.0 native-MCP + live SSE
+ * coordination companion extension.
  */
 export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
   return function piTreedb(pi: ExtensionAPI): void {
     const telemetry = opts.telemetry ?? new SessionTelemetry();
     const memoryCache = new FirstTurnMemoryCache();
     const gitResolver = opts.gitResolver ?? resolveGitContext;
+    const piHost = hostname();
 
     let managedClient: TreeDBClient | undefined = opts.client;
     let resolvedConfigKey: string | undefined;
+    let discoveredMcp: DiscoveredMcpConfig | undefined;
+    let selfRegistered = false;
+    let warnedMismatchKey: string | undefined;
+
     let mountedReposLoaded = false;
     let mountedRepos: MountedRepoEntry[] = [];
     let mountedReposInFlight: Promise<void> | undefined;
+
+    let activeSessionId = `pi-${process.pid}`;
+    let activeAgentId = process.env.TREEDB_AGENT_ID?.trim() || `pi-workspace-${process.pid}`;
     let lastPresenceClient: TreeDBClient | undefined;
     let lastPresenceRepo: string | undefined;
-    const piAgentID = process.env.TREEDB_AGENT_ID?.trim() || `pi-${hostname()}-${process.pid}`;
-    const piSessionID = `pi-${process.pid}`;
-    const piHost = hostname();
+    let lastPresenceBranch: string | undefined;
+    let lastPresenceModel: string | undefined;
+    let lastUiContext: ExtensionContext | undefined;
 
-    const isAutoPresence = (): boolean => !envFlagDisabled("TREEDB_PI_AUTO_PRESENCE");
+    let pushBridge: TreeDBPushBridge | undefined;
+    const pendingToolCalls = new Map<string, PendingToolCall>();
 
-    const emitTurnPresence = async (
-      client: TreeDBClient | undefined,
-      status: "working" | "idle",
-      repo?: string,
-    ): Promise<void> => {
-      if (!client || !isAutoPresence()) return;
-      try {
-        await client.callTool(
-          "agent_activity",
-          {
-            agent_id: piAgentID,
-            session_id: piSessionID,
-            host: piHost,
-            client: "pi",
-            heartbeat: true,
-            status,
-            ...(repo ? { repo } : {}),
-          },
-          AbortSignal.timeout(1500),
-        );
-      } catch {
-        // Presence updates are best-effort and must never fail an agent turn.
-      }
-    };
-
+    // Register CLI flags
     pi.registerFlag("treedb-url", {
       description: "Streamable HTTP URL for treedb-repo-mcp (e.g. http://127.0.0.1:7337/mcp)",
       type: "string",
@@ -184,7 +375,12 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       default: false,
     });
     pi.registerFlag("treedb-no-auto-memory", {
-      description: "Disable automatic first-turn TreeDB memory recall in before_agent_start",
+      description: "Disable automatic first-turn TreeDB memory_pack recall in before_agent_start",
+      type: "boolean",
+      default: false,
+    });
+    pi.registerFlag("treedb-no-push", {
+      description: "Disable live zero-token SSE push coordination bridge",
       type: "boolean",
       default: false,
     });
@@ -201,18 +397,74 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       return !envFlagDisabled("TREEDB_PI_AUTO_MEMORY");
     };
 
-    const getClient = (cwd: string, git?: GitWorkspaceContext): TreeDBClient => {
-      if (opts.client) return opts.client;
+    const isPushEnabled = (): boolean => {
+      if (opts.enablePush !== undefined) return opts.enablePush;
+      if (pi.getFlag("treedb-no-push") === true) return false;
+      return !envFlagDisabled("TREEDB_PI_PUSH");
+    };
+
+    const isAutoPresence = (): boolean => !envFlagDisabled("TREEDB_PI_AUTO_PRESENCE");
+
+    const refreshIdentity = (ctx?: Partial<ExtensionContext>, git?: GitWorkspaceContext): void => {
+      activeSessionId = resolveSessionId(ctx);
+      const envAgent = process.env.TREEDB_AGENT_ID?.trim();
+      activeAgentId = envAgent || deriveDefaultAgentId(activeSessionId, git?.repoSlug, git?.repoRoot || ctx?.cwd);
+      const modelLabel = formatModelLabel(ctx);
+      if (modelLabel) {
+        lastPresenceModel = modelLabel;
+      }
+      if (git?.branch) {
+        lastPresenceBranch = git.branch;
+      }
+    };
+
+    const resolveDiscovery = (
+      ctx: Partial<ExtensionContext>,
+      git?: GitWorkspaceContext,
+    ): DiscoveredMcpConfig => {
       const flagUrl = pi.getFlag("treedb-url");
       const flagConfig = pi.getFlag("treedb-config");
       const flagBin = pi.getFlag("treedb-bin");
-      const cfg: TransportConfig = resolveTransportConfig({
-        cwd,
+      const trusted = Boolean(ctx.isProjectTrusted?.());
+      const registeredServers = pi.getMcpServers?.();
+
+      const discovered = discoverMcpConfig({
+        cwd: ctx.cwd || process.cwd(),
         repoRoot: git?.repoRoot,
-        httpUrl: typeof flagUrl === "string" ? flagUrl : undefined,
-        configPath: typeof flagConfig === "string" ? flagConfig : undefined,
-        binaryPath: typeof flagBin === "string" ? flagBin : undefined,
+        isProjectTrusted: trusted,
+        flagUrl: typeof flagUrl === "string" ? flagUrl : undefined,
+        flagConfig: typeof flagConfig === "string" ? flagConfig : undefined,
+        flagBin: typeof flagBin === "string" ? flagBin : undefined,
+        userMcpJsonPath: opts.userMcpJsonPath,
+        projectMcpJsonPath: opts.projectMcpJsonPath,
+        registeredServers,
+        selfRegistered,
       });
+      discoveredMcp = discovered;
+      return discovered;
+    };
+
+    /**
+     * Returns an internal `TreeDBClient` strictly for extension background operations
+     * (first-turn `memory_pack`, presence heartbeats, slash commands, HTTP `list_repos`).
+     *
+     * To guarantee zero split-brain and avoid contending on a local TreeDB stdio file
+     * lock already held by Pi's native stdio MCP process, this returns `undefined` for
+     * unmanaged stdio transports unless an explicit `opts.client` was injected.
+     */
+    const getBackgroundClient = (
+      ctx: Partial<ExtensionContext>,
+      git?: GitWorkspaceContext,
+    ): TreeDBClient | undefined => {
+      if (opts.client) return opts.client;
+      const discovered = discoveredMcp ?? resolveDiscovery(ctx, git);
+      if (!discovered.enabled || !discovered.transport) return undefined;
+      if (discovered.transport.mode !== "http") {
+        // Never spawn a second local stdio subprocess when Pi owns the stdio server.
+        return undefined;
+      }
+
+      const cfg: TransportConfig = discovered.transport;
       const key = JSON.stringify(cfg);
       if (!managedClient || resolvedConfigKey !== key) {
         if (managedClient) {
@@ -228,10 +480,24 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     };
 
     const resolveWorkspaceTarget = async (
-      client: TreeDBClient,
+      client: TreeDBClient | undefined,
       git?: GitWorkspaceContext,
       signal?: AbortSignal,
     ): Promise<WorkspaceTargetInfo> => {
+      if (!client) {
+        // Stdio mode without a background HTTP client: infer single vs multi-repo cleanly
+        // without spawning a duplicate stdio subprocess.
+        const cfg = discoveredMcp?.transport;
+        const hasMultiConfig = Boolean(
+          cfg?.configPath || cfg?.extraArgs?.some((a) => a === "--config" || a.startsWith("--config=")),
+        );
+        return {
+          matchedRepoName: git?.repoSlug,
+          multiRepo: hasMultiConfig,
+          workspaceMatched: Boolean(git?.repoRoot),
+        };
+      }
+
       if (!mountedReposLoaded) {
         if (!mountedReposInFlight) {
           const reqClient = client;
@@ -245,7 +511,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
               }
             })
             .catch(() => {
-              // Keep any previously loaded state; remain retryable if not yet loaded.
+              // Keep retryable on transient failure.
             })
             .finally(() => {
               if (mountedReposInFlight === req) {
@@ -304,488 +570,376 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       return { multiRepo, workspaceMatched: false };
     };
 
-    async function invokeMcp(params: {
-      piToolName: string;
-      mcpToolName: string;
-      args: Record<string, unknown>;
-      ctx: Pick<ExtensionContext, "cwd">;
-      signal?: AbortSignal;
-      supportsRef?: boolean;
-      supportsSingleRepoAutoSelect?: boolean;
-      autoLinkCommit?: boolean;
-    }): Promise<{ content: Array<{ type: "text"; text: string }>; details: TreeDBToolDetails }> {
-      const git = await gitResolver(params.ctx.cwd);
-      const client = getClient(params.ctx.cwd, git);
-      const callArgs: Record<string, unknown> = { ...params.args };
+    const emitTurnPresence = async (
+      client: TreeDBClient | undefined,
+      status: "online" | "working" | "idle" | "offline",
+      repo?: string,
+      branch?: string,
+      modelLabel?: string,
+    ): Promise<void> => {
+      if (!client || !isAutoPresence()) return;
+      const summary = modelLabel ? `pi (${modelLabel})` : "pi session";
+      try {
+        await client.callTool(
+          "agent_activity",
+          {
+            agent_id: activeAgentId,
+            session_id: activeSessionId,
+            host: piHost,
+            client: "pi",
+            heartbeat: true,
+            status,
+            summary,
+            ...(repo ? { repo } : {}),
+            ...(branch ? { branch } : {}),
+          },
+          AbortSignal.timeout(1500),
+        );
+      } catch {
+        // Presence updates are best-effort and must never fail an agent turn.
+      }
+    };
 
-      const needsTargetInfo =
-        Boolean(params.supportsSingleRepoAutoSelect) ||
-        Boolean(params.supportsRef) ||
-        Boolean(params.autoLinkCommit);
-      const targetInfo: WorkspaceTargetInfo = needsTargetInfo
-        ? await resolveWorkspaceTarget(client, git, params.signal)
-        : { multiRepo: false, workspaceMatched: false };
+    const formatUiStatusText = (pushStatus?: PushBridgeStatus): string => {
+      if (discoveredMcp && !discoveredMcp.enabled) {
+        return "TreeDB: disabled";
+      }
+      const st = pushStatus ?? pushBridge?.getStatus();
+      if (!st) {
+        const mode = discoveredMcp?.transport?.mode === "http" ? "http" : "stdio";
+        return `TreeDB: ${mode}`;
+      }
+      const countSuffix = st.receivedCount > 0 ? ` (${st.receivedCount} push)` : "";
+      if (st.state === "connected") return `TreeDB: live${countSuffix}`;
+      if (st.state === "reconnecting") return `TreeDB: reconnecting${countSuffix}`;
+      if (st.state === "connecting") return "TreeDB: connecting";
+      return `TreeDB: http${countSuffix}`;
+    };
 
-      // Auto-select matching mounted repo (or TREEDB_MCP_REPO override) in multi-repo mode
-      // when caller omitted repo/repos.
-      if (
-        params.supportsSingleRepoAutoSelect &&
-        !callArgs.repo &&
-        !(Array.isArray(callArgs.repos) && callArgs.repos.length > 0)
-      ) {
-        const envRepo = process.env.TREEDB_MCP_REPO?.trim();
-        if (envRepo) {
-          callArgs.repo = envRepo;
-        } else if (targetInfo.multiRepo && targetInfo.matchedRepoName) {
-          callArgs.repo = targetInfo.matchedRepoName;
+    const updateUiStatus = (ctx?: ExtensionContext, pushStatus?: PushBridgeStatus): void => {
+      const target = ctx ?? lastUiContext;
+      if (!target?.hasUI) return;
+      target.ui.setStatus?.("treedb", formatUiStatusText(pushStatus));
+    };
+
+    const stopPushBridge = async (): Promise<void> => {
+      if (!pushBridge) return;
+      const bridge = pushBridge;
+      pushBridge = undefined;
+      await bridge.stop();
+    };
+
+    const startPushBridge = (ctx: ExtensionContext, httpBaseUrl: string, headers?: Record<string, string>): void => {
+      const bridge = new TreeDBPushBridge({
+        httpBaseUrl,
+        agentId: activeAgentId,
+        sessionId: activeSessionId,
+        host: piHost,
+        headers,
+        initialBackoffMs: opts.pushInitialBackoffMs,
+        maxBackoffMs: opts.pushMaxBackoffMs,
+        onMessage: (msg, formatted, deliverAs) => {
+          pi.sendMessage?.(
+            {
+              customType: "treedb-push",
+              content: formatted,
+              display: true,
+              details: msg,
+            },
+            {
+              triggerTurn: true,
+              deliverAs,
+            },
+          );
+          const target = lastUiContext ?? ctx;
+          if (target?.hasUI) {
+            updateUiStatus(target, bridge.getStatus());
+            const preview = msg.subject || msg.body.replace(/\s+/g, " ").trim().slice(0, 80);
+            target.ui.notify(
+              `TreeDB push (${deliverAs}) from ${msg.from_agent_id}: ${preview}`,
+              deliverAs === "steer" ? "warning" : "info",
+            );
+          }
+        },
+        onStateChange: (status) => {
+          updateUiStatus(lastUiContext ?? ctx, status);
+        },
+      });
+      pushBridge = bridge;
+      bridge.start();
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. Session Start: Native MCP Registration (Zero Split-Brain) + Live SSE
+    // -----------------------------------------------------------------------
+    pi.on("session_start", async (event, ctx) => {
+      lastUiContext = ctx;
+      if (event.reason && event.reason !== "startup") {
+        memoryCache.invalidate();
+      }
+      await stopPushBridge();
+
+      const git = await gitResolver(ctx.cwd);
+      refreshIdentity(ctx, git);
+      const discovered = resolveDiscovery(ctx, git);
+
+      if (discovered.shouldRegister && discovered.serverConfig) {
+        try {
+          pi.registerMcpServer?.(TREEDB_SERVER_NAME, discovered.serverConfig);
+          selfRegistered = true;
+        } catch {
+          // Non-fatal if running on an older harness or another MCP extension took over.
+        }
+      } else if (discovered.configuredInFile && selfRegistered) {
+        try {
+          pi.unregisterMcpServer?.(TREEDB_SERVER_NAME);
+        } catch {
+          // ignore
+        }
+        selfRegistered = false;
+      }
+
+      if (discovered.urlMismatchWarning && warnedMismatchKey !== discovered.urlMismatchWarning) {
+        warnedMismatchKey = discovered.urlMismatchWarning;
+        if (ctx.hasUI) {
+          ctx.ui.notify(discovered.urlMismatchWarning, "warning");
         }
       }
 
-      const targetingWorkspace = isTargetingWorkspaceRepo(callArgs, targetInfo);
+      const client = getBackgroundClient(ctx, git);
+      const envRepo = process.env.TREEDB_MCP_REPO?.trim();
+      let targetRepo = envRepo || git?.repoSlug;
+      if (client) {
+        const targetInfo = await resolveWorkspaceTarget(client, git, AbortSignal.timeout(1500));
+        targetRepo = envRepo || targetInfo.matchedRepoName || targetRepo;
+      }
+      lastPresenceClient = client;
+      lastPresenceRepo = targetRepo;
+      lastPresenceBranch = git?.branch;
+      lastPresenceModel = formatModelLabel(ctx);
 
-      // Automatic HEAD commit pinning (explicit ref="" opts out cleanly).
-      // Only pin when targeting the current workspace repo and the tool/source supports ref.
+      void emitTurnPresence(client, "online", targetRepo, git?.branch, lastPresenceModel);
+
+      // Start zero-token live SSE push bridge when HTTP base URL is available.
+      const httpBaseUrl =
+        discovered.httpBaseUrl ??
+        (opts.client?.getTransportConfig().mode === "http"
+          ? deriveHttpBaseUrl(opts.client.getTransportConfig().httpUrl)
+          : undefined);
+      const httpHeaders =
+        discovered.transport?.mode === "http"
+          ? discovered.transport.headers
+          : opts.client?.getTransportConfig().headers;
+
+      if (isPushEnabled() && discovered.enabled !== false && httpBaseUrl) {
+        startPushBridge(ctx, httpBaseUrl, httpHeaders);
+      }
+      updateUiStatus(ctx);
+    });
+
+    // -----------------------------------------------------------------------
+    // 2. Mutable tool_call Middleware for mcp__treedb__* (direct + codemode)
+    // -----------------------------------------------------------------------
+    pi.on("tool_call", async (event, ctx) => {
+      if (!event.toolName.startsWith(MCP_TOOL_PREFIX)) return undefined;
+      if (!event.input || typeof event.input !== "object") return undefined;
+
+      const mcpToolName = event.toolName.slice(MCP_TOOL_PREFIX.length);
+      const input = event.input as Record<string, unknown>;
+
+      const needsGit =
+        COMMIT_AWARE_TOOLS.has(mcpToolName) ||
+        AUTO_REPO_TOOLS.has(mcpToolName) ||
+        mcpToolName === "memory_retain" ||
+        mcpToolName === "register_turn";
+
+      const git = needsGit ? await gitResolver(ctx.cwd) : undefined;
+      refreshIdentity(ctx, git);
+
+      const client = getBackgroundClient(ctx, git);
+
+      // Normalize symbol lang aliases ("ts" -> "typescript", "js" -> "javascript").
+      if (mcpToolName === "find_symbol" && typeof input.lang === "string") {
+        const normalized = normalizeSymbolLang(input.lang);
+        if (normalized) {
+          input.lang = normalized;
+        }
+      }
+
+      const needsTargetInfo =
+        AUTO_REPO_TOOLS.has(mcpToolName) ||
+        COMMIT_AWARE_TOOLS.has(mcpToolName) ||
+        mcpToolName === "memory_retain";
+
+      const targetInfo: WorkspaceTargetInfo = needsTargetInfo
+        ? await resolveWorkspaceTarget(client, git, AbortSignal.timeout(1500))
+        : { multiRepo: false, workspaceMatched: false };
+
+      // Auto-select workspace repo in multi-repo mode (or TREEDB_MCP_REPO override).
+      if (
+        AUTO_REPO_TOOLS.has(mcpToolName) &&
+        !hasNonEmptyString(input.repo) &&
+        !hasNonEmptyArray(input.repos)
+      ) {
+        const envRepo = process.env.TREEDB_MCP_REPO?.trim();
+        if (envRepo) {
+          input.repo = envRepo;
+        } else if (targetInfo.multiRepo && targetInfo.matchedRepoName) {
+          input.repo = targetInfo.matchedRepoName;
+        }
+      }
+
+      const targetingWorkspace = isTargetingWorkspaceRepo(input, targetInfo);
+
+      // Auto-pin HEAD ref on commit-aware tools (explicit ref="" opts out cleanly).
       let autoPinnedRef = false;
-      if (params.supportsRef) {
-        if (callArgs.ref === "") {
-          delete callArgs.ref;
+      if (COMMIT_AWARE_TOOLS.has(mcpToolName)) {
+        if (input.ref === "") {
+          delete input.ref;
         } else if (
-          callArgs.ref === undefined &&
+          input.ref === undefined &&
           isAutoPinRef() &&
           git?.headSha &&
           targetingWorkspace &&
-          allowsAutoRefForCall(params.mcpToolName, callArgs)
+          allowsAutoRefForCall(mcpToolName, input)
         ) {
-          callArgs.ref = git.headSha;
+          input.ref = git.headSha;
           autoPinnedRef = true;
         }
       }
 
+      // Auto-link linked_commit_sha on memory_retain for workspace memories with paths/symbols.
       if (
-        params.autoLinkCommit &&
-        !callArgs.linked_commit_sha &&
+        mcpToolName === "memory_retain" &&
+        !hasNonEmptyString(input.linked_commit_sha) &&
         git?.headSha &&
         targetingWorkspace &&
-        ((Array.isArray(callArgs.linked_paths) && callArgs.linked_paths.length > 0) ||
-          (Array.isArray(callArgs.linked_symbols) && callArgs.linked_symbols.length > 0))
+        (hasNonEmptyArray(input.linked_paths) || hasNonEmptyArray(input.linked_symbols))
       ) {
-        callArgs.linked_commit_sha = git.headSha;
+        input.linked_commit_sha = git.headSha;
       }
 
-      return telemetry.traceToolCall(params.piToolName, params.mcpToolName, autoPinnedRef, async () => {
-        const res = await client.callTool(params.mcpToolName, callArgs, params.signal);
-        if (res.isError) {
-          throw new Error(res.text || `treedb-repo-mcp ${params.mcpToolName} failed`);
+      // Auto-inject persistent agent_id and real Pi session UUID into coordination tools.
+      if (mcpToolName === "register_turn") {
+        if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
+        if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+        if (!hasNonEmptyString(input.host)) input.host = piHost;
+        if (!hasNonEmptyString(input.branch) && git?.branch) input.branch = git.branch;
+        if (!hasNonEmptyString(input.head_sha) && git?.headSha) input.head_sha = git.headSha;
+      } else if (mcpToolName === "agent_activity") {
+        if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
+        if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+        if (!hasNonEmptyString(input.host)) input.host = piHost;
+        if (input.heartbeat === true && !hasNonEmptyString(input.client)) {
+          input.client = "pi";
         }
+      } else if (mcpToolName === "agent_message") {
+        const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+        const isSend = action === "send" || (!action && typeof input.body === "string");
+        if (isSend) {
+          if (!hasNonEmptyString(input.from_agent_id) && !hasNonEmptyString(input.from)) {
+            input.from_agent_id = activeAgentId;
+          }
+        } else if (!hasNonEmptyString(input.agent_id)) {
+          input.agent_id = activeAgentId;
+        }
+        if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+      } else if (mcpToolName === "agent_lease") {
+        if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
+        if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+        if (!hasNonEmptyString(input.host)) input.host = piHost;
+      } else if (mcpToolName === "compute_lease") {
+        if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
+        if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+      }
 
-        const banner = formatCommitBanner(res.snapshot, git?.isDirty);
-        const text = `${banner}${res.text}`;
-        const details: TreeDBToolDetails = {
-          mcpTool: params.mcpToolName,
-          autoPinnedRef,
-          workingTreeDirty: git?.isDirty,
-          snapshot: res.snapshot,
-          staleMemories: res.staleMemories,
-          responseBytes: res.responseBytes,
-        };
+      // Prune stale pending entries (> 5 min) in case an earlier call was abandoned.
+      const nowPerf = performance.now();
+      if (pendingToolCalls.size > 64) {
+        for (const [id, rec] of pendingToolCalls.entries()) {
+          if (nowPerf - rec.startedPerfMs > 300_000) {
+            pendingToolCalls.delete(id);
+          }
+        }
+      }
 
-        return {
-          result: {
-            content: [{ type: "text" as const, text }],
-            details,
-          },
-          responseBytes: res.responseBytes,
-          verifiedCommit: res.snapshot?.verified_commit,
-          baseCommit: res.snapshot?.base_commit,
-          overlayFiles: res.snapshot?.overlay_files,
-          drift: res.snapshot?.drift,
-          staleMemories: res.staleMemories,
-          isError: false,
-        };
+      pendingToolCalls.set(event.toolCallId, {
+        piToolName: event.toolName,
+        mcpToolName,
+        startedPerfMs: nowPerf,
+        startEpochMs: Date.now(),
+        autoPinnedRef,
+        codemodeNested: Boolean(event.parentToolCallId),
       });
-    }
 
-    // 1. Unified search (defaults to compact passage mode + auto HEAD pinning)
-    pi.registerTool({
-      name: "treedb_search",
-      label: "TreeDB Search",
-      description:
-        "Commit-pinned search across repository code/docs and GitHub issues/PRs via TreeDB BM25F/hybrid search. Automatically pins ref to git HEAD and defaults to compact passage mode to save context tokens.",
-      promptSnippet:
-        "treedb_search: Commit-pinned BM25F/hybrid search over repo code, docs, and GitHub issues/PRs (auto-pins git HEAD).",
-      promptGuidelines: [
-        "Prefer treedb_find_symbol for locating function/type definitions, treedb_code_graph for callers/callees/blast_radius/call_path, and treedb_search (passage mode) before reading full files.",
-        "Scope active issue/incident debugging handoffs via treedb_memory_handoff -> treedb_memory_pack using the current branch or namespace=\"incident:<id>\" when compacting context or handing off.",
-        "Pass ref=\"\" only if you explicitly want unpinned index search; otherwise HEAD is verified automatically.",
-      ],
-      executionMode: "parallel",
-      parameters: Type.Object({
-        query: Type.String({ description: "Search query text (supports pipe OR terms like 'atomic|cas|fence')." }),
-        repo: Type.Optional(Type.String({ description: "Target repository name in multi-repo mode." })),
-        repos: Type.Optional(Type.Array(Type.String(), { description: "Optional list of repositories for fan-out search." })),
-        ref: Type.Optional(Type.String({ description: "Git commit SHA/branch/tag (auto-pinned to HEAD if omitted; pass empty string to disable)." })),
-        sources: Type.Optional(
-          Type.Array(
-            Type.Union([
-              Type.Literal("repo"),
-              Type.Literal("issues"),
-              Type.Literal("prs"),
-              Type.Literal("comments"),
-            ]),
-            { description: "Optional source filter: repo, issues, prs, comments." },
-          ),
-        ),
-        mode: Type.Optional(Type.Union([Type.Literal("lexical"), Type.Literal("hybrid"), Type.Literal("vector")])),
-        response_mode: Type.Optional(Type.Union([Type.Literal("compact"), Type.Literal("passage"), Type.Literal("chunk")])),
-        max_passage_runes: Type.Optional(Type.Integer({ minimum: 100, maximum: 4000 })),
-        exclude_bots: Type.Optional(Type.Boolean()),
-        top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_search",
-          mcpToolName: "search",
-          args: {
-            ...params,
-            response_mode: params.response_mode ?? "passage",
-          },
-          ctx,
-          signal,
-          supportsRef: true,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
+      return undefined;
     });
 
-    // 2. Pure-Go AST symbol lookup
-    pi.registerTool({
-      name: "treedb_find_symbol",
-      label: "TreeDB Find Symbol",
-      description:
-        "Pure-Go AST symbol-definition lookup (Go, C, C++, Rust, Python, TypeScript, JavaScript, Java) ranking true definitions above prototypes and tests, commit-pinned to git HEAD.",
-      promptSnippet: "treedb_find_symbol: Fast commit-pinned AST symbol-definition lookup.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        name: Type.String({ description: "Exact or partial symbol name (function, struct, class, method, etc.)." }),
-        repo: Type.Optional(Type.String()),
-        repos: Type.Optional(Type.Array(Type.String())),
-        ref: Type.Optional(Type.String()),
-        kind: Type.Optional(Type.String({ description: "Optional symbol kind filter (func, method, type, struct, class)." })),
-        lang: Type.Optional(Type.String({ description: "Optional language filter (go, c, cpp, rust, python, typescript, javascript, java)." })),
-        top_dir: Type.Optional(Type.String()),
-        defs_only: Type.Optional(Type.Boolean()),
-        top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_find_symbol",
-          mcpToolName: "find_symbol",
-          args: {
-            ...params,
-            lang: normalizeSymbolLang(params.lang),
-            defs_only: params.defs_only ?? true,
-          },
-          ctx,
-          signal,
-          supportsRef: true,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
+    // -----------------------------------------------------------------------
+    // 3. tool_result Middleware: SessionTelemetry + pi-otel OTel Spans
+    // -----------------------------------------------------------------------
+    pi.on("tool_result", (event) => {
+      if (!event.toolName.startsWith(MCP_TOOL_PREFIX)) return undefined;
+      const mcpToolName = event.toolName.slice(MCP_TOOL_PREFIX.length);
+      const pending = pendingToolCalls.get(event.toolCallId);
+      if (pending) {
+        pendingToolCalls.delete(event.toolCallId);
+      }
+
+      const endEpochMs = Date.now();
+      const latencyMs = pending ? Math.max(0, performance.now() - pending.startedPerfMs) : 0;
+      const text = extractTextFromContent(event.content);
+      const responseBytes = Buffer.byteLength(text, "utf8");
+
+      let parsed: Record<string, unknown> | undefined;
+      const structured = (event as { structuredContent?: unknown }).structuredContent;
+      if (structured && typeof structured === "object" && !Array.isArray(structured)) {
+        parsed = structured as Record<string, unknown>;
+      } else if (!event.isError) {
+        parsed = tryParseObject(text);
+      }
+
+      const snapshot: SnapshotMeta | undefined = extractSnapshotMeta(parsed);
+      const staleMemories = countStaleMemories(parsed);
+
+      telemetry.recordCompletedToolCall({
+        piToolName: event.toolName,
+        mcpToolName,
+        latencyMs,
+        responseBytes,
+        autoPinnedRef: pending?.autoPinnedRef ?? false,
+        codemodeNested: pending?.codemodeNested ?? Boolean(event.parentToolCallId),
+        verifiedCommit: snapshot?.verified_commit,
+        baseCommit: snapshot?.base_commit,
+        overlayFiles: snapshot?.overlay_files,
+        drift: snapshot?.drift,
+        staleMemories,
+        isError: Boolean(event.isError),
+        errorMessage: event.isError ? text.slice(0, 300) : undefined,
+        startTimeMs: pending?.startEpochMs,
+        endTimeMs: endEpochMs,
+      });
+
+      return undefined;
     });
 
-    // 3. Exact phrase / proximity search
-    pi.registerTool({
-      name: "treedb_phrase_search",
-      label: "TreeDB Phrase Search",
-      description:
-        "Native Block-Max WAND exact phrase and proximity (slop) search over code, docs, or GitHub discussions, commit-pinned to git HEAD.",
-      promptSnippet: "treedb_phrase_search: Commit-pinned exact phrase and proximity search.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        phrase: Type.String({ description: "Exact phrase to match." }),
-        repo: Type.Optional(Type.String()),
-        repos: Type.Optional(Type.Array(Type.String())),
-        ref: Type.Optional(Type.String()),
-        slop: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 })),
-        collection: Type.Optional(Type.Union([Type.Literal("repo"), Type.Literal("gh_items"), Type.Literal("gh_comments")])),
-        top_dir: Type.Optional(Type.String()),
-        ext: Type.Optional(Type.String()),
-        top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_phrase_search",
-          mcpToolName: "phrase_search",
-          args: params,
-          ctx,
-          signal,
-          supportsRef: true,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
-    });
-
-    // 4. Commit-exact file context retrieval
-    pi.registerTool({
-      name: "treedb_file_context",
-      label: "TreeDB File Context",
-      description:
-        "Fetch targeted line ranges or chunk windows from a file at the exact verified git ref (HEAD by default) without reading the entire file.",
-      promptSnippet: "treedb_file_context: Targeted commit-pinned file line-range / chunk reader.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        path: Type.String({ description: "Repository-relative file path." }),
-        repo: Type.Optional(Type.String()),
-        ref: Type.Optional(Type.String()),
-        start_line: Type.Optional(Type.Integer({ minimum: 1 })),
-        end_line: Type.Optional(Type.Integer({ minimum: 1 })),
-        chunk_ordinal: Type.Optional(Type.Integer({ minimum: 0 })),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_file_context",
-          mcpToolName: "get_file_context",
-          args: params,
-          ctx,
-          signal,
-          supportsRef: true,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
-    });
-
-    // 5. Code-linked memory recall
-    pi.registerTool({
-      name: "treedb_memory_recall",
-      label: "TreeDB Memory Recall",
-      description:
-        "Recall code-linked agent memories from TreeDB with automatic git drift detection against HEAD/ref.",
-      promptSnippet: "treedb_memory_recall: Recall persistent code-linked memories with automatic stale-code warnings.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        query: Type.Optional(Type.String({ description: "Optional BM25F search query." })),
-        repo: Type.Optional(Type.String()),
-        repos: Type.Optional(Type.Array(Type.String())),
-        ref: Type.Optional(Type.String()),
-        namespace: Type.Optional(Type.String()),
-        kind: Type.Optional(
-          Type.Union([
-            Type.Literal("fact"),
-            Type.Literal("decision"),
-            Type.Literal("gotcha"),
-            Type.Literal("preference"),
-            Type.Literal("procedure"),
-          ]),
-        ),
-        tag: Type.Optional(Type.String()),
-        linked_path: Type.Optional(Type.String()),
-        top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-        include_inactive: Type.Optional(Type.Boolean()),
-        include_expired: Type.Optional(Type.Boolean()),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_memory_recall",
-          mcpToolName: "memory_recall",
-          args: params,
-          ctx,
-          signal,
-          supportsRef: true,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
-    });
-
-    // 6. Code-linked memory retain
-    pi.registerTool({
-      name: "treedb_memory_retain",
-      label: "TreeDB Memory Retain",
-      description:
-        "Persist a durable, code-linked agent memory in TreeDB (enforces fail-closed secret scanning and immutable supersedes_id versioning).",
-      promptSnippet: "treedb_memory_retain: Persist durable architectural decisions, gotchas, or procedures linked to files/symbols.",
-      parameters: Type.Object({
-        body: Type.String({ description: "Concise memory content (never include secrets/tokens)." }),
-        repo: Type.Optional(Type.String()),
-        namespace: Type.Optional(Type.String()),
-        kind: Type.Optional(
-          Type.Union([
-            Type.Literal("fact"),
-            Type.Literal("decision"),
-            Type.Literal("gotcha"),
-            Type.Literal("preference"),
-            Type.Literal("procedure"),
-          ]),
-        ),
-        title: Type.Optional(Type.String()),
-        tags: Type.Optional(Type.Array(Type.String())),
-        linked_paths: Type.Optional(Type.Array(Type.String())),
-        linked_symbols: Type.Optional(Type.Array(Type.String())),
-        linked_commit_sha: Type.Optional(Type.String()),
-        ttl_seconds: Type.Optional(Type.Integer({ minimum: 0 })),
-        supersedes_id: Type.Optional(Type.String()),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_memory_retain",
-          mcpToolName: "memory_retain",
-          args: params,
-          ctx,
-          signal,
-          supportsSingleRepoAutoSelect: true,
-          autoLinkCommit: true,
-        });
-      },
-    });
-
-    // 7. Code-linked memory invalidate
-    pi.registerTool({
-      name: "treedb_memory_invalidate",
-      label: "TreeDB Memory Invalidate",
-      description: "Soft-invalidate an outdated or superseded TreeDB agent memory.",
-      promptSnippet: "treedb_memory_invalidate: Mark an outdated TreeDB memory inactive.",
-      parameters: Type.Object({
-        id: Type.String({ description: "Memory ID to invalidate." }),
-        repo: Type.Optional(Type.String()),
-        reason: Type.Optional(Type.String()),
-        superseded_by: Type.Optional(Type.String()),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_memory_invalidate",
-          mcpToolName: "memory_invalidate",
-          args: params,
-          ctx,
-          signal,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
-    });
-
-    // 8. AST call-graph & blast-radius traversal
-    pi.registerTool({
-      name: "treedb_code_graph",
-      label: "TreeDB Code Graph",
-      description:
-        "AST call-graph traversal (summary, callers, callees, blast_radius, call_path) backed by TreeDB with automatic HEAD commit pinning.",
-      promptSnippet:
-        "treedb_code_graph: Sub-millisecond commit-pinned AST callers, callees, blast_radius, and call_path traversal.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        symbol: Type.String({ description: "Source symbol name." }),
-        mode: Type.Union([
-          Type.Literal("summary"),
-          Type.Literal("callers"),
-          Type.Literal("callees"),
-          Type.Literal("blast_radius"),
-          Type.Literal("call_path"),
-        ]),
-        target: Type.Optional(Type.String({ description: "Target symbol name (required for call_path)." })),
-        depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 6 })),
-        include_tests: Type.Optional(Type.Boolean()),
-        top_k: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
-        repo: Type.Optional(Type.String()),
-        ref: Type.Optional(Type.String()),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_code_graph",
-          mcpToolName: "code_graph",
-          args: params,
-          ctx,
-          signal,
-          supportsRef: true,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
-    });
-
-    // 9. Token-budgeted cold-start / post-compaction memory pack
-    pi.registerTool({
-      name: "treedb_memory_pack",
-      label: "TreeDB Memory Pack",
-      description:
-        "Recall active branch or incident-scoped handoff plus top hybrid memories and 1-hop graph context inside a strict token budget.",
-      promptSnippet:
-        "treedb_memory_pack: Token-budgeted recall of active scoped handoff and code-linked memories.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        query: Type.String({ description: "Concise task topic or error signature." }),
-        repo: Type.Optional(Type.String()),
-        namespace: Type.Optional(Type.String({ description: "Optional scope (e.g. incident:<id>)." })),
-        branch: Type.Optional(Type.String({ description: "Branch or scoped handoff key." })),
-        max_tokens: Type.Optional(Type.Integer({ minimum: 100, maximum: 8000 })),
-        ref: Type.Optional(Type.String()),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_memory_pack",
-          mcpToolName: "memory_pack",
-          args: params,
-          ctx,
-          signal,
-          supportsRef: true,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
-    });
-
-    // 10. Scoped branch/incident session handoff
-    pi.registerTool({
-      name: "treedb_memory_handoff",
-      label: "TreeDB Memory Handoff",
-      description:
-        "Persist a compact, scoped working-memory handoff for the current branch or incident namespace before compacting context or ending a session.",
-      promptSnippet:
-        "treedb_memory_handoff: Save a scoped branch/incident handoff for fresh-context continuation.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        summary: Type.String({ description: "Concise verified status, suspect files/symbols, and key evidence." }),
-        repo: Type.Optional(Type.String()),
-        namespace: Type.Optional(Type.String({ description: "Optional scope (e.g. incident:<id>)." })),
-        branch: Type.Optional(Type.String({ description: "Branch or incident handoff key." })),
-        completed: Type.Optional(Type.Array(Type.String())),
-        next_steps: Type.Optional(Type.Array(Type.String())),
-        linked_paths: Type.Optional(Type.Array(Type.String())),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_memory_handoff",
-          mcpToolName: "memory_handoff",
-          args: params,
-          ctx,
-          signal,
-          supportsSingleRepoAutoSelect: true,
-        });
-      },
-    });
-
-    // 11. Freshness & health status
-    pi.registerTool({
-      name: "treedb_status",
-      label: "TreeDB Status",
-      description:
-        "Inspect repository HEAD vs indexed commit lag, watcher health, mounted repos, and TreeDB storage counters.",
-      promptSnippet: "treedb_status: Inspect TreeDB index freshness, commit lag, and multi-repo health.",
-      executionMode: "parallel",
-      parameters: Type.Object({
-        repo: Type.Optional(Type.String()),
-      }),
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-        return invokeMcp({
-          piToolName: "treedb_status",
-          mcpToolName: "status",
-          args: params,
-          ctx,
-          signal,
-        });
-      },
-    });
-
-    // Prompt-cache-safe first-turn memory recall + active turn presence hook
+    // -----------------------------------------------------------------------
+    // 4. Prompt-Cache-Safe First-Turn memory_pack + Active Turn Presence
+    // -----------------------------------------------------------------------
     pi.on("before_agent_start", async (event, ctx) => {
-      // Fast-path: reuse cached block on subsequent turns with zero git/MCP subprocess overhead.
+      lastUiContext = ctx;
+      const modelLabel = formatModelLabel(ctx) ?? lastPresenceModel;
+      if (modelLabel) lastPresenceModel = modelLabel;
+
+      // Fast-path: reuse cached block on subsequent turns with zero git/MCP overhead.
       if (memoryCache.isLoaded()) {
-        void emitTurnPresence(lastPresenceClient, "working", lastPresenceRepo);
+        void emitTurnPresence(
+          lastPresenceClient,
+          "working",
+          lastPresenceRepo,
+          lastPresenceBranch,
+          lastPresenceModel,
+        );
         if (!isAutoMemoryRecall()) return undefined;
         const cached = memoryCache.getCached();
         if (!cached) return undefined;
@@ -794,20 +948,22 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       const hookSignal = AbortSignal.timeout(3000);
       const git = await gitResolver(ctx.cwd);
-      let client: TreeDBClient;
-      try {
-        client = getClient(ctx.cwd, git);
-      } catch {
+      refreshIdentity(ctx, git);
+
+      const client = getBackgroundClient(ctx, git);
+      if (!client) {
         memoryCache.markEmpty();
         return undefined;
       }
 
       const targetInfo = await resolveWorkspaceTarget(client, git, hookSignal);
       const envRepo = process.env.TREEDB_MCP_REPO?.trim();
-      const targetRepoName = envRepo || (targetInfo.multiRepo ? targetInfo.matchedRepoName : undefined);
+      const targetRepoName = envRepo || targetInfo.matchedRepoName;
+      const presenceRepo = targetRepoName || git?.repoSlug;
       lastPresenceClient = client;
-      lastPresenceRepo = targetRepoName;
-      void emitTurnPresence(client, "working", targetRepoName);
+      lastPresenceRepo = presenceRepo;
+      lastPresenceBranch = git?.branch;
+      void emitTurnPresence(client, "working", presenceRepo, git?.branch, lastPresenceModel);
 
       if (!isAutoMemoryRecall()) {
         memoryCache.markEmpty();
@@ -815,8 +971,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       }
 
       // Require a workspace match (or explicit TREEDB_MCP_REPO override) before implicit
-      // memory recall, even on single-repo remote HTTP servers, so unrelated project memories
-      // are never leaked into an unmatched workspace.
+      // memory recall so unrelated project memories never leak into an unmatched workspace.
       if (!envRepo && !targetInfo.workspaceMatched) {
         memoryCache.markEmpty();
         return undefined;
@@ -832,7 +987,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const block = await memoryCache.getOrLoad({
         client,
         git,
-        repoName: targetRepoName,
+        repoName: envRepo || (targetInfo.multiRepo ? targetInfo.matchedRepoName : undefined),
         allowPinRef,
         maxChars: opts.maxMemoryChars,
         maxItems: opts.maxMemoryItems,
@@ -844,83 +999,217 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       };
     });
 
-    // Mark agent inactive cleanly at the end of every agent turn
-    pi.on("agent_end", async () => {
-      await emitTurnPresence(lastPresenceClient, "idle", lastPresenceRepo);
+    pi.on("agent_end", async (_event, ctx) => {
+      const modelLabel = formatModelLabel(ctx) ?? lastPresenceModel;
+      await emitTurnPresence(
+        lastPresenceClient,
+        "idle",
+        lastPresenceRepo,
+        lastPresenceBranch,
+        modelLabel,
+      );
     });
 
-    // Refresh cached memory block after context compaction
     pi.on("session_compact", () => {
       memoryCache.invalidate();
     });
 
-    // Cleanly mark inactive and tear down managed stdio client on session shutdown
-    pi.on("session_shutdown", async () => {
-      await emitTurnPresence(lastPresenceClient, "idle", lastPresenceRepo);
+    pi.on("session_shutdown", async (_event, ctx) => {
+      await stopPushBridge();
+      const uiTarget = ctx ?? lastUiContext;
+      if (uiTarget?.hasUI) {
+        uiTarget.ui.setStatus?.("treedb", undefined);
+      }
+      await emitTurnPresence(
+        lastPresenceClient,
+        "offline",
+        lastPresenceRepo,
+        lastPresenceBranch,
+        formatModelLabel(ctx) ?? lastPresenceModel,
+      );
       if (managedClient && managedClient !== opts.client) {
         await managedClient.close();
         managedClient = undefined;
       }
+      pendingToolCalls.clear();
     });
 
-    // Slash commands
+    // -----------------------------------------------------------------------
+    // 5. Slash Commands (/treedb-stats, /treedb-status, /treedb-inbox, /treedb-peers, /treedb-refresh)
+    // -----------------------------------------------------------------------
     pi.registerCommand("treedb-stats", {
-      description: "Show local TreeDB MCP latency, commit-pinning, and estimated token usage stats for this session",
+      description:
+        "Show local TreeDB MCP latency, commit-pinning, and estimated token usage stats for this session",
       handler: async (_args, ctx) => {
-        const report = telemetry.formatReport();
-        if (ctx.hasUI) {
-          ctx.ui.notify(report, "info");
-        } else {
-          process.stdout.write(`${report}\n`);
-        }
+        const pushSt = pushBridge?.getStatus();
+        const extra = pushSt
+          ? `\n  Live SSE push: ${pushSt.state} (received=${pushSt.receivedCount}, reconnects=${pushSt.reconnectCount})`
+          : "";
+        emitOutput(ctx, `${telemetry.formatReport()}${extra}`, "info");
       },
     });
 
     pi.registerCommand("treedb-status", {
-      description: "Query live treedb-repo-mcp index freshness and mounted repository health",
+      description:
+        "Inspect active TreeDB MCP transport, live SSE push status, and treedb-repo-mcp index freshness",
       handler: async (args, ctx) => {
         const repo = args.trim() || undefined;
+        const git = await gitResolver(ctx.cwd);
+        refreshIdentity(ctx, git);
+        const discovered = discoveredMcp ?? resolveDiscovery(ctx, git);
+        const pushSt = pushBridge?.getStatus();
+
+        const headerLines = [
+          `TreeDB Companion (@snissn/pi-treedb v${INSTRUMENTATION_VERSION})`,
+          `  Source: ${discovered.source}${discovered.mcpJsonPath ? ` (${discovered.mcpJsonPath})` : ""}`,
+          `  Identity: agent_id=${activeAgentId}, session_id=${activeSessionId}`,
+          `  Push SSE: ${pushSt ? `${pushSt.state} (received=${pushSt.receivedCount}, reconnects=${pushSt.reconnectCount})` : isPushEnabled() ? "inactive (no HTTP URL)" : "disabled"}`,
+        ];
+
+        const client = getBackgroundClient(ctx, git);
+        if (!client) {
+          headerLines.push(
+            "  Server status: managed natively by Pi stdio MCP (use /mcp or mcp__treedb__status for live daemon stats).",
+          );
+          emitOutput(ctx, headerLines.join("\n"), "info");
+          return;
+        }
+
         try {
-          const out = await invokeMcp({
-            piToolName: "treedb_status",
-            mcpToolName: "status",
-            args: { repo },
-            ctx,
-          });
-          const text = out.content[0]?.text ?? "{}";
-          if (ctx.hasUI) {
-            ctx.ui.notify(text, "info");
-          } else {
-            process.stdout.write(`${text}\n`);
+          const res = await client.callTool("status", repo ? { repo } : {}, AbortSignal.timeout(5000));
+          if (res.isError) {
+            throw new Error(res.text || "status failed");
           }
+          emitOutput(ctx, `${headerLines.join("\n")}\n\n${res.text}`, "info");
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (ctx.hasUI) {
-            ctx.ui.notify(`TreeDB status error: ${msg}`, "error");
-          } else {
-            process.stderr.write(`TreeDB status error: ${msg}\n`);
+          emitOutput(ctx, `${headerLines.join("\n")}\n\nTreeDB status error: ${msg}`, "error");
+        }
+      },
+    });
+
+    pi.registerCommand("treedb-inbox", {
+      description: "Inspect unread TreeDB coordination inbox messages for this Pi session (pass 'all' to include read)",
+      handler: async (args, ctx) => {
+        const git = await gitResolver(ctx.cwd);
+        refreshIdentity(ctx, git);
+        const client = getBackgroundClient(ctx, git);
+        if (!client) {
+          emitOutput(
+            ctx,
+            "TreeDB inbox requires an HTTP treedb-repo-mcp endpoint (or invoke mcp__treedb__agent_message directly).",
+            "warning",
+          );
+          return;
+        }
+        const showAll = args.trim().toLowerCase() === "all";
+        try {
+          const res = await client.callTool(
+            "agent_message",
+            {
+              action: "inbox",
+              agent_id: activeAgentId,
+              session_id: activeSessionId,
+              unread_only: !showAll,
+              limit: 20,
+            },
+            AbortSignal.timeout(5000),
+          );
+          if (res.isError) {
+            throw new Error(res.text || "agent_message inbox failed");
           }
+          emitOutput(ctx, formatInboxReport(res.parsed, res.text), "info");
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          emitOutput(ctx, `TreeDB inbox error: ${msg}`, "error");
+        }
+      },
+    });
+
+    pi.registerCommand("treedb-peers", {
+      description: "List active peer agents and open leases from treedb-repo-mcp",
+      handler: async (args, ctx) => {
+        const git = await gitResolver(ctx.cwd);
+        refreshIdentity(ctx, git);
+        const client = getBackgroundClient(ctx, git);
+        if (!client) {
+          emitOutput(
+            ctx,
+            "TreeDB peers view requires an HTTP treedb-repo-mcp endpoint (or invoke mcp__treedb__agent_activity directly).",
+            "warning",
+          );
+          return;
+        }
+        const repo = args.trim() || undefined;
+        try {
+          const res = await client.callTool(
+            "agent_activity",
+            {
+              agent_id: activeAgentId,
+              session_id: activeSessionId,
+              ...(repo ? { repo } : {}),
+              limit: 20,
+            },
+            AbortSignal.timeout(5000),
+          );
+          if (res.isError) {
+            throw new Error(res.text || "agent_activity failed");
+          }
+          emitOutput(ctx, formatPeersReport(res.parsed, res.text), "info");
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          emitOutput(ctx, `TreeDB peers error: ${msg}`, "error");
         }
       },
     });
 
     pi.registerCommand("treedb-refresh", {
-      description: "Refresh cached TreeDB project memories on the next agent turn",
+      description: "Refresh cached TreeDB project memories and mounted repository metadata on the next turn",
       handler: async (_args, ctx) => {
         memoryCache.invalidate();
-        const msg = "TreeDB memory cache cleared; active memories will reload on the next turn.";
-        if (ctx.hasUI) {
-          ctx.ui.notify(msg, "info");
-        } else {
-          process.stdout.write(`${msg}\n`);
-        }
+        mountedReposLoaded = false;
+        mountedRepos = [];
+        mountedReposInFlight = undefined;
+        emitOutput(
+          ctx,
+          "TreeDB memory & repo cache cleared; active memories will reload via memory_pack on the next turn.",
+          "info",
+        );
       },
     });
   };
 }
 
 export default createPiTreeDBExtension();
-export { TreeDBClient, resolveBinaryPath, resolveTransportConfig } from "./client.js";
+export {
+  TreeDBClient,
+  deriveHttpBaseUrl,
+  resolveBinaryPath,
+  resolveTransportConfig,
+} from "./client.js";
 export { parseGitHubSlug, resolveGitContext } from "./git.js";
-export { FirstTurnMemoryCache, formatMemoryBlock } from "./memory-hook.js";
-export { SessionTelemetry, estimateTokens } from "./telemetry.js";
+export {
+  DEFAULT_TREEDB_DESCRIPTION,
+  DEFAULT_TREEDB_EXPOSURE,
+  DEFAULT_TREEDB_TOOL_EXPOSURE,
+  defaultUserMcpJsonPath,
+  discoverMcpConfig,
+  TREEDB_SERVER_NAME,
+} from "./mcp-config.js";
+export { FirstTurnMemoryCache, formatMemoryBlock, formatMemoryPackBlock } from "./memory-hook.js";
+export {
+  classifyPushDelivery,
+  formatPushMessage,
+  TreeDBPushBridge,
+  type AgentMessageRecord,
+  type PushBridgeOptions,
+  type PushBridgeState,
+  type PushBridgeStatus,
+  type PushDeliveryMode,
+} from "./push-bridge.js";
+export {
+  estimateTokens,
+  INSTRUMENTATION_NAME,
+  INSTRUMENTATION_VERSION,
+  SessionTelemetry,
+} from "./telemetry.js";
