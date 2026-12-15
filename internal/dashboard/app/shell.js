@@ -68,6 +68,8 @@ function initShell() {
   let lastUpdatedMs = 0;
   let lastElapsedMs = 0;
   let refreshPhase = 'idle';
+  let viewLoaded = false;
+  let manualFreshPending = false;
   let editPauseDepth = 0;
 
   function emitToast(message, tone = 'info') {
@@ -143,6 +145,15 @@ function initShell() {
         });
         if (v === st.view) a.setAttribute('aria-current', 'page');
         else a.removeAttribute('aria-current');
+      }
+    }
+    if (fleetKpiBar) {
+      for (const card of fleetKpiBar.querySelectorAll('.kpi-card')) {
+        if (!card.dataset.kpiDest) continue;
+        try {
+          const dest = JSON.parse(card.dataset.kpiDest);
+          card.href = buildURL(location.pathname, { ...st, ...dest });
+        } catch {}
       }
     }
 
@@ -313,17 +324,17 @@ function initShell() {
       }
       fleetKpiBar.dataset.cols = String(kpiItems.length);
       const cards = kpiItems.map((k) => {
-        const dest = {
-          ...store.getState(),
+        const kpiDest = {
           view: k.view,
           subview: k.subview || '',
           anchor: k.anchor || '',
           params: k.params ? { ...k.params } : {},
         };
-        const href = buildURL(location.pathname, dest);
+        const href = buildURL(location.pathname, { ...store.getState(), ...kpiDest });
         return el('a', {
           class: `kpi-card tone-${k.tone}`,
           href,
+          'data-kpi-dest': JSON.stringify(kpiDest),
           onClick: (ev) => {
             if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
             ev.preventDefault();
@@ -339,17 +350,18 @@ function initShell() {
     }
   }
 
-  function buildOverviewPath() {
+  function buildOverviewPath(fresh = false) {
     const st = store.getState();
     const sp = new URLSearchParams();
     if (st.repo) sp.set('repo', st.repo);
     if (st.window) sp.set('window', st.window);
+    if (fresh) sp.set('fresh', '1');
     const qs = sp.toString();
     return '/api/overview' + (qs ? '?' + qs : '');
   }
 
-  async function refreshOverview(signal) {
-    const ov = await get(buildOverviewPath(), { signal });
+  async function refreshOverview(signal, fresh = false) {
+    const ov = await get(buildOverviewPath(fresh), { signal });
     if (signal?.aborted) return null;
     store.setOverview(ov);
     populateRepoDropdown(ov);
@@ -393,6 +405,7 @@ function initShell() {
         if (activeModule && typeof activeModule.unmount === 'function') {
           try { activeModule.unmount(buildCtx()); } catch {}
         }
+        viewLoaded = false;
         setSearchSummary(0, null);
         if (viewRoot) clearAndAppend(viewRoot, components.skeletonRows(3));
         const mod = await loadViewModule(st.view);
@@ -407,14 +420,17 @@ function initShell() {
       }
 
       if (controller.signal.aborted) return;
+      const useFresh = manualFreshPending;
+      manualFreshPending = false;
       await Promise.all([
-        refreshOverview(controller.signal),
+        refreshOverview(controller.signal, useFresh),
         activeModule && typeof activeModule.refresh === 'function'
           ? activeModule.refresh(buildCtx(), controller.signal)
           : Promise.resolve(),
       ]);
 
       if (controller.signal.aborted) return;
+      viewLoaded = true;
       lastUpdatedMs = Date.now();
       lastElapsedMs = performance.now() - started;
       refreshPhase = 'idle';
@@ -434,7 +450,7 @@ function initShell() {
           ? `Refresh failed · last ${relTime(lastUpdatedMs)}`
           : 'Could not load view';
       }
-      if (!lastUpdatedMs && viewRoot) {
+      if (!viewLoaded && viewRoot) {
         if (activeModule && typeof activeModule.unmount === 'function') {
           try { activeModule.unmount(buildCtx()); } catch {}
         }
@@ -485,9 +501,12 @@ function initShell() {
     });
   }
 
-  // Live-sync toggle & manual refresh
+  // Live-sync toggle & manual refresh (bypasses /api/overview 3s SWR cache)
   autoRefreshToggle?.addEventListener('click', () => store.toggleAutoRefresh());
-  manualRefreshBtn?.addEventListener('click', () => void poll.runNow());
+  manualRefreshBtn?.addEventListener('click', () => {
+    manualFreshPending = true;
+    void poll.runNow();
+  });
 
   // Theme toggle
   themeToggle?.addEventListener('click', () => {
