@@ -137,6 +137,37 @@ class FakeElement extends FakeNode {
   get children() {
     return this.childNodes.filter((n) => n.nodeType === 1);
   }
+  get firstChild() {
+    return this.childNodes[0] || null;
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  focus() {
+    if (typeof document !== 'undefined') {
+      document.activeElement = this;
+    }
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      cur.dispatchEvent({ type: 'focusin', target: this, bubbles: true });
+      cur = cur.parentNode;
+    }
+  }
+  blur() {
+    if (typeof document !== 'undefined' && document.activeElement === this) {
+      document.activeElement = null;
+    }
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      cur.dispatchEvent({ type: 'focusout', target: this, bubbles: true });
+      cur = cur.parentNode;
+    }
+  }
   get textContent() {
     return this.childNodes.map((n) => n.textContent).join('');
   }
@@ -271,6 +302,7 @@ function installFakeDOM() {
   root._isRoot = true;
   globalThis.Node = FakeNode;
   globalThis.document = {
+    activeElement: null,
     createElement: (tag) => new FakeElement(tag),
     createTextNode: (text) => new FakeText(text),
     getElementById: (id) => root.querySelector(`#${id}`),
@@ -1078,4 +1110,127 @@ test('Non-destructive inline error banner preserves loaded data on refresh failu
   assert.match(banner.textContent, /upstream timeout/);
 
   computeView.unmount(ctx);
+});
+
+test('Closing or submitting Register Host / Claim Lease forms cleans up editPauseDepth and per-form listeners', async () => {
+  const { root, ctx } = createHarness();
+  let editPauseDepth = 0;
+  let activeCleanups = 0;
+  ctx.ui.pauseAutoRefreshWhileEditing = (formEl) => {
+    const onFocusIn = () => { editPauseDepth++; };
+    const onFocusOut = () => { editPauseDepth = Math.max(0, editPauseDepth - 1); };
+    formEl.addEventListener('focusin', onFocusIn);
+    formEl.addEventListener('focusout', onFocusOut);
+    activeCleanups++;
+    return () => {
+      activeCleanups--;
+      formEl.removeEventListener('focusin', onFocusIn);
+      formEl.removeEventListener('focusout', onFocusOut);
+    };
+  };
+
+  await computeView.mount(ctx);
+  await computeView.refresh(ctx);
+
+  // 1. Open Register Host form, focus an input, then close via Cancel
+  root.querySelector('button[data-action="toggle-register-host"]').click();
+  const hostInput = root.querySelector('#computePoolPanel form input[name="host_id"]');
+  assert.ok(hostInput);
+  hostInput.focus();
+  assert.equal(editPauseDepth, 1, 'focusing input inside Register Host form must increment editPauseDepth');
+  assert.equal(activeCleanups, 1);
+
+  const cancelRegBtn = root.querySelectorAll('#computePoolPanel form button').find((b) => b.textContent === 'Cancel');
+  assert.ok(cancelRegBtn);
+  cancelRegBtn.click();
+  assert.equal(editPauseDepth, 0, 'canceling Register Host form must release editPauseDepth');
+  assert.equal(activeCleanups, 0, 'canceling Register Host form must invoke per-form cleanup immediately');
+
+  // 2. Re-open Register Host form, focus input with a non-bubbling blur (fallback path), and submit
+  root.querySelector('button[data-action="toggle-register-host"]').click();
+  const regForm = root.querySelector('#computePoolPanel form');
+  const hostInput2 = regForm.querySelector('input[name="host_id"]');
+  hostInput2.value = 'host200';
+  hostInput2.focus();
+  assert.equal(editPauseDepth, 1);
+  // Simulate a blur() that fails to fire focusout to verify synthetic focusout fallback
+  hostInput2.blur = () => {};
+  regForm.dispatchEvent({ type: 'submit' });
+  await flushMicrotasks();
+  assert.equal(editPauseDepth, 0, 'submitting Register Host form must release editPauseDepth even via focusout fallback');
+  assert.equal(activeCleanups, 0, 'submitting Register Host form must clean up per-form listener');
+
+  // 3. Open Claim Lease form, focus input, then unmount directly
+  root.querySelector('button[data-action="toggle-claim-lease"]').click();
+  const resInput = root.querySelector('#leasesPanel form input[name="resource"]');
+  assert.ok(resInput);
+  resInput.focus();
+  assert.equal(editPauseDepth, 1);
+  assert.equal(activeCleanups, 1);
+
+  computeView.unmount(ctx);
+  assert.equal(editPauseDepth, 0, 'unmounting with focused Claim Lease form must release editPauseDepth');
+  assert.equal(activeCleanups, 0, 'unmounting must clean up per-form listener');
+});
+
+test('Async mutation completions are ignored after unmount/remount', async () => {
+  let resolveStatusPost;
+  let rejectRetirePost;
+  let resolveStaleGet;
+  const { root, ctx, calls } = createHarness({
+    postImpl: async (path) => {
+      if (path === '/api/compute/hosts/status') {
+        return new Promise((resolve) => { resolveStatusPost = resolve; });
+      }
+      if (path === '/api/leases/override') {
+        return new Promise((_, reject) => { rejectRetirePost = reject; });
+      }
+      return { ok: true };
+    },
+    getImpl: async (path) => {
+      if (path.includes('status=stale')) {
+        return new Promise((resolve) => { resolveStaleGet = resolve; });
+      }
+      return { leases: [] };
+    },
+  });
+
+  await computeView.mount(ctx);
+  await computeView.refresh(ctx);
+
+  // Trigger 3 in-flight mutations: host status, cooperative lease retire (will 409), and release-all-stale
+  root.querySelector('button[data-action="toggle-host-status"][data-host-id="host111"]').click();
+  root.querySelector('button[data-action="retire-lease"][data-resource="issue:470"]').click();
+  root.querySelector('button[data-action="release-all-stale"]').click();
+  await flushMicrotasks();
+
+  const batchCountBeforeUnmount = calls.batch.length;
+  const toastCountBeforeUnmount = calls.toasts.length;
+  const overviewCountBeforeUnmount = calls.overviewRefreshes;
+
+  // Unmount and remount with a fresh harness/context
+  computeView.unmount(ctx);
+  const fresh = createHarness();
+  await computeView.mount(fresh.ctx);
+  await computeView.refresh(fresh.ctx);
+  const freshBatchBefore = fresh.calls.batch.length;
+
+  // Now settle all 3 old in-flight promises
+  resolveStatusPost({ ok: true });
+  rejectRetirePost(new ApiError(409, 'active lease requires force=true'));
+  resolveStaleGet({ leases: makeFixtureLeases().leases.filter((l) => l.is_stale) });
+  await flushMicrotasks();
+
+  assert.equal(calls.batch.length, batchCountBeforeUnmount, 'stale mutation must not refresh old ctx');
+  assert.equal(calls.toasts.length, toastCountBeforeUnmount, 'stale mutation must not emit toasts on old ctx');
+  assert.equal(calls.overviewRefreshes, overviewCountBeforeUnmount, 'stale mutation must not refreshOverview on old ctx');
+  assert.equal(fresh.calls.batch.length, freshBatchBefore, 'stale mutation must not trigger refresh on remounted view');
+  assert.equal(
+    fresh.root.querySelector('button[data-action="confirm-force-retire"]'),
+    null,
+    'stale 409 error must not inject pendingConfirm into remounted view',
+  );
+  assert.equal(fresh.calls.post.length, 0, 'stale runReleaseAllStale must not POST after unmount');
+
+  computeView.unmount(fresh.ctx);
 });

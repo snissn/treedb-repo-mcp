@@ -105,7 +105,8 @@ function createViewState() {
     overrideDraft: null,  // { resource, repo, reason }
     releaseAllBusy: false,
     releaseAllOutcome: null, // { released, total, failures: [{ resource, error }] }
-    pauseCleanups: [],
+    poolFormCleanup: null,
+    leasesFormCleanup: null,
     els: {
       rootWrap: null,
       errorBanner: null,
@@ -129,23 +130,69 @@ function createViewState() {
 
 let st = createViewState();
 
+function closeFormHost(host, cleanupKey, ctx = st.ctx) {
+  if (host) {
+    try {
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      if (active && host.contains?.(active)) {
+        const formEl = host.querySelector?.('form') || host.firstChild || host;
+        let sawFocusOut = false;
+        const onFocusOut = () => { sawFocusOut = true; };
+        formEl?.addEventListener?.('focusout', onFocusOut);
+        try {
+          if (typeof active.blur === 'function') {
+            active.blur();
+          }
+        } finally {
+          formEl?.removeEventListener?.('focusout', onFocusOut);
+        }
+        if (!sawFocusOut) {
+          const ev = typeof Event === 'function'
+            ? new Event('focusout', { bubbles: true })
+            : { type: 'focusout', bubbles: true };
+          formEl?.dispatchEvent?.(ev);
+          if (formEl !== host && !ev.bubbles) {
+            host.dispatchEvent?.(ev);
+          }
+        }
+      }
+    } catch {}
+  }
+  const cleanup = st[cleanupKey];
+  if (typeof cleanup === 'function') {
+    st[cleanupKey] = null;
+    try { cleanup(); } catch {}
+  }
+  if (host) {
+    host.hidden = true;
+    if (ctx?.ui?.clearAndAppend) {
+      ctx.ui.clearAndAppend(host);
+    } else if (typeof host.replaceChildren === 'function') {
+      host.replaceChildren();
+    }
+  }
+}
+
 function clearPauseCleanups() {
+  closeFormHost(st.els?.poolFormHost, 'poolFormCleanup');
+  closeFormHost(st.els?.leasesFormHost, 'leasesFormCleanup');
   try {
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     if (active && st.els?.rootWrap?.contains?.(active) && typeof active.blur === 'function') {
       active.blur();
     }
   } catch {}
-  for (const fn of st.pauseCleanups) {
-    try { fn(); } catch {}
-  }
-  st.pauseCleanups = [];
 }
 
-function registerEditPause(ctx, formEl) {
+function registerEditPause(ctx, formEl, cleanupKey) {
+  if (typeof st[cleanupKey] === 'function') {
+    const prev = st[cleanupKey];
+    st[cleanupKey] = null;
+    try { prev(); } catch {}
+  }
   if (!ctx?.ui?.pauseAutoRefreshWhileEditing || !formEl) return;
   const cleanup = ctx.ui.pauseAutoRefreshWhileEditing(formEl);
-  if (typeof cleanup === 'function') st.pauseCleanups.push(cleanup);
+  if (typeof cleanup === 'function') st[cleanupKey] = cleanup;
 }
 
 function buildLeasesPath(ctx) {
@@ -235,8 +282,7 @@ function renderRegisterHostForm(ctx) {
   const host = st.els.poolFormHost;
   if (!host) return;
   if (!st.showRegisterHostForm) {
-    host.hidden = true;
-    clearAndAppend(host);
+    closeFormHost(host, 'poolFormCleanup', ctx);
     return;
   }
   host.hidden = false;
@@ -282,14 +328,20 @@ function renderRegisterHostForm(ctx) {
         allow_exclusive: Boolean(exclCheckbox.checked),
         notes: notesInput.value.trim(),
       };
+      const originSt = st;
       try {
         await ctx.api.post('/api/compute/hosts', payload);
-        ctx.ui.emitToast?.(`Registered compute host ${hostID}`, 'ok');
+        if (st !== originSt || !originSt.mounted) return;
+        const curCtx = originSt.ctx || ctx;
+        curCtx.ui.emitToast?.(`Registered compute host ${hostID}`, 'ok');
         st.showRegisterHostForm = false;
-        await refresh(ctx);
-        ctx.ui.refreshOverview?.();
+        closeFormHost(st.els.poolFormHost, 'poolFormCleanup', curCtx);
+        await refresh(curCtx);
+        if (st !== originSt || !originSt.mounted) return;
+        (originSt.ctx || curCtx).ui.refreshOverview?.();
       } catch (err) {
-        ctx.ui.emitToast?.(err?.message || 'Failed to register host', 'danger');
+        if (st !== originSt || !originSt.mounted) return;
+        (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to register host', 'danger');
       }
     },
   },
@@ -314,7 +366,7 @@ function renderRegisterHostForm(ctx) {
   );
 
   clearAndAppend(host, form);
-  registerEditPause(ctx, form);
+  registerEditPause(ctx, form, 'poolFormCleanup');
 }
 
 function renderComputeLeaseRow(ctx, lease, isStale) {
@@ -350,17 +402,22 @@ function renderComputeLeaseRow(ctx, lease, isStale) {
         class: 'btn btn-sm btn-ghost',
         dataset: { action: 'release-compute-lease', leaseId: lease.lease_id },
         onClick: async () => {
+          const originSt = st;
           try {
             await ctx.api.post('/api/compute/leases/release', {
               lease_id: lease.lease_id,
               agent_id: 'owner',
               force: false,
             });
-            ctx.ui.emitToast?.(`Released stale compute lease ${lease.lease_id}`, 'ok');
-            await refresh(ctx);
-            ctx.ui.refreshOverview?.();
+            if (st !== originSt || !originSt.mounted) return;
+            const curCtx = originSt.ctx || ctx;
+            curCtx.ui.emitToast?.(`Released stale compute lease ${lease.lease_id}`, 'ok');
+            await refresh(curCtx);
+            if (st !== originSt || !originSt.mounted) return;
+            (originSt.ctx || curCtx).ui.refreshOverview?.();
           } catch (err) {
-            ctx.ui.emitToast?.(err?.message || 'Failed to release stale lease', 'danger');
+            if (st !== originSt || !originSt.mounted) return;
+            (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to release stale lease', 'danger');
           }
         },
       }, 'Release Stale'),
@@ -373,18 +430,23 @@ function renderComputeLeaseRow(ctx, lease, isStale) {
         class: 'btn btn-sm btn-danger',
         dataset: { action: 'confirm-release-compute-lease', leaseId: lease.lease_id },
         onClick: async () => {
+          const originSt = st;
           try {
             await ctx.api.post('/api/compute/leases/release', {
               lease_id: lease.lease_id,
               agent_id: 'owner',
               force: true,
             });
+            if (st !== originSt || !originSt.mounted) return;
+            const curCtx = originSt.ctx || ctx;
             st.pendingConfirm = null;
-            ctx.ui.emitToast?.(`Force-released compute lease ${lease.lease_id}`, 'ok');
-            await refresh(ctx);
-            ctx.ui.refreshOverview?.();
+            curCtx.ui.emitToast?.(`Force-released compute lease ${lease.lease_id}`, 'ok');
+            await refresh(curCtx);
+            if (st !== originSt || !originSt.mounted) return;
+            (originSt.ctx || curCtx).ui.refreshOverview?.();
           } catch (err) {
-            ctx.ui.emitToast?.(err?.message || 'Failed to release compute lease', 'danger');
+            if (st !== originSt || !originSt.mounted) return;
+            (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to release compute lease', 'danger');
           }
         },
       }, 'Confirm'),
@@ -451,13 +513,18 @@ function renderHostCard(ctx, hs) {
       class: 'btn btn-sm btn-ghost',
       dataset: { action: 'toggle-host-status', hostId: hostID },
       onClick: async () => {
+        const originSt = st;
         try {
           await ctx.api.post('/api/compute/hosts/status', { host_id: hostID, status: nextStatus });
-          ctx.ui.emitToast?.(`Host ${hostID} set to ${nextStatus}`, 'ok');
-          await refresh(ctx);
-          ctx.ui.refreshOverview?.();
+          if (st !== originSt || !originSt.mounted) return;
+          const curCtx = originSt.ctx || ctx;
+          curCtx.ui.emitToast?.(`Host ${hostID} set to ${nextStatus}`, 'ok');
+          await refresh(curCtx);
+          if (st !== originSt || !originSt.mounted) return;
+          (originSt.ctx || curCtx).ui.refreshOverview?.();
         } catch (err) {
-          ctx.ui.emitToast?.(err?.message || `Failed to update ${hostID}`, 'danger');
+          if (st !== originSt || !originSt.mounted) return;
+          (originSt.ctx || ctx).ui.emitToast?.(err?.message || `Failed to update ${hostID}`, 'danger');
         }
       },
     }, isActive ? 'Drain' : 'Activate'),
@@ -474,14 +541,19 @@ function renderHostCard(ctx, hs) {
         class: 'btn btn-sm btn-danger',
         dataset: { action: 'confirm-remove-host', hostId: hostID },
         onClick: async () => {
+          const originSt = st;
           try {
             await ctx.api.post('/api/compute/hosts/remove', { host_id: hostID });
+            if (st !== originSt || !originSt.mounted) return;
+            const curCtx = originSt.ctx || ctx;
             st.pendingConfirm = null;
-            ctx.ui.emitToast?.(`Removed host ${hostID}`, 'ok');
-            await refresh(ctx);
-            ctx.ui.refreshOverview?.();
+            curCtx.ui.emitToast?.(`Removed host ${hostID}`, 'ok');
+            await refresh(curCtx);
+            if (st !== originSt || !originSt.mounted) return;
+            (originSt.ctx || curCtx).ui.refreshOverview?.();
           } catch (err) {
-            ctx.ui.emitToast?.(err?.message || `Failed to remove ${hostID}`, 'danger');
+            if (st !== originSt || !originSt.mounted) return;
+            (originSt.ctx || ctx).ui.emitToast?.(err?.message || `Failed to remove ${hostID}`, 'danger');
           }
         },
       }, 'Confirm Remove'),
@@ -712,18 +784,23 @@ function renderWaitlistPanel(ctx, needle) {
               class: 'btn btn-sm btn-danger',
               dataset: { action: 'confirm-release-offer', leaseId: offerLeaseID },
               onClick: async () => {
+                const originSt = st;
                 try {
                   await ctx.api.post('/api/compute/leases/release', {
                     lease_id: offerLeaseID,
                     agent_id: 'owner',
                     force: true,
                   });
+                  if (st !== originSt || !originSt.mounted) return;
+                  const curCtx = originSt.ctx || ctx;
                   st.pendingConfirm = null;
-                  ctx.ui.emitToast?.(`Released pending_ack offer ${offerLeaseID}`, 'ok');
-                  await refresh(ctx);
-                  ctx.ui.refreshOverview?.();
+                  curCtx.ui.emitToast?.(`Released pending_ack offer ${offerLeaseID}`, 'ok');
+                  await refresh(curCtx);
+                  if (st !== originSt || !originSt.mounted) return;
+                  (originSt.ctx || curCtx).ui.refreshOverview?.();
                 } catch (err) {
-                  ctx.ui.emitToast?.(err?.message || 'Failed to release offer', 'danger');
+                  if (st !== originSt || !originSt.mounted) return;
+                  (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to release offer', 'danger');
                 }
               },
             }, 'Confirm'),
@@ -756,13 +833,18 @@ function renderWaitlistPanel(ctx, needle) {
               class: 'btn btn-sm btn-ghost',
               dataset: { action: 'cancel-waiter', waiterId: item.waiter_id },
               onClick: async () => {
+                const originSt = st;
                 try {
                   await ctx.api.post('/api/compute/waitlist/cancel', { waiter_id: item.waiter_id });
-                  ctx.ui.emitToast?.(`Cancelled waitlist entry ${item.waiter_id}`, 'ok');
-                  await refresh(ctx);
-                  ctx.ui.refreshOverview?.();
+                  if (st !== originSt || !originSt.mounted) return;
+                  const curCtx = originSt.ctx || ctx;
+                  curCtx.ui.emitToast?.(`Cancelled waitlist entry ${item.waiter_id}`, 'ok');
+                  await refresh(curCtx);
+                  if (st !== originSt || !originSt.mounted) return;
+                  (originSt.ctx || curCtx).ui.refreshOverview?.();
                 } catch (err) {
-                  ctx.ui.emitToast?.(err?.message || 'Failed to cancel waiter', 'danger');
+                  if (st !== originSt || !originSt.mounted) return;
+                  (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to cancel waiter', 'danger');
                 }
               },
             }, 'Cancel')
@@ -798,8 +880,7 @@ function renderClaimLeaseForm(ctx) {
   const host = st.els.leasesFormHost;
   if (!host) return;
   if (!st.showClaimLeaseForm) {
-    host.hidden = true;
-    clearAndAppend(host);
+    closeFormHost(host, 'leasesFormCleanup', ctx);
     return;
   }
   host.hidden = false;
@@ -831,14 +912,20 @@ function renderClaimLeaseForm(ctx) {
         summary: summaryInput.value.trim(),
         ttl_sec: Number(ttlInput.value) || 300,
       };
+      const originSt = st;
       try {
         await ctx.api.post('/api/leases/acquire', payload);
-        ctx.ui.emitToast?.(`Claimed lease on ${resource}`, 'ok');
+        if (st !== originSt || !originSt.mounted) return;
+        const curCtx = originSt.ctx || ctx;
+        curCtx.ui.emitToast?.(`Claimed lease on ${resource}`, 'ok');
         st.showClaimLeaseForm = false;
-        await refresh(ctx);
-        ctx.ui.refreshOverview?.();
+        closeFormHost(st.els.leasesFormHost, 'leasesFormCleanup', curCtx);
+        await refresh(curCtx);
+        if (st !== originSt || !originSt.mounted) return;
+        (originSt.ctx || curCtx).ui.refreshOverview?.();
       } catch (err) {
-        ctx.ui.emitToast?.(err?.message || 'Failed to claim lease', 'danger');
+        if (st !== originSt || !originSt.mounted) return;
+        (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to claim lease', 'danger');
       }
     },
   },
@@ -858,14 +945,15 @@ function renderClaimLeaseForm(ctx) {
   );
 
   clearAndAppend(host, form);
-  registerEditPause(ctx, form);
+  registerEditPause(ctx, form, 'leasesFormCleanup');
 }
 
 async function runReleaseAllStale(ctx) {
   if (st.releaseAllBusy) return;
+  const originSt = st;
   st.releaseAllBusy = true;
   st.releaseAllOutcome = null;
-  renderAll(ctx);
+  renderAll(originSt.ctx || ctx);
 
   try {
     const sp = new URLSearchParams({ status: 'stale', limit: '500' });
@@ -874,6 +962,7 @@ async function runReleaseAllStale(ctx) {
     const effHolder = (st.leaseHolder || '').trim();
     if (effHolder) sp.set('agent_id', effHolder);
     const res = await ctx.api.get('/api/leases?' + sp.toString());
+    if (st !== originSt || !originSt.mounted) return;
     const fetched = Array.isArray(res?.leases) ? res.leases : [];
     const staleLeases = fetched.filter((l) => {
       const isStale = String(l.state || '').toLowerCase() === 'stale' || Boolean(l.is_stale);
@@ -887,6 +976,7 @@ async function runReleaseAllStale(ctx) {
     const failures = [];
 
     for (const lease of staleLeases) {
+      if (st !== originSt || !originSt.mounted) return;
       try {
         await ctx.api.post('/api/leases/override', {
           resource: lease.resource,
@@ -896,8 +986,10 @@ async function runReleaseAllStale(ctx) {
           force: false,
           release_only: true,
         });
+        if (st !== originSt || !originSt.mounted) return;
         released++;
       } catch (err) {
+        if (st !== originSt || !originSt.mounted) return;
         failures.push({
           resource: lease.resource,
           error: err?.message || 'failed',
@@ -905,18 +997,24 @@ async function runReleaseAllStale(ctx) {
       }
     }
 
+    if (st !== originSt || !originSt.mounted) return;
+    const curCtx = originSt.ctx || ctx;
     st.releaseAllOutcome = { released, total, failures };
     const summaryMsg = failures.length === 0
       ? `Released ${released} of ${total} stale leases`
       : `Released ${released} of ${total} stale leases (${failures.length} failed)`;
-    ctx.ui.emitToast?.(summaryMsg, failures.length === 0 ? 'ok' : 'danger');
-    await refresh(ctx);
-    ctx.ui.refreshOverview?.();
+    curCtx.ui.emitToast?.(summaryMsg, failures.length === 0 ? 'ok' : 'danger');
+    await refresh(curCtx);
+    if (st !== originSt || !originSt.mounted) return;
+    (originSt.ctx || curCtx).ui.refreshOverview?.();
   } catch (err) {
-    ctx.ui.emitToast?.(err?.message || 'Failed to load stale leases', 'danger');
+    if (st !== originSt || !originSt.mounted) return;
+    (originSt.ctx || ctx).ui.emitToast?.(err?.message || 'Failed to load stale leases', 'danger');
   } finally {
-    st.releaseAllBusy = false;
-    renderAll(ctx);
+    originSt.releaseAllBusy = false;
+    if (st === originSt && originSt.mounted) {
+      renderAll(originSt.ctx || ctx);
+    }
   }
 }
 
@@ -952,6 +1050,7 @@ function renderCoopLeaseRow(ctx, lease) {
           class: 'btn btn-sm btn-ghost',
           dataset: { action: 'release-own-lease', resource: resKey },
           onClick: async () => {
+            const originSt = st;
             try {
               await ctx.api.post('/api/leases/release', {
                 resource: resKey,
@@ -959,11 +1058,15 @@ function renderCoopLeaseRow(ctx, lease) {
                 lease_id: lease.lease_id || '',
                 reason: 'released via dashboard',
               });
-              ctx.ui.emitToast?.(`Released lease ${resKey}`, 'ok');
-              await refresh(ctx);
-              ctx.ui.refreshOverview?.();
+              if (st !== originSt || !originSt.mounted) return;
+              const curCtx = originSt.ctx || ctx;
+              curCtx.ui.emitToast?.(`Released lease ${resKey}`, 'ok');
+              await refresh(curCtx);
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || curCtx).ui.refreshOverview?.();
             } catch (err) {
-              ctx.ui.emitToast?.(err?.message || `Failed to release ${resKey}`, 'danger');
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || ctx).ui.emitToast?.(err?.message || `Failed to release ${resKey}`, 'danger');
             }
           },
         }, 'Release'),
@@ -976,6 +1079,7 @@ function renderCoopLeaseRow(ctx, lease) {
           class: 'btn btn-sm btn-danger',
           dataset: { action: 'confirm-force-retire', resource: resKey },
           onClick: async () => {
+            const originSt = st;
             try {
               await ctx.api.post('/api/leases/override', {
                 resource: resKey,
@@ -985,12 +1089,16 @@ function renderCoopLeaseRow(ctx, lease) {
                 force: true,
                 release_only: true,
               });
+              if (st !== originSt || !originSt.mounted) return;
+              const curCtx = originSt.ctx || ctx;
               st.pendingConfirm = null;
-              ctx.ui.emitToast?.(`Force-released lease ${resKey}`, 'ok');
-              await refresh(ctx);
-              ctx.ui.refreshOverview?.();
+              curCtx.ui.emitToast?.(`Force-released lease ${resKey}`, 'ok');
+              await refresh(curCtx);
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || curCtx).ui.refreshOverview?.();
             } catch (err) {
-              ctx.ui.emitToast?.(err?.message || `Force release failed for ${resKey}`, 'danger');
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || ctx).ui.emitToast?.(err?.message || `Force release failed for ${resKey}`, 'danger');
             }
           },
         }, 'Confirm Force Release'),
@@ -1012,6 +1120,7 @@ function renderCoopLeaseRow(ctx, lease) {
           class: 'btn btn-sm btn-danger',
           dataset: { action: 'confirm-force-override', resource: resKey },
           onClick: async () => {
+            const originSt = st;
             try {
               await ctx.api.post('/api/leases/override', {
                 resource: resKey,
@@ -1020,13 +1129,17 @@ function renderCoopLeaseRow(ctx, lease) {
                 reason,
                 force: true,
               });
+              if (st !== originSt || !originSt.mounted) return;
+              const curCtx = originSt.ctx || ctx;
               st.pendingConfirm = null;
               st.overrideDraft = null;
-              ctx.ui.emitToast?.(`Force-overrode lease ${resKey}`, 'ok');
-              await refresh(ctx);
-              ctx.ui.refreshOverview?.();
+              curCtx.ui.emitToast?.(`Force-overrode lease ${resKey}`, 'ok');
+              await refresh(curCtx);
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || curCtx).ui.refreshOverview?.();
             } catch (err) {
-              ctx.ui.emitToast?.(err?.message || `Force override failed for ${resKey}`, 'danger');
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || ctx).ui.emitToast?.(err?.message || `Force override failed for ${resKey}`, 'danger');
             }
           },
         }, 'Confirm Force Override'),
@@ -1061,6 +1174,7 @@ function renderCoopLeaseRow(ctx, lease) {
               ctx.ui.emitToast?.('Override reason is required', 'danger');
               return;
             }
+            const originSt = st;
             try {
               await ctx.api.post('/api/leases/override', {
                 resource: resKey,
@@ -1069,18 +1183,23 @@ function renderCoopLeaseRow(ctx, lease) {
                 reason,
                 force: false,
               });
+              if (st !== originSt || !originSt.mounted) return;
+              const curCtx = originSt.ctx || ctx;
               st.overrideDraft = null;
-              ctx.ui.emitToast?.(`Took over lease ${resKey}`, 'ok');
-              await refresh(ctx);
-              ctx.ui.refreshOverview?.();
+              curCtx.ui.emitToast?.(`Took over lease ${resKey}`, 'ok');
+              await refresh(curCtx);
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || curCtx).ui.refreshOverview?.();
             } catch (err) {
+              if (st !== originSt || !originSt.mounted) return;
+              const curCtx = originSt.ctx || ctx;
               if (err?.status === 409) {
                 st.overrideDraft = null;
                 st.pendingConfirm = { kind: 'force-override', key: resKey, extra: { reason } };
-                renderAll(ctx);
+                renderAll(curCtx);
                 return;
               }
-              ctx.ui.emitToast?.(err?.message || `Override failed for ${resKey}`, 'danger');
+              curCtx.ui.emitToast?.(err?.message || `Override failed for ${resKey}`, 'danger');
             }
           },
         }, 'Take Over'),
@@ -1100,6 +1219,7 @@ function renderCoopLeaseRow(ctx, lease) {
           class: 'btn btn-sm btn-ghost',
           dataset: { action: 'retire-lease', resource: resKey },
           onClick: async () => {
+            const originSt = st;
             try {
               await ctx.api.post('/api/leases/override', {
                 resource: resKey,
@@ -1109,16 +1229,21 @@ function renderCoopLeaseRow(ctx, lease) {
                 force: false,
                 release_only: true,
               });
-              ctx.ui.emitToast?.(`Released lease ${resKey}`, 'ok');
-              await refresh(ctx);
-              ctx.ui.refreshOverview?.();
+              if (st !== originSt || !originSt.mounted) return;
+              const curCtx = originSt.ctx || ctx;
+              curCtx.ui.emitToast?.(`Released lease ${resKey}`, 'ok');
+              await refresh(curCtx);
+              if (st !== originSt || !originSt.mounted) return;
+              (originSt.ctx || curCtx).ui.refreshOverview?.();
             } catch (err) {
+              if (st !== originSt || !originSt.mounted) return;
+              const curCtx = originSt.ctx || ctx;
               if (err?.status === 409) {
                 st.pendingConfirm = { kind: 'force-retire', key: resKey };
-                renderAll(ctx);
+                renderAll(curCtx);
                 return;
               }
-              ctx.ui.emitToast?.(err?.message || `Failed to release ${resKey}`, 'danger');
+              curCtx.ui.emitToast?.(err?.message || `Failed to release ${resKey}`, 'danger');
             }
           },
         }, isStale ? 'Release Stale' : 'Release'),
