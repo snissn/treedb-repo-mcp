@@ -798,10 +798,12 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	if cs == nil {
 		return
 	}
-	meta := agentMetaFromContext(ctx)
+	reqMeta := agentMetaFromContext(ctx)
+	meta := reqMeta
 	mcpSess := mcpSessionIDFromContext(ctx)
+	var bound requestAgentMeta
 	if mcpSess != "" {
-		bound := s.lookupSessionAgent(mcpSess)
+		bound = s.lookupSessionAgent(mcpSess)
 		if meta.AgentID == "" {
 			meta.AgentID = bound.AgentID
 		}
@@ -858,10 +860,7 @@ func (s *Server) recordToolTelemetry(ctx context.Context, name string, args json
 	if model == "" {
 		model = strings.TrimSpace(peek.Model)
 	}
-	harness := meta.Harness
-	if harness == "" {
-		harness = inferHarness(meta.ClientName, meta.UserAgent, agentID)
-	}
+	harness := resolveHarnessFromMeta(reqMeta, bound, agentID)
 	repo := strings.TrimSpace(peek.Repo)
 	if repo == "" {
 		repo = strings.TrimSpace(peek.TargetRepo)

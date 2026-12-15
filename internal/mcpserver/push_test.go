@@ -1414,6 +1414,25 @@ func TestPiHarnessClassificationAndWatcherOfflineNudge(t *testing.T) {
 	}
 	assertLatestEventHarness("custom-api-client", "node")
 
+	// Bound generic session ("node" from clientInfo.name="api-client" + User-Agent="undici")
+	// followed by a Pi-prefixed agent_id MUST refine to "pi" consistently in BOTH
+	// the watcher offline nudge AND recorded telemetry!
+	genericPiMCPSess := initClient(ts.URL, "api-client", "undici")
+	genericBoundPiBlocks := postMCP(ts.URL, map[string]string{
+		"Mcp-Session-Id": genericPiMCPSess,
+		"User-Agent":     "undici",
+	}, "register_turn", map[string]any{
+		"agent_id":   "pi-worker-bound",
+		"session_id": piSess,
+		"status":     "working",
+		"summary":    "Bound generic node session refined by pi- agent_id",
+	})
+	wantBoundPiNudge := fmt.Sprintf("[WATCHER OFFLINE: install @snissn/pi-treedb for native Pi SSE push wakeups, or run watch_messages.py --agent-id pi-worker-bound --session-id %s --once --no-replay]", piSess)
+	if got := findWatcherNudge(genericBoundPiBlocks); got != wantBoundPiNudge {
+		t.Fatalf("generic-bound pi- agent nudge = %q, want %q", got, wantBoundPiNudge)
+	}
+	assertLatestEventHarness("pi-worker-bound", "pi")
+
 	agyMCPSess := initClient(ts.URL, "antigravity", "Go-http-client/1.1")
 	agyBlocks := postMCP(ts.URL, map[string]string{
 		"Mcp-Session-Id": agyMCPSess,

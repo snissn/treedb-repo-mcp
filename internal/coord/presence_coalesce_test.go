@@ -326,6 +326,8 @@ func TestPiPresenceCoalescingAndGeneratedAgentIDs(t *testing.T) {
 
 	const sessA = "90dbc0c1-ad90-4444-8888-111111111111"
 	const sessB = "e5f6a7b8-1234-4567-89ab-222222222222"
+	const sessV7A = "019504a1-2b3c-7def-8000-111111111111"
+	const sessV7B = "019504a1-2b3c-7def-8000-222222222222"
 	genCases := []struct {
 		agentID   string
 		sessionID string
@@ -334,6 +336,8 @@ func TestPiPresenceCoalescingAndGeneratedAgentIDs(t *testing.T) {
 		{agentID: "pi-90dbc0c1", sessionID: sessA, want: true},
 		{agentID: "pi-treedb-90dbc0c1", sessionID: sessA, want: true},
 		{agentID: "PI-TREEDB-90DBC0C1", sessionID: sessA, want: true},
+		{agentID: "pi-" + sessV7A, sessionID: sessV7A, want: true},
+		{agentID: "pi-" + sessV7A, sessionID: sessV7B, want: false},
 		{agentID: "pi", sessionID: sessA, want: true},
 		{agentID: "pi", sessionID: "", want: true},
 		// Descriptive pi-* names MUST NOT be misclassified as generated hook IDs.
@@ -519,5 +523,136 @@ func TestPiPresenceCoalescingAndGeneratedAgentIDs(t *testing.T) {
 
 	if sum.TokenTotal != 53500 || sum.TotalCount != 4 {
 		t.Fatalf("expected exact coalesced fleet totals (53500 / 4 agents), got %+v", sum)
+	}
+}
+
+func TestPiAliasPrunePreservesHighestTokenCounters(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "coord-pi-prune-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	svc, err := OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer svc.Close()
+
+	baseNow := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	svc.nowFn = func() time.Time { return curNow }
+	ctx := context.Background()
+
+	const sessA = "90dbc0c1-ad90-4444-8888-111111111111"
+	const sessB = "e5f6a7b8-1234-4567-89ab-222222222222"
+
+	// Session A: pi-<sid8> carries the token/LLM snapshot; 10s later pi-<repo>-<sid8> touches with zero tokens.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:          "pi-90dbc0c1",
+		SessionID:        sessA,
+		Client:           "pi",
+		Status:           "idle",
+		TokenInputTotal:  40000,
+		TokenCacheRead:   30000,
+		TokenCacheWrite:  2000,
+		TokenOutputTotal: 1500,
+		TokenTotal:       41500,
+		LLMCalls:         6,
+		LLMCacheHits:     5,
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-90dbc0c1: %v", err)
+	}
+	// Session B: bare "pi" carries the token/LLM snapshot; 10s later pi-<sid8> touches with zero tokens.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:          "pi",
+		SessionID:        sessB,
+		Client:           "pi",
+		Status:           "idle",
+		TokenInputTotal:  25000,
+		TokenCacheRead:   15000,
+		TokenOutputTotal: 1000,
+		TokenTotal:       26000,
+		LLMCalls:         4,
+		LLMCacheHits:     2,
+	}); err != nil {
+		t.Fatalf("TouchPresence bare pi: %v", err)
+	}
+
+	curNow = baseNow.Add(10 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi-treedb-90dbc0c1",
+		SessionID: sessA,
+		Client:    "pi",
+		Status:    "idle",
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-treedb-90dbc0c1: %v", err)
+	}
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi-e5f6a7b8",
+		SessionID: sessB,
+		Client:    "pi",
+		Status:    "idle",
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-e5f6a7b8: %v", err)
+	}
+
+	// Advance past the 1h duplicate hook pruning threshold (>3600s) and trigger ListActiveAgents
+	// (which runs lazy PruneStalePresence before loading records).
+	curNow = baseNow.Add(3700 * time.Second)
+	agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{Limit: 20})
+	if len(agents) != 2 {
+		t.Fatalf("expected 2 coalesced Pi sessions after prune, got %d: %+v", len(agents), agents)
+	}
+	byID := make(map[string]AgentSummary, len(agents))
+	for _, a := range agents {
+		byID[a.AgentID] = a
+	}
+
+	aRow, ok := byID["pi-treedb-90dbc0c1"]
+	if !ok {
+		t.Fatalf("expected retained pi-treedb-90dbc0c1 after prune, got %+v", agents)
+	}
+	if aRow.TokenTotal != 41500 || aRow.TokenInputTotal != 40000 || aRow.TokenCacheRead != 30000 || aRow.TokenCacheWrite != 2000 || aRow.TokenOutputTotal != 1500 || aRow.LLMCalls != 6 || aRow.LLMCacheHits != 5 {
+		t.Fatalf("expected pi-treedb-90dbc0c1 to preserve highest counters from pruned pi-90dbc0c1, got %+v", aRow)
+	}
+	if len(aRow.AliasIDs) != 0 {
+		t.Fatalf("expected stale pi-90dbc0c1 alias pruned, got AliasIDs=%+v", aRow.AliasIDs)
+	}
+
+	bRow, ok := byID["pi-e5f6a7b8"]
+	if !ok {
+		t.Fatalf("expected retained pi-e5f6a7b8 after prune, got %+v", agents)
+	}
+	if bRow.TokenTotal != 26000 || bRow.TokenInputTotal != 25000 || bRow.TokenCacheRead != 15000 || bRow.TokenOutputTotal != 1000 || bRow.LLMCalls != 4 || bRow.LLMCacheHits != 2 {
+		t.Fatalf("expected pi-e5f6a7b8 to preserve highest counters from pruned bare pi, got %+v", bRow)
+	}
+	if len(bRow.AliasIDs) != 0 {
+		t.Fatalf("expected stale bare pi alias pruned, got AliasIDs=%+v", bRow.AliasIDs)
+	}
+
+	if sum.TokenTotal != 67500 || sum.LLMCalls != 10 {
+		t.Fatalf("expected preserved fleet totals (67500 tokens, 10 LLM calls), got %+v", sum)
+	}
+
+	// A later zero-token heartbeat on the retained row must NOT zero out the preserved counters
+	// (verifying both presence cache and durable TreeDB were updated).
+	curNow = baseNow.Add(3750 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi-treedb-90dbc0c1",
+		SessionID: sessA,
+		Client:    "pi",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence follow-up heartbeat: %v", err)
+	}
+	agents, sum = svc.ListActiveAgents(ctx, ActiveAgentsOptions{Limit: 20})
+	if sum.TokenTotal != 67500 || sum.LLMCalls != 10 {
+		t.Fatalf("expected follow-up zero-token heartbeat to retain fleet totals (67500 / 10), got %+v (agents=%+v)", sum, agents)
 	}
 }

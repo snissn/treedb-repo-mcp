@@ -5,6 +5,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
 const (
@@ -62,7 +65,7 @@ func isGeneratedHookAgentID(agentID, sessionID string) bool {
 	if aid == "" {
 		return true
 	}
-	if sid != "" && aid == sid {
+	if sid != "" && (aid == sid || aid == "pi-"+sid) {
 		return true
 	}
 	// Strip non-alnum from sid prefix (8 chars) to match agy-<sid8>, agy-<repo>-<sid8>, codex-<sid8>, etc.
@@ -500,6 +503,33 @@ func resolveSubagentLinks(agents []*AgentSummary, includeChildren string) {
 	}
 }
 
+func mergePresenceTokenCounters(dst *AgentPresenceRecord, src AgentPresenceRecord) bool {
+	if dst == nil {
+		return false
+	}
+	changed := false
+	if src.TokenTotal > dst.TokenTotal ||
+		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal > dst.TokenInputTotal) ||
+		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal == dst.TokenInputTotal && src.TokenCacheRead > dst.TokenCacheRead) ||
+		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal == dst.TokenInputTotal && src.TokenCacheRead == dst.TokenCacheRead && src.TokenCacheWrite > dst.TokenCacheWrite) ||
+		(src.TokenTotal == dst.TokenTotal && src.TokenInputTotal == dst.TokenInputTotal && src.TokenCacheRead == dst.TokenCacheRead && src.TokenCacheWrite == dst.TokenCacheWrite && src.TokenOutputTotal > dst.TokenOutputTotal) {
+		dst.TokenInputTotal = src.TokenInputTotal
+		dst.TokenCacheRead = src.TokenCacheRead
+		dst.TokenCacheWrite = src.TokenCacheWrite
+		dst.TokenOutputTotal = src.TokenOutputTotal
+		dst.TokenTotal = src.TokenTotal
+		dst.TokenCacheHitPct = src.TokenCacheHitPct
+		changed = true
+	}
+	if src.LLMCalls > dst.LLMCalls || (src.LLMCalls == dst.LLMCalls && src.LLMCacheHits > dst.LLMCacheHits) {
+		dst.LLMCalls = src.LLMCalls
+		dst.LLMCacheHits = src.LLMCacheHits
+		dst.LLMCacheHitPct = src.LLMCacheHitPct
+		changed = true
+	}
+	return changed
+}
+
 // PruneStalePresence deletes expired inactive presence records (older than
 // maxAgeSec, defaulting to 7 days) and optionally removes redundant split
 // duplicate records sharing the same canonical session_id. Records with active
@@ -611,8 +641,125 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		return 0, nil
 	}
 
+	// 3. Before deleting any pruned alias in a canonical session that still has
+	//    a surviving member, carry forward the session's highest monotonic token
+	//    and LLM counter snapshots onto the retained row so duplicate/stale hook
+	//    pruning never drops session or fleet token totals.
+	carryUpdates := make(map[string]AgentPresenceRecord)
+	carrySourceDeps := make(map[string][]string)
+	bySessionAll := make(map[string][]AgentPresenceRecord)
+	for _, rec := range all {
+		if !isCanonicalSessionID(rec.SessionID) {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(rec.SessionID))
+		bySessionAll[key] = append(bySessionAll[key], rec)
+	}
+	for _, members := range bySessionAll {
+		var survivors, pruned []AgentPresenceRecord
+		for _, m := range members {
+			if toDelete[m.AgentLower] {
+				pruned = append(pruned, m)
+			} else {
+				survivors = append(survivors, m)
+			}
+		}
+		if len(survivors) == 0 || len(pruned) == 0 {
+			continue
+		}
+		sort.Slice(survivors, func(i, j int) bool {
+			iGen := isGeneratedHookAgentID(survivors[i].AgentID, survivors[i].SessionID)
+			jGen := isGeneratedHookAgentID(survivors[j].AgentID, survivors[j].SessionID)
+			if iGen != jGen {
+				return !iGen
+			}
+			if survivors[i].LastSeenAt != survivors[j].LastSeenAt {
+				return survivors[i].LastSeenAt > survivors[j].LastSeenAt
+			}
+			if survivors[i].TokenTotal != survivors[j].TokenTotal {
+				return survivors[i].TokenTotal > survivors[j].TokenTotal
+			}
+			return survivors[i].AgentLower < survivors[j].AgentLower
+		})
+		target := survivors[0]
+		merged := target
+		var deps []string
+		for _, p := range pruned {
+			if mergePresenceTokenCounters(&merged, p) {
+				deps = append(deps, p.AgentLower)
+			}
+		}
+		if len(deps) > 0 {
+			carryUpdates[target.AgentLower] = merged
+			carrySourceDeps[target.AgentLower] = deps
+		}
+	}
+
 	s.presenceWriteMu.Lock()
+	updatedRecords := make(map[string]AgentPresenceRecord, len(carryUpdates))
+	for targetLow, carry := range carryUpdates {
+		preserved := false
+		const maxPruneCarryAttempts = 16
+		for attempt := 0; attempt < maxPruneCarryAttempts; attempt++ {
+			var unlock func()
+			if attempt >= 2 {
+				unlock = s.lockWriteExclusive()
+			} else {
+				unlock = s.lockWrite()
+			}
+			if s.closed || s.presenceCol == nil {
+				unlock()
+				s.presenceWriteMu.Unlock()
+				return 0, nil
+			}
+			if attempt > 0 && s.manager != nil {
+				if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
+					s.presenceCol = reopened
+				}
+			}
+			curRaw, gErr := doccodec.GetJSON(s.presenceCol, []byte(targetLow))
+			if gErr != nil || len(curRaw) == 0 {
+				unlock()
+				break
+			}
+			var latest AgentPresenceRecord
+			if DecodeAgentPresenceRecord(curRaw, &latest) != nil {
+				unlock()
+				break
+			}
+			if !mergePresenceTokenCounters(&latest, carry) {
+				unlock()
+				preserved = true
+				break
+			}
+			encoded, mErr := jsoncodec.Marshal(latest)
+			if mErr != nil {
+				unlock()
+				break
+			}
+			_, uErr := doccodec.UpsertJSON(s.presenceCol, []byte(targetLow), encoded)
+			unlock()
+			if uErr == nil {
+				updatedRecords[targetLow] = latest
+				preserved = true
+				break
+			}
+			if !isRetriableRootPublishErr(uErr) {
+				break
+			}
+			if attempt+1 < maxPruneCarryAttempts {
+				time.Sleep(retryBackoff(attempt))
+			}
+		}
+		if !preserved {
+			for _, depLow := range carrySourceDeps[targetLow] {
+				delete(toDelete, depLow)
+			}
+		}
+	}
+
 	deleted := 0
+	deletedLow := make(map[string]bool, len(toDelete))
 	for low := range toDelete {
 		const maxPruneDeleteAttempts = 16
 		for attempt := 0; attempt < maxPruneDeleteAttempts; attempt++ {
@@ -635,6 +782,7 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			ok, dErr := s.presenceCol.DeleteDocument([]byte(low))
 			if dErr == nil && ok {
 				deleted++
+				deletedLow[low] = true
 				s.presenceCount.Add(-1)
 			}
 			unlock()
@@ -647,13 +795,23 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		}
 	}
 	s.presenceWriteMu.Unlock()
-	if deleted > 0 {
+	if deleted > 0 || len(updatedRecords) > 0 {
 		_ = s.flushUnlocked()
 	}
 
-	if deleted > 0 {
+	if deleted > 0 || len(updatedRecords) > 0 {
 		s.presence.cacheMu.Lock()
-		for low := range toDelete {
+		for low, rec := range updatedRecords {
+			if existing, ok := s.presence.cache[low]; ok {
+				if mergePresenceTokenCounters(&existing.rec, rec) {
+					existing.lastPersisted = nowUnix
+					s.presence.putCacheLocked(low, existing, nowUnix)
+				}
+			} else {
+				s.presence.putCacheLocked(low, presenceCacheEntry{rec: rec, lastPersisted: nowUnix}, nowUnix)
+			}
+		}
+		for low := range deletedLow {
 			delete(s.presence.cache, low)
 		}
 		s.presence.cacheMu.Unlock()

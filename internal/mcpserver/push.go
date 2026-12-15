@@ -192,16 +192,13 @@ func (s *Server) lookupSessionAgent(mcpSessionID string) requestAgentMeta {
 	return s.sessionAgents[mcpSessionID]
 }
 
-// resolveRequestHarness resolves the active client harness for the request with
-// precedence: explicit request context Harness -> bound MCP session Harness ->
-// inferred harness from ClientName/UserAgent/agentID.
-func (s *Server) resolveRequestHarness(ctx context.Context, agentID string) string {
-	meta := agentMetaFromContext(ctx)
-	var bound requestAgentMeta
-	if mcpSess := mcpSessionIDFromContext(ctx); mcpSess != "" && s != nil {
-		bound = s.lookupSessionAgent(mcpSess)
-	}
-	if h := strings.TrimSpace(meta.Harness); h != "" {
+// resolveHarnessFromMeta resolves the active client harness from per-request
+// metadata, bound MCP session metadata, and caller agentID with precedence:
+// explicit non-generic request Harness -> explicit non-generic bound session
+// Harness -> non-generic inferred harness (ClientName/UserAgent/agentID) ->
+// explicit/bound generic fallback.
+func resolveHarnessFromMeta(reqMeta, bound requestAgentMeta, agentID string) string {
+	if h := strings.TrimSpace(reqMeta.Harness); h != "" {
 		if !isGenericHarness(h) {
 			return strings.ToLower(h)
 		}
@@ -210,11 +207,11 @@ func (s *Server) resolveRequestHarness(ctx context.Context, agentID string) stri
 		}
 		return strings.ToLower(h)
 	}
-	clientName := strings.TrimSpace(meta.ClientName)
+	clientName := strings.TrimSpace(reqMeta.ClientName)
 	if clientName == "" {
 		clientName = strings.TrimSpace(bound.ClientName)
 	}
-	userAgent := strings.TrimSpace(meta.UserAgent)
+	userAgent := strings.TrimSpace(reqMeta.UserAgent)
 	if userAgent == "" {
 		userAgent = strings.TrimSpace(bound.UserAgent)
 	}
@@ -228,6 +225,18 @@ func (s *Server) resolveRequestHarness(ctx context.Context, agentID string) stri
 		return strings.ToLower(bh)
 	}
 	return inferHarness(clientName, userAgent, agentID)
+}
+
+// resolveRequestHarness resolves the active client harness for the request with
+// precedence: explicit request context Harness -> bound MCP session Harness ->
+// inferred harness from ClientName/UserAgent/agentID.
+func (s *Server) resolveRequestHarness(ctx context.Context, agentID string) string {
+	meta := agentMetaFromContext(ctx)
+	var bound requestAgentMeta
+	if mcpSess := mcpSessionIDFromContext(ctx); mcpSess != "" && s != nil {
+		bound = s.lookupSessionAgent(mcpSess)
+	}
+	return resolveHarnessFromMeta(meta, bound, agentID)
 }
 
 // resolveEffectiveSessionID picks the most specific session identifier for the
