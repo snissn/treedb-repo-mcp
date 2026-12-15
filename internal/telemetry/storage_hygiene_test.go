@@ -463,9 +463,10 @@ func TestInspectStorageHygieneSnapshot_PreservesDiskUsageAndWarnsOnPlanTimeout(t
 	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 
+	tmp := t.TempDir()
 	snap := store.StorageHygieneSnapshot{
-		DataDir:          "/tmp/traces-db",
-		DBDir:            "/tmp/traces-db/db",
+		DataDir:          tmp,
+		DBDir:            filepath.Join(tmp, "db"),
 		TotalBytes:       305 << 30,
 		IndexDBBytes:     206 << 30,
 		LeafLogBytes:     97 << 30,
@@ -477,31 +478,48 @@ func TestInspectStorageHygieneSnapshot_PreservesDiskUsageAndWarnsOnPlanTimeout(t
 		},
 	}
 
-	got := InspectStorageHygieneSnapshot(expiredCtx, "traces-db", snap)
-	if got.TotalBytes != snap.TotalBytes || got.IndexDBBytes != snap.IndexDBBytes || got.LeafLogBytes != snap.LeafLogBytes || got.ValueLogBytes != snap.ValueLogBytes {
-		t.Fatalf("expected disk sizes preserved on plan timeout, got %+v", got)
+	// When the snapshot itself had a CompactStoragePlan timeout but the caller's
+	// orphan-scan context is still live, disk usage is preserved, orphan scanning
+	// completes cleanly without an orphan_scan error, and compact_plan_error fires.
+	gotLive := InspectStorageHygieneSnapshot(context.Background(), "traces-db", snap)
+	if gotLive.TotalBytes != snap.TotalBytes || gotLive.IndexDBBytes != snap.IndexDBBytes || gotLive.LeafLogBytes != snap.LeafLogBytes || gotLive.ValueLogBytes != snap.ValueLogBytes {
+		t.Fatalf("expected disk sizes preserved on plan timeout, got %+v", gotLive)
 	}
-	if got.BackgroundCompaction == nil || !got.BackgroundCompaction.Enabled {
-		t.Fatalf("expected BackgroundCompaction preserved on plan timeout, got %+v", got.BackgroundCompaction)
+	if gotLive.BackgroundCompaction == nil || !gotLive.BackgroundCompaction.Enabled {
+		t.Fatalf("expected BackgroundCompaction preserved on plan timeout, got %+v", gotLive.BackgroundCompaction)
 	}
-	if len(got.Errors) == 0 {
-		t.Fatalf("expected compact_storage_plan error recorded, got none")
+	for _, errMsg := range gotLive.Errors {
+		if strings.HasPrefix(errMsg, "orphan_scan:") {
+			t.Fatalf("unexpected orphan_scan error with live context: %+v", gotLive.Errors)
+		}
 	}
 	foundWarn := false
-	for _, w := range got.Warnings {
+	for _, w := range gotLive.Warnings {
 		if w.Kind == "compact_plan_error" && w.Bytes == snap.TotalBytes {
 			foundWarn = true
 			break
 		}
 	}
 	if !foundWarn {
-		t.Fatalf("expected compact_plan_error warning for large DB with plan timeout, got warnings=%+v errors=%+v", got.Warnings, got.Errors)
+		t.Fatalf("expected compact_plan_error warning for large DB with plan timeout, got warnings=%+v errors=%+v", gotLive.Warnings, gotLive.Errors)
 	}
 
-	// Unrelated orphan_scan timeout without compact_storage_plan error must NOT emit compact_plan_error.
+	// If the caller's context is already expired, InspectStorageHygieneSnapshot
+	// must record an orphan_scan error rather than silently omitting orphan dirs,
+	// and must NOT emit compact_plan_error when CompactPlanError is empty.
 	cleanPlanSnap := snap
 	cleanPlanSnap.CompactPlanError = ""
 	gotClean := InspectStorageHygieneSnapshot(expiredCtx, "traces-db", cleanPlanSnap)
+	foundOrphanErr := false
+	for _, errMsg := range gotClean.Errors {
+		if strings.HasPrefix(errMsg, "orphan_scan:") {
+			foundOrphanErr = true
+			break
+		}
+	}
+	if !foundOrphanErr {
+		t.Fatalf("expected orphan_scan error when context is already expired, got %+v", gotClean.Errors)
+	}
 	for _, w := range gotClean.Warnings {
 		if w.Kind == "compact_plan_error" {
 			t.Fatalf("unexpected compact_plan_error when only non-plan error occurred: %+v", gotClean.Warnings)

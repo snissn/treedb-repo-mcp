@@ -1013,6 +1013,7 @@ func TestDBCompact_EncryptedAtRest(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
+	t.Setenv("TREEDB_ENCRYPT_KEY_ENV", "")
 	var out, errBuf bytes.Buffer
 	if err := execDBCompact([]string{"--db", tracesDir, "--encrypt-at-rest", "--encrypt-key-file", keyPath, "--json"}, &out, &errBuf); err != nil {
 		t.Fatalf("execDBCompact encrypted: %v (stderr=%s)", err, errBuf.String())

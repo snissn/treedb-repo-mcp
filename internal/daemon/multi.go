@@ -1562,10 +1562,14 @@ func (m *MultiDaemon) maintainGlobalMemory(ctx context.Context) {
 }
 
 const (
-	storageTrendMinInterval    = time.Hour
-	storageTrendScanTimeout    = 15 * time.Second
-	storageTrendPerDBTimeout   = 4 * time.Second
-	traceCompactTimeout        = 5 * time.Minute
+	storageTrendMinInterval  = time.Hour
+	storageTrendScanTimeout  = 15 * time.Second
+	storageTrendPerDBTimeout = 4 * time.Second
+	// TraceStore.CompactIfNeeded holds writeMu while running CompactStorage;
+	// keep live hourly compaction bounded to 30s so incremental churn compacts
+	// cleanly while IngestQueue absorbs incoming spans without risking queue
+	// saturation on oversized legacy DBs (which should use offline `db compact`).
+	traceCompactTimeout        = 30 * time.Second
 	storageTrendMaxHistoryDays = 30
 	storageTrendMaxSamples     = 720
 )
@@ -1597,7 +1601,10 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	}
 	if m.traces != nil {
 		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-			return telemetry.InspectStorageHygieneSnapshot(dbCtx, "traces-db", m.traces.InspectStorageHygiene(dbCtx))
+			// Run CompactStoragePlan under the per-DB budget, then scan sibling
+			// orphan directories under the parent scanCtx so a slow plan does not
+			// skip orphan accounting.
+			return telemetry.InspectStorageHygieneSnapshot(scanCtx, "traces-db", m.traces.InspectStorageHygiene(dbCtx))
 		}))
 	}
 	if scanCtx.Err() != nil {
@@ -1605,7 +1612,7 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	}
 	if m.globalStore != nil {
 		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-			return telemetry.InspectStoreStorageHygiene(dbCtx, "global-memory", m.globalStore)
+			return telemetry.InspectStorageHygieneSnapshot(scanCtx, "global-memory", m.globalStore.InspectStorageHygiene(dbCtx))
 		}))
 	}
 	if scanCtx.Err() != nil {
@@ -1622,7 +1629,7 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			s := st
 			name := mr.Name
 			dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-				return telemetry.InspectStoreStorageHygiene(dbCtx, name, s)
+				return telemetry.InspectStorageHygieneSnapshot(scanCtx, name, s.InspectStorageHygiene(dbCtx))
 			}))
 			continue
 		}

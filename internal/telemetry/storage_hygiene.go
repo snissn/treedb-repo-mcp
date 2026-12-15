@@ -539,7 +539,9 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 	}
 	var orphans []OrphanedDirInfo
 	var orphErr error
-	if ctx.Err() == nil {
+	if ctx.Err() != nil {
+		orphErr = ctx.Err()
+	} else {
 		orphans, orphErr = scanOrphanedDirsForDB(ctx, snap.DataDir, snap.DBDir)
 	}
 
