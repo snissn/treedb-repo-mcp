@@ -1190,16 +1190,20 @@ func TestPiTailer_EnforcesBatchSizeWithinOversizedAssistantTurn(t *testing.T) {
 		t.Fatalf("expected ScanOnce(1) to fail on chunk 2 HTTP 429")
 	}
 
-	// Cursor must NOT have advanced past oversizedTurn.
+	// Cursor must stay at start of oversizedTurn with PartialSpansSent == 4 (chunk 1 accepted).
 	cs := newPiCursorStore(cursorFile)
 	if err := cs.Load(); err != nil {
 		t.Fatalf("Load(1): %v", err)
 	}
-	if cur, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl"); ok && cur.Offset >= int64(len(header)+len(oversizedTurn)) {
-		t.Fatalf("cursor improperly advanced past failed oversized turn: offset=%d", cur.Offset)
+	cur1, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl")
+	if !ok {
+		t.Fatalf("expected persisted partial cursor after chunk 1 succeeded")
+	}
+	if cur1.Offset != int64(len(header)) || cur1.PartialLineOffset != int64(len(header)) || cur1.PartialSpansSent != 4 {
+		t.Fatalf("unexpected partial cursor after chunk 2 429: %+v (want offset=%d partial_sent=4)", cur1, len(header))
 	}
 
-	// Retry: all 3 chunks (4, 4, 2) must succeed with <= BatchSize spans and deterministic span IDs.
+	// Retry: MUST resume strictly at chunk 2 (4, 2) without re-sending already-accepted chunk 1!
 	failPostNum.Store(0)
 	tailer2, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 4})
 	if err != nil {
@@ -1209,14 +1213,14 @@ func TestPiTailer_EnforcesBatchSizeWithinOversizedAssistantTurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanOnce(2) retry failed: %v", err)
 	}
-	if stats2.SpansShipped != 10 {
-		t.Fatalf("ScanOnce(2) SpansShipped = %d, want 10", stats2.SpansShipped)
+	if stats2.SpansShipped != 6 {
+		t.Fatalf("ScanOnce(2) SpansShipped = %d, want 6 (only remaining chunks 2 and 3)", stats2.SpansShipped)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	// Posts: [4, 4(failed)] from ScanOnce(1), then [4, 4, 2] from ScanOnce(2).
-	wantSizes := []int{4, 4, 4, 4, 2}
+	// Posts: [4(accepted), 4(failed)] from ScanOnce(1), then [4(accepted), 2(accepted)] from ScanOnce(2).
+	wantSizes := []int{4, 4, 4, 2}
 	if len(batchSizes) != len(wantSizes) {
 		t.Fatalf("batchSizes = %v, want %v", batchSizes, wantSizes)
 	}
@@ -1225,10 +1229,22 @@ func TestPiTailer_EnforcesBatchSizeWithinOversizedAssistantTurn(t *testing.T) {
 			t.Fatalf("batchSizes[%d] = %d, want %d (all=%v)", i, batchSizes[i], want, batchSizes)
 		}
 	}
-	// Deterministic span IDs: chunk 1 and chunk 2 on retry match the exact IDs from attempt 1.
+	// Chunk 2 on retry matches exact deterministic IDs of failed attempt 1, and zero chunk 1 IDs reappear.
+	chunk1Set := make(map[string]struct{}, 4)
+	for _, id := range spanIDLists[0] {
+		chunk1Set[id] = struct{}{}
+	}
 	for i := 0; i < 4; i++ {
-		if spanIDLists[0][i] != spanIDLists[2][i] || spanIDLists[1][i] != spanIDLists[3][i] {
-			t.Fatalf("span IDs not deterministic across retry: attempt1=%v,%v attempt2=%v,%v", spanIDLists[0], spanIDLists[1], spanIDLists[2], spanIDLists[3])
+		if spanIDLists[1][i] != spanIDLists[2][i] {
+			t.Fatalf("chunk 2 span IDs not deterministic across retry: failed=%v retried=%v", spanIDLists[1], spanIDLists[2])
+		}
+		if _, dup := chunk1Set[spanIDLists[2][i]]; dup {
+			t.Fatalf("retry re-sent already-accepted chunk 1 span ID %q", spanIDLists[2][i])
+		}
+	}
+	for _, id := range spanIDLists[3] {
+		if _, dup := chunk1Set[id]; dup {
+			t.Fatalf("chunk 3 re-sent already-accepted chunk 1 span ID %q", id)
 		}
 	}
 
@@ -1236,8 +1252,8 @@ func TestPiTailer_EnforcesBatchSizeWithinOversizedAssistantTurn(t *testing.T) {
 	if err := cs2.Load(); err != nil {
 		t.Fatalf("Load(2): %v", err)
 	}
-	if cur, ok := cs2.Get("2026-12-15_" + sessionID + ".jsonl"); !ok || cur.Offset != int64(len(header)+len(oversizedTurn)) {
-		t.Fatalf("cursor did not advance after all chunks succeeded: ok=%v cur=%+v", ok, cur)
+	if cur, ok := cs2.Get("2026-12-15_" + sessionID + ".jsonl"); !ok || cur.Offset != int64(len(header)+len(oversizedTurn)) || cur.PartialSpansSent != 0 || cur.PartialLineOffset != 0 {
+		t.Fatalf("cursor did not advance and clear partial state after all chunks succeeded: ok=%v cur=%+v", ok, cur)
 	}
 }
 
@@ -1662,5 +1678,426 @@ func TestDerivePiActiveRepo_DoesNotBlockOnGitMetadataFIFOs(t *testing.T) {
 	}
 	if got := derivePiActiveRepo(fifoCfgDir); got != "fifo-gitconfig-repo" {
 		t.Fatalf("derivePiActiveRepo(fifo .git/config) = %q, want fifo-gitconfig-repo", got)
+	}
+}
+
+func TestPiTailer_FailClosedWhenStructuredToolArgsExceedRedactionDepth(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-7001-7000-8000-000000000001"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	const secret = "correct-horse-battery-staple"
+	// Nest beyond maxPiRedactJSONDepth (64) with an escaped quoted password inside.
+	depth := maxPiRedactJSONDepth + 8
+	nested := strings.Repeat("[", depth) + `{"command":"export PASSWORD=\"` + secret + `\""}` + strings.Repeat("]", depth)
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":100,"usage":{"input":20,"output":5},"content":[{"type":"toolCall","id":"c1","name":"bash","arguments":` + nested + `}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	otlpHandler := NewOTLPHandler(ts, OTLPOptions{BatchSize: 8, FlushInterval: 10 * time.Millisecond})
+	defer func() { _ = otlpHandler.Shutdown(context.Background()) }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/traces":
+			otlpHandler.ServeHTTP(w, r)
+		case "/api/agents/heartbeat":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	if _, err := tailer.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if err := otlpHandler.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	// Also directly verify malformed structured JSON fails closed.
+	malformed := `{"command":"export PASSWORD=\"` + secret + `\""` // missing closing brace
+	if got := tailer.redactToolArgsJSON(malformed); strings.Contains(got, secret) || got != piToolArgsRedactionFailClosedMarker {
+		t.Fatalf("malformed structured tool args did not fail closed: got %q", got)
+	}
+
+	spans, err := ts.ListByTraceID(ctx, deriveTraceID(sessionID))
+	if err != nil {
+		t.Fatalf("ListByTraceID: %v", err)
+	}
+	foundTool := false
+	for _, sp := range spans {
+		if sp.ToolName == "bash" {
+			foundTool = true
+			if strings.Contains(sp.ToolArgsJSON, secret) {
+				t.Fatalf("secret leaked when nesting exceeded maxPiRedactJSONDepth: %s", sp.ToolArgsJSON)
+			}
+			if sp.ToolArgsJSON != piToolArgsRedactionFailClosedMarker {
+				t.Fatalf("ToolArgsJSON = %q, want fail-closed marker %q", sp.ToolArgsJSON, piToolArgsRedactionFailClosedMarker)
+			}
+		}
+	}
+	if !foundTool {
+		t.Fatalf("expected bash execute_tool span in TraceStore")
+	}
+}
+
+func TestPiTailer_DetectsSameInodeRewriteToEqualAndGreaterSize(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionPath := filepath.Join(sessionsDir, "reused-inode.jsonl")
+
+	rewriteInPlace := func(content string) {
+		t.Helper()
+		f, err := os.OpenFile(sessionPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(content); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sid1 := "01a27b31-7002-7000-8000-000000000001"
+	sid2 := "01a27b31-7002-7000-8000-000000000002"
+	sid3 := "01a27b31-7002-7000-8000-000000000003"
+	content1 := `{"type":"session","version":3,"id":"` + sid1 + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"session-one"}]}}` + "\n"
+	content2 := `{"type":"session","version":3,"id":"` + sid2 + `","timestamp":"2026-12-15T20:01:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:01:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":20,"output":6},"content":[{"type":"text","text":"session-two"}]}}` + "\n"
+	if len(content1) != len(content2) {
+		t.Fatalf("test setup: expected equal lengths, got %d vs %d", len(content1), len(content2))
+	}
+	content3 := `{"type":"session","version":3,"id":"` + sid3 + `","timestamp":"2026-12-15T20:02:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:02:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":30,"output":7},"content":[{"type":"text","text":"session-three-longer-payload"}]}}` + "\n"
+
+	var (
+		mu       sync.Mutex
+		traceIDs []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			var req piOTLPJSONExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil && len(req.ResourceSpans) > 0 {
+				sp := req.ResourceSpans[0].ScopeSpans[0].Spans
+				if len(sp) > 0 {
+					mu.Lock()
+					traceIDs = append(traceIDs, sp[0].TraceID)
+					mu.Unlock()
+				}
+			}
+		} else {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	rewriteInPlace(content1)
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	if stats, err := tailer.ScanOnce(ctx); err != nil || stats.SpansShipped != 1 {
+		t.Fatalf("ScanOnce(1): stats=%+v err=%v", stats, err)
+	}
+
+	// Same-inode rewrite to EQUAL size must be detected via prefix SHA-256!
+	rewriteInPlace(content2)
+	if stats, err := tailer.ScanOnce(ctx); err != nil || stats.SpansShipped != 1 {
+		t.Fatalf("ScanOnce(2 equal-size rewrite): stats=%+v err=%v", stats, err)
+	}
+
+	// Same-inode rewrite to GREATER size must also be detected via prefix SHA-256!
+	rewriteInPlace(content3)
+	if stats, err := tailer.ScanOnce(ctx); err != nil || stats.SpansShipped != 1 {
+		t.Fatalf("ScanOnce(3 greater-size rewrite): stats=%+v err=%v", stats, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantTraces := []string{deriveTraceID(sid1), deriveTraceID(sid2), deriveTraceID(sid3)}
+	if len(traceIDs) != 3 {
+		t.Fatalf("expected 3 traces across in-place rewrites, got %v", traceIDs)
+	}
+	for i, want := range wantTraces {
+		if traceIDs[i] != want {
+			t.Fatalf("traceIDs[%d] = %q, want %q", i, traceIDs[i], want)
+		}
+	}
+}
+
+func TestPiTailer_BoundsOTLPRequestSizeAndHandlesHTTP413WithRealHandler(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-7003-7000-8000-000000000003"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	// Use a tight MaxBodyBytes (6 KiB) on the real OTLPHandler while setting MaxRequestBytes
+	// higher (12 KiB) so HTML-escaped '<' expansion triggers both client splitting and HTTP 413 fallback!
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+	otlpHandler := NewOTLPHandler(ts, OTLPOptions{
+		BatchSize:     16,
+		FlushInterval: 10 * time.Millisecond,
+		MaxBodyBytes:  6 << 10,
+	})
+	defer func() { _ = otlpHandler.Shutdown(context.Background()) }()
+
+	var tracePosts, got413 atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/traces":
+			tracePosts.Add(1)
+			rec := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			otlpHandler.ServeHTTP(rec, r)
+			if rec.status == http.StatusRequestEntityTooLarge {
+				got413.Add(1)
+			}
+		case "/api/agents/heartbeat":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Write 3 normal '<'-heavy turns (together exceeding 6 KiB) + 1 single huge '<'-heavy turn (> 6 KiB alone).
+	var sb strings.Builder
+	sb.WriteString(`{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n")
+	for i := 0; i < 3; i++ {
+		text := strings.Repeat("<", 600) // expands significantly under JSON escaping
+		sb.WriteString(`{"type":"message","id":"m` + itoa(i) + `","timestamp":"2026-12-15T20:00:0` + itoa(i+1) + `Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"` + text + `"}]}}` + "\n")
+	}
+	hugeText := strings.Repeat("<", 3000) // single span alone exceeds 6 KiB once JSON-escaped
+	sb.WriteString(`{"type":"message","id":"m_huge","timestamp":"2026-12-15T20:00:09Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"` + hugeText + `"}]}}` + "\n")
+	if err := os.WriteFile(sessionPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir:     sessionsDir,
+		Endpoint:        srv.URL,
+		CursorFile:      cursorFile,
+		BatchSize:       16,
+		MaxRequestBytes: 12 << 10,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	stats, err := tailer.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce should succeed via size splitting + HTTP 413 recovery, got err: %v", err)
+	}
+	if stats.SpansShipped != 4 {
+		t.Fatalf("SpansShipped = %d, want 4", stats.SpansShipped)
+	}
+	if got413.Load() == 0 {
+		t.Fatalf("expected test to exercise HTTP 413 recovery path, got 0 413 responses")
+	}
+
+	if err := otlpHandler.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	spans, err := ts.ListByTraceID(ctx, deriveTraceID(sessionID))
+	if err != nil {
+		t.Fatalf("ListByTraceID: %v", err)
+	}
+	if len(spans) != 4 {
+		t.Fatalf("expected all 4 spans stored in TraceStore without wedging cursor, got %d", len(spans))
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func TestPiTailer_TailOneFileDistinguishesMissingVsStatError(t *testing.T) {
+	t.Parallel()
+
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: t.TempDir(),
+		Endpoint:    "http://127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+
+	// 1. Missing file is skipped cleanly (nil error).
+	missingPath := filepath.Join(t.TempDir(), "vanished.jsonl")
+	if _, _, changed, err := tailer.tailOneFile(context.Background(), missingPath, piCursor{}); err != nil || changed {
+		t.Fatalf("missing file expected (changed=false, err=nil), got changed=%v err=%v", changed, err)
+	}
+
+	// 2. Non-ENOENT stat error (ENOTDIR via regular file as parent path) returns an error.
+	notDirFile := filepath.Join(t.TempDir(), "regular-file")
+	if err := os.WriteFile(notDirFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(notDirFile, "child.jsonl")
+	if _, _, _, err := tailer.tailOneFile(context.Background(), badPath, piCursor{}); err == nil {
+		t.Fatalf("expected non-nil error for non-ENOENT os.Lstat failure on %s", badPath)
+	}
+}
+
+func TestPiTailer_PreservesAcknowledgedPresenceWhenLaterBatchFails(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-7006-7000-8000-000000000006"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	header := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n"
+	// Turn 1: failed turn with tool "bash" (2 spans -> fills BatchSize=2).
+	turn1 := `{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"error","errorMessage":"turn1 fail","durationMs":100,"usage":{"input":100,"output":20},"content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"cmd":"false"}}]}}` + "\n"
+	// Turn 2: working turn with tool "read" (2 spans -> fails HTTP 429 on Scan 1).
+	turn2 := `{"type":"message","id":"a2","timestamp":"2026-12-15T20:00:05Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":100,"usage":{"input":500,"output":50},"content":[{"type":"toolCall","id":"c2","name":"read","arguments":{"path":"a.go"}}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(header+turn1+turn2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var postNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/v1/traces" && postNum.Add(1) == 2 {
+			http.Error(w, "rate limit", http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+		BatchSize:   2,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	if _, err := tailer.ScanOnce(context.Background()); err == nil {
+		t.Fatalf("expected ScanOnce to fail on batch 2 HTTP 429")
+	}
+
+	// Persisted acked cursor must preserve Turn 1's presence snapshot ONLY (not rejected Turn 2!).
+	cs := newPiCursorStore(cursorFile)
+	if err := cs.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cur, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl")
+	if !ok {
+		t.Fatalf("expected persisted acked cursor")
+	}
+	if cur.Offset != int64(len(header)+len(turn1)) {
+		t.Fatalf("acked Offset = %d, want %d", cur.Offset, len(header)+len(turn1))
+	}
+	if !cur.HeartbeatPending || cur.PendingStatus != "failed" || cur.PendingLastTool != "bash" {
+		t.Fatalf("expected acknowledged Turn 1 presence snapshot (pending=true, failed/bash), got %+v", cur)
+	}
+	if cur.TokenInputTotal != 100 {
+		t.Fatalf("acked TokenInputTotal = %d, want 100 (Turn 1 only, not rejected Turn 2)", cur.TokenInputTotal)
+	}
+}
+
+func TestScanPiCompleteLines_BoundsReadToInitialStatSize(t *testing.T) {
+	t.Parallel()
+
+	p := filepath.Join(t.TempDir(), "concurrent.jsonl")
+	line1 := `{"type":"session","id":"s1"}` + "\n"
+	line2 := `{"type":"message","id":"m1"}` + "\n"
+	if err := os.WriteFile(p, []byte(line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var seen []string
+	res1, err := scanPiCompleteLines(p, FileCursor{}, 0, "", DefaultTailerMaxLineBytes, nil, func(_ int64, line []byte) error {
+		seen = append(seen, string(line))
+		// Concurrently append line2 AFTER initial f.Stat()!
+		f, aErr := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
+		if aErr != nil {
+			return aErr
+		}
+		_, wErr := f.WriteString(line2)
+		_ = f.Close()
+		return wErr
+	})
+	if err != nil {
+		t.Fatalf("scanPiCompleteLines(1): %v", err)
+	}
+	if res1.LinesRead != 1 || len(seen) != 1 || res1.Cursor.Offset != int64(len(line1)) {
+		t.Fatalf("expected scan 1 bounded to initial Stat size (1 line), got res=%+v seen=%v", res1, seen)
+	}
+
+	// Scan 2 must pick up line2 cleanly with updated Stat metadata.
+	res2, err := scanPiCompleteLines(p, res1.Cursor, res1.PrefixLen, res1.PrefixSHA256, DefaultTailerMaxLineBytes, nil, func(_ int64, line []byte) error {
+		seen = append(seen, string(line))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scanPiCompleteLines(2): %v", err)
+	}
+	if res2.LinesRead != 1 || len(seen) != 2 || res2.Cursor.Offset != int64(len(line1)+len(line2)) {
+		t.Fatalf("expected scan 2 to pick up line2, got res=%+v seen=%v", res2, seen)
+	}
+}
+
+func TestReadRegularFileLimited_RejectsTruncatedGitConfig(t *testing.T) {
+	t.Parallel()
+
+	repoDir := filepath.Join(t.TempDir(), "oversized-gitconfig-repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Place [remote "origin"] right across maxPiGitMetaFileBytes (512 KiB) so truncation
+	// would chop "https://github.com/tree-db/treedb-repo-mcp.git" into a shortened slug.
+	pad := strings.Repeat("# padding line to exceed maxPiGitMetaFileBytes cleanly\n", (maxPiGitMetaFileBytes/55)+1)
+	cfg := pad[:maxPiGitMetaFileBytes-35] + "\n[remote \"origin\"]\n\turl = https://github.com/tree-db/treedb-repo-mcp.git\n"
+	cfgPath := filepath.Join(repoDir, ".git", "config")
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := readRegularFileLimited(cfgPath, maxPiGitMetaFileBytes); ok {
+		t.Fatalf("expected readRegularFileLimited to reject oversized file (> %d bytes)", maxPiGitMetaFileBytes)
+	}
+	if got := derivePiActiveRepo(repoDir); got != "oversized-gitconfig-repo" {
+		t.Fatalf("derivePiActiveRepo on oversized .git/config = %q, want fallback basename oversized-gitconfig-repo (never truncated slug)", got)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +34,14 @@ const (
 	// event timestamp must be to emit a live presence heartbeat on /api/agents/heartbeat.
 	// Older archived sessions still ship OTLP spans without appearing actively working.
 	piHeartbeatFreshWindow = 15 * time.Minute
+
+	// DefaultPiMaxOTLPRequestBytes caps the encoded OTLP JSON request body size
+	// (8 MiB, safely under DefaultOTLPMaxBodyBytes = 16 MiB even with JSON escaping).
+	DefaultPiMaxOTLPRequestBytes = 8 << 20
+
+	// piCursorPrefixMaxBytes is the bounded prefix size hashed with SHA-256 on piCursor
+	// to detect same-inode in-place file rewrites that regrow to >= the prior offset.
+	piCursorPrefixMaxBytes int64 = 4096
 )
 
 // PiTailerOptions configures the incremental Pi v3 session JSONL tailer.
@@ -43,6 +53,7 @@ type PiTailerOptions struct {
 	BatchSize         int
 	MaxLineBytes      int
 	MaxPayloadBytes   int
+	MaxRequestBytes   int
 	HTTPClient        *http.Client
 	Logf              func(format string, args ...any)
 	PresenceWarnEvery time.Duration
@@ -57,6 +68,10 @@ type piCursor struct {
 	Inode               uint64 `json:"inode,omitempty"`
 	ModTimeNs           int64  `json:"mod_time_ns,omitempty"`
 	Size                int64  `json:"size,omitempty"`
+	PrefixLen           int64  `json:"prefix_len,omitempty"`
+	PrefixSHA256        string `json:"prefix_sha256,omitempty"`
+	PartialLineOffset   int64  `json:"partial_line_offset,omitempty"`
+	PartialSpansSent    int    `json:"partial_spans_sent,omitempty"`
 	LastStepNs          int64  `json:"last_step_ns,omitempty"`
 	LastObservedEventNs int64  `json:"last_observed_event_ns,omitempty"`
 	SessionID           string `json:"session_id,omitempty"`
@@ -160,6 +175,14 @@ func (cs *piCursorStore) Load() error {
 				pc.ModTimeNs, fErr = jsoncodec.Int64(fv, fdt)
 			case "size":
 				pc.Size, fErr = jsoncodec.Int64(fv, fdt)
+			case "prefix_len":
+				pc.PrefixLen, fErr = jsoncodec.Int64(fv, fdt)
+			case "prefix_sha256":
+				pc.PrefixSHA256, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "partial_line_offset":
+				pc.PartialLineOffset, fErr = jsoncodec.Int64(fv, fdt)
+			case "partial_spans_sent":
+				pc.PartialSpansSent, fErr = jsoncodec.Int(fv, fdt)
 			case "last_step_ns":
 				pc.LastStepNs, fErr = jsoncodec.Int64(fv, fdt)
 			case "last_observed_event_ns":
@@ -282,6 +305,7 @@ type PiTailer struct {
 	batchSize            int
 	maxLineBytes         int
 	maxPayloadBytes      int
+	maxRequestBytes      int
 	client               *http.Client
 	cursors              *piCursorStore
 	logf                 func(format string, args ...any)
@@ -325,6 +349,10 @@ func NewPiTailer(opts PiTailerOptions) (*PiTailer, error) {
 	if maxPayload <= 0 {
 		maxPayload = DefaultTailerPayloadCap
 	}
+	maxRequest := opts.MaxRequestBytes
+	if maxRequest <= 0 {
+		maxRequest = DefaultPiMaxOTLPRequestBytes
+	}
 	hc := opts.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: DefaultTailerHTTPTimeout}
@@ -344,6 +372,7 @@ func NewPiTailer(opts PiTailerOptions) (*PiTailer, error) {
 		batchSize:            batchSize,
 		maxLineBytes:         maxLine,
 		maxPayloadBytes:      maxPayload,
+		maxRequestBytes:      maxRequest,
 		client:               hc,
 		cursors:              cs,
 		logf:                 opts.Logf,
@@ -534,7 +563,14 @@ type piPresenceState struct {
 
 func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCursor) (TailerScanStats, piCursor, bool, error) {
 	var stats TailerScanStats
-	if lfi, err := os.Lstat(sessionPath); err != nil || !lfi.Mode().IsRegular() {
+	lfi, err := os.Lstat(sessionPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return stats, cur, false, nil
+		}
+		return stats, cur, false, fmt.Errorf("traces: stat pi session %s: %w", sessionPath, err)
+	}
+	if !lfi.Mode().IsRegular() {
 		return stats, cur, false, nil
 	}
 
@@ -585,137 +621,160 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	lastObservedEventNs := cur.LastObservedEventNs
 	var scratch []byte
 
-	ackedCur := cur
-	ackedChanged := false
-	pendingAckOffset := false
-	var (
-		ackedDeltaInput          int64
-		ackedDeltaOutput         int64
-		ackedDeltaCacheRead      int64
-		ackedDeltaCacheWrite     int64
-		ackedPrevStepNs          int64
-		ackedLastObservedEventNs int64
-		ackedPres                piPresenceState
-		ackedPendingUserPrompt   string
-		ackedRotated             bool
-		ackedSawSessionID        bool
-		ackedSawCWD              bool
-		ackedSawDisplayName      bool
-		ackedSawPrompt           bool
-		ackedSawActiveRepo       bool
-		ackedSawModel            bool
-		ackedSawProvider         bool
-	)
+	type piCursorSnapshot struct {
+		deltaInput          int64
+		deltaOutput         int64
+		deltaCacheRead      int64
+		deltaCacheWrite     int64
+		prevStepNs          int64
+		lastObservedEventNs int64
+		pres                piPresenceState
+		pendingUserPrompt   string
+		rotated             bool
+		sawSessionID        bool
+		sawCWD              bool
+		sawDisplayName      bool
+		sawPrompt           bool
+		sawActiveRepo       bool
+		sawModel            bool
+		sawProvider         bool
+		recognizedActivity  bool
+	}
+	captureSnap := func() piCursorSnapshot {
+		return piCursorSnapshot{
+			deltaInput:          deltaInput,
+			deltaOutput:         deltaOutput,
+			deltaCacheRead:      deltaCacheRead,
+			deltaCacheWrite:     deltaCacheWrite,
+			prevStepNs:          prevStepNs,
+			lastObservedEventNs: lastObservedEventNs,
+			pres:                pres,
+			pendingUserPrompt:   pendingUserPrompt,
+			rotated:             resetForRotation,
+			sawSessionID:        sawSessionID,
+			sawCWD:              sawCWD,
+			sawDisplayName:      sawDisplayName,
+			sawPrompt:           sawPromptPreview,
+			sawActiveRepo:       sawActiveRepo,
+			sawModel:            sawModel,
+			sawProvider:         sawProvider,
+			recognizedActivity:  recognizedActivity,
+		}
+	}
 
-	commitAckedMeta := func(base piCursor, offset int64) piCursor {
+	buildCursorFromSnap := func(base piCursor, offset int64, snap piCursorSnapshot, preserveHeartbeat bool) piCursor {
 		next := base
 		next.Offset = offset
-		next.LastStepNs = ackedPrevStepNs
-		next.LastObservedEventNs = ackedLastObservedEventNs
-		next.PendingUserPrompt = ackedPendingUserPrompt
-		if ackedRotated {
-			next.TokenInputTotal = ackedDeltaInput
-			next.TokenOutputTotal = ackedDeltaOutput
-			next.TokenCacheRead = ackedDeltaCacheRead
-			next.TokenCacheWrite = ackedDeltaCacheWrite
-			if ackedSawSessionID {
-				next.SessionID = ackedPres.SessionID
+		next.PartialLineOffset = 0
+		next.PartialSpansSent = 0
+		next.LastStepNs = snap.prevStepNs
+		next.LastObservedEventNs = snap.lastObservedEventNs
+		next.PendingUserPrompt = snap.pendingUserPrompt
+		if snap.rotated {
+			next.TokenInputTotal = snap.deltaInput
+			next.TokenOutputTotal = snap.deltaOutput
+			next.TokenCacheRead = snap.deltaCacheRead
+			next.TokenCacheWrite = snap.deltaCacheWrite
+			if snap.sawSessionID {
+				next.SessionID = snap.pres.SessionID
 			} else {
 				next.SessionID = fallbackSessionID
 			}
-			if ackedSawCWD {
-				next.CWD = ackedPres.CWD
+			if snap.sawCWD {
+				next.CWD = snap.pres.CWD
 			} else {
 				next.CWD = ""
 			}
-			if ackedSawDisplayName {
-				next.DisplayName = ackedPres.DisplayName
+			if snap.sawDisplayName {
+				next.DisplayName = snap.pres.DisplayName
 			} else {
 				next.DisplayName = ""
 			}
-			if ackedSawPrompt {
-				next.LatestPromptPreview = ackedPres.LatestPromptPreview
+			if snap.sawPrompt {
+				next.LatestPromptPreview = snap.pres.LatestPromptPreview
 			} else {
 				next.LatestPromptPreview = ""
 			}
-			if ackedSawActiveRepo {
-				next.ActiveRepo = ackedPres.ActiveRepo
+			if snap.sawActiveRepo {
+				next.ActiveRepo = snap.pres.ActiveRepo
 			} else {
 				next.ActiveRepo = ""
 			}
-			if ackedSawModel {
-				next.Model = ackedPres.Model
+			if snap.sawModel {
+				next.Model = snap.pres.Model
 			} else {
 				next.Model = ""
 			}
-			if ackedSawProvider {
-				next.Provider = ackedPres.Provider
+			if snap.sawProvider {
+				next.Provider = snap.pres.Provider
 			} else {
 				next.Provider = ""
 			}
 		} else {
-			next.TokenInputTotal = cur.TokenInputTotal + ackedDeltaInput
-			next.TokenOutputTotal = cur.TokenOutputTotal + ackedDeltaOutput
-			next.TokenCacheRead = cur.TokenCacheRead + ackedDeltaCacheRead
-			next.TokenCacheWrite = cur.TokenCacheWrite + ackedDeltaCacheWrite
-			next.SessionID = ackedPres.SessionID
-			next.CWD = ackedPres.CWD
-			next.DisplayName = ackedPres.DisplayName
-			next.LatestPromptPreview = ackedPres.LatestPromptPreview
-			next.ActiveRepo = ackedPres.ActiveRepo
-			next.Model = ackedPres.Model
-			next.Provider = ackedPres.Provider
+			next.TokenInputTotal = cur.TokenInputTotal + snap.deltaInput
+			next.TokenOutputTotal = cur.TokenOutputTotal + snap.deltaOutput
+			next.TokenCacheRead = cur.TokenCacheRead + snap.deltaCacheRead
+			next.TokenCacheWrite = cur.TokenCacheWrite + snap.deltaCacheWrite
+			next.SessionID = snap.pres.SessionID
+			next.CWD = snap.pres.CWD
+			next.DisplayName = snap.pres.DisplayName
+			next.LatestPromptPreview = snap.pres.LatestPromptPreview
+			next.ActiveRepo = snap.pres.ActiveRepo
+			next.Model = snap.pres.Model
+			next.Provider = snap.pres.Provider
+		}
+		if preserveHeartbeat && snap.recognizedActivity && next.SessionID != "" {
+			next.HeartbeatPending = true
+			next.PendingStatus = snap.pres.Status
+			next.PendingLastTool = snap.pres.LastTool
 		}
 		return next
 	}
 
-	postBatchSlice := func(spans []piOTLPJSONSpan) error {
+	ackedCur := cur
+	ackedChanged := false
+	pendingAckOffset := false
+	var ackedSnap piCursorSnapshot
+
+	commitAckedMeta := func(base piCursor, offset int64) piCursor {
+		return buildCursorFromSnap(base, offset, ackedSnap, true)
+	}
+
+	postBatchSlice := func(spans []piOTLPJSONSpan) (int, error) {
 		if len(spans) == 0 {
-			return nil
+			return 0, nil
 		}
 		sid := pres.SessionID
 		if sid == "" {
 			sid = fallbackSessionID
 		}
-		if err := t.postOTLPTraces(ctx, sid, piAgentID(sid), pres.ActiveRepo, spans); err != nil {
-			return err
-		}
-		stats.SpansShipped += len(spans)
-		return nil
+		sent, err := t.postOTLPTraces(ctx, sid, piAgentID(sid), pres.ActiveRepo, spans)
+		stats.SpansShipped += sent
+		return sent, err
 	}
 
-	flushBatch := func() error {
+	flushBatch := func() (int, error) {
 		if len(batch) == 0 {
-			return nil
+			return 0, nil
 		}
-		if err := postBatchSlice(batch); err != nil {
-			return err
+		sent, err := postBatchSlice(batch)
+		if err != nil {
+			return sent, err
 		}
 		batch = batch[:0]
-		ackedDeltaInput = deltaInput
-		ackedDeltaOutput = deltaOutput
-		ackedDeltaCacheRead = deltaCacheRead
-		ackedDeltaCacheWrite = deltaCacheWrite
-		ackedPrevStepNs = prevStepNs
-		ackedLastObservedEventNs = lastObservedEventNs
-		ackedPres = pres
-		ackedPendingUserPrompt = pendingUserPrompt
-		ackedRotated = resetForRotation
-		ackedSawSessionID = sawSessionID
-		ackedSawCWD = sawCWD
-		ackedSawDisplayName = sawDisplayName
-		ackedSawPrompt = sawPromptPreview
-		ackedSawActiveRepo = sawActiveRepo
-		ackedSawModel = sawModel
-		ackedSawProvider = sawProvider
+		ackedSnap = captureSnap()
 		pendingAckOffset = true
-		return nil
+		return sent, nil
 	}
 
 	generation := cur.Generation
-	scanRes, err := scanPiCompleteLines(sessionPath, cur.toFileCursor(), t.maxLineBytes, func(nextGeneration uint64) {
+	resumePartialOffset := cur.PartialLineOffset
+	resumePartialSent := cur.PartialSpansSent
+	scanRes, err := scanPiCompleteLines(sessionPath, cur.toFileCursor(), cur.PrefixLen, cur.PrefixSHA256, t.maxLineBytes, func(nextGeneration uint64) {
 		generation = nextGeneration
 		resetForRotation = true
+		resumePartialOffset = 0
+		resumePartialSent = 0
 		prevStepNs = 0
 		lastObservedEventNs = 0
 		pendingUserPrompt = ""
@@ -823,24 +882,42 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 				return nil
 
 			case "assistant":
-				recognizedActivity = true
-				// If prior lines are buffered and adding this turn's spans would exceed batchSize,
-				// flush the prior lines BEFORE mutating state for this line so ackedCur checkpoints
-				// cleanly at lineOffset without double-counting this turn's tokens on retry.
 				estSpans := 1
 				for _, tc := range parsed.ToolCalls {
 					if strings.TrimSpace(tc.Name) != "" {
 						estSpans++
 					}
 				}
-				if len(batch) > 0 && len(batch)+estSpans > t.batchSize {
-					if err := flushBatch(); err != nil {
+				alreadySent := 0
+				if resumePartialSent > 0 && lineOffset == resumePartialOffset {
+					alreadySent = resumePartialSent
+					if alreadySent > estSpans {
+						alreadySent = estSpans
+					}
+				}
+				remainingEst := estSpans - alreadySent
+				// If prior lines are buffered and adding this turn's remaining spans would exceed
+				// batchSize (or this line is resuming a partial chunk), flush the prior lines BEFORE
+				// mutating state for this line so ackedCur checkpoints cleanly at lineOffset without
+				// double-counting this turn's tokens or leaking rejected-line presence on retry.
+				if len(batch) > 0 && (len(batch)+remainingEst > t.batchSize || alreadySent > 0) {
+					if _, err := flushBatch(); err != nil {
 						return err
 					}
 					ackedCur = commitAckedMeta(ackedCur, lineOffset)
 					ackedChanged = true
 					pendingAckOffset = false
 				}
+
+				// Snapshot pre-line state (including any prior session/user lines) so mid-line
+				// partial-chunk checkpoints preserve session identity without counting this turn's
+				// tokens until its final chunk succeeds.
+				preLineSnap := captureSnap()
+				preLineHB := ackedCur.HeartbeatPending
+				preLineStatus := ackedCur.PendingStatus
+				preLineLastTool := ackedCur.PendingLastTool
+
+				recognizedActivity = true
 
 				sid := pres.SessionID
 				if sid == "" {
@@ -889,7 +966,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 				}
 				recordObservedEventNs(&lastObservedEventNs, lineTsNs, parsed.MessageTimestamp, parsed.DurationMs)
 
-				spans := t.buildSpansFromAssistant(sid, deriveTraceID(sid), generation, lineOffset, startNs, durMs, model, provider, pendingUserPrompt, parsed)
+				allSpans := t.buildSpansFromAssistant(sid, deriveTraceID(sid), generation, lineOffset, startNs, durMs, model, provider, pendingUserPrompt, parsed)
 				pendingUserPrompt = ""
 				for _, tc := range parsed.ToolCalls {
 					if tc.Name != "" {
@@ -897,14 +974,36 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 					}
 				}
 
-				// Ship spans in chunks strictly bounded by t.batchSize. Never advance the line
-				// checkpoint until the final chunk for this line has succeeded.
+				if alreadySent > len(allSpans) {
+					alreadySent = len(allSpans)
+				}
+				spans := allSpans[alreadySent:]
+				sentForThisLine := alreadySent
+				checkpointPartial := func(totalSent int) {
+					partialCur := buildCursorFromSnap(ackedCur, lineOffset, preLineSnap, false)
+					partialCur.PartialLineOffset = lineOffset
+					partialCur.PartialSpansSent = totalSent
+					if preLineHB {
+						partialCur.HeartbeatPending = true
+						partialCur.PendingStatus = preLineStatus
+						partialCur.PendingLastTool = preLineLastTool
+					}
+					ackedCur = partialCur
+					ackedChanged = true
+					pendingAckOffset = false
+				}
+
+				// Ship spans in chunks strictly bounded by t.batchSize. Record PartialLineOffset +
+				// PartialSpansSent after every accepted mid-line chunk so retries never re-send
+				// already-accepted spans, and advance Offset only after the final chunk succeeds.
 				for len(spans) > 0 {
 					space := t.batchSize - len(batch)
 					if space <= 0 {
-						if err := postBatchSlice(batch); err != nil {
+						sent, err := postBatchSlice(batch)
+						if err != nil {
 							return err
 						}
+						_ = sent
 						batch = batch[:0]
 						space = t.batchSize
 					}
@@ -912,35 +1011,80 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 					if take > space {
 						take = space
 					}
-					batch = append(batch, spans[:take]...)
+					chunk := spans[:take]
 					spans = spans[take:]
 					if len(spans) > 0 {
-						// Mid-line chunk: ship without marking the line acknowledged.
-						if err := postBatchSlice(batch); err != nil {
+						// Mid-line chunk (batch is guaranteed empty here because we pre-flushed
+						// whenever len(batch)+remainingEst > t.batchSize).
+						sent, err := postBatchSlice(chunk)
+						if sent > 0 {
+							sentForThisLine += sent
+							checkpointPartial(sentForThisLine)
+						}
+						if err != nil {
 							return err
 						}
-						batch = batch[:0]
-					} else if len(batch) >= t.batchSize {
-						// All chunks for this line succeeded and batch is full.
-						return flushBatch()
+					} else {
+						batch = append(batch, chunk...)
+						if len(batch) >= t.batchSize || sentForThisLine > 0 {
+							sent, err := flushBatch()
+							if err != nil {
+								// Only advance PartialSpansSent when batch contained solely this line's spans.
+								if sent > 0 && len(batch) == len(chunk) {
+									sentForThisLine += sent
+									checkpointPartial(sentForThisLine)
+								}
+								return err
+							}
+							resumePartialOffset = 0
+							resumePartialSent = 0
+							return nil
+						}
 					}
 				}
+				resumePartialOffset = 0
+				resumePartialSent = 0
 				return nil
 			}
 		}
 		return nil
 	})
+
+	finalizeAckedCursor := func(ac piCursor) piCursor {
+		ac.Generation = scanRes.Cursor.Generation
+		ac.Inode = scanRes.Cursor.Inode
+		ac.ModTimeNs = scanRes.Cursor.ModTimeNs
+		ac.Size = scanRes.Cursor.Size
+		if ac.Offset > 0 {
+			wantLen := ac.Offset
+			if wantLen > piCursorPrefixMaxBytes {
+				wantLen = piCursorPrefixMaxBytes
+			}
+			if ac.PrefixSHA256 == "" || scanRes.Rotated || ac.PrefixLen != wantLen {
+				if pLen, pHash, pErr := computeRegularFilePrefixSHA256(sessionPath, wantLen); pErr == nil && pLen > 0 {
+					ac.PrefixLen = pLen
+					ac.PrefixSHA256 = pHash
+				}
+			}
+		} else {
+			ac.PrefixLen = 0
+			ac.PrefixSHA256 = ""
+		}
+		if ac.HeartbeatPending && !t.isRecentActivity(ac.ModTimeNs, ac.LastObservedEventNs) {
+			ac.HeartbeatPending = false
+			ac.PendingStatus = ""
+			ac.PendingLastTool = ""
+		}
+		return ac
+	}
+
 	if err != nil {
 		if ackedChanged {
-			ackedCur.Generation = scanRes.Cursor.Generation
-			ackedCur.Inode = scanRes.Cursor.Inode
-			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
-			ackedCur.Size = scanRes.Cursor.Size
-			return stats, ackedCur, true, err
+			return stats, finalizeAckedCursor(ackedCur), true, err
 		}
 		return stats, cur, false, err
 	}
-	if err := flushBatch(); err != nil {
+	if _, err := flushBatch(); err != nil {
 		if pendingAckOffset {
 			var base piCursor
 			base.applyFileCursor(scanRes.Cursor)
@@ -948,11 +1092,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 			ackedChanged = true
 		}
 		if ackedChanged {
-			ackedCur.Generation = scanRes.Cursor.Generation
-			ackedCur.Inode = scanRes.Cursor.Inode
-			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
-			ackedCur.Size = scanRes.Cursor.Size
-			return stats, ackedCur, true, err
+			return stats, finalizeAckedCursor(ackedCur), true, err
 		}
 		return stats, cur, false, err
 	}
@@ -994,6 +1134,10 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	stats.BytesRead = scanRes.BytesRead
 	var newCur piCursor
 	newCur.applyFileCursor(scanRes.Cursor)
+	newCur.PrefixLen = scanRes.PrefixLen
+	newCur.PrefixSHA256 = scanRes.PrefixSHA256
+	newCur.PartialLineOffset = 0
+	newCur.PartialSpansSent = 0
 	newCur.LastStepNs = prevStepNs
 	newCur.LastObservedEventNs = lastObservedEventNs
 	newCur.SessionID = pres.SessionID
@@ -1040,6 +1184,9 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	}
 	changed := scanRes.LinesRead > 0 || scanRes.BytesRead > 0 || scanRes.Rotated ||
 		newCur.Offset != cur.Offset || newCur.Inode != cur.Inode ||
+		newCur.PrefixSHA256 != cur.PrefixSHA256 ||
+		newCur.PartialLineOffset != cur.PartialLineOffset ||
+		newCur.PartialSpansSent != cur.PartialSpansSent ||
 		newCur.HeartbeatPending != cur.HeartbeatPending ||
 		newCur.PendingStatus != cur.PendingStatus ||
 		newCur.PendingLastTool != cur.PendingLastTool
@@ -1082,14 +1229,68 @@ func (t *PiTailer) isRecentActivity(modTimeNs, lastEventNs int64) bool {
 	return modTimeNs >= cutoffNs || lastEventNs >= cutoffNs
 }
 
+type piScanResult struct {
+	ScanCompleteLinesResult
+	PrefixLen    int64
+	PrefixSHA256 string
+}
+
+func hashFilePrefix(f *os.File, n int64) (int64, string, error) {
+	if n <= 0 {
+		return 0, "", nil
+	}
+	if n > piCursorPrefixMaxBytes {
+		n = piCursorPrefixMaxBytes
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, "", err
+	}
+	buf := make([]byte, n)
+	readN, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return 0, "", err
+	}
+	buf = buf[:readN]
+	if len(buf) == 0 {
+		return 0, "", nil
+	}
+	sum := sha256.Sum256(buf)
+	return int64(len(buf)), hex.EncodeToString(sum[:]), nil
+}
+
+func computeRegularFilePrefixSHA256(path string, n int64) (int64, string, error) {
+	if n <= 0 {
+		return 0, "", nil
+	}
+	lfi, err := os.Lstat(path)
+	if err != nil || !lfi.Mode().IsRegular() {
+		return 0, "", err
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return 0, "", err
+	}
+	return hashFilePrefix(f, n)
+}
+
 // scanPiCompleteLines mirrors scanCompleteLines while strictly enforcing maxLineBytes
-// on every line, including final newline-terminated fragments and callers configuring
-// maxLineBytes smaller than DefaultTailerScanBufBytes.
-func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotation func(uint64), fn func(lineOffset int64, line []byte) error) (ScanCompleteLinesResult, error) {
+// on every line (including final newline-terminated fragments), verifying a bounded
+// prefix SHA-256 to catch same-inode in-place rewrites that regrow to >= cur.Offset,
+// and bounding reads to initial fi.Size() so fi.ModTime() covers all consumed bytes.
+func scanPiCompleteLines(path string, cur FileCursor, prefixLen int64, prefixSHA256 string, maxLineBytes int, onRotation func(uint64), fn func(lineOffset int64, line []byte) error) (piScanResult, error) {
 	if maxLineBytes <= 0 {
 		maxLineBytes = DefaultTailerMaxLineBytes
 	}
-	res := ScanCompleteLinesResult{Cursor: cur}
+	res := piScanResult{
+		ScanCompleteLinesResult: ScanCompleteLinesResult{Cursor: cur},
+		PrefixLen:               prefixLen,
+		PrefixSHA256:            prefixSHA256,
+	}
 	lfi, err := os.Lstat(path)
 	if err != nil {
 		return res, err
@@ -1114,7 +1315,14 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 	inode := statInode(fi)
 	modNs := fi.ModTime().UnixNano()
 
-	if (cur.Inode != 0 && inode != 0 && cur.Inode != inode) || size < cur.Offset {
+	rotated := (cur.Inode != 0 && inode != 0 && cur.Inode != inode) || size < cur.Offset
+	if !rotated && cur.Offset > 0 && prefixLen > 0 && prefixSHA256 != "" {
+		gotLen, gotHash, pErr := hashFilePrefix(f, prefixLen)
+		if pErr == nil && (gotLen != prefixLen || gotHash != prefixSHA256) {
+			rotated = true
+		}
+	}
+	if rotated {
 		res.Cursor.Offset = 0
 		res.Cursor.LastStepNs = 0
 		res.Cursor.DisplayName = ""
@@ -1123,6 +1331,8 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 		res.Cursor.TokenInputTotal = 0
 		res.Cursor.TokenOutputTotal = 0
 		res.Cursor.TokenCacheRead = 0
+		res.PrefixLen = 0
+		res.PrefixSHA256 = ""
 		res.Rotated = true
 		res.Cursor.Generation++
 		if onRotation != nil {
@@ -1133,7 +1343,26 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 	res.Cursor.ModTimeNs = modNs
 	res.Cursor.Size = size
 
+	updatePrefix := func() {
+		if res.Cursor.Offset <= 0 {
+			res.PrefixLen = 0
+			res.PrefixSHA256 = ""
+			return
+		}
+		wantLen := res.Cursor.Offset
+		if wantLen > piCursorPrefixMaxBytes {
+			wantLen = piCursorPrefixMaxBytes
+		}
+		if res.Rotated || res.PrefixSHA256 == "" || res.PrefixLen != wantLen {
+			if pLen, pHash, pErr := hashFilePrefix(f, wantLen); pErr == nil && pLen > 0 {
+				res.PrefixLen = pLen
+				res.PrefixSHA256 = pHash
+			}
+		}
+	}
+
 	if size <= res.Cursor.Offset {
+		updatePrefix()
 		return res, nil
 	}
 	if _, err := f.Seek(res.Cursor.Offset, io.SeekStart); err != nil {
@@ -1144,7 +1373,10 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 	if maxLineBytes < bufSize {
 		bufSize = maxLineBytes
 	}
-	reader := bufio.NewReaderSize(f, bufSize)
+	// Bound reads to initial fi.Size() so fi.ModTime() covers every byte consumed
+	// in this pass; any concurrent appends beyond size are picked up on the next scan.
+	limited := io.LimitReader(f, size-res.Cursor.Offset)
+	reader := bufio.NewReaderSize(limited, bufSize)
 	offset := res.Cursor.Offset
 	var lineBuf []byte
 
@@ -1167,6 +1399,7 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 					continue
 				}
 				if errors.Is(readErr, io.EOF) {
+					updatePrefix()
 					return res, nil
 				}
 				return res, readErr
@@ -1181,6 +1414,7 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 		totalLen := len(lineBuf) + len(frag)
 		if totalLen == 0 {
 			if errors.Is(readErr, io.EOF) {
+				updatePrefix()
 				return res, nil
 			}
 			continue
@@ -1190,6 +1424,7 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 		endsWithNL := (len(frag) > 0 && frag[len(frag)-1] == '\n') ||
 			(len(frag) == 0 && len(lineBuf) > 0 && lineBuf[len(lineBuf)-1] == '\n')
 		if !endsWithNL {
+			updatePrefix()
 			return res, nil
 		}
 
@@ -1201,6 +1436,7 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 			res.BytesRead += dropped
 			res.Cursor.Offset = offset
 			if errors.Is(readErr, io.EOF) {
+				updatePrefix()
 				return res, nil
 			}
 			continue
@@ -1218,6 +1454,7 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 		lineLen := int64(len(complete))
 		trimmed := bytes.TrimRight(complete, "\r\n")
 		if err := fn(lineStart, trimmed); err != nil {
+			updatePrefix()
 			return res, err
 		}
 		offset += lineLen
@@ -1227,6 +1464,7 @@ func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotati
 		lineBuf = lineBuf[:0]
 
 		if errors.Is(readErr, io.EOF) {
+			updatePrefix()
 			return res, nil
 		}
 	}
@@ -1397,22 +1635,30 @@ func (t *PiTailer) redactPayload(s string) string {
 	return cleaned
 }
 
+const piToolArgsRedactionFailClosedMarker = `"[REDACTED: structured tool arguments exceeded redaction safety limits]"`
+
 // redactToolArgsJSON decodes JSON tool arguments via buger/jsonparser (internal/jsoncodec),
 // runs memory.RedactSecrets on every decoded string value and object key so escaped quotes
 // inside serialized JSON strings cannot evade secret regexes, re-encodes via jsoncodec, and
 // applies redactPayload as defense-in-depth and payload-size enforcement.
+// Structured JSON arguments fail closed if decoding/walking/re-encoding fails so escaped
+// secrets can never bypass redaction.
 func (t *PiTailer) redactToolArgsJSON(rawArgs string) string {
 	if rawArgs == "" {
 		return ""
 	}
 	trimmed := bytes.TrimSpace([]byte(rawArgs))
-	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"') {
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"' {
 		var scratch []byte
 		if val, ok := redactPiJSONDocument(trimmed, &scratch, 0); ok {
 			if encoded, err := jsoncodec.Marshal(val); err == nil {
 				return t.redactPayload(string(encoded))
 			}
 		}
+		return piToolArgsRedactionFailClosedMarker
 	}
 	return t.redactPayload(rawArgs)
 }
@@ -1544,7 +1790,19 @@ func piOTLPFloatAttr(k string, v float64) piOTLPJSONKV {
 	return piOTLPJSONKV{Key: k, Value: piOTLPJSONAttr{DoubleValue: &val}}
 }
 
-func (t *PiTailer) postOTLPTraces(ctx context.Context, sessionID, agentID, activeRepo string, spans []piOTLPJSONSpan) error {
+type piOTLPHTTPStatusError struct {
+	endpoint   string
+	statusCode int
+}
+
+func (e piOTLPHTTPStatusError) Error() string {
+	return fmt.Sprintf("traces: POST %s/v1/traces returned HTTP %d", e.endpoint, e.statusCode)
+}
+
+func (t *PiTailer) postOTLPTraces(ctx context.Context, sessionID, agentID, activeRepo string, spans []piOTLPJSONSpan) (int, error) {
+	if len(spans) == 0 {
+		return 0, nil
+	}
 	resAttrs := []piOTLPJSONKV{
 		piOTLPStrAttr("service.name", "pi"),
 		piOTLPStrAttr("treedb.client", "pi"),
@@ -1557,7 +1815,136 @@ func (t *PiTailer) postOTLPTraces(ctx context.Context, sessionID, agentID, activ
 	if activeRepo != "" {
 		resAttrs = append(resAttrs, piOTLPStrAttr("treedb.repo", activeRepo))
 	}
+	return t.postOTLPBatchBounded(ctx, resAttrs, spans)
+}
 
+func (t *PiTailer) postOTLPBatchBounded(ctx context.Context, resAttrs []piOTLPJSONKV, spans []piOTLPJSONSpan) (int, error) {
+	if len(spans) == 0 {
+		return 0, nil
+	}
+	maxReq := t.maxRequestBytes
+	if maxReq <= 0 {
+		maxReq = DefaultPiMaxOTLPRequestBytes
+	}
+	raw, err := marshalPiOTLPPayload(resAttrs, spans)
+	if err != nil {
+		return 0, err
+	}
+	if len(raw) > maxReq {
+		if len(spans) > 1 {
+			return t.splitAndPostOTLPBatch(ctx, resAttrs, spans)
+		}
+		return t.postShrunkSingleSpan(ctx, resAttrs, spans[0], maxReq)
+	}
+	if err := t.sendRawOTLP(ctx, raw); err != nil {
+		var statusErr piOTLPHTTPStatusError
+		if errors.As(err, &statusErr) && statusErr.statusCode == http.StatusRequestEntityTooLarge {
+			if len(spans) > 1 {
+				return t.splitAndPostOTLPBatch(ctx, resAttrs, spans)
+			}
+			return t.postShrunkSingleSpan(ctx, resAttrs, spans[0], len(raw)/2)
+		}
+		return 0, err
+	}
+	return len(spans), nil
+}
+
+func (t *PiTailer) splitAndPostOTLPBatch(ctx context.Context, resAttrs []piOTLPJSONKV, spans []piOTLPJSONSpan) (int, error) {
+	mid := len(spans) / 2
+	sentLeft, err := t.postOTLPBatchBounded(ctx, resAttrs, spans[:mid])
+	if err != nil {
+		return sentLeft, err
+	}
+	sentRight, err := t.postOTLPBatchBounded(ctx, resAttrs, spans[mid:])
+	return sentLeft + sentRight, err
+}
+
+func (t *PiTailer) postShrunkSingleSpan(ctx context.Context, resAttrs []piOTLPJSONKV, sp piOTLPJSONSpan, targetBytes int) (int, error) {
+	if targetBytes < 1024 {
+		targetBytes = 1024
+	}
+	curSpan := clonePiSpanForShrink(sp)
+	// Cap string payload attributes aggressively in progressive passes so a single
+	// pathological span (or JSON escaping expansion) never permanently wedges the cursor.
+	strCap := targetBytes / 4
+	if strCap < 256 {
+		strCap = 256
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		shrinkPiSpanStrings(&curSpan, strCap)
+		raw, err := marshalPiOTLPPayload(resAttrs, []piOTLPJSONSpan{curSpan})
+		if err != nil {
+			return 0, err
+		}
+		if len(raw) > targetBytes && strCap > 64 {
+			strCap /= 2
+			continue
+		}
+		err = t.sendRawOTLP(ctx, raw)
+		if err == nil {
+			return 1, nil
+		}
+		var statusErr piOTLPHTTPStatusError
+		if errors.As(err, &statusErr) && statusErr.statusCode == http.StatusRequestEntityTooLarge && strCap > 64 {
+			strCap /= 2
+			targetBytes /= 2
+			if targetBytes < 512 {
+				targetBytes = 512
+			}
+			continue
+		}
+		return 0, err
+	}
+	// Final minimal fallback: drop heavy payload strings completely to avoid permanent cursor wedge.
+	shrinkPiSpanStrings(&curSpan, len(TruncationMarker))
+	raw, err := marshalPiOTLPPayload(resAttrs, []piOTLPJSONSpan{curSpan})
+	if err != nil {
+		return 0, err
+	}
+	if err := t.sendRawOTLP(ctx, raw); err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+
+func clonePiSpanForShrink(sp piOTLPJSONSpan) piOTLPJSONSpan {
+	out := sp
+	if len(sp.Attributes) > 0 {
+		out.Attributes = make([]piOTLPJSONKV, len(sp.Attributes))
+		for i, kv := range sp.Attributes {
+			out.Attributes[i] = kv
+			if kv.Value.StringValue != nil {
+				s := *kv.Value.StringValue
+				out.Attributes[i].Value.StringValue = &s
+			}
+		}
+	}
+	return out
+}
+
+func shrinkPiSpanStrings(sp *piOTLPJSONSpan, maxBytes int) {
+	if maxBytes < len(TruncationMarker) {
+		maxBytes = len(TruncationMarker)
+	}
+	for i := range sp.Attributes {
+		kv := &sp.Attributes[i]
+		if kv.Value.StringValue == nil {
+			continue
+		}
+		switch kv.Key {
+		case "gen_ai.prompt", "gen_ai.completion", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result":
+			if len(*kv.Value.StringValue) > maxBytes {
+				s := truncateUTF8Bytes(*kv.Value.StringValue, maxBytes)
+				kv.Value.StringValue = &s
+			}
+		}
+	}
+	if len(sp.Status.Message) > maxBytes {
+		sp.Status.Message = truncateUTF8Bytes(sp.Status.Message, maxBytes)
+	}
+}
+
+func marshalPiOTLPPayload(resAttrs []piOTLPJSONKV, spans []piOTLPJSONSpan) ([]byte, error) {
 	payload := piOTLPJSONExportRequest{
 		ResourceSpans: []piOTLPJSONResourceSpans{
 			{
@@ -1568,8 +1955,12 @@ func (t *PiTailer) postOTLPTraces(ctx context.Context, sessionID, agentID, activ
 	}
 	raw, err := jsoncodec.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("traces: marshal pi OTLP payload: %w", err)
+		return nil, fmt.Errorf("traces: marshal pi OTLP payload: %w", err)
 	}
+	return raw, nil
+}
+
+func (t *PiTailer) sendRawOTLP(ctx context.Context, raw []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint+"/v1/traces", bytes.NewReader(raw))
 	if err != nil {
 		return err
@@ -1582,7 +1973,7 @@ func (t *PiTailer) postOTLPTraces(ctx context.Context, sessionID, agentID, activ
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("traces: POST %s/v1/traces returned HTTP %d", t.endpoint, resp.StatusCode)
+		return piOTLPHTTPStatusError{endpoint: t.endpoint, statusCode: resp.StatusCode}
 	}
 	return nil
 }
@@ -2062,10 +2453,11 @@ func derivePiActiveRepo(cwd string) string {
 	return last
 }
 
-const maxPiGitMetaFileBytes = 64 << 10
+const maxPiGitMetaFileBytes = 512 << 10
 
-// readRegularFileLimited safely reads at most maxBytes from path only when path
-// is a regular file (never following symlinks or blocking on FIFOs/devices).
+// readRegularFileLimited safely reads path only when path is a regular file whose
+// complete size does not exceed maxBytes (never following symlinks, blocking on
+// FIFOs/devices, or returning truncated metadata).
 func readRegularFileLimited(path string, maxBytes int64) ([]byte, bool) {
 	if maxBytes <= 0 {
 		maxBytes = maxPiGitMetaFileBytes
@@ -2080,11 +2472,11 @@ func readRegularFileLimited(path string, maxBytes int64) ([]byte, bool) {
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxBytes {
 		return nil, false
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
 		return nil, false
 	}
 	return raw, true
