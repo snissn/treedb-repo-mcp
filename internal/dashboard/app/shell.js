@@ -145,7 +145,14 @@ function initShell() {
         });
         if (v === st.view) {
           a.setAttribute('aria-current', 'page');
-          a.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+          if (primaryNav && typeof primaryNav.scrollLeft === 'number' && typeof a.offsetLeft === 'number') {
+            const left = a.offsetLeft;
+            const right = left + (a.offsetWidth || 0);
+            if (left < primaryNav.scrollLeft) primaryNav.scrollLeft = left;
+            else if (right > primaryNav.scrollLeft + (primaryNav.clientWidth || 0)) {
+              primaryNav.scrollLeft = Math.max(0, right - (primaryNav.clientWidth || 0));
+            }
+          }
         } else {
           a.removeAttribute('aria-current');
         }

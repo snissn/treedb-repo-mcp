@@ -68,7 +68,7 @@ export function parseRoute(pathname = '/dashboard', search = '', hash = '') {
 
 export function buildURL(pathname, state) {
   const basePath = pathname || '/dashboard';
-  const defaultView = basePath.endsWith('/operations') ? 'compute' : 'agents';
+  const defaultView = basePath.replace(/\/+$/, '').endsWith('/operations') ? 'compute' : 'agents';
   const sp = new URLSearchParams();
   if (state.view && state.view !== defaultView) sp.set('view', state.view);
   if (state.subview) sp.set('subview', state.subview);

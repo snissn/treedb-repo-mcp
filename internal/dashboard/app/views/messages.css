@@ -388,7 +388,17 @@ table.messages-table col.col-actions { width: 14%; }
   .msg-scope-grid {
     grid-template-columns: 1fr;
   }
-  table.messages-table thead,
+  table.messages-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
   table.messages-table colgroup {
     display: none;
   }

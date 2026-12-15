@@ -672,10 +672,10 @@ function renderComputePool(ctx, needle) {
   const derivedUsedSlots = hosts.reduce((acc, hs) => acc + Number(hs?.used_slots || 0), 0);
   const derivedActive = hosts.reduce((acc, hs) => acc + (Array.isArray(hs?.active_leases) ? hs.active_leases.length : 0), 0);
   const derivedStale = hosts.reduce((acc, hs) => acc + (Array.isArray(hs?.stale_leases) ? hs.stale_leases.length : 0), 0);
-  const totalSlots = Number(snap.total_slots || derivedTotalSlots || 0);
-  const usedSlots = Number(snap.used_slots ?? derivedUsedSlots ?? 0);
-  const activeCount = Number(snap.active_leases ?? derivedActive ?? 0);
-  const staleCount = Number(snap.stale_leases ?? derivedStale ?? 0);
+  const totalSlots = snap.total_slots != null ? Number(snap.total_slots) : derivedTotalSlots;
+  const usedSlots = snap.used_slots != null ? Number(snap.used_slots) : derivedUsedSlots;
+  const activeCount = snap.active_leases != null ? Number(snap.active_leases) : derivedActive;
+  const staleCount = snap.stale_leases != null ? Number(snap.stale_leases) : derivedStale;
 
   clearAndAppend(
     st.els.poolSummary,

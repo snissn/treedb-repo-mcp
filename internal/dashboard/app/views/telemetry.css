@@ -193,6 +193,7 @@
 .failures-table .col-time { width: 96px; }
 .failures-table .col-action { width: 120px; }
 
+.traces-table { min-width: 900px; }
 .traces-table .col-time { width: 84px; }
 .traces-table .col-trace { width: 21%; }
 .traces-table .col-agent { width: 17%; }
