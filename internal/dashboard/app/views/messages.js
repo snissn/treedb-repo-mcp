@@ -1016,6 +1016,12 @@ function unmount() {
   mountGen++;
   refreshGen++;
   clearSearchTimer();
+  try {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && dom?.formEl?.contains?.(active) && typeof active.blur === 'function') {
+      active.blur();
+    }
+  } catch {}
   if (typeof unpauseEditing === 'function') {
     try { unpauseEditing(); } catch {}
   }
