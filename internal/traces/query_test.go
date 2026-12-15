@@ -1174,6 +1174,9 @@ func TestListTraces_PageLimitNotTruncatedNegativeStartNsAndCompletionBudget(t *t
 		if res.Truncated {
 			t.Fatalf("expected Truncated=false for normal 50-of-51 page limit, got true")
 		}
+		if !res.HasMore {
+			t.Fatalf("expected HasMore=true for 50-of-51 early-stopped page")
+		}
 		if res.Traces[0].TraceID != "tr-050" || res.Traces[49].TraceID != "tr-001" {
 			t.Fatalf("unexpected page order: first=%q last=%q", res.Traces[0].TraceID, res.Traces[49].TraceID)
 		}
@@ -1181,45 +1184,64 @@ func TestListTraces_PageLimitNotTruncatedNegativeStartNsAndCompletionBudget(t *t
 
 	t.Run("NegativeStartNsCutoffUsesIndexKey", func(t *testing.T) {
 		ts := openTestTraceStore(t)
+		// Lexical trace ID order is tr-a (-3) -> tr-b (-5) -> tr-z (-1); all
+		// map to the same startNsDesc key (math.MaxInt64), so Limit=1 must NOT
+		// prematurely stop before visiting tr-z.
 		spans := []SpanRecord{
-			{TraceID: "tr-neg-3", SpanID: "sp-a", OpName: "op", Status: "ok", StartNs: -3, DurationMs: 5},
-			{TraceID: "tr-neg-5", SpanID: "sp-b", OpName: "op", Status: "ok", StartNs: -5, DurationMs: 5},
-			{TraceID: "tr-neg-1", SpanID: "sp-c", OpName: "op", Status: "ok", StartNs: -1, DurationMs: 5},
+			{TraceID: "tr-a", SpanID: "sp-a", OpName: "op", Status: "ok", StartNs: -3, DurationMs: 5},
+			{TraceID: "tr-b", SpanID: "sp-b", OpName: "op", Status: "ok", StartNs: -5, DurationMs: 5},
+			{TraceID: "tr-z", SpanID: "sp-z", OpName: "op", Status: "ok", StartNs: -1, DurationMs: 5},
 		}
 		if _, err := ts.WriteSpans(ctx, spans); err != nil {
 			t.Fatalf("WriteSpans: %v", err)
 		}
-		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 2})
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 1})
 		if err != nil {
 			t.Fatalf("ListTraces negative StartNs: %v", err)
 		}
-		if len(res.Traces) != 2 {
-			t.Fatalf("expected 2 traces, got %d", len(res.Traces))
+		if len(res.Traces) != 1 {
+			t.Fatalf("expected 1 trace, got %d", len(res.Traces))
 		}
-		if res.Traces[0].TraceID != "tr-neg-1" || res.Traces[1].TraceID != "tr-neg-3" {
-			t.Fatalf("expected newest-first negative StartNs [tr-neg-1, tr-neg-3], got [%q, %q]", res.Traces[0].TraceID, res.Traces[1].TraceID)
+		if res.Traces[0].TraceID != "tr-z" {
+			t.Fatalf("expected newest negative StartNs trace tr-z, got %q", res.Traces[0].TraceID)
 		}
 		if res.Truncated {
 			t.Fatalf("expected Truncated=false for negative StartNs page")
+		}
+		if !res.HasMore {
+			t.Fatalf("expected HasMore=true when 1 of 3 negative StartNs traces returned")
 		}
 	})
 
 	t.Run("CompletionRespectsMaxScanBudget", func(t *testing.T) {
 		ts := openTestTraceStore(t)
 		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-		// Trace 2 (newest): 4 spans (1 recent + 3 older)
+		// Trace 2 (newest): 4 spans (1 newest error/model span + 3 older ok spans
+		// whose SpanIDs sort lexically BEFORE sp-2-z-new so a truncated trace_id
+		// index read would miss sp-2-z-new unless the discovered accumulator is
+		// preserved!).
 		// Trace 1 (middle): 4 spans (1 recent + 3 older)
 		// Trace 0 (oldest): 1 span (triggers early stop after Limit=2)
+		newestStart := base.Add(30 * time.Second).UnixNano()
 		var spans []SpanRecord
 		spans = append(spans,
-			SpanRecord{TraceID: "tr-2", SpanID: "sp-2-new", OpName: "tool", Status: "ok", StartNs: base.Add(30 * time.Second).UnixNano(), DurationMs: 10},
-			SpanRecord{TraceID: "tr-1", SpanID: "sp-1-new", OpName: "tool", Status: "ok", StartNs: base.Add(20 * time.Second).UnixNano(), DurationMs: 10},
+			SpanRecord{
+				TraceID:    "tr-2",
+				SpanID:     "sp-2-z-new",
+				OpName:     "tool",
+				Model:      "newest-model",
+				Status:     "error",
+				ErrorType:  "newest-err",
+				StartNs:    newestStart,
+				DurationMs: 10,
+			},
+			SpanRecord{TraceID: "tr-1", SpanID: "sp-1-z-new", OpName: "tool", Model: "tr1-model", Status: "ok", StartNs: base.Add(20 * time.Second).UnixNano(), DurationMs: 10},
 			SpanRecord{TraceID: "tr-0", SpanID: "sp-0-old", OpName: "tool", Status: "ok", StartNs: base.Add(10 * time.Second).UnixNano(), DurationMs: 10},
 		)
 		for i := 0; i < 3; i++ {
 			spans = append(spans,
-				SpanRecord{TraceID: "tr-2", SpanID: fmt.Sprintf("sp-2-old-%d", i), OpName: "op", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
-				SpanRecord{TraceID: "tr-1", SpanID: fmt.Sprintf("sp-1-old-%d", i), OpName: "op", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
+				SpanRecord{TraceID: "tr-2", SpanID: fmt.Sprintf("sp-2-a-old-%d", i), OpName: "op", Model: "old-model", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
+				SpanRecord{TraceID: "tr-1", SpanID: fmt.Sprintf("sp-1-a-old-%d", i), OpName: "op", Model: "old-model", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
 			)
 		}
 		if _, err := ts.WriteSpans(ctx, spans); err != nil {
@@ -1229,7 +1251,8 @@ func TestListTraces_PageLimitNotTruncatedNegativeStartNsAndCompletionBudget(t *t
 		// With MaxScanSpans=5 and Limit=2: initial scan reads 2 spans (tr-2, tr-1)
 		// before stopping at tr-0; remaining budget is 3, which cannot complete all
 		// 4+4=8 spans of tr-2 & tr-1 -> must stop at budget, account for completed
-		// spans in ScannedSpans (<= 5), and set Truncated=true.
+		// spans in ScannedSpans (5), set Truncated=true, AND preserve tr-2's
+		// discovered newest span metadata (LatestStartNs, Model, Status, ErrorType).
 		res, err := ts.listTracesWithEarlyStop(ctx, ListTracesQuery{Limit: 2, MaxScanSpans: 5}, true)
 		if err != nil {
 			t.Fatalf("listTracesWithEarlyStop: %v", err)
@@ -1242,6 +1265,12 @@ func TestListTraces_PageLimitNotTruncatedNegativeStartNsAndCompletionBudget(t *t
 		}
 		if res.ScannedSpans != 5 {
 			t.Fatalf("expected ScannedSpans=5 (2 initial + 3 completion within budget), got %d", res.ScannedSpans)
+		}
+		if res.Traces[0].TraceID != "tr-2" {
+			t.Fatalf("expected tr-2 first, got %q", res.Traces[0].TraceID)
+		}
+		if res.Traces[0].LatestStartNs != newestStart || res.Traces[0].Model != "newest-model" || res.Traces[0].Status != "error" || res.Traces[0].ErrorType != "newest-err" {
+			t.Fatalf("truncated completion lost discovered newest span metadata: %+v", res.Traces[0])
 		}
 	})
 }

@@ -173,6 +173,7 @@ type ListTracesResult struct {
 	TotalTraces  int            `json:"total_traces"`
 	ScannedSpans int            `json:"scanned_spans"`
 	Truncated    bool           `json:"truncated"`
+	HasMore      bool           `json:"has_more,omitempty"`
 	BM25Used     bool           `json:"bm25_used,omitempty"`
 }
 
@@ -419,12 +420,19 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	}
 
 	type traceAcc struct {
-		sum      TraceSummary
-		endNs    int64
-		hasRoot  bool
-		toolSeen map[string]struct{}
+		sum       TraceSummary
+		endNs     int64
+		hasRoot   bool
+		toolSeen  map[string]struct{}
+		seenSpans map[string]struct{}
 	}
 	mergeSpan := func(acc *traceAcc, rec *SpanRecord) {
+		if rec.SpanID != "" {
+			if acc.seenSpans == nil {
+				acc.seenSpans = make(map[string]struct{}, 4)
+			}
+			acc.seenSpans[rec.SpanID] = struct{}{}
+		}
 		acc.sum.SpanCount++
 		if rec.StartNs < acc.sum.StartNs {
 			acc.sum.StartNs = rec.StartNs
@@ -577,6 +585,29 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 				}
 				continue
 			}
+			// If completion was truncated by remaining maxScan budget, NEVER
+			// replace the discovered accumulator with an incomplete lookup
+			// result; instead preserve the discovered accumulator (which
+			// already holds the newest discovered span's LatestStartNs, model,
+			// and error metadata) and merge only unseen matching spans.
+			if compTruncated {
+				if prev, ok := byTrace[c.id]; ok {
+					for i := range spans {
+						sp := &spans[i]
+						if !f.matches(sp) {
+							continue
+						}
+						if sp.SpanID != "" && prev.seenSpans != nil {
+							if _, seen := prev.seenSpans[sp.SpanID]; seen {
+								continue
+							}
+						}
+						mergeSpan(prev, sp)
+					}
+					completed[c.id] = prev
+					continue
+				}
+			}
 			var acc *traceAcc
 			for i := range spans {
 				sp := &spans[i]
@@ -650,6 +681,7 @@ func (s *TraceStore) listTracesWithEarlyStop(ctx context.Context, q ListTracesQu
 	if offset < len(all) {
 		end := min(offset+limit, len(all))
 		res.Traces = all[offset:end]
+		res.HasMore = earlyStopped || end < len(all)
 	}
 	return res, nil
 }
@@ -768,8 +800,9 @@ func (s *TraceStore) listSpanMetadataByTraceIDLocked(
 		out = append(out, rec)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].StartNs != out[j].StartNs {
-			return out[i].StartNs > out[j].StartNs
+		di, dj := startNsDesc(out[i].StartNs), startNsDesc(out[j].StartNs)
+		if di != dj {
+			return di < dj
 		}
 		return out[i].SpanID < out[j].SpanID
 	})
@@ -1381,10 +1414,10 @@ func (s *TraceStore) scanFilteredSpansWithStatsOnce(ctx context.Context, f spanS
 						truncated = true
 						break
 					}
-					if !visit(&rec, true) {
-						// Page-limit early stop: do NOT mark scan-budget truncated.
-						break
-					}
+					// Do not trigger two-phase early-stop on the non-pinned
+					// QueryRowsWithIndexes fallback so a second-snapshot
+					// completion read is never performed.
+					visit(&rec, false)
 					matched++
 				}
 			}
