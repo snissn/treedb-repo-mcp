@@ -1563,7 +1563,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
 	if in.WaitIfBusy {
-		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, in.RequireTags, in.RequireAnyTags, in.AllowCloud, now); existingOffer != nil {
+		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, in.RequireTags, in.RequireAnyTags, in.AllowCloud, reqSlots, reqExclusive, now); existingOffer != nil {
 			s.mu.Unlock()
 			return ComputeLeaseResult{
 				Acquired: false,
@@ -1651,7 +1651,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	}
 	// Atomically remove any matching queued waiter or expired pending_ack offer
 	// now fulfilled by this direct grant.
-	s.removeMatchingWaitersForGrantLocked(agentID, wd.Name, chosen.Host, now)
+	s.removeMatchingWaitersForGrantLocked(agentID, wd.Name, chosen.Host, reqSlots, reqExclusive, now)
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
 	if s.computeShadows == nil {
 		s.computeShadows = make(map[string][]computeShadowEntry)

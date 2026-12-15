@@ -1225,4 +1225,38 @@ func TestComputeWaitlistSelectorPreservationAndPendingOfferTagCheck(t *testing.T
 	if err != nil || !noCloudRes.Acquired || noCloudRes.Host == nil || noCloudRes.Host.HostID != "host171" {
 		t.Fatalf("expected allow_cloud=false auto_pick to acquire host171 rather than reusing ec2-1 pending offer, got err=%v res=%+v", err, noCloudRes)
 	}
+
+	// 4. Resource-preservation on direct grant: a 2-slot waiter on host171 must NOT be deleted
+	//    by a 1-slot direct grant on host171.
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host171", Kind: "lan", OS: "linux", Cores: 10, MemTotalGB: 30, MaxSlots: 2, Tags: []string{"linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// host171 currently has 1/2 slots used by agy-cloud; agy-res queues for 2 slots on host171.
+	if q2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostIDs: []string{"host111", "host171"}, AgentID: "agy-res", Workload: "go-build", Slots: 2, WaitIfBusy: true,
+	}); err != nil || !q2.Queued {
+		t.Fatalf("expected 2-slot agy-res queued, got err=%v res=%+v", err, q2)
+	}
+	// agy-res directly acquires 1 slot on host171 -> must NOT delete its 2-slot queued waiter.
+	got1, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host171", AgentID: "agy-res", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !got1.Acquired {
+		t.Fatalf("expected 1-slot direct acquire on host171, got err=%v res=%+v", err, got1)
+	}
+	snap2, err := svc.ComputePoolSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found2Slot := false
+	for _, w := range snap2.Waitlist {
+		if w.AgentID == "agy-res" && w.Slots == 2 {
+			found2Slot = true
+		}
+	}
+	if !found2Slot {
+		t.Fatalf("expected 2-slot waiter for agy-res to survive 1-slot direct grant, waitlist=%+v", snap2.Waitlist)
+	}
 }

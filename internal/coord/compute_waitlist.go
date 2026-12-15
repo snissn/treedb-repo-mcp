@@ -236,7 +236,7 @@ func waiterSelectorMatches(w ComputeWaiterRecord, explicitHost string, allowHost
 // matching (agent_id, workload, host/tag selector) so wait_if_busy retries do
 // not create duplicate waitlist entries after an offer has already been issued.
 // Caller must hold s.mu.Lock() or s.mu.RLock().
-func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, allowCloud bool, now time.Time) *ComputeLeaseRecord {
+func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, allowCloud bool, reqSlots int, reqExclusive bool, now time.Time) *ComputeLeaseRecord {
 	nowUnix := now.Unix()
 	leases := s.loadComputeLeasesLocked(now)
 	hosts := s.loadComputeHostsLocked()
@@ -255,6 +255,9 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 		if !strings.EqualFold(l.HolderAgentID, agentID) || !strings.EqualFold(l.Workload, workload) {
 			continue
 		}
+		if l.Exclusive != reqExclusive || (!reqExclusive && l.Slots < reqSlots) {
+			continue
+		}
 		if len(denyHosts) > 0 && containsString(denyHosts, l.HostID) {
 			continue
 		}
@@ -270,8 +273,7 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 			continue
 		}
 		if l.WaiterMeta != nil {
-			if !stringSlicesEqual(normalizeTags(l.WaiterMeta.RequireTags), reqTags) ||
-				!stringSlicesEqual(normalizeTags(l.WaiterMeta.RequireAnyTags), reqAnyTags) {
+			if !waiterSelectorMatches(*l.WaiterMeta, explicitHost, allowHosts, denyHosts, reqTags, reqAnyTags) {
 				continue
 			}
 		}
@@ -321,19 +323,30 @@ func (s *Service) removeExpiredMatchingOffersForSelectorLocked(agentID, workload
 	}
 }
 
+func grantSatisfiesWaiterResources(w ComputeWaiterRecord, grantedSlots int, grantedExclusive bool) bool {
+	if w.Exclusive && !grantedExclusive {
+		return false
+	}
+	if !grantedExclusive && w.Slots > grantedSlots {
+		return false
+	}
+	return true
+}
+
 // removeMatchingWaitersForGrantLocked deletes any queued waiters AND any
 // expired pending_ack offers for (agentID, workload) whose complete constraints
-// are satisfied by the actually granted chosenHost. Waiters for other hosts,
-// excluded hosts, or unsatisfied tag constraints remain queued.
+// and resource requirements are satisfied by the actually granted lease on
+// chosenHost. Waiters for other hosts, excluded hosts, unsatisfied tags, or
+// larger/exclusive resource requirements remain queued.
 // Caller must hold s.mu.Lock().
-func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, chosenHost ComputeHostRecord, now time.Time) {
+func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, chosenHost ComputeHostRecord, grantedSlots int, grantedExclusive bool, now time.Time) {
 	if s.computeWaiterCol != nil {
 		all := s.loadAllComputeWaitersRawLocked()
 		for _, w := range all {
 			if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
 				continue
 			}
-			if !waiterSelectorMatchesHost(w, chosenHost) {
+			if !waiterSelectorMatchesHost(w, chosenHost) || !grantSatisfiesWaiterResources(w, grantedSlots, grantedExclusive) {
 				continue
 			}
 			_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
@@ -350,10 +363,10 @@ func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, 
 				continue
 			}
 			if l.WaiterMeta != nil {
-				if !waiterSelectorMatchesHost(*l.WaiterMeta, chosenHost) {
+				if !waiterSelectorMatchesHost(*l.WaiterMeta, chosenHost) || !grantSatisfiesWaiterResources(*l.WaiterMeta, grantedSlots, grantedExclusive) {
 					continue
 				}
-			} else if l.HostID != chosenHost.HostID {
+			} else if l.HostID != chosenHost.HostID || (l.Exclusive && !grantedExclusive) || (!grantedExclusive && l.Slots > grantedSlots) {
 				continue
 			}
 			_, _ = s.deleteDoc(s.computeLeaseCol, []byte(l.LeaseID))
