@@ -1289,12 +1289,21 @@ func extractJSONObjectFromText(raw []byte) ([]byte, bool) {
 		return jsoncodec.Valid(cand)
 	}
 
+	var fallbackValid []byte
 	for i := len(withFindings) - 1; i >= 0; i-- {
 		s := withFindings[i]
 		cand := trimmed[s.start:s.end]
 		if tryValidate(cand) {
-			return cand, true
+			if _, err := decodeReviewPayload(cand); err == nil {
+				return cand, true
+			}
+			if fallbackValid == nil {
+				fallbackValid = cand
+			}
 		}
+	}
+	if fallbackValid != nil {
+		return fallbackValid, true
 	}
 	for i := len(otherTop) - 1; i >= 0; i-- {
 		s := otherTop[i]

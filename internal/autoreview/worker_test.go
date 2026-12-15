@@ -2050,7 +2050,7 @@ func TestPoster_RejectsCrossOriginRedirect_MethodChangingPOSTRedirect_AndZeroID(
 		HeadSHA:  headSHA,
 		Mode:     config.AutoReviewModeComment,
 		Summary:  "Clean",
-	}); err == nil || !strings.Contains(err.Error(), "redirected to GET") {
+	}); err == nil || !strings.Contains(err.Error(), "refusing to follow redirect for POST") {
 		t.Fatalf("expected POST->GET redirect rejection, got: %v", err)
 	}
 
@@ -2321,6 +2321,112 @@ func TestManager_StaleReconcileCAS_LiveRunningSkipsGitHub_ShortTimeoutLease_AndF
 		rec, err := mgr.RunOnce(context.Background(), cand)
 		if err != nil || rec.Status != StatusShadow || rec.Summary != "Recovered after failed release" {
 			t.Fatalf("expected retry after failed release to succeed, got rec=%+v err=%v", rec, err)
+		}
+	})
+}
+
+func TestRound4QuickWinRegressions(t *testing.T) {
+	t.Run("diff_noprefix_uses_explicit_src_dst_prefixes", func(t *testing.T) {
+		tmp := t.TempDir()
+		runGit := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", tmp}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		runGit("init", "-b", "main")
+		runGit("config", "diff.noprefix", "true")
+		if err := os.MkdirAll(filepath.Join(tmp, "b"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, "b", "foo.txt"), []byte("line1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, "foo.txt"), []byte("unchanged\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "base")
+		baseSHA := runGit("rev-parse", "HEAD")
+
+		if err := os.WriteFile(filepath.Join(tmp, "b", "foo.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "edit b/foo.txt")
+		headSHA := runGit("rev-parse", "HEAD")
+
+		hunks, err := GetDiffHunks(context.Background(), tmp, baseSHA, headSHA)
+		if err != nil {
+			t.Fatalf("GetDiffHunks: %v", err)
+		}
+		if len(hunks["b/foo.txt"]) == 0 {
+			t.Fatalf("expected hunks indexed under b/foo.txt, got keys=%v", hunks)
+		}
+		if len(hunks["foo.txt"]) != 0 {
+			t.Fatalf("unexpected hunks indexed under foo.txt: %v", hunks["foo.txt"])
+		}
+	})
+
+	t.Run("poster_rejects_post_redirects", func(t *testing.T) {
+		var targetHits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirected-target" {
+				targetHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method == http.MethodPost {
+				w.Header().Set("Location", "/redirected-target")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+
+		poster := &GitHubPoster{
+			APIBase:        srv.URL,
+			Token:          "tok-secret",
+			HTTPClient:     srv.Client(),
+			TrustedAuthors: []string{"bot"},
+		}
+		_, err := poster.PostReview(context.Background(), PostRequest{
+			Repo:     "tree-db/demo",
+			PRNumber: 1,
+			HeadSHA:  strings.Repeat("a", 40),
+			Mode:     config.AutoReviewModeComment,
+			Summary:  "ok",
+			Findings: []ReviewFinding{{Path: "a.go", Line: 1, Severity: "high", Title: "T", Body: "B"}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "refusing to follow redirect for POST") {
+			t.Fatalf("expected POST redirect refusal error, got: %v", err)
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("expected redirect target never to be requested, got %d hits", targetHits.Load())
+		}
+	})
+
+	t.Run("runner_oversized_nonreview_object_keeps_searching", func(t *testing.T) {
+		validReview := `{"summary":"Valid small review","findings":[{"path":"a.go","line":10,"severity":"medium","title":"Bug","body":"Details"}]}`
+		oversizedNonReview := `{"findings":[],"blob":"` + strings.Repeat("x", maxJSONExtractValidationBytes+1024) + `"}`
+		malformed := `{"findings":[`
+		raw := []byte("prefix " + validReview + " " + oversizedNonReview + " " + malformed)
+
+		out, err := ParseRunnerOutput(raw)
+		if err != nil {
+			t.Fatalf("ParseRunnerOutput: %v", err)
+		}
+		if out.Summary != "Valid small review" || len(out.Findings) != 1 {
+			t.Fatalf("unexpected parsed output: %+v", out)
 		}
 	})
 }

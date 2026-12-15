@@ -51,6 +51,11 @@ type ManagerConfig struct {
 	Logf             func(string, ...any)
 }
 
+type pendingReleaseEntry struct {
+	record    ReviewRecord
+	flushOnly bool
+}
+
 // Manager orchestrates bounded concurrent PR auto-review workers backed by Store,
 // safe PR-ref fetching, sandboxed CLI MCP execution, and GitHub posting.
 type Manager struct {
@@ -73,7 +78,7 @@ type Manager struct {
 	workerCtx       context.Context
 	cancel          context.CancelFunc
 	inQueued        map[string]struct{}
-	pendingReleases map[string]ReviewRecord
+	pendingReleases map[string]pendingReleaseEntry
 	wg              sync.WaitGroup
 }
 
@@ -144,7 +149,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		queue:           make(chan PRCandidate, queueSize),
 		stopCh:          make(chan struct{}),
 		inQueued:        make(map[string]struct{}),
-		pendingReleases: make(map[string]ReviewRecord),
+		pendingReleases: make(map[string]pendingReleaseEntry),
 	}, nil
 }
 
@@ -357,6 +362,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 			if existing.Status == StatusFailed && existing.StaleReclaimed && mode == config.AutoReviewModeComment {
 				posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
 				if pErr != nil {
+					if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+						(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
+						return cur, nil
+					}
 					return existing, pErr
 				}
 				if posted {
@@ -365,6 +374,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 						return existing, mErr
 					}
 					return updated, nil
+				}
+				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != existing.UpdatedAtISO) {
+					return cur, nil
 				}
 			}
 			return existing, nil
@@ -400,6 +413,10 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		if outcome.StaleReclaimed && mode == config.AutoReviewModeComment {
 			posted, pErr := m.poster.HasPostedReview(ctx, normRepo, cand.PRNumber, headNorm)
 			if pErr != nil {
+				if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+					(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
+					return cur, nil
+				}
 				return outcome.Record, pErr
 			}
 			if posted {
@@ -409,13 +426,17 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 				}
 				return updated, nil
 			}
+			if cur, ok, gErr := m.store.Get(recKey); gErr == nil && ok &&
+				(cur.Status != StatusFailed || !cur.StaleReclaimed || cur.UpdatedAtISO != outcome.Record.UpdatedAtISO) {
+				return cur, nil
+			}
 		}
 		return outcome.Record, nil
 	}
 
 	releaseCanceledClaim := func(cErr error) (ReviewRecord, error) {
-		if relErr := releaseRunningClaim(m.store, outcome.Record); relErr != nil {
-			m.recordPendingRelease(outcome.Record)
+		if deleted, relErr := releaseRunningClaim(m.store, outcome.Record); relErr != nil {
+			m.recordPendingRelease(outcome.Record, deleted)
 			return ReviewRecord{}, errors.Join(cErr, fmt.Errorf("autoreview: release canceled claim %s: %w", outcome.Record.ID, relErr))
 		}
 		return ReviewRecord{}, cErr
@@ -643,7 +664,7 @@ func claimLeasePolicy(runTimeout time.Duration) (leaseTimeout, heartbeatInterval
 	return leaseTimeout, heartbeatInterval
 }
 
-func (m *Manager) recordPendingRelease(claimed ReviewRecord) {
+func (m *Manager) recordPendingRelease(claimed ReviewRecord, flushOnly bool) {
 	if m == nil || claimed.ID == "" {
 		return
 	}
@@ -655,7 +676,7 @@ func (m *Manager) recordPendingRelease(claimed ReviewRecord) {
 			break
 		}
 	}
-	m.pendingReleases[claimed.ID] = claimed
+	m.pendingReleases[claimed.ID] = pendingReleaseEntry{record: claimed, flushOnly: flushOnly}
 }
 
 func (m *Manager) retryPendingRelease(recKey string) error {
@@ -668,11 +689,23 @@ func (m *Manager) retryPendingRelease(recKey string) error {
 	if !ok {
 		return nil
 	}
-	if err := releaseRunningClaim(m.store, pending); err != nil {
+	if pending.flushOnly {
+		if err := flushReleasedClaim(m.store, recKey); err != nil {
+			return fmt.Errorf("autoreview: retry flush of canceled claim %s: %w", recKey, err)
+		}
+	} else if deleted, err := releaseRunningClaim(m.store, pending.record); err != nil {
+		if deleted {
+			m.mu.Lock()
+			if cur, exists := m.pendingReleases[recKey]; exists && cur.record.CreatedAtISO == pending.record.CreatedAtISO {
+				cur.flushOnly = true
+				m.pendingReleases[recKey] = cur
+			}
+			m.mu.Unlock()
+		}
 		return fmt.Errorf("autoreview: retry release of canceled claim %s: %w", recKey, err)
 	}
 	m.mu.Lock()
-	if cur, exists := m.pendingReleases[recKey]; exists && cur.CreatedAtISO == pending.CreatedAtISO {
+	if cur, exists := m.pendingReleases[recKey]; exists && cur.record.CreatedAtISO == pending.record.CreatedAtISO {
 		delete(m.pendingReleases, recKey)
 	}
 	m.mu.Unlock()
@@ -836,16 +869,30 @@ func reconcileStaleClaimAsPosted(s *Store, expected ReviewRecord, mode string) (
 	return result, reconciled, nil
 }
 
-// releaseRunningClaim deletes a claimed StatusRunning record ONLY if it still
-// belongs to claimed (matching StatusRunning + CreatedAtISO). Returns store
-// read, decode, delete, flush, or closed errors; returns nil when the record is
-// already absent, terminal, or owned by another claim.
-func releaseRunningClaim(s *Store, claimed ReviewRecord) error {
+func flushReleasedClaim(s *Store, recKey string) error {
 	if s == nil {
 		return ErrStoreClosed
 	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	if fErr := s.flushHoldingCloseRLock(); fErr != nil {
+		return fmt.Errorf("autoreview: flush released claim %q: %w", recKey, fErr)
+	}
+	return nil
+}
+
+// releaseRunningClaim deletes a claimed StatusRunning record ONLY if it still
+// belongs to claimed (matching StatusRunning + CreatedAtISO). Returns whether
+// the record was deleted in-store plus any read/decode/delete/flush/closed error.
+func releaseRunningClaim(s *Store, claimed ReviewRecord) (bool, error) {
+	if s == nil {
+		return false, ErrStoreClosed
+	}
 	if claimed.ID == "" {
-		return nil
+		return false, nil
 	}
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()
@@ -884,12 +931,12 @@ func releaseRunningClaim(s *Store, claimed ReviewRecord) error {
 		deleted = true
 	}()
 	if opErr != nil {
-		return opErr
+		return false, opErr
 	}
 	if deleted {
 		if fErr := s.flushHoldingCloseRLock(); fErr != nil {
-			return fmt.Errorf("autoreview: flush released claim %q: %w", claimed.ID, fErr)
+			return true, fmt.Errorf("autoreview: flush released claim %q: %w", claimed.ID, fErr)
 		}
 	}
-	return nil
+	return deleted, nil
 }

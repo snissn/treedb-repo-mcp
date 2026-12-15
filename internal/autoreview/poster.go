@@ -469,6 +469,11 @@ func (p *GitHubPoster) clientForRequest(hasToken bool) *http.Client {
 			!strings.EqualFold(req.URL.Host, originU.Host) {
 			return fmt.Errorf("autoreview: refusing to follow cross-origin redirect to %q", target)
 		}
+		// Never follow redirects for POST requests (prevents 307/308 replays at
+		// different paths and 301/302/303 method downgrades to GET).
+		if len(via) > 0 && strings.EqualFold(via[0].Method, http.MethodPost) {
+			return fmt.Errorf("autoreview: refusing to follow redirect for POST request to %q", target)
+		}
 		if origCheck != nil {
 			return origCheck(req, via)
 		}

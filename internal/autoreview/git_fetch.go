@@ -234,7 +234,7 @@ func getDiffHunksBounded(ctx context.Context, repoDir, baseSHA, headSHA string, 
 	cmdCtx, cmdCancel := context.WithCancel(parentCtx)
 	defer cmdCancel()
 
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "-U0", "--no-color", "--no-ext-diff", baseNorm, headNorm, "--")
+	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "diff", "--merge-base", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", baseNorm, headNorm, "--")
 	cmd.Env = gitEnvNonInteractive()
 	configureProcessGroup(cmd)
 
