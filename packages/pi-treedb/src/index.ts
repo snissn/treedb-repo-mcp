@@ -326,11 +326,37 @@ function formatInboxReport(parsed?: Record<string, unknown>, rawText?: string): 
   return lines.join("\n");
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function formatSessionIdentityTag(agentId: string, sessionId: string): string {
+  return `<treedb_session agent_id="${escapeXmlAttr(agentId)}" session_id="${escapeXmlAttr(sessionId)}" />`;
+}
+
+function appendSystemContext(
+  basePrompt: string,
+  sessionTag?: string,
+  memoryBlock?: string,
+): { systemPrompt: string } | undefined {
+  const parts: string[] = [];
+  if (sessionTag) parts.push(sessionTag);
+  if (memoryBlock) parts.push(memoryBlock);
+  if (parts.length === 0) return undefined;
+  return { systemPrompt: `${basePrompt}\n\n${parts.join("\n")}` };
+}
+
 function formatPeersReport(parsed?: Record<string, unknown>, rawText?: string): string {
   if (!parsed) return rawText || "No peer activity.";
-  const agents = Array.isArray(parsed.agents)
-    ? (parsed.agents as Array<Record<string, unknown>>)
-    : [];
+  const agents = Array.isArray(parsed.active_agents)
+    ? (parsed.active_agents as Array<Record<string, unknown>>)
+    : Array.isArray(parsed.agents)
+      ? (parsed.agents as Array<Record<string, unknown>>)
+      : [];
   const activeLeases = Array.isArray(parsed.active_leases)
     ? (parsed.active_leases as Array<Record<string, unknown>>)
     : [];
@@ -384,6 +410,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
     let activeSessionId = `pi-${process.pid}`;
     let activeAgentId = process.env.TREEDB_AGENT_ID?.trim() || `pi-workspace-${process.pid}`;
+    let cachedSessionTag: string | undefined;
     let identitySessionId: string | undefined;
     let identityCwd: string | undefined;
     let identityGitSlug: string | undefined;
@@ -749,6 +776,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       if (event.reason && event.reason !== "startup") {
         memoryCache.invalidate();
       }
+      cachedSessionTag = undefined;
       await stopPushBridge();
 
       const git = await gitResolver(ctx.cwd);
@@ -874,8 +902,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         if (batchOptedOut) {
           delete input.ref;
         }
+        const hasExplicitBatchRef = hasNonEmptyString(input.ref);
         const canPinSubqueries =
           !batchOptedOut &&
+          !hasExplicitBatchRef &&
           input.ref === undefined &&
           isAutoPinRef() &&
           Boolean(git?.headSha);
@@ -894,7 +924,11 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
                 ? (queryObj.arguments as Record<string, unknown>)
                 : undefined;
             if (subArgs?.ref === "") {
-              delete subArgs.ref;
+              // Preserve subArgs.ref="" verbatim when a non-empty top-level batch ref is set
+              // so the server does not inherit the batch ref into this opted-out subquery.
+              if (!hasExplicitBatchRef) {
+                delete subArgs.ref;
+              }
               continue;
             }
             if (!canPinSubqueries || subArgs?.ref !== undefined) {
@@ -1068,7 +1102,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const modelLabel = formatModelLabel(ctx) ?? lastPresenceModel;
       if (modelLabel) lastPresenceModel = modelLabel;
 
-      // Fast-path: reuse cached block on subsequent turns with zero git/MCP overhead.
+      // Fast-path: reuse cached session identity tag & memory block with zero git/MCP overhead.
       if (memoryCache.isLoaded()) {
         void emitTurnPresence(
           lastPresenceClient,
@@ -1077,10 +1111,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           lastPresenceBranch,
           lastPresenceModel,
         );
-        if (!isAutoMemoryRecall()) return undefined;
-        const cached = memoryCache.getCached();
-        if (!cached) return undefined;
-        return { systemPrompt: `${event.systemPrompt}\n\n${cached}` };
+        if (discoveredMcp && !discoveredMcp.enabled) return undefined;
+        const cachedMemories = isAutoMemoryRecall() ? memoryCache.getCached() : undefined;
+        return appendSystemContext(event.systemPrompt, cachedSessionTag, cachedMemories);
       }
 
       const hookSignal = AbortSignal.timeout(3000);
@@ -1091,10 +1124,22 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       identityGitRoot = undefined;
       refreshIdentity(ctx, git);
 
+      const discovered = discoveredMcp ?? resolveDiscovery(ctx, git);
+      if (!discovered.enabled) {
+        memoryCache.markEmpty();
+        cachedSessionTag = undefined;
+        return undefined;
+      }
+
+      // Freeze a deterministic 1-line session identity tag for prompt-cache stability
+      // so the model always supplies exact agent_id & session_id on required-arg tools
+      // (e.g. mcp__treedb__register_turn) before Pi validates MCP tool arguments.
+      cachedSessionTag = formatSessionIdentityTag(activeAgentId, activeSessionId);
+
       const client = getBackgroundClient(ctx, git);
       if (!client) {
         memoryCache.markEmpty();
-        return undefined;
+        return appendSystemContext(event.systemPrompt, cachedSessionTag);
       }
 
       const targetInfo = await resolveWorkspaceTarget(client, git, hookSignal);
@@ -1108,14 +1153,14 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       if (!isAutoMemoryRecall()) {
         memoryCache.markEmpty();
-        return undefined;
+        return appendSystemContext(event.systemPrompt, cachedSessionTag);
       }
 
       // Require a workspace match (or explicit TREEDB_MCP_REPO override) before implicit
       // memory recall so unrelated project memories never leak into an unmatched workspace.
       if (!envRepo && !targetInfo.workspaceMatched) {
         memoryCache.markEmpty();
-        return undefined;
+        return appendSystemContext(event.systemPrompt, cachedSessionTag);
       }
 
       const allowPinRef =
@@ -1134,10 +1179,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         maxItems: opts.maxMemoryItems,
         signal: hookSignal,
       });
-      if (!block) return undefined;
-      return {
-        systemPrompt: `${event.systemPrompt}\n\n${block}`,
-      };
+      return appendSystemContext(event.systemPrompt, cachedSessionTag, block);
     });
 
     pi.on("agent_end", async (_event, ctx) => {
@@ -1153,6 +1195,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
     pi.on("session_compact", () => {
       memoryCache.invalidate();
+      cachedSessionTag = undefined;
     });
 
     pi.on("session_shutdown", async (_event, ctx) => {

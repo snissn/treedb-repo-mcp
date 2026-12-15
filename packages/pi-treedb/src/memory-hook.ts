@@ -111,19 +111,16 @@ export function formatMemoryPackBlock(
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   const maxItems = opts.maxItems ?? DEFAULT_MAX_ITEMS;
 
-  const items: Array<{ mem: MemoryItem; forcedKind?: string }> = [];
-  if (pack.handoff && typeof pack.handoff === "object" && (pack.handoff.body ?? "").trim()) {
-    items.push({ mem: pack.handoff, forcedKind: "HANDOFF" });
-  }
-  if (Array.isArray(pack.memories)) {
-    for (const mem of pack.memories.slice(0, maxItems)) {
-      if (mem && typeof mem === "object") {
-        items.push({ mem });
-      }
-    }
-  }
+  const hasHandoff = Boolean(
+    pack.handoff && typeof pack.handoff === "object" && (pack.handoff.body ?? "").trim(),
+  );
+  const memories = Array.isArray(pack.memories)
+    ? pack.memories
+        .slice(0, maxItems)
+        .filter((m): m is MemoryItem => Boolean(m && typeof m === "object" && (m.body ?? "").trim()))
+    : [];
 
-  if (items.length > 0) {
+  if (hasHandoff || memories.length > 0) {
     const lines: string[] = [
       "<treedb_memories>",
       "Active project handoff & memories packed from TreeDB (verify items marked [STALE CODE] before relying on them):",
@@ -131,13 +128,24 @@ export function formatMemoryPackBlock(
     let usedChars = lines.join("\n").length + "\n</treedb_memories>".length;
     let included = 0;
 
-    for (const { mem, forcedKind } of items) {
+    if (hasHandoff) {
       const remaining = maxChars - usedChars - 1;
-      const entry = formatEntryLine(mem, remaining, forcedKind);
-      if (!entry) {
-        if ((mem.body ?? "").trim()) break;
-        continue;
+      // Cap handoff to <= 40% of maxChars when knowledge-base memories are present
+      // (matching the server's 40% handoff reserve) so long handoffs never starve memories.
+      const handoffCap =
+        memories.length > 0 ? Math.min(remaining, Math.floor(maxChars * 0.4)) : remaining;
+      const handoffLine = formatEntryLine(pack.handoff!, handoffCap, "HANDOFF");
+      if (handoffLine) {
+        lines.push(handoffLine);
+        usedChars += handoffLine.length + 1;
+        included += 1;
       }
+    }
+
+    for (const mem of memories) {
+      const remaining = maxChars - usedChars - 1;
+      const entry = formatEntryLine(mem, remaining);
+      if (!entry) break;
       lines.push(entry);
       usedChars += entry.length + 1;
       included += 1;

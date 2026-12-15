@@ -291,6 +291,37 @@ test("formatMemoryBlock and formatMemoryPackBlock preserve handoff, stale warnin
   assert.match(packBlock, /\[HANDOFF\] \(mem_h1\)/);
   assert.match(packBlock, /\[GOTCHA\] \(mem_2\)/);
   assert.match(packBlock, /DecodeObjectStrict/);
+
+  // Long handoff (3,000 chars) + 2 memories: handoff is capped to <= 40% of maxChars so memories are never starved.
+  const longHandoffPack = formatMemoryPackBlock(
+    {
+      handoff: {
+        id: "mem_long_handoff",
+        title: "Huge handoff",
+        body: "H".repeat(3000),
+      },
+      memories: [
+        {
+          id: "mem_kb1",
+          kind: "decision",
+          title: "First KB memory",
+          body: "Always use jsoncodec instead of encoding/json.",
+        },
+        {
+          id: "mem_kb2",
+          kind: "gotcha",
+          title: "Second KB memory",
+          body: "Do not pass -trimpath on treedb-repo-mcp.",
+        },
+      ],
+    },
+    { maxChars: 2400, maxItems: 8 },
+  );
+  assert.ok(longHandoffPack);
+  assert.ok(longHandoffPack.length <= 2400, `packed block exceeded maxChars (${longHandoffPack.length})`);
+  assert.match(longHandoffPack, /\[HANDOFF\] \(mem_long_handoff\)/);
+  assert.match(longHandoffPack, /\[DECISION\] \(mem_kb1\)/);
+  assert.match(longHandoffPack, /\[GOTCHA\] \(mem_kb2\)/);
 });
 
 test("discoverMcpConfig & session_start reuse mcp.json with zero split-brain and auto-register when absent", async () => {
@@ -525,7 +556,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     if (call.name === "agent_activity" && !call.arguments.heartbeat) {
       return {
         text: JSON.stringify({
-          agents: [
+          active_agents: [
             {
               agent_id: "peer-worker",
               status: "working",
@@ -767,6 +798,17 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal("ref" in batchOptOut, false);
     assert.equal("ref" in batchOptOutQueries[0]!.arguments, false);
 
+    // batch-level explicit non-empty ref MUST preserve subquery ref="" verbatim so server doesn't inherit batch ref.
+    const batchExplicitRefQueries = [
+      { id: "q-keep-optout", tool: "search_code", arguments: { query: "abc", ref: "" } as Record<string, unknown> },
+      { id: "q-inherit", tool: "search_code", arguments: { query: "def" } as Record<string, unknown> },
+    ];
+    const batchExplicitRef: Record<string, unknown> = { ref: "release", queries: batchExplicitRefQueries };
+    await toolCall({ type: "tool_call", toolCallId: "tc-batch-explicit", toolName: "mcp__treedb__batch_query", input: batchExplicitRef }, ctx);
+    assert.equal(batchExplicitRef.ref, "release");
+    assert.equal(batchExplicitRefQueries[0]!.arguments.ref, "", "subquery ref='' must be preserved verbatim under explicit batch ref");
+    assert.equal("ref" in batchExplicitRefQueries[1]!.arguments, false, "must not overwrite subquery under explicit batch ref");
+
     // --treedb-no-auto-ref disables ref auto-pinning.
     harness.flags.set("treedb-no-auto-ref", true);
     const noPinInput: Record<string, unknown> = { path: "src/index.ts" };
@@ -858,9 +900,24 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(packCount, 1);
     assert.equal(gitResolveCalls, gitCallsAfterTurn1, "cached before_agent_start must not invoke gitResolver");
     assert.equal(turn1.systemPrompt, turn2.systemPrompt);
+    assert.match(
+      turn1.systemPrompt,
+      new RegExp(`<treedb_session agent_id="${expectedAgentId}" session_id="${sessionUuid}" />`),
+    );
     assert.match(turn1.systemPrompt, /<treedb_memories>/);
     assert.match(turn1.systemPrompt, /\[HANDOFF\] \(handoff_1\)/);
     assert.match(turn1.systemPrompt, /STALE CODE/);
+
+    // Even when auto-memory is disabled, before_agent_start still injects the byte-identical <treedb_session .../> line.
+    harness.flags.set("treedb-no-auto-memory", true);
+    const turnNoMem1 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    const turnNoMem2 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    assert.equal(turnNoMem1.systemPrompt, turnNoMem2.systemPrompt);
+    assert.equal(
+      turnNoMem1.systemPrompt,
+      `BASE\n\n<treedb_session agent_id="${expectedAgentId}" session_id="${sessionUuid}" />`,
+    );
+    harness.flags.set("treedb-no-auto-memory", false);
 
     const packCall = mock.calls.find((c) => c.name === "memory_pack");
     assert.ok(packCall);

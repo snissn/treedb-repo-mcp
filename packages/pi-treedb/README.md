@@ -31,7 +31,7 @@ pi -e ./packages/pi-treedb
 - **Mutable `tool_call` + `tool_result` middleware (direct AND `codemode`-nested)**:
   - Auto-pins `ref: git.headSha` on commit-aware tools (`search`, `search_code`, `find_symbol`, `phrase_search`, `code_graph`, `get_file_context`, `memory_recall`, `memory_pack`, `review_context`, `batch_query`) when targeting the workspace repo (opt out with `ref: ""` or `--treedb-no-auto-ref`).
   - Auto-selects the workspace `repo` in multi-repo mode and auto-links `linked_commit_sha` on `memory_retain`.
-  - Auto-injects persistent `agent_id` (`TREEDB_AGENT_ID` or deterministic `pi-<repo>-<sid8>`) and real Pi session UUID (`ctx.sessionManager.getSessionId()`) into `register_turn`, `agent_activity`, `agent_message`, `agent_lease`, and `compute_lease`.
+  - Injects a deterministic, prompt-cache-safe 1-line `<treedb_session agent_id="..." session_id="..." />` hint on `before_agent_start` so required identity arguments (such as `register_turn`'s `agent_id` and `session_id`) pass Pi's pre-`tool_call` schema validation, while `tool_call` middleware auto-fills optional identity fields (`agent_activity`, `agent_message`, `agent_lease`, `compute_lease`) and provenance overrides (`host`, workspace `branch`/`head_sha`).
   - Records latency, response bytes, estimated tokens, `verified_commit`, `overlay_files`, and `stale_memories` into `SessionTelemetry` and emits `pi-otel`-compatible OpenTelemetry spans (`INSTRUMENTATION_VERSION = "0.3.0"`).
 - **Zero-token live SSE push coordination bridge**:
   - Subscribes via `fetch` SSE to `<httpBase>/api/messages/stream?agent_id=<id>&session_id=<sid>&deliver_unread=false` (omitting `transport` so `treedb-repo-mcp` marks the session as an active `"sse"` watcher and suppresses `[WATCHER OFFLINE]` nudges).
