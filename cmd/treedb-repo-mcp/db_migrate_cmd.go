@@ -1550,9 +1550,6 @@ func execDBCompact(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if !secFlags.encryptAtRest && (strings.TrimSpace(secFlags.encryptKeyFile) != "" || strings.TrimSpace(secFlags.encryptKeyEnv) != "") {
-		secFlags.encryptAtRest = true
-	}
 	keyRing, err := resolveEncryptionKeyRing(secFlags.encryptAtRest, secFlags.encryptKeyFile, secFlags.encryptKeyEnv)
 	if err != nil {
 		return err

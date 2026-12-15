@@ -497,4 +497,14 @@ func TestInspectStorageHygieneSnapshot_PreservesDiskUsageAndWarnsOnPlanTimeout(t
 	if !foundWarn {
 		t.Fatalf("expected compact_plan_error warning for large DB with plan timeout, got warnings=%+v errors=%+v", got.Warnings, got.Errors)
 	}
+
+	// Unrelated orphan_scan timeout without compact_storage_plan error must NOT emit compact_plan_error.
+	cleanPlanSnap := snap
+	cleanPlanSnap.CompactPlanError = ""
+	gotClean := InspectStorageHygieneSnapshot(expiredCtx, "traces-db", cleanPlanSnap)
+	for _, w := range gotClean.Warnings {
+		if w.Kind == "compact_plan_error" {
+			t.Fatalf("unexpected compact_plan_error when only non-plan error occurred: %+v", gotClean.Warnings)
+		}
+	}
 }

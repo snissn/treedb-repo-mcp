@@ -1512,7 +1512,9 @@ func (m *MultiDaemon) maintainTraceStore(ctx context.Context, now time.Time, doP
 	if !ok {
 		return
 	}
-	cStats, cErr := m.traces.CompactIfNeeded(ctx)
+	compactCtx, compactCancel := context.WithTimeout(ctx, traceCompactTimeout)
+	cStats, cErr := m.traces.CompactIfNeeded(compactCtx)
+	compactCancel()
 	releaseCompact()
 	if cErr != nil {
 		if ctx.Err() == nil {
@@ -1563,6 +1565,7 @@ const (
 	storageTrendMinInterval    = time.Hour
 	storageTrendScanTimeout    = 15 * time.Second
 	storageTrendPerDBTimeout   = 4 * time.Second
+	traceCompactTimeout        = 5 * time.Minute
 	storageTrendMaxHistoryDays = 30
 	storageTrendMaxSamples     = 720
 )
@@ -1635,6 +1638,13 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	}
 	if scanCtx.Err() != nil {
 		return nil, scanCtx.Err()
+	}
+	for _, db := range dbs {
+		for _, errMsg := range db.Errors {
+			if strings.HasPrefix(errMsg, "dir_scan:") || strings.HasPrefix(errMsg, "orphan_scan:") {
+				return nil, fmt.Errorf("incomplete storage scan for %s: %s", db.Target, errMsg)
+			}
+		}
 	}
 	return telemetry.AggregateStorageHygiene(dbs...), nil
 }

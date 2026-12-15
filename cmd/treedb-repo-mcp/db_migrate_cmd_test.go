@@ -1014,7 +1014,7 @@ func TestDBCompact_EncryptedAtRest(t *testing.T) {
 	}
 
 	var out, errBuf bytes.Buffer
-	if err := execDBCompact([]string{"--db", tracesDir, "--encrypt-key-file", keyPath, "--json"}, &out, &errBuf); err != nil {
+	if err := execDBCompact([]string{"--db", tracesDir, "--encrypt-at-rest", "--encrypt-key-file", keyPath, "--json"}, &out, &errBuf); err != nil {
 		t.Fatalf("execDBCompact encrypted: %v (stderr=%s)", err, errBuf.String())
 	}
 	var sum dbCompactSummary

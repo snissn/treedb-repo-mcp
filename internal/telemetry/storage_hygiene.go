@@ -422,9 +422,9 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 			Ratio:    bloatRatio,
 			Message:  fmt.Sprintf("%s: CompactStoragePlan reports %s reclaimable debt (%.2fx bloat ratio)", db.Target, formatBytesMiB(db.CompactReclaimableBytes), bloatRatio),
 		})
-	} else if db.TotalBytes >= StorageWarnCompactDebtAbsBytes {
+	} else if db.TotalBytes >= 128<<20 {
 		for _, errMsg := range db.Errors {
-			if strings.Contains(errMsg, "compact_storage_plan:") || strings.Contains(errMsg, "context deadline exceeded") {
+			if strings.HasPrefix(errMsg, "compact_storage_plan:") {
 				db.Warnings = append(db.Warnings, StorageWarning{
 					Target:   db.Target,
 					Kind:     "compact_plan_error",
@@ -461,12 +461,9 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 	dbDir := filepath.Join(rootDir, "db")
 	usage, usageErr := store.ScanDBDirStorageUsageContext(ctx, dbDir)
 	if usageErr != nil {
-		return DBStorageHygiene{Target: "control-db", RootDir: rootDir, DBDir: dbDir, Errors: []string{usageErr.Error()}}
+		return DBStorageHygiene{Target: "control-db", RootDir: rootDir, DBDir: dbDir, Errors: []string{"dir_scan: " + usageErr.Error()}}
 	}
 	orphans, orphErr := scanOrphanedDirsForDB(ctx, rootDir, dbDir)
-	if orphErr != nil {
-		return DBStorageHygiene{Target: "control-db", RootDir: rootDir, DBDir: dbDir, Errors: []string{orphErr.Error()}}
-	}
 
 	totalBytes := usage.TotalBytes
 	for _, o := range orphans {
@@ -486,6 +483,9 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
 		OrphanedDirs:            orphans,
+	}
+	if orphErr != nil {
+		out.Errors = append(out.Errors, "orphan_scan: "+orphErr.Error())
 	}
 
 	c.mu.RLock()
@@ -607,18 +607,10 @@ func InspectDirStorageHygieneContext(ctx context.Context, target, rootDir, dbDir
 			Target:  target,
 			RootDir: filepath.Clean(rootDir),
 			DBDir:   filepath.Clean(dbDir),
-			Errors:  []string{usageErr.Error()},
+			Errors:  []string{"dir_scan: " + usageErr.Error()},
 		}
 	}
 	orphans, orphErr := scanOrphanedDirsForDB(ctx, rootDir, dbDir)
-	if orphErr != nil {
-		return DBStorageHygiene{
-			Target:  target,
-			RootDir: filepath.Clean(rootDir),
-			DBDir:   filepath.Clean(dbDir),
-			Errors:  []string{orphErr.Error()},
-		}
-	}
 	totalBytes := usage.TotalBytes
 	for _, o := range orphans {
 		if !pathWithinDir(o.Path, dbDir) {
@@ -636,6 +628,9 @@ func InspectDirStorageHygieneContext(ctx context.Context, target, rootDir, dbDir
 		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
 		OrphanedDirs:            orphans,
+	}
+	if orphErr != nil {
+		out.Errors = append(out.Errors, "orphan_scan: "+orphErr.Error())
 	}
 	evaluateDBStorageWarnings(&out)
 	return out
