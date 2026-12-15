@@ -622,6 +622,8 @@ table.data-table tbody tr:hover { background: var(--row-hover); }
 @media (max-width: 640px) {
   body > header.app-header { position: static; }
   .kpi-ribbon, .kpi-ribbon[data-cols="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .app-sync-controls { flex-wrap: wrap; max-width: 100%; }
   .sync-stamp:not([data-error]) { display: none; }
+  .sync-stamp[data-error] { order: 10; flex-basis: 100%; white-space: normal; }
   .app-mode-badge { display: none; }
 }
