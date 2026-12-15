@@ -153,15 +153,19 @@ function normalizeUrlForCompare(raw: string): string {
 function resolveStringMap(
   input: Record<string, string> | undefined,
   env: NodeJS.ProcessEnv,
-): { values?: Record<string, string>; unresolvedVars: string[] } {
-  if (!input) return { values: undefined, unresolvedVars: [] };
+): { values?: Record<string, string>; unresolvedVars: string[]; commandKeys: string[] } {
+  if (!input) return { values: undefined, unresolvedVars: [], commandKeys: [] };
   const out: Record<string, string> = {};
   const unresolvedVars: string[] = [];
+  const commandKeys: string[] = [];
   const seenUnresolved = new Set<string>();
   for (const [k, v] of Object.entries(input)) {
     if (typeof v !== "string") continue;
-    // Skip `!command` directives in direct client headers/env to avoid unexpected shell execution.
-    if (v.trim().startsWith("!")) continue;
+    // Track `!command` directives rather than executing shell commands or silently dropping them.
+    if (v.trim().startsWith("!")) {
+      commandKeys.push(k);
+      continue;
+    }
     const res = resolveEnvTemplate(v, env);
     for (const name of res.unresolved) {
       if (!seenUnresolved.has(name)) {
@@ -174,19 +178,19 @@ function resolveStringMap(
   return {
     values: Object.keys(out).length > 0 ? out : undefined,
     unresolvedVars,
+    commandKeys,
   };
 }
 
 function getProjectRejectedAuthFields(entry: RawMcpServerEntry | undefined): string[] {
   if (!entry) return [];
-  const rejected: string[] = [];
-  for (const field of ["auth", "oauth", "authProvider", "oauthClient"] as const) {
-    const val = entry[field];
-    if (val !== undefined && val !== null && val !== false) {
-      rejected.push(field);
-    }
+  // Match Pi 1.10.0 extensions/mcp/config.js: project-scope mcp.json entries are
+  // rejected when they configure `auth` (provider token forwarding), whereas project
+  // `oauth` entries are accepted by Pi and must not fall back to the global server.
+  if (entry.auth !== undefined && entry.auth !== null && entry.auth !== false) {
+    return ["auth"];
   }
-  return rejected;
+  return [];
 }
 
 function isNonEmptyAuthField(value: unknown): boolean {
@@ -254,8 +258,8 @@ function entryToTransport(
   allowApiKeyFallback: boolean,
 ): { transport?: TransportConfig; httpBaseUrl?: string; unsupportedAuthReason?: string } {
   if (typeof entry.url === "string" && entry.url.trim() !== "") {
-    const urlRes = resolveEnvTemplate(entry.url.trim(), env);
-    const httpUrl = urlRes.resolved;
+    // Match Pi's StreamableHttpTransport: URLs are used literally without env interpolation.
+    const httpUrl = entry.url.trim();
     const authCheck = detectUnsupportedHttpAuth(entry, env, allowApiKeyFallback);
     if (authCheck.reason) {
       return {
@@ -268,8 +272,7 @@ function entryToTransport(
       };
     }
     const headerRes = resolveStringMap(entry.headers, env);
-    const unresolved = [...new Set([...urlRes.unresolved, ...headerRes.unresolvedVars])];
-    if (unresolved.length > 0) {
+    if (headerRes.unresolvedVars.length > 0) {
       return {
         transport: {
           mode: "http",
@@ -277,7 +280,7 @@ function entryToTransport(
         },
         httpBaseUrl: undefined,
         unsupportedAuthReason:
-          `@snissn/pi-treedb: unresolved environment variable(s) in MCP headers: ${unresolved.join(", ")}. ` +
+          `@snissn/pi-treedb: unresolved environment variable(s) in MCP headers: ${headerRes.unresolvedVars.join(", ")}. ` +
           `Background HTTP client and SSE push bridge are disabled to avoid broken or unauthenticated requests ` +
           `(native Pi MCP tools and tool_call middleware remain active).`,
       };
@@ -301,17 +304,35 @@ function entryToTransport(
       ? entry.args.map((a) => expandHomePath(String(a)))
       : [];
     const envRes = resolveStringMap(entry.env, env);
+    const transport: TransportConfig = {
+      mode: "stdio",
+      binaryPath,
+      extraArgs,
+      env: envRes.values,
+      cwd:
+        typeof entry.cwd === "string" && entry.cwd.trim()
+          ? resolve(cwd, expandHomePath(entry.cwd.trim()))
+          : cwd,
+    };
+    if (envRes.commandKeys.length > 0 || envRes.unresolvedVars.length > 0) {
+      const reasons: string[] = [];
+      if (envRes.commandKeys.length > 0) {
+        reasons.push(`command-backed stdio env key(s) (${envRes.commandKeys.join(", ")})`);
+      }
+      if (envRes.unresolvedVars.length > 0) {
+        reasons.push(`unresolved stdio env variable(s) (${envRes.unresolvedVars.join(", ")})`);
+      }
+      return {
+        transport,
+        httpBaseUrl: undefined,
+        unsupportedAuthReason:
+          `@snissn/pi-treedb: mcp.json uses ${reasons.join(" and ")}, which Pi resolves natively. ` +
+          `Background stdio client is disabled to avoid spawning with incomplete environment ` +
+          `(native Pi MCP tools and tool_call middleware remain active).`,
+      };
+    }
     return {
-      transport: {
-        mode: "stdio",
-        binaryPath,
-        extraArgs,
-        env: envRes.values,
-        cwd:
-          typeof entry.cwd === "string" && entry.cwd.trim()
-            ? resolve(cwd, expandHomePath(entry.cwd.trim()))
-            : cwd,
-      },
+      transport,
       httpBaseUrl: undefined,
     };
   }

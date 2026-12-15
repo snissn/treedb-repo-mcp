@@ -1493,7 +1493,13 @@ export {
   discoverMcpConfig,
   TREEDB_SERVER_NAME,
 } from "./mcp-config.js";
-export { FirstTurnMemoryCache, formatMemoryBlock, formatMemoryPackBlock } from "./memory-hook.js";
+export {
+  FirstTurnMemoryCache,
+  formatMemoryBlock,
+  formatMemoryPackBlock,
+  sanitizeMemoryContent,
+  UNTRUSTED_MEMORY_NOTICE,
+} from "./memory-hook.js";
 export {
   classifyPushDelivery,
   formatPushMessage,
