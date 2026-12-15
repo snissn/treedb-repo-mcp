@@ -159,12 +159,12 @@ export function buildAgentTree(agents) {
   // Sort roots by operational urgency: blocked / stale-lease first, then working, waiting, idle.
   const urgencyRank = (node) => {
     const a = node.agent || {};
-    const cls = classifyAgent(a);
+    const bucket = classifyAgent(a).bucket;
     const hasStaleLease = Number(a.stale_lease_count || 0) > 0
       || (Array.isArray(a.leases) && a.leases.some((l) => l && l.stale));
-    if (cls === 'blocked' || hasStaleLease) return 0;
-    if (cls === 'working') return 1;
-    if (cls === 'waiting') return 2;
+    if (bucket === 'blocked' || hasStaleLease) return 0;
+    if (bucket === 'working') return 1;
+    if (bucket === 'waiting') return 2;
     return 3;
   };
   roots.sort((x, y) => urgencyRank(x) - urgencyRank(y));

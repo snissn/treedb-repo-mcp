@@ -125,6 +125,7 @@ body > header.app-header {
 
 /* Primary Navigation (scoped cleanly away from site.css nav:not(.directory)) */
 nav.app-nav {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 2px;
