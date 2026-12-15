@@ -278,4 +278,31 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 			t.Fatalf("expected prefix sandbox override to suppress -s read-only, got args=%v", cxCmd.Args)
 		}
 	}
+
+	// Verify transient Codex retry error followed by turn.completed succeeds.
+	recoveredJSONL := strings.Join([]string{
+		`{"type":"error","message":"Reconnecting... 1/5"}`,
+		`{"type":"item.completed","item":{"type":"agent_message","text":"{\"summary\":\"Recovered ok.\",\"findings\":[]}"}}`,
+		`{"type":"turn.completed","usage":{"input_tokens":400,"output_tokens":30}}`,
+	}, "\n")
+	recOut, err := ParseRunnerOutput([]byte(recoveredJSONL))
+	if err != nil {
+		t.Fatalf("expected recovered transient error to succeed, got: %v", err)
+	}
+	if recOut.Summary != "Recovered ok." || recOut.InputTokens != 400 {
+		t.Fatalf("unexpected recovered output: %+v", recOut)
+	}
+
+	// Verify npx -p @openai/codex@alpha codex prefix still keeps --ignore-user-config.
+	npxCmd, err := cxHarness.BuildCommand(&CLIRunner{
+		Runner:     config.AutoReviewRunnerCodex,
+		Bin:        "/opt/nvm/bin/npx",
+		PrefixArgs: []string{"--yes", "-p", "@openai/codex@alpha", "codex", "--no-daemon"},
+	}, ReviewRequest{}, "check", "http://127.0.0.1:7337/mcp")
+	if err != nil {
+		t.Fatalf("npx -p BuildCommand: %v", err)
+	}
+	if !sliceContainsExact(npxCmd.Args, "--ignore-user-config") {
+		t.Fatalf("expected --ignore-user-config to be preserved when npx uses -p <pkg>, got args=%v", npxCmd.Args)
+	}
 }

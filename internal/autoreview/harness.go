@@ -199,8 +199,26 @@ func (c codexHarness) BuildCommand(r *CLIRunner, _ ReviewRequest, prompt, mcpURL
 			hasProfile = true
 		}
 	}
-	for _, arg := range preExec {
-		scanCodexFlags(arg)
+	// Scan preExec only after any package-runner launcher options (e.g. `npx --yes -p @openai/codex@alpha codex`)
+	// so package-runner `-p <pkg>` is never mistaken for Codex's `-p <profile>` flag.
+	preScanStart := 0
+	baseBin := strings.ToLower(filepath.Base(bin))
+	if baseBin == "npx" || baseBin == "pnpx" || baseBin == "bunx" {
+		for i := 0; i < len(preExec); i++ {
+			a := preExec[i]
+			if a == "-p" || a == "--package" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			preScanStart = i + 1
+			break
+		}
+	}
+	for i := preScanStart; i < len(preExec); i++ {
+		scanCodexFlags(preExec[i])
 	}
 	for _, arg := range r.Args {
 		if arg == "--no-daemon" {

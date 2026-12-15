@@ -93,6 +93,17 @@ class TestCodexHarnesses(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("quota exceeded", res["error"])
 
+    def test_parse_codex_output_recovers_from_transient_retry_error(self) -> None:
+        payload = json.dumps({"summary": "Recovered.", "findings": []})
+        lines = [
+            json.dumps({"type": "error", "message": "Reconnecting... 1/5"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": payload}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 300, "output_tokens": 25}}),
+        ]
+        res = rre._parse_codex_output("\n".join(lines), wall=2.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["raw_text"], payload)
+
 
 if __name__ == "__main__":
     unittest.main()

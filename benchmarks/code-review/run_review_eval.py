@@ -762,7 +762,8 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
     out_tok = 0
     cached_tok = 0
     turns = 0
-    err_msg = ""
+    turn_failed_err = ""
+    stream_err = ""
 
     for ln in lines:
         try:
@@ -785,6 +786,8 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
             elif itype in ("command_execution", "file_change", "web_search"):
                 tool_calls.append({"name": itype, "raw_name": itype, "is_mcp": False})
         elif ev_type == "turn.completed":
+            # A completed turn clears earlier transient reconnect/retry notices.
+            stream_err = ""
             turns += 1
             usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
             in_tok += int(usage.get("input_tokens") or 0)
@@ -793,18 +796,25 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
         elif ev_type in ("turn.failed", "error"):
             err_obj = ev.get("error")
             if isinstance(err_obj, dict) and err_obj.get("message"):
-                err_msg = str(err_obj["message"])
+                msg = str(err_obj["message"])
+            elif isinstance(err_obj, dict) and isinstance(err_obj.get("data"), dict) and err_obj["data"].get("message"):
+                msg = str(err_obj["data"]["message"])
             elif ev.get("message"):
-                err_msg = str(ev["message"])
+                msg = str(ev["message"])
             else:
-                err_msg = f"codex {ev_type}"
+                msg = f"codex {ev_type}"
+            if ev_type == "turn.failed":
+                turn_failed_err = msg
+            else:
+                stream_err = msg
 
     mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
     local_cnt = len(tool_calls) - mcp_cnt
-    if err_msg:
+    final_err = turn_failed_err or stream_err
+    if final_err:
         return {
             "ok": False,
-            "error": err_msg,
+            "error": final_err,
             "raw_text": stdout,
             "wall_seconds": round(wall, 2),
             "total_tokens": in_tok + out_tok,

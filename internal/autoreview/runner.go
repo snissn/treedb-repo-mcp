@@ -670,14 +670,15 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 	// 2. Parse stream-json NDJSON lines (agy event=="result", claude type=="result",
 	// codex type=="item.completed"/"turn.completed"/"turn.failed"/"error").
 	var (
-		hasResultEvent     bool
-		resultEnv          parsedEnvelope
-		lastAssistant      string
-		anyJSONLine        bool
-		codexInputTokens   int64
-		codexOutputTokens  int64
-		codexModel         string
-		codexError         string
+		hasResultEvent    bool
+		resultEnv         parsedEnvelope
+		lastAssistant     string
+		anyJSONLine       bool
+		codexInputTokens  int64
+		codexOutputTokens int64
+		codexModel        string
+		turnFailedErr     string
+		streamErr         string
 	)
 	for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
@@ -696,17 +697,31 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 			if env.assistantText != "" {
 				lastAssistant = env.assistantText
 			}
-			if env.typ == "turn.completed" || env.typ == "step_finish" {
+			if env.typ == "turn.completed" {
+				// A completed turn clears any earlier transient reconnect/retry error notice.
+				streamErr = ""
 				codexInputTokens += env.inputTokens
 				codexOutputTokens += env.outputTokens
 				if env.model != "" && codexModel == "" {
 					codexModel = env.model
 				}
-			} else if env.typ == "turn.failed" || env.typ == "error" {
+			} else if env.typ == "step_finish" {
+				codexInputTokens += env.inputTokens
+				codexOutputTokens += env.outputTokens
+				if env.model != "" && codexModel == "" {
+					codexModel = env.model
+				}
+			} else if env.typ == "turn.failed" {
 				if msg := strings.TrimSpace(env.errMsg); msg != "" {
-					codexError = msg
-				} else if env.isError {
-					codexError = "runner reported " + env.typ
+					turnFailedErr = msg
+				} else {
+					turnFailedErr = "runner reported turn.failed"
+				}
+			} else if env.typ == "error" {
+				if msg := strings.TrimSpace(env.errMsg); msg != "" {
+					streamErr = msg
+				} else {
+					streamErr = "runner reported error"
 				}
 			}
 		}
@@ -747,8 +762,11 @@ func ParseRunnerOutput(raw []byte) (ReviewOutput, error) {
 		return out, nil
 	}
 
-	if anyJSONLine && codexError != "" {
-		return ReviewOutput{}, errors.New(codexError)
+	if anyJSONLine && turnFailedErr != "" {
+		return ReviewOutput{}, errors.New(turnFailedErr)
+	}
+	if anyJSONLine && streamErr != "" {
+		return ReviewOutput{}, errors.New(streamErr)
 	}
 	if anyJSONLine && strings.TrimSpace(lastAssistant) != "" {
 		if extracted, ok := extractJSONObjectFromText([]byte(lastAssistant)); ok {
