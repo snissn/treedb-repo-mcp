@@ -1436,6 +1436,79 @@ func TestRunSetupPiClient(t *testing.T) {
 			}
 		}
 
+		// 2c. Non-ASCII Unicode hostname case-folding (e.g. i.example vs İ.example) must NOT
+		// treat distinct hostnames as equal — must strip all auth keys while preserving enabled=false.
+		initialUnicodeHost := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "https://i.example/mcp",
+      "enabled": false,
+      "customTag": "keep-idn-check",
+      "headers": {
+        "Authorization": "Bearer idn-secret"
+      },
+      "oauth": {
+        "clientId": "idn-client"
+      },
+      "auth": {
+        "type": "bearer"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialUnicodeHost), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "https://İ.example/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("unicode hostname rerun failed: %v", err)
+		}
+		entry2c := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry2c)
+		if entry2c["url"] != "https://İ.example/mcp" {
+			t.Fatalf("url = %v, want https://İ.example/mcp", entry2c["url"])
+		}
+		if entry2c["enabled"] != false || entry2c["customTag"] != "keep-idn-check" {
+			t.Fatalf("non-auth settings not preserved on unicode hostname change: %#v", entry2c)
+		}
+		for _, authKey := range piHTTPAuthKeys {
+			if _, exists := entry2c[authKey]; exists {
+				t.Fatalf("expected auth key %q stripped for distinct unicode host İ.example, got %#v", authKey, entry2c)
+			}
+		}
+
+		// 2d. Migrating an existing SSE entry (type: "sse") to Streamable HTTP must strip type: "sse"
+		// while preserving same-endpoint auth and user settings.
+		initialSSE := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "type": "sse",
+      "enabled": false,
+      "customTag": "keep-sse-migration",
+      "headers": {
+        "Authorization": "Bearer sse-token"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialSSE), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("SSE->HTTP migration failed: %v", err)
+		}
+		entry2d := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry2d)
+		if _, hasType := entry2d["type"]; hasType {
+			t.Fatalf("expected stale type=sse stripped on Streamable HTTP setup, got %#v", entry2d)
+		}
+		if entry2d["enabled"] != false || entry2d["customTag"] != "keep-sse-migration" {
+			t.Fatalf("user settings not preserved on SSE->HTTP migration: %#v", entry2d)
+		}
+		if hdrs, ok := entry2d["headers"].(map[string]any); !ok || hdrs["Authorization"] != "Bearer sse-token" {
+			t.Fatalf("same-URL headers not preserved on SSE->HTTP migration: %#v", entry2d["headers"])
+		}
+
 		// 3. Switching HTTP (with auth + type=http) -> stdio strips url, auth keys, and type=http, sets command/args, preserves enabled=false & customTag.
 		if err := os.WriteFile(mcpPath, []byte(initialHTTP), 0o600); err != nil {
 			t.Fatal(err)

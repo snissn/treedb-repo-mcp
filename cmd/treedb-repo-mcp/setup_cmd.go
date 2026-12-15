@@ -555,6 +555,21 @@ var piStdioTransportKeys = []string{
 	"env",
 }
 
+func asciiLowerHost(host string) (string, bool) {
+	b := make([]byte, len(host))
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c >= 0x80 {
+			return host, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b), true
+}
+
 func sameMCPHTTPURL(a, b string) bool {
 	a = strings.TrimSpace(a)
 	b = strings.TrimSpace(b)
@@ -571,21 +586,22 @@ func sameMCPHTTPURL(a, b string) bool {
 	if schemeA != schemeB {
 		return false
 	}
-	normHost := func(scheme string, u *url.URL) string {
-		host := strings.ToLower(u.Hostname())
-		port := u.Port()
+	normPort := func(scheme, port string) string {
 		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-			port = ""
+			return ""
 		}
-		if port != "" {
-			if strings.Contains(host, ":") {
-				return "[" + host + "]:" + port
-			}
-			return host + ":" + port
-		}
-		return host
+		return port
 	}
-	if normHost(schemeA, ua) != normHost(schemeB, ub) {
+	hostA, asciiA := asciiLowerHost(ua.Hostname())
+	hostB, asciiB := asciiLowerHost(ub.Hostname())
+	if !asciiA || !asciiB {
+		if ua.Hostname() != ub.Hostname() {
+			return false
+		}
+	} else if hostA != hostB {
+		return false
+	}
+	if normPort(schemeA, ua.Port()) != normPort(schemeB, ub.Port()) {
 		return false
 	}
 	return ua.User.String() == ub.User.String() && ua.EscapedPath() == ub.EscapedPath() && ua.RawQuery == ub.RawQuery
@@ -661,8 +677,12 @@ func mergePiMCPServerEntry(existing, desired *orderedJSONObject) *orderedJSONObj
 			merged.delete(k)
 		}
 		if typeRaw, ok := merged.get("type"); ok {
-			if t, ok := typeRaw.(string); ok && strings.EqualFold(strings.TrimSpace(t), "stdio") {
-				merged.delete("type")
+			if t, ok := typeRaw.(string); ok {
+				switch strings.ToLower(strings.TrimSpace(t)) {
+				case "http", "streamable-http", "streamable_http":
+				default:
+					merged.delete("type")
+				}
 			}
 		}
 		existingURLRaw, _ := existing.get("url")
