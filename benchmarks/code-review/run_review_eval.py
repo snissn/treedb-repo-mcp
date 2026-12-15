@@ -801,7 +801,7 @@ def _parse_codex_output(stdout: str, wall: float) -> dict[str, Any]:
 
     mcp_cnt = sum(1 for tc in tool_calls if tc.get("is_mcp"))
     local_cnt = len(tool_calls) - mcp_cnt
-    if err_msg and not last_message:
+    if err_msg:
         return {
             "ok": False,
             "error": err_msg,

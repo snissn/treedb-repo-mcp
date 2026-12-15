@@ -86,6 +86,7 @@ class TestCodexHarnesses(unittest.TestCase):
     def test_parse_codex_output_surfaces_turn_failed(self) -> None:
         lines = [
             json.dumps({"type": "thread.started", "thread_id": "t_2"}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": '{"summary":"partial","findings":[]}'}}),
             json.dumps({"type": "turn.failed", "error": {"message": "quota exceeded"}}),
         ]
         res = rre._parse_codex_output("\n".join(lines), wall=1.1)
