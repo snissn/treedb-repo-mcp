@@ -305,4 +305,7 @@ func TestGeminiAndOpenCodeHarnesses_BuildIsolatedConfigs(t *testing.T) {
 	if !sliceContainsExact(npxCmd.Args, "--ignore-user-config") {
 		t.Fatalf("expected --ignore-user-config to be preserved when npx uses -p <pkg>, got args=%v", npxCmd.Args)
 	}
+	if len(npxCmd.Args) < 2 || npxCmd.Args[len(npxCmd.Args)-2] != "--" || npxCmd.Args[len(npxCmd.Args)-1] != "check" {
+		t.Fatalf("expected '--' separator before positional prompt, got args=%v", npxCmd.Args)
+	}
 }
