@@ -8,7 +8,7 @@ Static `CGO_ENABLED=0` binary (Linux/macOS, `amd64`/`arm64`, SHA-256 verified) +
 
 ```sh
 curl -fsSL https://treedb.dev/install.sh | sh
-treedb-repo-mcp setup          # auto-detects Claude Code, Codex, Cursor, Antigravity (MCP + skills + directive)
+treedb-repo-mcp setup          # auto-detects Claude Code, Codex, Cursor, Antigravity, Pi (MCP + skills + directive)
 treedb-repo-mcp repo add "$(pwd)"
 treedb-repo-mcp sync
 treedb-repo-mcp repos status
@@ -16,7 +16,7 @@ treedb-repo-mcp repos status
 
 > **Why `treedb-repo-mcp setup` matters:** In our end-to-end benchmarks, pairing TreeDB MCP with the bundled search & scoped-memory skills lifted ORCA-Bench RCA from `65.2%` to **`87.0%`** (`0%` path hallucinations) and SWE-bench Verified gold-file hit from `50.0%` to **`75.0%`** (`0` regressions, `-27.3%` fewer tokens per solved issue) compared to raw MCP without skills. Existing custom `SKILL.md` files are preserved unless you pass `--force-skills`.
 
-Target a specific client with `--client claude|codex|cursor|antigravity|all`, or point at a shared daemon with `--url http://127.0.0.1:7337/mcp`. Manual per-client configs below are for reference if you manage configs by hand:
+Target a specific client with `--client claude|codex|cursor|antigravity|pi|all`, or point at a shared daemon with `--url http://127.0.0.1:7337/mcp`. Manual per-client configs below are for reference if you manage configs by hand:
 
 ---
 
@@ -77,9 +77,49 @@ url = "http://127.0.0.1:7337/mcp"
 
 ---
 
-## 5. Pi Coding Agent (`@snissn/pi-treedb`)
+## 5. Pi Coding Agent (`~/.pi/agent/mcp.json` & `@snissn/pi-treedb`)
 
-Install the native Pi extension for automatic `HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall, `/treedb-stats`, and `pi-otel`-compatible OpenTelemetry spans:
+### One-Command Setup (MCP + Bundled Skills + `AGENTS.md`)
+
+`treedb-repo-mcp setup` auto-detects `~/.pi/agent` (or `$PI_CODING_AGENT_DIR`), resolves the `treedb-repo-mcp` executable path safely so stdio launches never fail with `ENOENT`, writes `~/.pi/agent/mcp.json`, installs all bundled TreeDB skills into `~/.pi/agent/skills/`, and appends the Pi directive to `~/.pi/agent/AGENTS.md`:
+
+```sh
+# Local multi-repo stdio
+treedb-repo-mcp setup --client pi
+
+# Or point at a shared Streamable HTTP daemon
+treedb-repo-mcp setup --client pi --url http://127.0.0.1:7337/mcp
+```
+
+### Manual `~/.pi/agent/mcp.json` (Hybrid `codemode` + `toolExposure`)
+
+By default, `setup --client pi` configures `"exposure": "codemode"` while promoting the 5 highest-frequency tools to `"direct"` so hot lookups skip sandbox overhead while the remaining ~25 tools stay compact behind `codemode`:
+
+```json
+{
+  "mcpServers": {
+    "treedb": {
+      "command": "~/.local/bin/treedb-repo-mcp",
+      "args": ["mcp", "--config", "~/.config/treedb-mcp/repos.toml"],
+      "exposure": "codemode",
+      "description": "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination.",
+      "toolExposure": {
+        "batch_query": "direct",
+        "find_symbol": "direct",
+        "search_code": "direct",
+        "code_graph": "direct",
+        "memory_pack": "direct"
+      }
+    }
+  }
+}
+```
+
+For a shared Streamable HTTP daemon, replace `"command"` and `"args"` with `"url": "http://127.0.0.1:7337/mcp"`.
+
+### Native Pi Extension (`@snissn/pi-treedb`)
+
+Pair with the native Pi extension for live SSE multi-agent coordination push, automatic `HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall, `/treedb-*` slash commands (`/treedb-stats`, etc.), and `pi-otel`-compatible OpenTelemetry spans:
 
 ```sh
 pi install npm:@snissn/pi-treedb

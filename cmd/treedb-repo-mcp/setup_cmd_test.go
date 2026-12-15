@@ -11,6 +11,7 @@ import (
 func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
 
 	// Pre-populate existing configs & memories to ensure setup preserves them.
 	if err := os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o755); err != nil {
@@ -29,6 +30,15 @@ func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"theme":"dark","mcpServers":{"other":{"command":"foo"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".pi", "agent", "mcp.json"), []byte(`{"settings":{"keep":true},"mcpServers":{"other":{"url":"http://example.com"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".pi", "agent", "AGENTS.md"), []byte("# Existing Pi Notes\nkeep pi notes\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -90,13 +100,45 @@ func TestRunSetupAllClientsIdempotentAndPreservesExisting(t *testing.T) {
 		t.Fatalf("unexpected codex HTTP config.toml: %s", string(codexTOML2))
 	}
 
-	// 4. Verify bundled skills installed for claude, codex, antigravity, and Cursor rule created.
+	// Verify Pi preserved top-level "settings", "other", and existing AGENTS.md + wrote codemode/toolExposure.
+	rawPi, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var piCfg map[string]any
+	if err := json.Unmarshal(rawPi, &piCfg); err != nil {
+		t.Fatal(err)
+	}
+	if piSettings, ok := piCfg["settings"].(map[string]any); !ok || piSettings["keep"] != true {
+		t.Fatalf("expected pi mcp.json top-level settings preserved: %s", string(rawPi))
+	}
+	piServers := piCfg["mcpServers"].(map[string]any)
+	if piServers["other"] == nil || piServers["treedb"] == nil {
+		t.Fatalf("expected both other and treedb in pi mcp.json: %s", string(rawPi))
+	}
+	piTreeDB := piServers["treedb"].(map[string]any)
+	if piTreeDB["exposure"] != "codemode" {
+		t.Fatalf("expected pi exposure=codemode, got %v", piTreeDB["exposure"])
+	}
+	piAgentsMD, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(piAgentsMD), "keep pi notes") ||
+		strings.Count(string(piAgentsMD), setupDirectiveHeader) != 1 ||
+		!strings.Contains(string(piAgentsMD), "pi-<repo-or-feature>") ||
+		!strings.Contains(string(piAgentsMD), "JSON.parse(r.content[0].text)") {
+		t.Fatalf("unexpected Pi AGENTS.md: %s", string(piAgentsMD))
+	}
+
+	// 4. Verify bundled skills installed for claude, codex, antigravity, pi, and Cursor rule created.
 	for _, skillDir := range []string{
 		filepath.Join(home, ".gemini", "skills"),
 		filepath.Join(home, ".codex", "skills"),
 		filepath.Join(home, ".claude", "skills"),
+		filepath.Join(home, ".pi", "agent", "skills"),
 	} {
-		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus", "treedb-code-review"} {
+		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus", "treedb-dependency-search", "treedb-code-review"} {
 			raw, err := os.ReadFile(filepath.Join(skillDir, sname, "SKILL.md"))
 			if err != nil {
 				t.Fatalf("expected bundled skill %s in %s: %v", sname, skillDir, err)
@@ -922,4 +964,249 @@ func TestSetupCmd_OTLPLogPromptsOptInAndIdempotent(t *testing.T) {
 	if strings.Contains(codexStr3, "log_user_prompt = false") || strings.Count(codexStr3, "log_user_prompt = true") != 1 {
 		t.Fatalf("expected log_user_prompt upgraded to true cleanly, got:\n%s", codexStr3)
 	}
+}
+
+func assertPiTreeDBEntryCommon(t *testing.T, entry map[string]any) {
+	t.Helper()
+	if got := entry["exposure"]; got != "codemode" {
+		t.Fatalf("exposure = %v, want codemode", got)
+	}
+	const wantDesc = "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination."
+	if got := entry["description"]; got != wantDesc {
+		t.Fatalf("description = %q, want %q", got, wantDesc)
+	}
+	te, ok := entry["toolExposure"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected toolExposure object, got %T", entry["toolExposure"])
+	}
+	wantDirect := []string{"batch_query", "find_symbol", "search_code", "code_graph", "memory_pack"}
+	if len(te) != len(wantDirect) {
+		t.Fatalf("toolExposure len = %d, want %d (%v)", len(te), len(wantDirect), te)
+	}
+	for _, tool := range wantDirect {
+		if te[tool] != "direct" {
+			t.Fatalf("toolExposure[%q] = %v, want direct", tool, te[tool])
+		}
+	}
+}
+
+func TestRunSetupPiClient(t *testing.T) {
+	t.Run("auto_detect_default_pi_dirs", func(t *testing.T) {
+		for _, relDir := range []string{filepath.Join(".pi", "agent"), ".pi"} {
+			t.Run(relDir, func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("PI_CODING_AGENT_DIR", "")
+				t.Setenv("PATH", t.TempDir())
+
+				if err := os.MkdirAll(filepath.Join(home, relDir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				clients, err := resolveSetupClients(home, "auto")
+				if err != nil {
+					t.Fatalf("resolveSetupClients(auto): %v", err)
+				}
+				if len(clients) != 1 || clients[0] != "pi" {
+					t.Fatalf("auto-detected clients = %v, want [pi]", clients)
+				}
+				if err := runSetup(nil); err != nil {
+					t.Fatalf("runSetup(auto): %v", err)
+				}
+				raw, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+				if err != nil {
+					t.Fatalf("read pi mcp.json: %v", err)
+				}
+				var cfg map[string]any
+				if err := json.Unmarshal(raw, &cfg); err != nil {
+					t.Fatal(err)
+				}
+				treedb := cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+				assertPiTreeDBEntryCommon(t, treedb)
+				if got := treedb["command"]; got != "~/.local/bin/treedb-repo-mcp" {
+					t.Fatalf("fallback command = %v, want ~/.local/bin/treedb-repo-mcp", got)
+				}
+				args, ok := treedb["args"].([]any)
+				if !ok || len(args) != 3 || args[0] != "mcp" || args[1] != "--config" || args[2] != "~/.config/treedb-mcp/repos.toml" {
+					t.Fatalf("unexpected stdio args: %#v", treedb["args"])
+				}
+				if _, hasURL := treedb["url"]; hasURL {
+					t.Fatalf("stdio entry should omit url: %#v", treedb)
+				}
+			})
+		}
+	})
+
+	t.Run("pi_coding_agent_dir_override_and_tilde", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PATH", t.TempDir())
+
+		// Test tilde expansion via PI_CODING_AGENT_DIR.
+		customDir := filepath.Join(home, "custom-pi-agent")
+		if err := os.MkdirAll(customDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PI_CODING_AGENT_DIR", "~/custom-pi-agent")
+
+		clients, err := resolveSetupClients(home, "auto")
+		if err != nil {
+			t.Fatalf("resolveSetupClients(auto) with PI_CODING_AGENT_DIR: %v", err)
+		}
+		if len(clients) != 1 || clients[0] != "pi" {
+			t.Fatalf("auto-detected clients = %v, want [pi]", clients)
+		}
+
+		// Pre-populate unrelated server + AGENTS.md notes.
+		if err := os.WriteFile(filepath.Join(customDir, "mcp.json"), []byte(`{"mcpServers":{"keepme":{"url":"http://other.local/mcp"}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(customDir, "AGENTS.md"), []byte("# Custom Pi Rules\nkeep custom pi rule\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run twice to verify idempotency.
+		for pass := 1; pass <= 2; pass++ {
+			if err := runSetup([]string{"--client", "pi"}); err != nil {
+				t.Fatalf("runSetup --client pi pass %d: %v", pass, err)
+			}
+		}
+
+		// Default ~/.pi/agent must NOT be created when PI_CODING_AGENT_DIR is set.
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected default ~/.pi/agent/mcp.json not to be created when PI_CODING_AGENT_DIR is set")
+		}
+
+		raw, err := os.ReadFile(filepath.Join(customDir, "mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		servers := cfg["mcpServers"].(map[string]any)
+		if servers["keepme"] == nil || servers["treedb"] == nil {
+			t.Fatalf("expected both keepme and treedb in custom mcp.json: %s", string(raw))
+		}
+		assertPiTreeDBEntryCommon(t, servers["treedb"].(map[string]any))
+
+		agentsRaw, err := os.ReadFile(filepath.Join(customDir, "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentsStr := string(agentsRaw)
+		if !strings.Contains(agentsStr, "keep custom pi rule") ||
+			strings.Count(agentsStr, setupDirectiveHeader) != 1 ||
+			!strings.Contains(agentsStr, "pi-<repo-or-feature>") ||
+			!strings.Contains(agentsStr, "top-level `await`") ||
+			!strings.Contains(agentsStr, "JSON.parse(r.content[0].text)") {
+			t.Fatalf("unexpected custom Pi AGENTS.md:\n%s", agentsStr)
+		}
+
+		for _, sname := range []string{"treedb-repo-mcp-search", "treedb-agent-memory", "treedb-doc-corpus", "treedb-dependency-search", "treedb-code-review"} {
+			if _, err := os.Stat(filepath.Join(customDir, "skills", sname, "SKILL.md")); err != nil {
+				t.Fatalf("expected bundled skill %s in %s: %v", sname, customDir, err)
+			}
+		}
+	})
+
+	t.Run("stdio_binary_resolution_order", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		// 1. Neither PATH nor ~/.local/bin has executable -> fallback "~/.local/bin/treedb-repo-mcp".
+		emptyBin := t.TempDir()
+		t.Setenv("PATH", emptyBin)
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != "~/.local/bin/treedb-repo-mcp" {
+			t.Fatalf("fallback command = %v, want ~/.local/bin/treedb-repo-mcp", got)
+		}
+
+		// 2. Non-executable ~/.local/bin/treedb-repo-mcp is ignored -> still fallback.
+		localBin := filepath.Join(home, ".local", "bin", "treedb-repo-mcp")
+		if err := os.MkdirAll(filepath.Dir(localBin), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(localBin, []byte("#!/bin/sh\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != "~/.local/bin/treedb-repo-mcp" {
+			t.Fatalf("non-executable local bin command = %v, want ~/.local/bin/treedb-repo-mcp", got)
+		}
+
+		// 3. Executable ~/.local/bin/treedb-repo-mcp -> resolved absolute path.
+		if err := os.Chmod(localBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != localBin {
+			t.Fatalf("executable local bin command = %v, want %s", got, localBin)
+		}
+
+		// 4. Executable on PATH takes precedence over ~/.local/bin/treedb-repo-mcp.
+		pathBinDir := t.TempDir()
+		pathBin := filepath.Join(pathBinDir, "treedb-repo-mcp")
+		if err := os.WriteFile(pathBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", pathBinDir)
+		if got := piMCPEntry(home, "", "~/.config/treedb-mcp/repos.toml")["command"]; got != pathBin {
+			t.Fatalf("PATH bin command = %v, want %s", got, pathBin)
+		}
+	})
+
+	t.Run("http_url_dry_run_flags_and_comma_list", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+
+		// Dry-run must not create any files.
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--dry-run"}); err != nil {
+			t.Fatalf("dry-run pi: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected --dry-run not to create pi mcp.json")
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "AGENTS.md")); !os.IsNotExist(err) {
+			t.Fatalf("expected --dry-run not to create pi AGENTS.md")
+		}
+
+		// --no-directive --no-skills writes only mcp.json.
+		if err := runSetup([]string{"--client", "pi,cursor", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("runSetup --client pi,cursor --url: %v", err)
+		}
+		raw, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		treedb := cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		assertPiTreeDBEntryCommon(t, treedb)
+		if got := treedb["url"]; got != "http://192.168.0.185:7337/mcp" {
+			t.Fatalf("url = %v, want http://192.168.0.185:7337/mcp", got)
+		}
+		if _, hasCmd := treedb["command"]; hasCmd {
+			t.Fatalf("HTTP entry should omit command: %#v", treedb)
+		}
+		if _, hasArgs := treedb["args"]; hasArgs {
+			t.Fatalf("HTTP entry should omit args: %#v", treedb)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "AGENTS.md")); !os.IsNotExist(err) {
+			t.Fatalf("expected --no-directive to skip Pi AGENTS.md")
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "skills")); !os.IsNotExist(err) {
+			t.Fatalf("expected --no-skills to skip Pi skills")
+		}
+		if _, err := os.Stat(filepath.Join(home, ".cursor", "mcp.json")); err != nil {
+			t.Fatalf("expected comma-separated cursor config to also be created: %v", err)
+		}
+
+		// Verify unsupported --client error lists pi.
+		_, err = resolveSetupClients(home, "bogus")
+		if err == nil || !strings.Contains(err.Error(), "pi") {
+			t.Fatalf("expected unsupported --client error mentioning pi, got %v", err)
+		}
+	})
 }

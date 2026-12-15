@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -29,6 +30,7 @@ func buildIDEDirective(client, httpURL string) string {
 		endpointNote = fmt.Sprintf("the `treedb` MCP server (`%s`)", strings.TrimSpace(httpURL))
 	}
 	agentIDExamples := "`agy-wave5-coordinator`, `codex-es-compat`, `claude-dashboard-ui`, `cursor-vlog-gc`"
+	piCodemodeTip := ""
 	switch strings.ToLower(strings.TrimSpace(client)) {
 	case "cursor":
 		agentIDExamples = "`cursor-<repo-or-feature>` (e.g. `cursor-vlog-gc`)"
@@ -36,6 +38,9 @@ func buildIDEDirective(client, httpURL string) string {
 		agentIDExamples = "`claude-<repo-or-feature>` (e.g. `claude-dashboard-ui`)"
 	case "codex":
 		agentIDExamples = "`codex-<repo-or-feature>` (e.g. `codex-es-compat`)"
+	case "pi":
+		agentIDExamples = "`pi-<repo-or-feature>` (e.g. `pi-treedb-setup`)"
+		piCodemodeTip = "- **Pi `codemode` tip:** Call hot tools (`batch_query`, `find_symbol`, `search_code`, `code_graph`, `memory_pack`) directly; in `codemode` snippets use top-level `await` and parse MCP JSON text with `JSON.parse(r.content[0].text)`.\n"
 	}
 	return setupDirectiveStart + "\n" +
 		setupDirectiveHeader + "\n\n" +
@@ -46,6 +51,7 @@ func buildIDEDirective(client, httpURL string) string {
 		"- Use embedded Agentic Memory the right way: call `memory_pack` at task start, `memory_retain` (with `linked_paths`/`linked_symbols`) for timeless repo invariants/decisions (verify `[STALE CODE]` warnings against `HEAD`), and scope active bug/incident handoffs (`memory_handoff` → `memory_pack`) to the current branch or `namespace=\"incident:<id>\"` when compacting context or handing off to a subagent (never leak transient fault state across unrelated incidents).\n" +
 		"- **Peer Overlap Handshake & Live Presence (mandatory at task start):** Always use a distinct, descriptive `agent_id` (" + agentIDExamples + " — never generic `agent`, `claude`, or `codex`). Call `agent_activity(limit=20)` first and inspect active peers' descriptions and owned paths; if any peer might overlap on repo, files, or roadmap, send a direct `agent_message` asking for (a) non-overlap confirmation and (b) quick feedback on your tentative plan before editing. Call `register_turn(status=\"working\", summary=\"Goal: ... | Repos: ... | Owned Paths: ... | Non-Overlap: ...\")` once at task start (and `status=\"done\"|\"idle\"|\"blocked\"|\"failed\"` at task end) so `/dashboard` renders your structured plan cleanly; use optional `agent_lease` (`acquire`/`heartbeat`/`release`/`override`) for shared-file claims.\n" +
 		"- **Hardware Compute Leasing & Trace Search:** Before heavy builds, `-race` tests, or benchmarks, call `compute_lease(action=\"acquire\", agent_id=<id>, auto_pick=true, workload=\"go-test-race\"|\"go-build\"|\"bench\", repo=<owner/repo>, reason=...)`, run on the assigned host with `recommended_go_p`, and call `compute_lease(action=\"release\", lease_id=...)` when done. Use `search_traces(q=...)` and `get_trace(trace_id=..., op_name=\"chat\", tail=5)` to inspect peer agent sessions without blowing up context. When defining/spawning subagents, enable MCP tool access (`EnableMCPTools=true`) and pass their assigned remote host or `treedb` MCP instructions explicitly.\n" +
+		piCodemodeTip +
 		setupDirectiveEnd + "\n"
 }
 
@@ -77,7 +83,7 @@ func emitIDETemplates(dir, httpURL string, dryRun bool) error {
 
 func runSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
-	clientSel := fs.String("client", "auto", "Target client(s): auto, all, antigravity, codex, claude, cursor (comma-separated allowed)")
+	clientSel := fs.String("client", "auto", "Target client(s): auto, all, antigravity, codex, claude, cursor, pi (comma-separated allowed)")
 	httpURL := fs.String("url", "", "Optional Streamable HTTP MCP URL (e.g. http://192.168.0.185:7337/mcp); omit for local stdio auto-start")
 	cfgPath := fs.String("config", "~/.config/treedb-mcp/repos.toml", "Multi-repo registry path passed to stdio `treedb-repo-mcp mcp --config`")
 	noDirective := fs.Bool("no-directive", false, "Skip adding the TreeDB MCP directive to GEMINI.md / AGENTS.md / CLAUDE.md / Cursor rules")
@@ -210,6 +216,23 @@ func runSetup(args []string) error {
 					return err
 				}
 			}
+		case "pi":
+			piDir := resolvePiAgentDir(home)
+			p := filepath.Join(piDir, "mcp.json")
+			entry := piMCPEntry(home, url, regArg)
+			if err := upsertJSONMCPServer(p, "treedb", entry, *dryRun); err != nil {
+				return err
+			}
+			if !*noDirective {
+				if err := ensureDirectiveFile(filepath.Join(piDir, "AGENTS.md"), buildIDEDirective("pi", url), *dryRun); err != nil {
+					return err
+				}
+			}
+			if !*noSkills {
+				if err := installBundledSkills(filepath.Join(piDir, "skills"), *forceSkills, *dryRun); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -243,13 +266,16 @@ func resolveSetupClients(home, raw string) ([]string, error) {
 		if pathExists(filepath.Join(home, ".cursor")) {
 			detected = append(detected, "cursor")
 		}
+		if pathExists(resolvePiAgentDir(home)) || pathExists(filepath.Join(home, ".pi")) {
+			detected = append(detected, "pi")
+		}
 		if len(detected) == 0 {
 			detected = []string{"antigravity"}
 		}
 		return detected, nil
 	}
 	if sel == "all" {
-		return []string{"antigravity", "codex", "claude", "cursor"}, nil
+		return []string{"antigravity", "codex", "claude", "cursor", "pi"}, nil
 	}
 	seen := map[string]bool{}
 	var out []string
@@ -259,13 +285,13 @@ func resolveSetupClients(home, raw string) ([]string, error) {
 			c = "antigravity"
 		}
 		switch c {
-		case "antigravity", "codex", "claude", "cursor":
+		case "antigravity", "codex", "claude", "cursor", "pi":
 			if !seen[c] {
 				seen[c] = true
 				out = append(out, c)
 			}
 		default:
-			return nil, fmt.Errorf("unsupported --client %q (want auto, all, antigravity, codex, claude, cursor)", tok)
+			return nil, fmt.Errorf("unsupported --client %q (want auto, all, antigravity, codex, claude, cursor, pi)", tok)
 		}
 	}
 	if len(out) == 0 {
@@ -274,9 +300,64 @@ func resolveSetupClients(home, raw string) ([]string, error) {
 	return out, nil
 }
 
+func resolvePiAgentDir(home string) string {
+	if raw := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); raw != "" {
+		return config.ExpandHomePath(raw)
+	}
+	return filepath.Join(home, ".pi", "agent")
+}
+
 func pathExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+func isExecutableFile(p string) bool {
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	return fi.Mode().Perm()&0o111 != 0
+}
+
+func resolveTreeDBBinaryPath(home string) string {
+	if lp, err := exec.LookPath("treedb-repo-mcp"); err == nil && lp != "" {
+		if abs, err := filepath.Abs(lp); err == nil {
+			return abs
+		}
+		return lp
+	}
+	if home != "" {
+		localBin := filepath.Join(home, ".local", "bin", "treedb-repo-mcp")
+		if isExecutableFile(localBin) {
+			return localBin
+		}
+	}
+	if exe, err := os.Executable(); err == nil && filepath.Base(exe) == "treedb-repo-mcp" && isExecutableFile(exe) {
+		return exe
+	}
+	return "~/.local/bin/treedb-repo-mcp"
+}
+
+func piMCPEntry(home, httpURL, cfgPath string) map[string]any {
+	entry := map[string]any{
+		"exposure":    "codemode",
+		"description": "TreeDB commit-exact code search, AST call graph, PR review, scoped memory, traces, and multi-agent coordination.",
+		"toolExposure": map[string]string{
+			"batch_query": "direct",
+			"find_symbol": "direct",
+			"search_code": "direct",
+			"code_graph":  "direct",
+			"memory_pack": "direct",
+		},
+	}
+	if u := strings.TrimSpace(httpURL); u != "" {
+		entry["url"] = u
+		return entry
+	}
+	entry["command"] = resolveTreeDBBinaryPath(home)
+	entry["args"] = []string{"mcp", "--config", cfgPath}
+	return entry
 }
 
 func jsonMCPEntry(httpURL, cfgPath string, claudeHTTPType bool) map[string]any {

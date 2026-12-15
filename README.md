@@ -38,11 +38,12 @@ Paste into Claude Code, Codex, Cursor, or Pi to install and configure `treedb-re
 Follow https://treedb.dev/llms.txt to install and configure treedb-repo-mcp for this workspace.
 ```
 
-### Pi Coding Agent Extension (`@snissn/pi-treedb`)
+### Pi Coding Agent (`setup --client pi` & `@snissn/pi-treedb`)
 
-Adds workspace-scoped auto-`HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall with `[STALE CODE]` badges, `/treedb-stats`, and `pi-otel` OpenTelemetry spans:
+Configure `~/.pi/agent/mcp.json` (with hybrid `codemode` + `toolExposure` promoting `batch_query`, `find_symbol`, `search_code`, `code_graph`, and `memory_pack` to `"direct"`), bundled skills (`~/.pi/agent/skills/`), and `~/.pi/agent/AGENTS.md` in one command — then install `@snissn/pi-treedb` for live SSE coordination push, workspace-scoped auto-`HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall with `[STALE CODE]` badges, `/treedb-*` slash commands, and `pi-otel` OpenTelemetry spans:
 
 ```sh
+treedb-repo-mcp setup --client pi                              # or add --url http://127.0.0.1:7337/mcp
 pi install npm:@snissn/pi-treedb
 ```
 
@@ -185,7 +186,7 @@ Supported embedding environment variables (matching `--embed-*` flags): `TREEDB_
 
 ## Connecting MCP Clients
 
-See **[`docs/clients.md`](docs/clients.md)** for full setup snippets across **Claude Code**, **OpenAI Codex**, **Cursor**, **Pi (`@snissn/pi-treedb`)**, and shared Streamable HTTP daemons, plus [`server.json`](server.json) for Official MCP Registry metadata and [`scripts/demo.sh`](scripts/demo.sh) for a zero-network local walkthrough.
+See **[`docs/clients.md`](docs/clients.md)** for full setup snippets across **Claude Code**, **OpenAI Codex**, **Cursor**, **Pi (`setup --client pi` with hybrid `toolExposure` + `@snissn/pi-treedb`)**, and shared Streamable HTTP daemons, plus [`server.json`](server.json) for Official MCP Registry metadata and [`scripts/demo.sh`](scripts/demo.sh) for a zero-network local walkthrough.
 
 ### Multi-Repo Stdio (Claude Code / Codex / Cursor / Pi)
 
