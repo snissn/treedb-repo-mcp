@@ -1023,3 +1023,88 @@ func TestReviewContext_LongDiffLineOver4MiBDoesNotDropFollowingFile(t *testing.T
 		t.Fatalf("expected z_code.go:AfterLong modified after >4 MiB line in a_long.txt, got %+v", resp.ChangedSymbols)
 	}
 }
+
+func TestReviewContext_Round2Regressions(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCommit(t, repoDir, "init", "-b", "main")
+	// Set diff.interHunkContext=10 so an unchanged function between two edited
+	// functions would be merged into one hunk without --inter-hunk-context=0.
+	runGitCommit(t, repoDir, "config", "diff.interHunkContext", "10")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Mark *.go -diff so Git treats Go files as binary unless --text is passed.
+	writeFile(".gitattributes", "*.go -diff\n")
+	writeFile("nodiff.go", "package demo\n\nfunc First() int { return 1 }\nfunc Middle() int { return 2 }\nfunc Third() int { return 3 }\n")
+	writeFile("a b.go", "package demo\n\nfunc SpaceFile() int { return 1 }\n")
+	writeFile("a b.go\t", "package demo\n\nfunc TabFile() int { return 1 }\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	// Edit First & Third (leaving Middle untouched) and both space/tab files.
+	writeFile("nodiff.go", "package demo\n\nfunc First() int { return 10 }\nfunc Middle() int { return 2 }\nfunc Third() int { return 30 }\n")
+	writeFile("a b.go", "package demo\n\nfunc SpaceFile() int { return 2 }\n")
+	writeFile("a b.go\t", "package demo\n\nfunc TabFile() int { return 2 }\n")
+	runGitCommit(t, repoDir, "add", ".")
+	runGitCommit(t, repoDir, "commit", "-m", "head")
+	headSHA := runGitCommit(t, repoDir, "rev-parse", "HEAD")
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DisableGitHub = true
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(context.Background(), st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	resp, err := eng.ReviewContext(context.Background(), search.ReviewContextOptions{
+		BaseRef: baseSHA,
+		Ref:     headSHA,
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+
+	syms := make(map[string]bool)
+	for _, s := range resp.ChangedSymbols {
+		syms[s.Path+":"+s.Name] = true
+	}
+	if !syms["nodiff.go:First"] || !syms["nodiff.go:Third"] {
+		t.Fatalf("expected nodiff.go First and Third modified under *.go -diff, got %+v", resp.ChangedSymbols)
+	}
+	if syms["nodiff.go:Middle"] {
+		t.Fatalf("expected nodiff.go Middle NOT marked modified with --inter-hunk-context=0, got %+v", resp.ChangedSymbols)
+	}
+	if !syms["a b.go:SpaceFile"] {
+		t.Fatalf("expected 'a b.go:SpaceFile' modified (not merged into tab path), got %+v", resp.ChangedSymbols)
+	}
+	hunksByFile := make(map[string]int)
+	for _, cf := range resp.ChangedFiles {
+		hunksByFile[cf.Path] = len(cf.Hunks)
+	}
+	if hunksByFile["a b.go"] == 0 || hunksByFile["a b.go\t"] == 0 {
+		t.Fatalf("expected non-empty hunks for both 'a b.go' and 'a b.go\\t', got %+v", hunksByFile)
+	}
+}

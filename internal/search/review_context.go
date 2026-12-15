@@ -380,14 +380,14 @@ func (e *Engine) reviewContextWithOverlay(
 		"-c", "diff.relative=false",
 		"-c", "diff.noprefix=false",
 		"-c", "diff.external=",
-		"diff", "-U0", "-M", "--no-ext-diff", "--no-textconv", "--no-color",
+		"diff", "-U0", "-M", "--text", "--inter-hunk-context=0", "--no-ext-diff", "--no-textconv", "--no-color",
 		"--src-prefix=a/", "--dst-prefix=b/",
 		baseSHA, headSHA, "--",
 	}
 	if subdirPrefix != "" {
 		hunkDiffArgs = append(hunkDiffArgs, ".")
 	}
-	rawUnified, err := gitRunStdoutScrubbed(ctx, repoDir, nil, hunkDiffArgs...)
+	rawUnified, err := gitRunStdoutScrubbedLimit(ctx, repoDir, nil, defaultMaxOverlayTotalBytes, hunkDiffArgs...)
 	if err != nil {
 		return ReviewContextResponse{}, fmt.Errorf("review_context failed closed: git diff -U0: %w", err)
 	}
@@ -806,53 +806,59 @@ func (e *Engine) computeReviewBlastRadius(
 		if err != nil {
 			return nil, nil, false, err
 		}
-		tiers := [3][]store.NativeReachEntry{rec.D1, rec.D2, rec.D3}
-		truncated := rec.Truncated && (rec.TruncatedDepth == 0 || maxDepth >= int(rec.TruncatedDepth))
-		prodHits := make([]CodeGraphEdgeHit, 0, min(prodCap, len(rec.D1)+len(rec.D2)))
-		testSet := make(map[string]struct{})
-		for hop := 1; hop <= maxDepth && hop <= 3; hop++ {
-			for _, entry := range tiers[hop-1] {
-				if !includeTests && entry.IsTest {
-					continue
-				}
-				if _, touched := changedFilesSet[entry.Path]; touched {
-					continue
-				}
-				if entry.IsTest || isTestSourcePath(entry.Path) {
-					if includeTests {
-						if _, seen := testSet[entry.Path]; !seen {
-							if len(testSet) < testCap {
-								testSet[entry.Path] = struct{}{}
-							} else {
-								truncated = true
+		// Only use the precomputed reach record when it is complete at the
+		// requested depth; if truncated, changed-file callers could have filled
+		// the cap and evicted untouched callers/tests, so fall through to the
+		// exact filtered traversal below.
+		if !rec.Truncated || (rec.TruncatedDepth > 0 && maxDepth < int(rec.TruncatedDepth)) {
+			tiers := [3][]store.NativeReachEntry{rec.D1, rec.D2, rec.D3}
+			truncated := false
+			prodHits := make([]CodeGraphEdgeHit, 0, min(prodCap, len(rec.D1)+len(rec.D2)))
+			testSet := make(map[string]struct{})
+			for hop := 1; hop <= maxDepth && hop <= 3; hop++ {
+				for _, entry := range tiers[hop-1] {
+					if !includeTests && entry.IsTest {
+						continue
+					}
+					if _, touched := changedFilesSet[entry.Path]; touched {
+						continue
+					}
+					if entry.IsTest || isTestSourcePath(entry.Path) {
+						if includeTests {
+							if _, seen := testSet[entry.Path]; !seen {
+								if len(testSet) < testCap {
+									testSet[entry.Path] = struct{}{}
+								} else {
+									truncated = true
+								}
 							}
 						}
+						continue
 					}
-					continue
-				}
-				if len(prodHits) < prodCap {
-					prodHits = append(prodHits, CodeGraphEdgeHit{
-						CallerName:          entry.CallerName,
-						CallerQualifiedName: entry.CallerQualifiedName,
-						CallerKind:          entry.CallerKind,
-						CallerStartLine:     entry.CallerStartLine,
-						CallerEndLine:       entry.CallerEndLine,
-						CalleeName:          entry.CalleeName,
-						CalleeQualifiedName: entry.CalleeQualifiedName,
-						Kind:                "calls",
-						Lang:                entry.Lang,
-						Path:                entry.Path,
-						Line:                entry.Line,
-						Snippet:             entry.Snippet,
-						IsTest:              entry.IsTest,
-						Hop:                 hop,
-					})
-				} else {
-					truncated = true
+					if len(prodHits) < prodCap {
+						prodHits = append(prodHits, CodeGraphEdgeHit{
+							CallerName:          entry.CallerName,
+							CallerQualifiedName: entry.CallerQualifiedName,
+							CallerKind:          entry.CallerKind,
+							CallerStartLine:     entry.CallerStartLine,
+							CallerEndLine:       entry.CallerEndLine,
+							CalleeName:          entry.CalleeName,
+							CalleeQualifiedName: entry.CalleeQualifiedName,
+							Kind:                "calls",
+							Lang:                entry.Lang,
+							Path:                entry.Path,
+							Line:                entry.Line,
+							Snippet:             entry.Snippet,
+							IsTest:              entry.IsTest,
+							Hop:                 hop,
+						})
+					} else {
+						truncated = true
+					}
 				}
 			}
+			return prodHits, sortedKeys(testSet), truncated, nil
 		}
-		return prodHits, sortedKeys(testSet), truncated, nil
 	}
 
 	seedLower := strings.ToLower(sym)
@@ -986,7 +992,14 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 		}
 	}
 
-	return e.buildReviewOverlayScrubbed(ctx, cfg, repoDir, baseSHA, targetSHA, rec.SyncedAt)
+	ov, err := e.buildReviewOverlayScrubbed(ctx, cfg, repoDir, baseSHA, targetSHA, rec.SyncedAt)
+	if err != nil {
+		return nil, err
+	}
+	if e.overlays != nil {
+		e.overlays.put(key, ov)
+	}
+	return ov, nil
 }
 
 func (e *Engine) buildReviewOverlayScrubbed(ctx context.Context, cfg config.Config, repoDir, baseSHA, targetSHA string, baseSyncedAt time.Time) (*commitOverlay, error) {
@@ -1262,6 +1275,56 @@ func scrubbedGitEnv() []string {
 	}
 	out = append(out, "GIT_TERMINAL_PROMPT=0")
 	return out
+}
+
+type limitedReviewStdout struct {
+	buf      bytes.Buffer
+	limit    int64
+	exceeded bool
+	cancel   context.CancelFunc
+}
+
+func (l *limitedReviewStdout) Write(p []byte) (int, error) {
+	if l.exceeded {
+		return len(p), nil
+	}
+	if int64(l.buf.Len())+int64(len(p)) > l.limit {
+		l.exceeded = true
+		if l.cancel != nil {
+			l.cancel()
+		}
+		return len(p), nil
+	}
+	return l.buf.Write(p)
+}
+
+func gitRunStdoutScrubbedLimit(ctx context.Context, repoDir string, stdin io.Reader, maxBytes int64, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", repoDir}, args...)...)
+	cmd.Env = scrubbedGitEnv()
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	stdout := &limitedReviewStdout{limit: maxBytes, cancel: cancel}
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if stdout.exceeded {
+		return nil, fmt.Errorf("unified patch exceeds %d MiB safety limit", maxBytes>>20)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", err, msg)
+		}
+		return nil, err
+	}
+	return stdout.buf.Bytes(), nil
 }
 
 func gitRunStdoutScrubbed(ctx context.Context, repoDir string, stdin io.Reader, args ...string) ([]byte, error) {
@@ -1690,13 +1753,13 @@ func parseUnifiedDiffHunks(raw []byte, subdirPrefix string, knownPaths map[strin
 				p = strings.TrimPrefix(p, subdirPrefix)
 			}
 		}
-		if _, ok := knownPaths[p]; !ok && strings.HasSuffix(p, "\t") {
-			trimmed := strings.TrimSuffix(p, "\t")
-			if _, ok2 := knownPaths[trimmed]; ok2 {
-				p = trimmed
-			}
-		}
 		return p
+	}
+	stripHeaderTabSeparator := func(rawP string) string {
+		if len(rawP) > 0 && rawP[0] != '"' && strings.HasSuffix(rawP, "\t") {
+			return strings.TrimSuffix(rawP, "\t")
+		}
+		return rawP
 	}
 
 	var curPath string
@@ -1741,7 +1804,7 @@ func parseUnifiedDiffHunks(raw []byte, subdirPrefix string, knownPaths map[strin
 			if !inFileHeader || !bytes.HasPrefix(lineBytes, []byte("--- ")) {
 				continue
 			}
-			rawP := string(lineBytes[len("--- "):])
+			rawP := stripHeaderTabSeparator(string(lineBytes[len("--- "):]))
 			if rawP == "/dev/null" {
 				continue
 			}
@@ -1753,7 +1816,7 @@ func parseUnifiedDiffHunks(raw []byte, subdirPrefix string, knownPaths map[strin
 			if !inFileHeader || !bytes.HasPrefix(lineBytes, []byte("+++ ")) {
 				continue
 			}
-			rawP := string(lineBytes[len("+++ "):])
+			rawP := stripHeaderTabSeparator(string(lineBytes[len("+++ "):]))
 			if rawP == "/dev/null" {
 				if curPath == "" {
 					curPath = curOldPath
