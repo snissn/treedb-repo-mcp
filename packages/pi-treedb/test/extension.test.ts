@@ -816,6 +816,17 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal("ref" in noPinInput, false);
     harness.flags.set("treedb-no-auto-ref", false);
 
+    // sync_now preserves boolean `repo` and populates `target_repo` instead of overwriting `repo`.
+    const syncGhOnly: Record<string, unknown> = { repo: false };
+    await toolCall({ type: "tool_call", toolCallId: "tc-sync1", toolName: "mcp__treedb__sync_now", input: syncGhOnly }, ctx);
+    assert.equal(syncGhOnly.repo, false, "sync_now({ repo: false }) must preserve boolean repo: false");
+    assert.equal(syncGhOnly.target_repo, "tree-db/treedb-repo-mcp", "sync_now({ repo: false }) must populate target_repo");
+
+    const syncExplicitTarget: Record<string, unknown> = { target_repo: "snissn/physics", repo: true };
+    await toolCall({ type: "tool_call", toolCallId: "tc-sync2", toolName: "mcp__treedb__sync_now", input: syncExplicitTarget }, ctx);
+    assert.equal(syncExplicitTarget.target_repo, "snissn/physics");
+    assert.equal(syncExplicitTarget.repo, true);
+
     // 4. memory_retain auto-links linked_commit_sha for workspace repo, NOT foreign repo.
     const retainWs: Record<string, unknown> = { body: "Keep strict JSON", linked_paths: ["src/index.ts"] };
     await toolCall({ type: "tool_call", toolCallId: "tc-ret1", toolName: "mcp__treedb__memory_retain", input: retainWs }, ctx);
@@ -1042,6 +1053,7 @@ test("regression PR#501-1: agent_message and agent_activity preserve git-slug ag
 
   try {
     const harness = createMockPiHarness();
+    harness.flags.set("treedb-bin", "/nonexistent/treedb-repo-mcp");
     const sessionUuid = "abcdef01-2345-6789-abcd-ef0123456789";
     // Checkout folder name ("wt-pi-495") and subdirectory ("packages/pi-treedb")
     // both differ from GitHub repo slug ("tree-db/treedb-repo-mcp").
@@ -1105,7 +1117,7 @@ test("regression PR#501-2: external mcp.json stdio server fails closed and never
       JSON.stringify({
         mcpServers: {
           treedb: {
-            command: "treedb-repo-mcp",
+            command: "/nonexistent/treedb-repo-mcp",
             args: ["mcp", "--dir", repoA],
           },
         },
@@ -1141,7 +1153,7 @@ test("regression PR#501-2: external mcp.json stdio server fails closed and never
       JSON.stringify({
         mcpServers: {
           treedb: {
-            command: "treedb-repo-mcp",
+            command: "/nonexistent/treedb-repo-mcp",
             args: ["mcp", "--config", join(dir, "repos.toml")],
           },
         },
@@ -1176,7 +1188,7 @@ test("regression PR#501-2: external mcp.json stdio server fails closed and never
       JSON.stringify({
         mcpServers: {
           treedb: {
-            command: "treedb-repo-mcp",
+            command: "/nonexistent/treedb-repo-mcp",
             args: ["mcp", "--repo", repoB],
           },
         },
@@ -1205,6 +1217,213 @@ test("regression PR#501-2: external mcp.json stdio server fails closed and never
     assert.equal(searchInput3.ref, repoBHead, "matching stdio --repo should safely auto-pin HEAD");
     await harness3.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression PR#501-auth: Pi-managed HTTP auth (!command headers or OAuth/auth) disables unauthenticated background HTTP/SSE and reports cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-auth-"));
+  const userMcpPath = join(dir, "mcp.json");
+  const savedApiKey = process.env.TREEDB_API_KEY;
+  delete process.env.TREEDB_API_KEY;
+
+  let incomingRequests = 0;
+  const server = createServer((_req: IncomingMessage, res: ServerResponse) => {
+    incomingRequests += 1;
+    res.statusCode = 401;
+    res.end("unauthorized");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const protectedUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    // 1. Command-backed header ("!get-token") disables background HTTP/SSE and notifies cleanly.
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: protectedUrl,
+            headers: { Authorization: "!echo Bearer secret" },
+          },
+        },
+      }),
+    );
+
+    const discCmd = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: userMcpPath,
+      env: {},
+    });
+    assert.ok(discCmd.unsupportedAuthReason, "must set unsupportedAuthReason for !command header");
+    assert.match(discCmd.unsupportedAuthReason!, /Authorization/);
+    assert.equal(discCmd.httpBaseUrl, undefined, "must disable SSE httpBaseUrl when auth is unsupported");
+
+    const notifications: Array<{ msg: string; level: string }> = [];
+    const ctx = makeMockContext({ cwd: dir, notifications });
+    const harness = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      gitResolver: async () => undefined,
+    })(harness.pi);
+
+    await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+    await harness.handlers.get("before_agent_start")![0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    await harness.commands.get("treedb-status")!.handler("", ctx);
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(incomingRequests, 0, "must NOT send any unauthenticated HTTP/SSE requests");
+    assert.ok(
+      notifications.some((n) => n.level === "warning" && n.msg.includes("command-backed header(s)")),
+      "must surface unsupportedAuthReason via notify and /treedb-status",
+    );
+    await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+
+    // 2. OAuth / provider auth fields also disable unauthenticated background HTTP/SSE.
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: protectedUrl,
+            oauth: { clientId: "pi-client" },
+            auth: { provider: "mycorp" },
+          },
+        },
+      }),
+    );
+    const discOAuth = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: userMcpPath,
+      env: {},
+    });
+    assert.ok(discOAuth.unsupportedAuthReason);
+    assert.match(discOAuth.unsupportedAuthReason!, /auth, oauth/);
+    assert.equal(discOAuth.httpBaseUrl, undefined);
+
+    // 3. Explicit TREEDB_API_KEY env override enables authenticated background HTTP/SSE with Bearer token.
+    const discWithKey = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: userMcpPath,
+      env: { TREEDB_API_KEY: "tok_test_123" },
+    });
+    assert.equal(discWithKey.unsupportedAuthReason, undefined);
+    assert.equal(discWithKey.httpBaseUrl, `http://127.0.0.1:${addr.port}`);
+    assert.equal(discWithKey.transport?.headers?.Authorization, "Bearer tok_test_123");
+  } finally {
+    if (savedApiKey === undefined) delete process.env.TREEDB_API_KEY;
+    else process.env.TREEDB_API_KEY = savedApiKey;
+    await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression PR#501-stdio: default stdio installation performs first-turn memory_pack recall and /treedb-status cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-default-stdio-"));
+  const repoDir = join(dir, "workspace");
+  mkdirSync(repoDir, { recursive: true });
+  const emptyUserMcp = join(dir, "empty-mcp.json");
+  writeFileSync(emptyUserMcp, JSON.stringify({ mcpServers: {} }));
+
+  const savedEnv = {
+    TREEDB_MCP_URL: process.env.TREEDB_MCP_URL,
+    TREEDB_MCP_CONFIG: process.env.TREEDB_MCP_CONFIG,
+    TREEDB_MCP_BIN: process.env.TREEDB_MCP_BIN,
+    TREEDB_AGENT_ID: process.env.TREEDB_AGENT_ID,
+  };
+  delete process.env.TREEDB_MCP_URL;
+  delete process.env.TREEDB_MCP_CONFIG;
+  delete process.env.TREEDB_MCP_BIN;
+  delete process.env.TREEDB_AGENT_ID;
+
+  const mockBin = join(dir, "mock-treedb-stdio.mjs");
+  writeFileSync(
+    mockBin,
+    `#!${process.execPath}
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");
+    return;
+  }
+  if (msg.method !== "tools/call") return;
+  const name = msg.params?.name;
+  let payload = { ok: true };
+  if (name === "list_repos") {
+    payload = { repos: [{ name: "org/stdio-repo", repo_dir: ${JSON.stringify(repoDir)}, github_repo: "org/stdio-repo" }] };
+  } else if (name === "memory_pack") {
+    payload = {
+      handoff: { id: "h_stdio_1", title: "Stdio Handoff", body: "Verified local stdio daemon multiplexing." },
+      memories: [{ id: "m_stdio_1", kind: "gotcha", title: "Stdio memory", body: "Always close stdio client on shutdown." }],
+    };
+  } else if (name === "status") {
+    payload = { health: "green", transport: "stdio-daemon" };
+  }
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0",
+    id: msg.id,
+    result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false }
+  }) + "\\n");
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const headSha = "3333333333333333333333333333333333333333";
+  const notifications: Array<{ msg: string; level: string }> = [];
+  const ctx = makeMockContext({
+    cwd: repoDir,
+    sessionId: "55556666-7777-8888-9999-aaaabbbbcccc",
+    notifications,
+  });
+  const harness = createMockPiHarness();
+  // Point default auto-stdio at our executable mock script (no opts.client injected!).
+  harness.flags.set("treedb-bin", mockBin);
+
+  try {
+    createPiTreeDBExtension({
+      userMcpJsonPath: emptyUserMcp,
+      enablePush: false,
+      gitResolver: async () => ({
+        repoRoot: repoDir,
+        headSha,
+        isDirty: false,
+        repoSlug: "org/stdio-repo",
+        branch: "main",
+      }),
+    })(harness.pi);
+
+    await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+
+    // First-turn memory_pack recall MUST populate <treedb_memories> + <treedb_session .../> over default stdio!
+    const beforeStart = harness.handlers.get("before_agent_start")![0]!;
+    const turn1 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+    assert.match(turn1.systemPrompt, /<treedb_session agent_id="pi-stdio-repo-55556666"/);
+    assert.match(turn1.systemPrompt, /<treedb_memories>/);
+    assert.match(turn1.systemPrompt, /\[HANDOFF\] \(h_stdio_1\)/);
+    assert.match(turn1.systemPrompt, /\[GOTCHA\] \(m_stdio_1\)/);
+
+    // /treedb-status MUST query live status over the shared stdio client!
+    await harness.commands.get("treedb-status")!.handler("", ctx);
+    assert.ok(
+      notifications.some((n) => n.msg.includes('"transport":"stdio-daemon"') && n.msg.includes('"health":"green"')),
+      "expected /treedb-status to report live stdio status",
+    );
+
+    await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });

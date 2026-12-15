@@ -105,9 +105,33 @@ function isExecutable(p: string): boolean {
 }
 
 export function resolveBinaryPath(explicit?: string): string | undefined {
+  const trimmedExplicit = explicit?.trim();
+  if (trimmedExplicit) {
+    const expanded = expandHomePath(trimmedExplicit);
+    // If the caller supplied an explicit path (contains / or \), never silently
+    // substitute a different binary from PATH or ~/.local/bin if it is missing.
+    if (expanded.includes("/") || expanded.includes("\\")) {
+      return isExecutable(expanded) ? expanded : undefined;
+    }
+    if (expanded !== "treedb-repo-mcp") {
+      const pathEnv = process.env.PATH ?? "";
+      for (const dir of pathEnv.split(process.platform === "win32" ? ";" : ":")) {
+        if (!dir) continue;
+        const candidate = join(dir, expanded);
+        if (isExecutable(candidate)) return candidate;
+      }
+      return undefined;
+    }
+  }
+
   const candidates: string[] = [];
-  if (explicit?.trim()) candidates.push(expandHomePath(explicit.trim()));
-  if (process.env.TREEDB_MCP_BIN?.trim()) candidates.push(expandHomePath(process.env.TREEDB_MCP_BIN.trim()));
+  if (process.env.TREEDB_MCP_BIN?.trim()) {
+    const envBin = expandHomePath(process.env.TREEDB_MCP_BIN.trim());
+    if (envBin.includes("/") || envBin.includes("\\")) {
+      return isExecutable(envBin) ? envBin : undefined;
+    }
+    candidates.push(envBin);
+  }
 
   const pathEnv = process.env.PATH ?? "";
   for (const dir of pathEnv.split(process.platform === "win32" ? ";" : ":")) {

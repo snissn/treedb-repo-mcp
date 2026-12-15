@@ -33,6 +33,10 @@ export interface RawMcpServerEntry {
   env?: Record<string, string>;
   cwd?: string;
   headers?: Record<string, string>;
+  auth?: unknown;
+  oauth?: unknown;
+  authProvider?: unknown;
+  oauthClient?: unknown;
   enabled?: boolean;
   type?: string;
   exposure?: string;
@@ -57,6 +61,7 @@ export interface DiscoveredMcpConfig {
   httpBaseUrl?: string;
   serverConfig?: McpServerConfig;
   urlMismatchWarning?: string;
+  unsupportedAuthReason?: string;
   mcpJsonPath?: string;
 }
 
@@ -150,18 +155,88 @@ function resolveStringMap(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function isNonEmptyAuthField(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "boolean") return value;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
+  return false;
+}
+
+function detectUnsupportedHttpAuth(
+  entry: RawMcpServerEntry,
+  env: NodeJS.ProcessEnv,
+): { reason?: string; apiKeyOverride?: string } {
+  const commandHeaders: string[] = [];
+  if (entry.headers && typeof entry.headers === "object") {
+    for (const [k, v] of Object.entries(entry.headers)) {
+      if (typeof v === "string" && v.trim().startsWith("!")) {
+        commandHeaders.push(k);
+      }
+    }
+  }
+
+  const managedAuthFields: string[] = [];
+  for (const field of ["auth", "oauth", "authProvider", "oauthClient"] as const) {
+    if (isNonEmptyAuthField(entry[field])) {
+      managedAuthFields.push(field);
+    }
+  }
+
+  if (commandHeaders.length === 0 && managedAuthFields.length === 0) {
+    return {};
+  }
+
+  // If the user explicitly supplied TREEDB_API_KEY, allow authenticated background HTTP/SSE
+  // with Bearer auth instead of disabling background operations.
+  const apiKey = env.TREEDB_API_KEY?.trim();
+  if (apiKey) {
+    return { apiKeyOverride: apiKey };
+  }
+
+  const reasons: string[] = [];
+  if (commandHeaders.length > 0) {
+    reasons.push(`command-backed header(s) (${commandHeaders.join(", ")})`);
+  }
+  if (managedAuthFields.length > 0) {
+    reasons.push(`Pi-managed HTTP auth (${managedAuthFields.join(", ")})`);
+  }
+  return {
+    reason:
+      `@snissn/pi-treedb: mcp.json uses ${reasons.join(" and ")}, which Pi manages natively. ` +
+      `Background HTTP client and SSE push bridge are disabled to avoid unauthenticated requests ` +
+      `(native Pi MCP tools and tool_call middleware remain active; set TREEDB_API_KEY to enable background HTTP/SSE).`,
+  };
+}
+
 function entryToTransport(
   entry: RawMcpServerEntry,
   cwd: string,
   env: NodeJS.ProcessEnv,
-): { transport?: TransportConfig; httpBaseUrl?: string } {
+): { transport?: TransportConfig; httpBaseUrl?: string; unsupportedAuthReason?: string } {
   if (typeof entry.url === "string" && entry.url.trim() !== "") {
     const httpUrl = interpolateEnvString(entry.url.trim(), env);
+    const authCheck = detectUnsupportedHttpAuth(entry, env);
+    if (authCheck.reason) {
+      return {
+        transport: {
+          mode: "http",
+          httpUrl,
+        },
+        httpBaseUrl: undefined,
+        unsupportedAuthReason: authCheck.reason,
+      };
+    }
+    const headers = resolveStringMap(entry.headers, env) ?? {};
+    if (authCheck.apiKeyOverride && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
+      headers.Authorization = `Bearer ${authCheck.apiKeyOverride}`;
+    }
     return {
       transport: {
         mode: "http",
         httpUrl,
-        headers: resolveStringMap(entry.headers, env),
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
       },
       httpBaseUrl: deriveHttpBaseUrl(httpUrl),
     };
@@ -216,7 +291,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
       };
     }
 
-    const { transport, httpBaseUrl } = entryToTransport(merged.entry, opts.cwd, env);
+    const { transport, httpBaseUrl, unsupportedAuthReason } = entryToTransport(merged.entry, opts.cwd, env);
     let urlMismatchWarning: string | undefined;
     const flagUrl = opts.flagUrl?.trim();
     if (flagUrl) {
@@ -241,6 +316,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
       transport,
       httpBaseUrl,
       urlMismatchWarning,
+      unsupportedAuthReason,
       mcpJsonPath,
     };
   }
@@ -258,7 +334,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
           enabled: false,
         };
       }
-      const { transport, httpBaseUrl } = entryToTransport(cfg, opts.cwd, env);
+      const { transport, httpBaseUrl, unsupportedAuthReason } = entryToTransport(cfg, opts.cwd, env);
       return {
         source: "external-extension",
         configuredInFile: false,
@@ -266,6 +342,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
         enabled: true,
         transport,
         httpBaseUrl,
+        unsupportedAuthReason,
       };
     }
   }
@@ -276,8 +353,10 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
   const effectiveUrl = flagUrl || envUrl;
 
   if (effectiveUrl) {
+    const apiKey = env.TREEDB_API_KEY?.trim();
     const serverConfig: McpServerConfig = {
       url: effectiveUrl,
+      ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
       exposure: DEFAULT_TREEDB_EXPOSURE,
       toolExposure: { ...DEFAULT_TREEDB_TOOL_EXPOSURE },
       description: DEFAULT_TREEDB_DESCRIPTION,
@@ -290,6 +369,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
       transport: {
         mode: "http",
         httpUrl: effectiveUrl,
+        ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
       },
       httpBaseUrl: deriveHttpBaseUrl(effectiveUrl),
       serverConfig,

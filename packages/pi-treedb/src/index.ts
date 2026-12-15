@@ -106,7 +106,6 @@ const AUTO_REPO_TOOLS = new Set([
   "agent_lease",
   "compute_lease",
   "status",
-  "sync_now",
 ]);
 
 function canonicalizePath(p: string | undefined): string {
@@ -152,6 +151,30 @@ function extractStdioRepoDir(cfg: TransportConfig | undefined): string | undefin
     }
   }
   return undefined;
+}
+
+function fallbackStdioTargetInfo(
+  cfg: TransportConfig | undefined,
+  git?: GitWorkspaceContext,
+): WorkspaceTargetInfo {
+  if (!cfg || cfg.mode !== "stdio" || !git?.repoRoot) {
+    return { multiRepo: false, workspaceMatched: false };
+  }
+  if (isStdioMultiRepoConfig(cfg)) {
+    return {
+      multiRepo: true,
+      workspaceMatched: false,
+    };
+  }
+  const configuredRepoDir = extractStdioRepoDir(cfg);
+  const workspaceMatched =
+    Boolean(configuredRepoDir) &&
+    canonicalizePath(configuredRepoDir) === canonicalizePath(git.repoRoot);
+  return {
+    matchedRepoName: workspaceMatched ? git.repoSlug : undefined,
+    multiRepo: false,
+    workspaceMatched,
+  };
 }
 
 function normalizeSymbolLang(lang: string | undefined): string | undefined {
@@ -403,6 +426,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     let discoveredMcp: DiscoveredMcpConfig | undefined;
     let selfRegistered = false;
     let warnedMismatchKey: string | undefined;
+    let warnedAuthKey: string | undefined;
 
     let mountedReposLoaded = false;
     let mountedRepos: MountedRepoEntry[] = [];
@@ -533,12 +557,14 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     };
 
     /**
-     * Returns an internal `TreeDBClient` strictly for extension background operations
-     * (first-turn `memory_pack`, presence heartbeats, slash commands, HTTP `list_repos`).
+     * Returns a single shared, lazily initialized `TreeDBClient` strictly for
+     * extension background operations (first-turn `memory_pack`, presence heartbeats,
+     * slash commands, and `list_repos`).
      *
-     * To guarantee zero split-brain and avoid contending on a local TreeDB stdio file
-     * lock already held by Pi's native stdio MCP process, this returns `undefined` for
-     * unmanaged stdio transports unless an explicit `opts.client` was injected.
+     * Supports both HTTP and local stdio (`treedb-repo-mcp mcp` multiplexes cleanly
+     * over the shared local daemon socket), while staying disabled whenever `mcp.json`
+     * uses Pi-managed HTTP authentication (`!command` headers or OAuth/provider auth)
+     * so unauthenticated requests are never sent.
      */
     const getBackgroundClient = (
       ctx: Partial<ExtensionContext>,
@@ -547,12 +573,14 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       if (opts.client) return opts.client;
       const discovered = discoveredMcp ?? resolveDiscovery(ctx, git);
       if (!discovered.enabled || !discovered.transport) return undefined;
-      if (discovered.transport.mode !== "http") {
-        // Never spawn a second local stdio subprocess when Pi owns the stdio server.
+      if (discovered.unsupportedAuthReason) return undefined;
+
+      const cfg: TransportConfig = discovered.transport;
+      if (cfg.mode === "stdio" && !resolveBinaryPath(cfg.binaryPath)) {
+        // Binary is not installed/executable; skip creating a client and let callers fail closed.
         return undefined;
       }
 
-      const cfg: TransportConfig = discovered.transport;
       const key = JSON.stringify(cfg);
       if (!managedClient || resolvedConfigKey !== key) {
         if (managedClient) {
@@ -573,28 +601,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       signal?: AbortSignal,
     ): Promise<WorkspaceTargetInfo> => {
       if (!client) {
-        // Stdio mode without a background HTTP client: fail closed unless we can prove
-        // a single-repo stdio server's configured repoDir matches git.repoRoot.
-        const cfg = discoveredMcp?.transport;
-        if (!cfg || cfg.mode !== "stdio" || !git?.repoRoot) {
-          return { multiRepo: false, workspaceMatched: false };
-        }
-        const hasMultiConfig = isStdioMultiRepoConfig(cfg);
-        if (hasMultiConfig) {
-          return {
-            multiRepo: true,
-            workspaceMatched: false,
-          };
-        }
-        const configuredRepoDir = extractStdioRepoDir(cfg);
-        const workspaceMatched =
-          Boolean(configuredRepoDir) &&
-          canonicalizePath(configuredRepoDir) === canonicalizePath(git.repoRoot);
-        return {
-          matchedRepoName: workspaceMatched ? git.repoSlug : undefined,
-          multiRepo: false,
-          workspaceMatched,
-        };
+        return fallbackStdioTargetInfo(discoveredMcp?.transport, git);
       }
 
       if (!mountedReposLoaded) {
@@ -623,18 +630,11 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       }
 
       const cfg = client.getTransportConfig();
-      const isLocalSingleRepoStdio =
-        cfg.mode === "stdio" &&
-        !cfg.configPath &&
-        Boolean(git?.repoRoot) &&
-        canonicalizePath(cfg.repoDir) === canonicalizePath(git?.repoRoot);
-
       if (!mountedReposLoaded) {
-        return {
-          multiRepo: false,
-          workspaceMatched: isLocalSingleRepoStdio,
-        };
+        return fallbackStdioTargetInfo(cfg, git);
       }
+
+      const isLocalSingleRepoStdio = fallbackStdioTargetInfo(cfg, git).workspaceMatched;
 
       const multiRepo = mountedRepos.length > 1;
       if (!git) {
@@ -810,6 +810,13 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         }
       }
 
+      if (discovered.unsupportedAuthReason && warnedAuthKey !== discovered.unsupportedAuthReason) {
+        warnedAuthKey = discovered.unsupportedAuthReason;
+        if (ctx.hasUI) {
+          ctx.ui.notify(discovered.unsupportedAuthReason, "warning");
+        }
+      }
+
       const client = getBackgroundClient(ctx, git);
       const envRepo = process.env.TREEDB_MCP_REPO?.trim();
       let targetRepo = envRepo || git?.repoSlug;
@@ -824,12 +831,13 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       void emitTurnPresence(client, "online", targetRepo, git?.branch, lastPresenceModel);
 
-      // Start zero-token live SSE push bridge when HTTP base URL is available.
-      const httpBaseUrl =
-        discovered.httpBaseUrl ??
-        (opts.client?.getTransportConfig().mode === "http"
-          ? deriveHttpBaseUrl(opts.client.getTransportConfig().httpUrl)
-          : undefined);
+      // Start zero-token live SSE push bridge when HTTP base URL is available and auth is supported.
+      const httpBaseUrl = discovered.unsupportedAuthReason
+        ? undefined
+        : (discovered.httpBaseUrl ??
+          (opts.client?.getTransportConfig().mode === "http"
+            ? deriveHttpBaseUrl(opts.client.getTransportConfig().httpUrl)
+            : undefined));
       const httpHeaders =
         discovered.transport?.mode === "http"
           ? discovered.transport.headers
@@ -854,6 +862,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const needsGit =
         COMMIT_AWARE_TOOLS.has(mcpToolName) ||
         AUTO_REPO_TOOLS.has(mcpToolName) ||
+        mcpToolName === "sync_now" ||
         mcpToolName === "memory_retain" ||
         mcpToolName === "register_turn";
 
@@ -873,6 +882,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const needsTargetInfo =
         AUTO_REPO_TOOLS.has(mcpToolName) ||
         COMMIT_AWARE_TOOLS.has(mcpToolName) ||
+        mcpToolName === "sync_now" ||
         mcpToolName === "memory_retain";
 
       const targetInfo: WorkspaceTargetInfo = needsTargetInfo
@@ -880,7 +890,19 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         : { multiRepo: false, workspaceMatched: false };
 
       // Auto-select workspace repo in multi-repo mode (or TREEDB_MCP_REPO override).
-      if (
+      // sync_now uses `target_repo` as the repo selector and `repo` as a boolean flag
+      // (repo: false = GitHub-only sync, repo: true = sync repo), so handle it separately
+      // and never overwrite an explicit boolean `repo`.
+      if (mcpToolName === "sync_now") {
+        if (!hasNonEmptyString(input.target_repo) && !hasNonEmptyString(input.repo)) {
+          const envRepo = process.env.TREEDB_MCP_REPO?.trim();
+          if (envRepo) {
+            input.target_repo = envRepo;
+          } else if (targetInfo.multiRepo && targetInfo.matchedRepoName) {
+            input.target_repo = targetInfo.matchedRepoName;
+          }
+        }
+      } else if (
         AUTO_REPO_TOOLS.has(mcpToolName) &&
         !hasNonEmptyString(input.repo) &&
         !hasNonEmptyArray(input.repos)
@@ -1247,15 +1269,28 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           `TreeDB Companion (@snissn/pi-treedb v${INSTRUMENTATION_VERSION})`,
           `  Source: ${discovered.source}${discovered.mcpJsonPath ? ` (${discovered.mcpJsonPath})` : ""}`,
           `  Identity: agent_id=${activeAgentId}, session_id=${activeSessionId}`,
-          `  Push SSE: ${pushSt ? `${pushSt.state} (received=${pushSt.receivedCount}, reconnects=${pushSt.reconnectCount})` : isPushEnabled() ? "inactive (no HTTP URL)" : "disabled"}`,
+          `  Push SSE: ${
+            pushSt
+              ? `${pushSt.state} (received=${pushSt.receivedCount}, reconnects=${pushSt.reconnectCount})`
+              : discovered.unsupportedAuthReason
+                ? "disabled (Pi-managed HTTP auth)"
+                : isPushEnabled()
+                  ? "inactive (no HTTP URL)"
+                  : "disabled"
+          }`,
         ];
+        if (discovered.unsupportedAuthReason) {
+          headerLines.push(`  Note: ${discovered.unsupportedAuthReason}`);
+        }
 
         const client = getBackgroundClient(ctx, git);
         if (!client) {
           headerLines.push(
-            "  Server status: managed natively by Pi stdio MCP (use /mcp or mcp__treedb__status for live daemon stats).",
+            discovered.unsupportedAuthReason
+              ? "  Server status: background client disabled; use /mcp or mcp__treedb__status directly."
+              : "  Server status: background client unavailable (treedb-repo-mcp binary not found or server disabled).",
           );
-          emitOutput(ctx, headerLines.join("\n"), "info");
+          emitOutput(ctx, headerLines.join("\n"), discovered.unsupportedAuthReason ? "warning" : "info");
           return;
         }
 
@@ -1277,11 +1312,13 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       handler: async (args, ctx) => {
         const git = await gitResolver(ctx.cwd);
         refreshIdentity(ctx, git);
+        const discovered = discoveredMcp ?? resolveDiscovery(ctx, git);
         const client = getBackgroundClient(ctx, git);
         if (!client) {
           emitOutput(
             ctx,
-            "TreeDB inbox requires an HTTP treedb-repo-mcp endpoint (or invoke mcp__treedb__agent_message directly).",
+            discovered.unsupportedAuthReason ||
+              "TreeDB inbox unavailable (no active treedb-repo-mcp client; invoke mcp__treedb__agent_message directly).",
             "warning",
           );
           return;
@@ -1315,11 +1352,13 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       handler: async (args, ctx) => {
         const git = await gitResolver(ctx.cwd);
         refreshIdentity(ctx, git);
+        const discovered = discoveredMcp ?? resolveDiscovery(ctx, git);
         const client = getBackgroundClient(ctx, git);
         if (!client) {
           emitOutput(
             ctx,
-            "TreeDB peers view requires an HTTP treedb-repo-mcp endpoint (or invoke mcp__treedb__agent_activity directly).",
+            discovered.unsupportedAuthReason ||
+              "TreeDB peers view unavailable (no active treedb-repo-mcp client; invoke mcp__treedb__agent_activity directly).",
             "warning",
           );
           return;
