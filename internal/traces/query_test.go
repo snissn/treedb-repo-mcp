@@ -917,8 +917,8 @@ func TestListTraces_EarlyStopPreservesNewestOrderAndRLS(t *testing.T) {
 			if len(res.Traces) != limit {
 				t.Fatalf("expected %d traces, got %d", limit, len(res.Traces))
 			}
-			if !res.Truncated {
-				t.Fatalf("expected Truncated=true on early-stopped 5200-span store")
+			if res.Truncated {
+				t.Fatalf("expected Truncated=false for normal page-limit early stop (not scan-budget exhaustion)")
 			}
 			if res.ScannedSpans >= 1000 {
 				t.Fatalf("expected early-stop ScannedSpans << %d (want < 1000), got %d", DefaultMaxScanSpans, res.ScannedSpans)
@@ -1142,4 +1142,106 @@ func TestListTraces_EarlyStopEncryptedMetadataOnlyAndDescFieldOrder(t *testing.T
 	if got.Model != want.Model || got.Provider != want.Provider || got.SessionID != want.SessionID || got.ErrorType != want.ErrorType || got.SpanCount != want.SpanCount || got.DurationMs != want.DurationMs || got.ErrorCount != want.ErrorCount {
 		t.Fatalf("early-stop summary diverged from full-scan summary:\nearly=%+v\nfull =%+v", got, want)
 	}
+}
+
+func TestListTraces_PageLimitNotTruncatedNegativeStartNsAndCompletionBudget(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("PageLimit50Of51NotTruncated", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		spans := make([]SpanRecord, 51)
+		for i := 0; i < 51; i++ {
+			spans[i] = SpanRecord{
+				TraceID:    fmt.Sprintf("tr-%03d", i),
+				SpanID:     fmt.Sprintf("sp-%03d", i),
+				OpName:     "llm.chat",
+				Status:     "ok",
+				StartNs:    base.Add(time.Duration(i) * time.Second).UnixNano(),
+				DurationMs: 10,
+			}
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 50})
+		if err != nil {
+			t.Fatalf("ListTraces: %v", err)
+		}
+		if len(res.Traces) != 50 {
+			t.Fatalf("expected 50 traces, got %d", len(res.Traces))
+		}
+		if res.Truncated {
+			t.Fatalf("expected Truncated=false for normal 50-of-51 page limit, got true")
+		}
+		if res.Traces[0].TraceID != "tr-050" || res.Traces[49].TraceID != "tr-001" {
+			t.Fatalf("unexpected page order: first=%q last=%q", res.Traces[0].TraceID, res.Traces[49].TraceID)
+		}
+	})
+
+	t.Run("NegativeStartNsCutoffUsesIndexKey", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		spans := []SpanRecord{
+			{TraceID: "tr-neg-3", SpanID: "sp-a", OpName: "op", Status: "ok", StartNs: -3, DurationMs: 5},
+			{TraceID: "tr-neg-5", SpanID: "sp-b", OpName: "op", Status: "ok", StartNs: -5, DurationMs: 5},
+			{TraceID: "tr-neg-1", SpanID: "sp-c", OpName: "op", Status: "ok", StartNs: -1, DurationMs: 5},
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+		res, err := ts.ListTraces(ctx, ListTracesQuery{Limit: 2})
+		if err != nil {
+			t.Fatalf("ListTraces negative StartNs: %v", err)
+		}
+		if len(res.Traces) != 2 {
+			t.Fatalf("expected 2 traces, got %d", len(res.Traces))
+		}
+		if res.Traces[0].TraceID != "tr-neg-1" || res.Traces[1].TraceID != "tr-neg-3" {
+			t.Fatalf("expected newest-first negative StartNs [tr-neg-1, tr-neg-3], got [%q, %q]", res.Traces[0].TraceID, res.Traces[1].TraceID)
+		}
+		if res.Truncated {
+			t.Fatalf("expected Truncated=false for negative StartNs page")
+		}
+	})
+
+	t.Run("CompletionRespectsMaxScanBudget", func(t *testing.T) {
+		ts := openTestTraceStore(t)
+		base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		// Trace 2 (newest): 4 spans (1 recent + 3 older)
+		// Trace 1 (middle): 4 spans (1 recent + 3 older)
+		// Trace 0 (oldest): 1 span (triggers early stop after Limit=2)
+		var spans []SpanRecord
+		spans = append(spans,
+			SpanRecord{TraceID: "tr-2", SpanID: "sp-2-new", OpName: "tool", Status: "ok", StartNs: base.Add(30 * time.Second).UnixNano(), DurationMs: 10},
+			SpanRecord{TraceID: "tr-1", SpanID: "sp-1-new", OpName: "tool", Status: "ok", StartNs: base.Add(20 * time.Second).UnixNano(), DurationMs: 10},
+			SpanRecord{TraceID: "tr-0", SpanID: "sp-0-old", OpName: "tool", Status: "ok", StartNs: base.Add(10 * time.Second).UnixNano(), DurationMs: 10},
+		)
+		for i := 0; i < 3; i++ {
+			spans = append(spans,
+				SpanRecord{TraceID: "tr-2", SpanID: fmt.Sprintf("sp-2-old-%d", i), OpName: "op", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
+				SpanRecord{TraceID: "tr-1", SpanID: fmt.Sprintf("sp-1-old-%d", i), OpName: "op", Status: "ok", StartNs: base.Add(time.Duration(i) * time.Second).UnixNano(), DurationMs: 10},
+			)
+		}
+		if _, err := ts.WriteSpans(ctx, spans); err != nil {
+			t.Fatalf("WriteSpans: %v", err)
+		}
+
+		// With MaxScanSpans=5 and Limit=2: initial scan reads 2 spans (tr-2, tr-1)
+		// before stopping at tr-0; remaining budget is 3, which cannot complete all
+		// 4+4=8 spans of tr-2 & tr-1 -> must stop at budget, account for completed
+		// spans in ScannedSpans (<= 5), and set Truncated=true.
+		res, err := ts.listTracesWithEarlyStop(ctx, ListTracesQuery{Limit: 2, MaxScanSpans: 5}, true)
+		if err != nil {
+			t.Fatalf("listTracesWithEarlyStop: %v", err)
+		}
+		if len(res.Traces) != 2 {
+			t.Fatalf("expected 2 traces, got %d", len(res.Traces))
+		}
+		if !res.Truncated {
+			t.Fatalf("expected Truncated=true when completion exceeds remaining maxScan budget")
+		}
+		if res.ScannedSpans != 5 {
+			t.Fatalf("expected ScannedSpans=5 (2 initial + 3 completion within budget), got %d", res.ScannedSpans)
+		}
+	})
 }
