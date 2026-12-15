@@ -163,6 +163,11 @@ func (m *MultiDaemon) StartAutoReview(ctx context.Context) error {
 	}
 
 	tlsEnabled := m.regConfig.TLS.Configured()
+	if tlsEnabled && m.regConfig.TLS.RequireClientCert {
+		err := errors.New("auto_review cannot connect to loopback MCP when tls.require_client_cert = true")
+		m.logf("[auto-review] warning: %v; auto-review disabled", err)
+		return err
+	}
 	mcpURL, err := DeriveAutoReviewMCPBaseURL(m.BoundHTTPAddr(), tlsEnabled, cfg.EffectiveMCPProfile())
 	if err != nil {
 		m.logf("[auto-review] warning: %v; auto-review disabled", err)
@@ -337,11 +342,15 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 		if eng == nil {
 			eng = search.NewEngine(mr.Store)
 		}
-		resp, err := eng.ListGitHubOpen(ctx, search.GitHubOpenOptions{
+		openOpts := search.GitHubOpenOptions{
 			Scope: "prs",
 			State: "open",
-			Limit: 50,
-		})
+			Limit: 200,
+		}
+		if !skipBefore.IsZero() {
+			openOpts.UpdatedAfter = skipBefore.UTC().Format(time.RFC3339)
+		}
+		resp, err := eng.ListGitHubOpen(ctx, openOpts)
 		if err != nil {
 			continue
 		}
@@ -424,8 +433,18 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	}
 	cand.Mode = mode
 	cand.Force = true
-	if !mgr.Submit(cand) {
-		// Queue full or already queued; return accepted with idempotent key.
+	statusLabel := "queued"
+	switch mgr.TrySubmit(cand) {
+	case autoreview.SubmitQueued:
+		statusLabel = "queued"
+	case autoreview.SubmitDuplicate:
+		statusLabel = "already_queued"
+	case autoreview.SubmitQueueFull:
+		return autoreview.ReviewRecord{}, http.StatusTooManyRequests, errors.New("auto-review queue is full; retry later")
+	case autoreview.SubmitClosed:
+		return autoreview.ReviewRecord{}, http.StatusServiceUnavailable, ErrAutoReviewUnavailable
+	default:
+		return autoreview.ReviewRecord{}, http.StatusBadRequest, errors.New("invalid pull request candidate (missing valid base/head SHA)")
 	}
 	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
 	return autoreview.ReviewRecord{
@@ -438,7 +457,7 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 		PRAuthor: cand.PRAuthor,
 		PRURL:    cand.PRURL,
 		Mode:     mode,
-		Status:   "queued",
+		Status:   statusLabel,
 	}, http.StatusAccepted, nil
 }
 
@@ -537,11 +556,10 @@ func (m *MultiDaemon) doGitHubGET(ctx context.Context, rawURL string) ([]byte, i
 func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg config.AutoReviewConfig, skipBefore time.Time) ([]autoreview.PRCandidate, error) {
 	apiBase, _, _ := m.autoReviewAPIClient()
 	q := url.QueryEscape(fmt.Sprintf("is:pr is:open org:%s", org))
-	searchURL := fmt.Sprintf("%s/search/issues?q=%s&sort=updated&order=desc&per_page=30", apiBase, q)
-	body, _, err := m.doGitHubGET(ctx, searchURL)
-	if err != nil {
-		return nil, err
-	}
+	const (
+		perPage  = 100
+		maxPages = 5
+	)
 	type searchHit struct {
 		repo      string
 		prNumber  int
@@ -549,42 +567,69 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 		createdAt time.Time
 	}
 	var hits []searchHit
-	_, _ = jsonparser.ArrayEach(body, func(val []byte, dt jsonparser.ValueType, _ int, _ error) {
-		if dt != jsonparser.Object {
-			return
+	seenHit := make(map[string]struct{}, 64)
+	for page := 1; page <= maxPages; page++ {
+		if ctx.Err() != nil {
+			break
 		}
-		num, err := jsonparser.GetInt(val, "number")
-		if err != nil || num <= 0 {
-			return
-		}
-		repoURL, err := jsonparser.GetString(val, "repository_url")
-		if err != nil || repoURL == "" {
-			return
-		}
-		slug := repoSlugFromAPIURL(repoURL)
-		if !autoreview.MatchAllowlist(slug, cfg.Allowlist, cfg.Denylist) {
-			return
-		}
-		updStr, _ := jsonparser.GetString(val, "updated_at")
-		creStr, _ := jsonparser.GetString(val, "created_at")
-		upd := parseRFC3339Loose(updStr)
-		cre := parseRFC3339Loose(creStr)
-		if !skipBefore.IsZero() {
-			ref := upd
-			if ref.IsZero() {
-				ref = cre
+		searchURL := fmt.Sprintf("%s/search/issues?q=%s&sort=updated&order=desc&per_page=%d&page=%d", apiBase, q, perPage, page)
+		body, _, err := m.doGitHubGET(ctx, searchURL)
+		if err != nil {
+			if page == 1 {
+				return nil, err
 			}
-			if !ref.IsZero() && ref.Before(skipBefore) {
+			m.logf("[auto-review] org discovery (%s) page %d warning: %v", org, page, err)
+			break
+		}
+		pageCount := 0
+		hitOldBoundary := false
+		_, _ = jsonparser.ArrayEach(body, func(val []byte, dt jsonparser.ValueType, _ int, _ error) {
+			if dt != jsonparser.Object {
 				return
 			}
+			pageCount++
+			num, err := jsonparser.GetInt(val, "number")
+			if err != nil || num <= 0 {
+				return
+			}
+			updStr, _ := jsonparser.GetString(val, "updated_at")
+			creStr, _ := jsonparser.GetString(val, "created_at")
+			upd := parseRFC3339Loose(updStr)
+			cre := parseRFC3339Loose(creStr)
+			if !skipBefore.IsZero() {
+				ref := upd
+				if ref.IsZero() {
+					ref = cre
+				}
+				if !ref.IsZero() && ref.Before(skipBefore) {
+					hitOldBoundary = true
+					return
+				}
+			}
+			repoURL, err := jsonparser.GetString(val, "repository_url")
+			if err != nil || repoURL == "" {
+				return
+			}
+			slug := repoSlugFromAPIURL(repoURL)
+			if !autoreview.MatchAllowlist(slug, cfg.Allowlist, cfg.Denylist) {
+				return
+			}
+			key := fmt.Sprintf("%s#%d", slug, num)
+			if _, dup := seenHit[key]; dup {
+				return
+			}
+			seenHit[key] = struct{}{}
+			hits = append(hits, searchHit{
+				repo:      slug,
+				prNumber:  int(num),
+				updatedAt: upd,
+				createdAt: cre,
+			})
+		}, "items")
+		if pageCount < perPage || hitOldBoundary {
+			break
 		}
-		hits = append(hits, searchHit{
-			repo:      slug,
-			prNumber:  int(num),
-			updatedAt: upd,
-			createdAt: cre,
-		})
-	}, "items")
+	}
 
 	out := make([]autoreview.PRCandidate, 0, len(hits))
 	for _, h := range hits {

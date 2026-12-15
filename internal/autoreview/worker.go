@@ -210,34 +210,51 @@ func (m *Manager) workerLoop(ctx context.Context) {
 	}
 }
 
-// Submit performs a non-blocking bounded enqueue of cand for background review.
-// Returns false if the manager is closed, the candidate is invalid/duplicate in
-// the queue, or the queue is full.
-func (m *Manager) Submit(cand PRCandidate) bool {
+// SubmitResult classifies the outcome of a non-blocking Manager.TrySubmit call.
+type SubmitResult string
+
+const (
+	SubmitQueued    SubmitResult = "queued"
+	SubmitDuplicate SubmitResult = "duplicate"
+	SubmitQueueFull SubmitResult = "queue_full"
+	SubmitClosed    SubmitResult = "closed"
+	SubmitInvalid   SubmitResult = "invalid"
+)
+
+// TrySubmit performs a non-blocking bounded enqueue of cand and distinguishes
+// fresh enqueues from duplicates, queue exhaustion, closed manager, or invalid inputs.
+func (m *Manager) TrySubmit(cand PRCandidate) SubmitResult {
 	if m == nil {
-		return false
+		return SubmitClosed
 	}
 	normRepo := NormalizeRepoPattern(cand.Repo)
 	if normRepo == "" || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
-		return false
+		return SubmitInvalid
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return false
+		return SubmitClosed
 	}
 	if _, exists := m.inQueued[recID]; exists {
-		return false
+		return SubmitDuplicate
 	}
 	select {
 	case m.queue <- cand:
 		m.inQueued[recID] = struct{}{}
-		return true
+		return SubmitQueued
 	default:
-		return false
+		return SubmitQueueFull
 	}
+}
+
+// Submit performs a non-blocking bounded enqueue of cand for background review.
+// Returns false if the manager is closed, the candidate is invalid/duplicate in
+// the queue, or the queue is full.
+func (m *Manager) Submit(cand PRCandidate) bool {
+	return m.TrySubmit(cand) == SubmitQueued
 }
 
 // Close stops all background workers and waits for in-flight reviews to finish.

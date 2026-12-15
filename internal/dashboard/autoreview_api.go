@@ -46,7 +46,7 @@ func summarizeAutoReviewRecords(items []autoreview.ReviewRecord) autoReviewCount
 			c.DryRun++
 		case autoreview.StatusCompleted:
 			c.Completed++
-		case autoreview.StatusSkippedAlreadyPosted:
+		case autoreview.StatusSkipped, autoreview.StatusSkippedAlreadyPosted:
 			c.Skipped++
 		case autoreview.StatusFailed:
 			c.Failed++
@@ -235,7 +235,7 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"id":       rec.ID,
-		"status":   "queued",
+		"status":   rec.Status,
 		"repo":     rec.Repo,
 		"pr":       rec.PRNumber,
 		"head_sha": rec.HeadSHA,
