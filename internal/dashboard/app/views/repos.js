@@ -1359,7 +1359,7 @@ function renderSchemaPanel(ctx, schemaData, query) {
       } finally {
         originState.schemaRefreshing = false;
         if (state === originState && originState.mounted && originState.subview === 'storage') {
-          renderStorageSubview(ctx);
+          renderStorageSubview(originState.ctx || ctx);
         }
       }
     },
@@ -1565,7 +1565,7 @@ async function refresh(ctx, signal) {
   }
 
   if (state === originState && originState.mounted && originState.subview === sub) {
-    renderActiveSubview(ctx);
+    renderActiveSubview(originState.ctx || ctx);
   }
 }
 
