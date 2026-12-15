@@ -49,6 +49,27 @@ function isStandalone(ctx) {
   return ctx?.state?.mode === 'memory-serve' || ctx?.state?.overview?.mode === 'memory-serve';
 }
 
+function resolveGitHubSlugForRepo(ctx, rawName) {
+  const name = String(rawName || '').trim();
+  if (!name) return '';
+  const lists = [
+    state?.lastGood?.list?.repos,
+    state?.lastGood?.storage?.dash?.repos,
+    ctx?.state?.overview?.repos_list,
+  ];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const r of list) {
+      if (!r || typeof r !== 'object') continue;
+      if (String(r.name || '').trim().toLowerCase() === name.toLowerCase()) {
+        const gh = String(r.github_repo || '').trim();
+        if (gh) return gh;
+      }
+    }
+  }
+  return name;
+}
+
 function isAdminAllowed(ctx) {
   if (ctx?.state?.overview && typeof ctx.state.overview.allow_repo_admin === 'boolean') {
     return ctx.state.overview.allow_repo_admin;
@@ -866,7 +887,7 @@ function renderAutoReviewsSubview(ctx) {
     id: 'triggerReviewRepo',
     type: 'text',
     placeholder: 'owner/repo',
-    value: ctx.state.repo || '',
+    value: resolveGitHubSlugForRepo(ctx, ctx.state.repo || ''),
     required: true,
   });
   const triggerPRInput = el('input', {
@@ -1510,7 +1531,7 @@ async function refresh(ctx, signal) {
     } else if (sub === 'reviews') {
       const sp = new URLSearchParams();
       sp.set('limit', '50');
-      const effectiveRepo = originState.reviewRepoFilter || ctx.state.repo || '';
+      const effectiveRepo = originState.reviewRepoFilter || resolveGitHubSlugForRepo(ctx, ctx.state.repo || '');
       if (effectiveRepo) sp.set('repo', effectiveRepo);
       if (originState.reviewStatusFilter) sp.set('status', originState.reviewStatusFilter);
       const data = await ctx.api.get(`/api/auto-reviews?${sp.toString()}`, { signal });
