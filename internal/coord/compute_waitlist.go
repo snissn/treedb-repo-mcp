@@ -236,10 +236,14 @@ func waiterSelectorMatches(w ComputeWaiterRecord, explicitHost string, allowHost
 // matching (agent_id, workload, host/tag selector) so wait_if_busy retries do
 // not create duplicate waitlist entries after an offer has already been issued.
 // Caller must hold s.mu.Lock() or s.mu.RLock().
-func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, now time.Time) *ComputeLeaseRecord {
+func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost string, allowHosts, denyHosts, reqTags, reqAnyTags []string, allowCloud bool, now time.Time) *ComputeLeaseRecord {
 	nowUnix := now.Unix()
 	leases := s.loadComputeLeasesLocked(now)
-	var hostsByID map[string]ComputeHostRecord
+	hosts := s.loadComputeHostsLocked()
+	hostsByID := make(map[string]ComputeHostRecord, len(hosts))
+	for _, h := range hosts {
+		hostsByID[h.HostID] = h
+	}
 	for i := range leases {
 		l := leases[i]
 		if l.State != "pending_ack" {
@@ -271,15 +275,14 @@ func (s *Service) findMatchingPendingOfferLocked(agentID, workload, explicitHost
 				continue
 			}
 		}
-		if len(reqTags) > 0 || len(reqAnyTags) > 0 {
-			if hostsByID == nil {
-				hosts := s.loadComputeHostsLocked()
-				hostsByID = make(map[string]ComputeHostRecord, len(hosts))
-				for _, h := range hosts {
-					hostsByID[h.HostID] = h
-				}
+		h, ok := hostsByID[l.HostID]
+		if ok {
+			explicitlyTargetsHost := explicitHost == h.HostID || containsString(allowHosts, h.HostID)
+			if h.Kind == "cloud" && !allowCloud && len(reqTags) == 0 && len(reqAnyTags) == 0 && !explicitlyTargetsHost {
+				continue
 			}
-			h, ok := hostsByID[l.HostID]
+		}
+		if len(reqTags) > 0 || len(reqAnyTags) > 0 {
 			if !ok || !hasAllTags(h.Tags, reqTags) || !hasAnyTag(h.Tags, reqAnyTags) {
 				continue
 			}
@@ -330,7 +333,7 @@ func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, 
 			if !strings.EqualFold(w.AgentID, agentID) || !strings.EqualFold(w.Workload, workload) {
 				continue
 			}
-			if !waiterMatchesHost(w, chosenHost) {
+			if !waiterSelectorMatchesHost(w, chosenHost) {
 				continue
 			}
 			_, _ = s.deleteDoc(s.computeWaiterCol, []byte(w.WaiterID))
@@ -347,7 +350,7 @@ func (s *Service) removeMatchingWaitersForGrantLocked(agentID, workload string, 
 				continue
 			}
 			if l.WaiterMeta != nil {
-				if !waiterMatchesHost(*l.WaiterMeta, chosenHost) {
+				if !waiterSelectorMatchesHost(*l.WaiterMeta, chosenHost) {
 					continue
 				}
 			} else if l.HostID != chosenHost.HostID {

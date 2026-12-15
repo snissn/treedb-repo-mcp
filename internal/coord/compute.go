@@ -488,9 +488,18 @@ func countMatchingTags(hostTags, prefer []string) int {
 	for _, t := range hostTags {
 		set[strings.ToLower(t)] = struct{}{}
 	}
+	seen := make(map[string]struct{}, len(prefer))
 	n := 0
 	for _, p := range prefer {
-		if _, ok := set[strings.ToLower(strings.TrimSpace(p))]; ok {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if _, ok := set[p]; ok {
 			n++
 		}
 	}
@@ -1053,14 +1062,13 @@ func (s *Service) loadComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
 	return leases
 }
 
-func waiterMatchesHost(w ComputeWaiterRecord, h ComputeHostRecord) bool {
-	if !hasAllTags(h.Tags, w.RequireTags) {
+func waiterSelectorMatchesHost(w ComputeWaiterRecord, h ComputeHostRecord) bool {
+	reqTags := normalizeTags(w.RequireTags)
+	reqAnyTags := normalizeTags(w.RequireAnyTags)
+	if !hasAllTags(h.Tags, reqTags) {
 		return false
 	}
-	if !hasAnyTag(h.Tags, w.RequireAnyTags) {
-		return false
-	}
-	if h.MemTotalGB > 0 && w.EstMemGB > 0 && h.MemTotalGB < h.MemReserveGB+w.EstMemGB {
+	if !hasAnyTag(h.Tags, reqAnyTags) {
 		return false
 	}
 	if deny := normalizeHostIDs(w.ExcludeHosts); len(deny) > 0 && containsString(deny, h.HostID) {
@@ -1072,7 +1080,17 @@ func waiterMatchesHost(w ComputeWaiterRecord, h ComputeHostRecord) bool {
 	if allow := normalizeHostIDs(w.HostIDs); len(allow) > 0 {
 		return containsString(allow, h.HostID)
 	}
-	if h.Kind == "cloud" && !w.AllowCloud && len(w.RequireTags) == 0 && len(w.RequireAnyTags) == 0 {
+	if h.Kind == "cloud" && !w.AllowCloud && len(reqTags) == 0 && len(reqAnyTags) == 0 {
+		return false
+	}
+	return true
+}
+
+func waiterMatchesHostForDrain(w ComputeWaiterRecord, h ComputeHostRecord) bool {
+	if !waiterSelectorMatchesHost(w, h) {
+		return false
+	}
+	if h.MemTotalGB > 0 && w.EstMemGB > 0 && h.MemTotalGB < h.MemReserveGB+w.EstMemGB {
 		return false
 	}
 	return true
@@ -1087,7 +1105,7 @@ func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRec
 		if !w.Exclusive {
 			continue
 		}
-		if waiterMatchesHost(w, h) {
+		if waiterMatchesHostForDrain(w, h) {
 			return &w
 		}
 	}
@@ -1438,7 +1456,21 @@ func pickBestCandidate(candidates []ComputeHostStatus, explicitHostID string) *C
 		if !c.Eligible {
 			continue
 		}
-		if best == nil || c.Score < best.Score || (c.Score == best.Score && c.Host.HostID < best.Host.HostID) {
+		if best == nil {
+			best = c
+			continue
+		}
+		// Strictly prefer non-local hosts (LAN/cloud) over local interactive
+		// machines regardless of numeric InteractiveBias or PreferTags.
+		cLocal := c.Host.Kind == "local"
+		bLocal := best.Host.Kind == "local"
+		if cLocal != bLocal {
+			if !cLocal {
+				best = c
+			}
+			continue
+		}
+		if c.Score < best.Score || (c.Score == best.Score && c.Host.HostID < best.Host.HostID) {
 			best = c
 		}
 	}
@@ -1531,7 +1563,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
 	if in.WaitIfBusy {
-		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, in.RequireTags, in.RequireAnyTags, now); existingOffer != nil {
+		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, in.RequireTags, in.RequireAnyTags, in.AllowCloud, now); existingOffer != nil {
 			s.mu.Unlock()
 			return ComputeLeaseResult{
 				Acquired: false,

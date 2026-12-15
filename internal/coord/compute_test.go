@@ -463,7 +463,7 @@ func TestComputeLocalLeastPreferredAndMultiHostSelectors(t *testing.T) {
 	}
 	recBlankAny, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
 		AutoPick:       true,
-		Workload:       "go-build",
+		Workload:       "bench",
 		ExcludeHosts:   []string{"host111", "host171", "host185", "laptop"},
 		RequireAnyTags: []string{" ", "\t"},
 	})
@@ -472,5 +472,45 @@ func TestComputeLocalLeastPreferredAndMultiHostSelectors(t *testing.T) {
 	}
 	if recBlankAny.Recommended != nil {
 		t.Fatalf("expected blank require_any_tags not to unlock cloud host when allow_cloud=false, got %+v", recBlankAny.Recommended)
+	}
+	var ec2Skip string
+	for _, c := range recBlankAny.Candidates {
+		if c.Host.HostID == "ec2-1" {
+			ec2Skip = c.SkipReason
+		}
+	}
+	if !strings.Contains(ec2Skip, "cloud host requires") {
+		t.Fatalf("expected ec2-1 skip_reason to cite cloud guard, got %q", ec2Skip)
+	}
+	// Control: allow_cloud=true with the exact same exclusive workload recommends ec2-1.
+	recCloudCtrl, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick:       true,
+		Workload:       "bench",
+		AllowCloud:     true,
+		ExcludeHosts:   []string{"host111", "host171", "host185", "laptop"},
+		RequireAnyTags: []string{" ", "\t"},
+	})
+	if err != nil || recCloudCtrl.Recommended == nil || recCloudCtrl.Recommended.Host.HostID != "ec2-1" {
+		t.Fatalf("expected allow_cloud=true control to recommend ec2-1, got err=%v rec=%+v", err, recCloudCtrl)
+	}
+
+	// Strict local-last tiering: even if a LAN host has high InteractiveBias (> 5.0)
+	// and caller repeats prefer_tags matching laptop, LAN still strictly beats local laptop.
+	highLanBias := 8.0
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "host185", Kind: "lan", OS: "linux", SSHTarget: "mikers@192.168.0.185",
+		Cores: 12, MemTotalGB: 31, MaxSlots: 2, InteractiveBias: &highLanBias,
+		Tags: []string{"bench", "fast-nvme", "gpu", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recTier, err := svc.RecommendComputeHost(ctx, ComputeAcquireInput{
+		AutoPick:     true,
+		Workload:     "go-build",
+		ExcludeHosts: []string{"host111", "host171"},
+		PreferTags:   []string{"macos", "macos", "macos", "apple-silicon", "interactive"},
+	})
+	if err != nil || recTier.Recommended == nil || recTier.Recommended.Host.HostID != "host185" {
+		t.Fatalf("expected LAN host185 to strictly beat local laptop regardless of bias/prefer_tags, got err=%v rec=%+v", err, recTier)
 	}
 }

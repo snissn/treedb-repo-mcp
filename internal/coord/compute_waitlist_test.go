@@ -1187,4 +1187,42 @@ func TestComputeWaitlistSelectorPreservationAndPendingOfferTagCheck(t *testing.T
 	if err != nil || !gotMac.Acquired || gotMac.Host == nil || gotMac.Host.HostID != "laptop" {
 		t.Fatalf("expected macos request to acquire laptop rather than reusing linux pending offer, got err=%v res=%+v", err, gotMac)
 	}
+
+	// 3. Pending cloud offer created via explicit host_ids=["ec2-1"] must NOT be reused by a
+	//    subsequent unrestricted auto_pick request with allow_cloud=false.
+	exclFalse := false
+	if _, err := svc.RegisterComputeHost(ctx, RegisterComputeHostInput{
+		HostID: "ec2-1", Kind: "cloud", OS: "linux", Cores: 16, MemTotalGB: 32, MaxSlots: 1,
+		ExclusiveOnly: &exclFalse, Tags: []string{"ec2", "linux"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ec2Holder, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "ec2-1", AgentID: "holder-ec2", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !ec2Holder.Acquired {
+		t.Fatalf("holder-ec2 acquire: err=%v res=%+v", err, ec2Holder)
+	}
+	if qEC2, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostIDs: []string{"ec2-1"}, AgentID: "agy-cloud", Workload: "go-build", WaitIfBusy: true,
+	}); err != nil || !qEC2.Queued {
+		t.Fatalf("expected agy-cloud queued on ec2-1, got err=%v res=%+v", err, qEC2)
+	}
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: ec2Holder.Lease.LeaseID, AgentID: "holder-ec2",
+	}); err != nil {
+		t.Fatalf("release holder-ec2: %v", err)
+	}
+	// Release host171 so auto_pick with allow_cloud=false should acquire host171 instead of reusing ec2-1 offer.
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: got171.Lease.LeaseID, AgentID: "agy-a",
+	}); err != nil {
+		t.Fatalf("release host171: %v", err)
+	}
+	noCloudRes, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		AutoPick: true, AllowCloud: false, AgentID: "agy-cloud", Workload: "go-build", WaitIfBusy: true,
+	})
+	if err != nil || !noCloudRes.Acquired || noCloudRes.Host == nil || noCloudRes.Host.HostID != "host171" {
+		t.Fatalf("expected allow_cloud=false auto_pick to acquire host171 rather than reusing ec2-1 pending offer, got err=%v res=%+v", err, noCloudRes)
+	}
 }
