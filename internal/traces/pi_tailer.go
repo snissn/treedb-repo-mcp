@@ -1,0 +1,1619 @@
+package traces
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/buger/jsonparser"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
+	"github.com/tree-db/treedb-repo-mcp/internal/memory"
+)
+
+// PiTailerOptions configures the incremental Pi v3 session JSONL tailer.
+type PiTailerOptions struct {
+	SessionsDir       string
+	Endpoint          string
+	CursorFile        string
+	Host              string
+	BatchSize         int
+	MaxLineBytes      int
+	MaxPayloadBytes   int
+	HTTPClient        *http.Client
+	Logf              func(format string, args ...any)
+	PresenceWarnEvery time.Duration
+}
+
+// piCursor persists incremental byte-offset/inode progress and session metadata
+// for a single Pi v3 session JSONL file. Field names are a strict superset of
+// FileCursor so CursorStore.Load remains forward-compatible with Pi cursor files.
+type piCursor struct {
+	Generation          uint64 `json:"generation,omitempty"`
+	Offset              int64  `json:"offset"`
+	Inode               uint64 `json:"inode,omitempty"`
+	ModTimeNs           int64  `json:"mod_time_ns,omitempty"`
+	Size                int64  `json:"size,omitempty"`
+	LastStepNs          int64  `json:"last_step_ns,omitempty"`
+	SessionID           string `json:"session_id,omitempty"`
+	CWD                 string `json:"cwd,omitempty"`
+	Model               string `json:"model,omitempty"`
+	Provider            string `json:"provider,omitempty"`
+	DisplayName         string `json:"display_name,omitempty"`
+	LatestPromptPreview string `json:"latest_prompt_preview,omitempty"`
+	ActiveRepo          string `json:"active_repo,omitempty"`
+	TokenInputTotal     int64  `json:"token_input_total,omitempty"`
+	TokenOutputTotal    int64  `json:"token_output_total,omitempty"`
+	TokenCacheRead      int64  `json:"token_cache_read,omitempty"`
+}
+
+func (c piCursor) toFileCursor() FileCursor {
+	return FileCursor{
+		Generation:          c.Generation,
+		Offset:              c.Offset,
+		Inode:               c.Inode,
+		ModTimeNs:           c.ModTimeNs,
+		Size:                c.Size,
+		LastStepNs:          c.LastStepNs,
+		DisplayName:         c.DisplayName,
+		LatestPromptPreview: c.LatestPromptPreview,
+		ActiveRepo:          c.ActiveRepo,
+		TokenInputTotal:     c.TokenInputTotal,
+		TokenOutputTotal:    c.TokenOutputTotal,
+		TokenCacheRead:      c.TokenCacheRead,
+	}
+}
+
+func (c *piCursor) applyFileCursor(fc FileCursor) {
+	c.Generation = fc.Generation
+	c.Offset = fc.Offset
+	c.Inode = fc.Inode
+	c.ModTimeNs = fc.ModTimeNs
+	c.Size = fc.Size
+	c.LastStepNs = fc.LastStepNs
+	c.DisplayName = fc.DisplayName
+	c.LatestPromptPreview = fc.LatestPromptPreview
+	c.ActiveRepo = fc.ActiveRepo
+	c.TokenInputTotal = fc.TokenInputTotal
+	c.TokenOutputTotal = fc.TokenOutputTotal
+	c.TokenCacheRead = fc.TokenCacheRead
+}
+
+type piCursorStore struct {
+	path    string
+	mu      sync.RWMutex
+	cursors map[string]piCursor
+}
+
+func newPiCursorStore(path string) *piCursorStore {
+	return &piCursorStore{
+		path:    strings.TrimSpace(path),
+		cursors: make(map[string]piCursor),
+	}
+}
+
+func (cs *piCursorStore) Load() error {
+	if cs == nil || cs.path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(cs.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("traces: read pi cursor file %s: %w", cs.path, err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	loaded := make(map[string]piCursor)
+	var scratch []byte
+	err = jsoncodec.DecodeObject(trimmed, func(key, val []byte, dt jsonparser.ValueType) error {
+		if dt != jsonparser.Object {
+			return nil
+		}
+		var pc piCursor
+		if err := jsoncodec.DecodeObject(val, func(fk, fv []byte, fdt jsonparser.ValueType) error {
+			var fErr error
+			switch string(fk) {
+			case "generation":
+				pc.Generation, fErr = jsoncodec.Uint64(fv, fdt)
+			case "offset":
+				pc.Offset, fErr = jsoncodec.Int64(fv, fdt)
+			case "inode":
+				v, iErr := jsoncodec.Int64(fv, fdt)
+				if iErr == nil && v >= 0 {
+					pc.Inode = uint64(v)
+				}
+				fErr = iErr
+			case "mod_time_ns":
+				pc.ModTimeNs, fErr = jsoncodec.Int64(fv, fdt)
+			case "size":
+				pc.Size, fErr = jsoncodec.Int64(fv, fdt)
+			case "last_step_ns":
+				pc.LastStepNs, fErr = jsoncodec.Int64(fv, fdt)
+			case "session_id":
+				pc.SessionID, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "cwd":
+				pc.CWD, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "model":
+				pc.Model, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "provider":
+				pc.Provider, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "display_name":
+				pc.DisplayName, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "latest_prompt_preview":
+				pc.LatestPromptPreview, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "active_repo":
+				pc.ActiveRepo, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "token_input_total":
+				pc.TokenInputTotal, fErr = jsoncodec.Int64(fv, fdt)
+			case "token_output_total":
+				pc.TokenOutputTotal, fErr = jsoncodec.Int64(fv, fdt)
+			case "token_cache_read":
+				pc.TokenCacheRead, fErr = jsoncodec.Int64(fv, fdt)
+			}
+			return fErr
+		}); err != nil {
+			return err
+		}
+		loaded[string(key)] = pc
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("traces: decode pi cursor file %s: %w", cs.path, err)
+	}
+	cs.mu.Lock()
+	cs.cursors = loaded
+	cs.mu.Unlock()
+	return nil
+}
+
+func (cs *piCursorStore) Save() error {
+	if cs == nil || cs.path == "" {
+		return nil
+	}
+	cs.mu.RLock()
+	snap := make(map[string]piCursor, len(cs.cursors))
+	for k, v := range cs.cursors {
+		snap[k] = v
+	}
+	cs.mu.RUnlock()
+
+	raw, err := jsoncodec.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("traces: marshal pi cursors: %w", err)
+	}
+	raw = append(raw, '\n')
+	dir := filepath.Dir(cs.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("traces: mkdir pi cursor dir %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".trace-tail-pi-cursors-*.tmp")
+	if err != nil {
+		return fmt.Errorf("traces: create temp pi cursor file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("traces: write temp pi cursor file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("traces: close temp pi cursor file: %w", err)
+	}
+	if err := os.Rename(tmpPath, cs.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("traces: rename pi cursor file: %w", err)
+	}
+	return nil
+}
+
+func (cs *piCursorStore) Get(key string) (piCursor, bool) {
+	if cs == nil {
+		return piCursor{}, false
+	}
+	cs.mu.RLock()
+	pc, ok := cs.cursors[key]
+	cs.mu.RUnlock()
+	return pc, ok
+}
+
+func (cs *piCursorStore) Set(key string, pc piCursor) {
+	if cs == nil {
+		return
+	}
+	cs.mu.Lock()
+	cs.cursors[key] = pc
+	cs.mu.Unlock()
+}
+
+// PiTailer incrementally tails Pi v3 session JSONL files under SessionsDir,
+// converts assistant turns and tool calls into redacted OTLP JSON spans posted
+// to POST <endpoint>/v1/traces, and syncs non-fatal presence heartbeats to
+// POST <endpoint>/api/agents/heartbeat.
+type PiTailer struct {
+	sessionsDir       string
+	endpoint          string
+	host              string
+	batchSize         int
+	maxLineBytes      int
+	maxPayloadBytes   int
+	client            *http.Client
+	cursors           *piCursorStore
+	logf              func(format string, args ...any)
+	presenceWarnEvery time.Duration
+
+	warnMu           sync.Mutex
+	lastPresenceWarn time.Time
+
+	repoCacheMu sync.RWMutex
+	repoCache   map[string]string
+}
+
+// NewPiTailer constructs a PiTailer and loads any persisted Pi cursors.
+func NewPiTailer(opts PiTailerOptions) (*PiTailer, error) {
+	sessionsDir := strings.TrimSpace(opts.SessionsDir)
+	if sessionsDir == "" {
+		return nil, errors.New("traces: pi sessions dir is required")
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(opts.Endpoint), "/")
+	if endpoint == "" {
+		endpoint = "http://127.0.0.1:7337"
+	}
+	endpoint = strings.TrimSuffix(endpoint, "/mcp")
+	host := strings.TrimSpace(opts.Host)
+	if host == "" {
+		host, _ = os.Hostname()
+	}
+	batchSize := opts.BatchSize
+	if batchSize <= 0 {
+		batchSize = DefaultTailerBatchSize
+	}
+	maxLine := opts.MaxLineBytes
+	if maxLine <= 0 {
+		maxLine = DefaultTailerMaxLineBytes
+	}
+	maxPayload := opts.MaxPayloadBytes
+	if maxPayload <= 0 {
+		maxPayload = DefaultTailerPayloadCap
+	}
+	hc := opts.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: DefaultTailerHTTPTimeout}
+	}
+	warnEvery := opts.PresenceWarnEvery
+	if warnEvery <= 0 {
+		warnEvery = DefaultTailerPresenceWarnInterval
+	}
+	cs := newPiCursorStore(opts.CursorFile)
+	if err := cs.Load(); err != nil {
+		return nil, err
+	}
+	return &PiTailer{
+		sessionsDir:       sessionsDir,
+		endpoint:          endpoint,
+		host:              host,
+		batchSize:         batchSize,
+		maxLineBytes:      maxLine,
+		maxPayloadBytes:   maxPayload,
+		client:            hc,
+		cursors:           cs,
+		logf:              opts.Logf,
+		presenceWarnEvery: warnEvery,
+		repoCache:         make(map[string]string, 16),
+	}, nil
+}
+
+// Run polls sessionsDir every pollInterval until ctx is canceled.
+func (t *PiTailer) Run(ctx context.Context, pollInterval time.Duration) error {
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
+	if _, err := t.ScanOnce(ctx); err != nil && ctx.Err() == nil {
+		t.logWarn("pi tailer initial scan error: %v", err)
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if _, err := t.ScanOnce(ctx); err != nil && ctx.Err() == nil {
+				t.logWarn("pi tailer scan error: %v", err)
+			}
+		}
+	}
+}
+
+// ScanOnce recursively discovers and incrementally processes all *.jsonl files under sessionsDir.
+func (t *PiTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
+	var total TailerScanStats
+	fi, err := os.Stat(t.sessionsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return total, nil
+		}
+		return total, fmt.Errorf("traces: stat pi sessions dir %s: %w", t.sessionsDir, err)
+	}
+	if !fi.IsDir() {
+		return total, nil
+	}
+
+	var paths []string
+	walkErr := filepath.WalkDir(t.sessionsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.IsDir() {
+			if path != t.sessionsDir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".jsonl") {
+			return nil
+		}
+		paths = append(paths, path)
+		return nil
+	})
+	if walkErr != nil && !errors.Is(walkErr, context.Canceled) && !errors.Is(walkErr, context.DeadlineExceeded) {
+		return total, fmt.Errorf("traces: walk pi sessions dir %s: %w", t.sessionsDir, walkErr)
+	}
+
+	sort.Strings(paths)
+
+	dirtyCursors := false
+	var firstErr error
+	for _, sessionPath := range paths {
+		if ctx.Err() != nil {
+			break
+		}
+		rel, relErr := filepath.Rel(t.sessionsDir, sessionPath)
+		cursorKey := sessionPath
+		if relErr == nil && rel != "" {
+			cursorKey = filepath.ToSlash(rel)
+		}
+		total.FilesScanned++
+
+		cur, _ := t.cursors.Get(cursorKey)
+		fileStats, newCur, changed, err := t.tailOneFile(ctx, sessionPath, cur)
+		total.LinesRead += fileStats.LinesRead
+		total.BytesRead += fileStats.BytesRead
+		total.SpansShipped += fileStats.SpansShipped
+		total.PresenceSent += fileStats.PresenceSent
+		if changed {
+			t.cursors.Set(cursorKey, newCur)
+			dirtyCursors = true
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if dirtyCursors {
+		if saveErr := t.cursors.Save(); saveErr != nil && firstErr == nil {
+			return total, saveErr
+		}
+	}
+	return total, firstErr
+}
+
+type piToolCall struct {
+	ID       string
+	Name     string
+	ArgsJSON string
+}
+
+type piSessionLine struct {
+	Type             string
+	ID               string
+	Timestamp        string
+	CWD              string
+	Provider         string
+	ModelID          string
+	Role             string
+	MessageTimestamp int64
+	Model            string
+	StopReason       string
+	ErrorMessage     string
+	DurationMs       int64
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	ReasoningTokens  int64
+	CostUSD          float64
+	TextContent      string
+	ToolCalls        []piToolCall
+	ToolResultName   string
+}
+
+type piPresenceState struct {
+	SessionID           string
+	CWD                 string
+	DisplayName         string
+	LatestPromptPreview string
+	ActiveRepo          string
+	Model               string
+	Provider            string
+	LastTool            string
+	Status              string
+	InputTokens         int64
+	OutputTokens        int64
+	CacheReadTokens     int64
+}
+
+func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCursor) (TailerScanStats, piCursor, bool, error) {
+	var stats TailerScanStats
+
+	fallbackSessionID := piFallbackSessionID(sessionPath)
+	sessionID := cur.SessionID
+	if sessionID == "" {
+		sessionID = fallbackSessionID
+	}
+
+	pres := piPresenceState{
+		SessionID:           sessionID,
+		CWD:                 cur.CWD,
+		DisplayName:         cur.DisplayName,
+		LatestPromptPreview: cur.LatestPromptPreview,
+		ActiveRepo:          cur.ActiveRepo,
+		Model:               cur.Model,
+		Provider:            cur.Provider,
+		Status:              "working",
+	}
+	var (
+		deltaInput        int64
+		deltaOutput       int64
+		deltaCacheRead    int64
+		sawSessionID      bool
+		sawCWD            bool
+		sawDisplayName    bool
+		sawPromptPreview  bool
+		sawActiveRepo     bool
+		sawModel          bool
+		sawProvider       bool
+		resetForRotation  bool
+		pendingUserPrompt string
+	)
+
+	batch := make([]piOTLPJSONSpan, 0, t.batchSize)
+	prevStepNs := cur.LastStepNs
+	var scratch []byte
+
+	ackedCur := cur
+	ackedChanged := false
+	pendingAckOffset := false
+	var (
+		ackedDeltaInput     int64
+		ackedDeltaOutput    int64
+		ackedDeltaCacheRead int64
+		ackedPrevStepNs     int64
+		ackedPres           piPresenceState
+		ackedRotated        bool
+		ackedSawSessionID   bool
+		ackedSawCWD         bool
+		ackedSawDisplayName bool
+		ackedSawPrompt      bool
+		ackedSawActiveRepo  bool
+		ackedSawModel       bool
+		ackedSawProvider    bool
+	)
+
+	commitAckedMeta := func(base piCursor, offset int64) piCursor {
+		next := base
+		next.Offset = offset
+		next.LastStepNs = ackedPrevStepNs
+		if ackedRotated {
+			next.TokenInputTotal = ackedDeltaInput
+			next.TokenOutputTotal = ackedDeltaOutput
+			next.TokenCacheRead = ackedDeltaCacheRead
+			if ackedSawSessionID {
+				next.SessionID = ackedPres.SessionID
+			} else {
+				next.SessionID = fallbackSessionID
+			}
+			if ackedSawCWD {
+				next.CWD = ackedPres.CWD
+			} else {
+				next.CWD = ""
+			}
+			if ackedSawDisplayName {
+				next.DisplayName = ackedPres.DisplayName
+			} else {
+				next.DisplayName = ""
+			}
+			if ackedSawPrompt {
+				next.LatestPromptPreview = ackedPres.LatestPromptPreview
+			} else {
+				next.LatestPromptPreview = ""
+			}
+			if ackedSawActiveRepo {
+				next.ActiveRepo = ackedPres.ActiveRepo
+			} else {
+				next.ActiveRepo = ""
+			}
+			if ackedSawModel {
+				next.Model = ackedPres.Model
+			} else {
+				next.Model = ""
+			}
+			if ackedSawProvider {
+				next.Provider = ackedPres.Provider
+			} else {
+				next.Provider = ""
+			}
+		} else {
+			next.TokenInputTotal = cur.TokenInputTotal + ackedDeltaInput
+			next.TokenOutputTotal = cur.TokenOutputTotal + ackedDeltaOutput
+			next.TokenCacheRead = cur.TokenCacheRead + ackedDeltaCacheRead
+			next.SessionID = ackedPres.SessionID
+			next.CWD = ackedPres.CWD
+			next.DisplayName = ackedPres.DisplayName
+			next.LatestPromptPreview = ackedPres.LatestPromptPreview
+			next.ActiveRepo = ackedPres.ActiveRepo
+			next.Model = ackedPres.Model
+			next.Provider = ackedPres.Provider
+		}
+		return next
+	}
+
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		sid := pres.SessionID
+		if sid == "" {
+			sid = fallbackSessionID
+		}
+		if err := t.postOTLPTraces(ctx, sid, piAgentID(sid), pres.ActiveRepo, batch); err != nil {
+			return err
+		}
+		stats.SpansShipped += len(batch)
+		batch = batch[:0]
+		ackedDeltaInput = deltaInput
+		ackedDeltaOutput = deltaOutput
+		ackedDeltaCacheRead = deltaCacheRead
+		ackedPrevStepNs = prevStepNs
+		ackedPres = pres
+		ackedRotated = resetForRotation
+		ackedSawSessionID = sawSessionID
+		ackedSawCWD = sawCWD
+		ackedSawDisplayName = sawDisplayName
+		ackedSawPrompt = sawPromptPreview
+		ackedSawActiveRepo = sawActiveRepo
+		ackedSawModel = sawModel
+		ackedSawProvider = sawProvider
+		pendingAckOffset = true
+		return nil
+	}
+
+	generation := cur.Generation
+	scanRes, err := scanCompleteLines(sessionPath, cur.toFileCursor(), t.maxLineBytes, func(nextGeneration uint64) {
+		generation = nextGeneration
+		resetForRotation = true
+		prevStepNs = 0
+		pendingUserPrompt = ""
+		pres.SessionID = fallbackSessionID
+		pres.CWD = ""
+		pres.DisplayName = ""
+		pres.LatestPromptPreview = ""
+		pres.ActiveRepo = ""
+		pres.Model = ""
+		pres.Provider = ""
+		pres.LastTool = ""
+	}, func(lineOffset int64, line []byte) error {
+		if pendingAckOffset {
+			ackedCur = commitAckedMeta(ackedCur, lineOffset)
+			ackedChanged = true
+			pendingAckOffset = false
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return nil
+		}
+		parsed, ok := parsePiSessionLine(trimmed, &scratch)
+		if !ok {
+			return nil
+		}
+
+		lineTsNs := parseAGYTimestampNs(parsed.Timestamp)
+
+		switch parsed.Type {
+		case "session":
+			if id := strings.TrimSpace(parsed.ID); id != "" {
+				pres.SessionID = id
+				sawSessionID = true
+			}
+			if cwd := strings.TrimSpace(parsed.CWD); cwd != "" {
+				pres.CWD = cwd
+				sawCWD = true
+				if repo := t.deriveActiveRepo(cwd); repo != "" {
+					pres.ActiveRepo = repo
+					sawActiveRepo = true
+				}
+			}
+			if lineTsNs > 0 {
+				prevStepNs = lineTsNs
+			}
+			return nil
+
+		case "model_change":
+			if m := strings.TrimSpace(parsed.ModelID); m != "" {
+				pres.Model = m
+				sawModel = true
+			}
+			if p := strings.TrimSpace(parsed.Provider); p != "" {
+				pres.Provider = p
+				sawProvider = true
+			}
+			if lineTsNs > 0 {
+				prevStepNs = lineTsNs
+			}
+			return nil
+
+		case "message":
+			switch strings.ToLower(strings.TrimSpace(parsed.Role)) {
+			case "user":
+				if text := strings.TrimSpace(parsed.TextContent); text != "" {
+					preview := redactAndClip(text, 160)
+					pres.LatestPromptPreview = preview
+					sawPromptPreview = true
+					if pres.DisplayName == "" {
+						pres.DisplayName = redactAndClip(text, 60)
+						sawDisplayName = true
+					}
+					pendingUserPrompt = text
+				}
+				if lineTsNs > 0 {
+					prevStepNs = lineTsNs
+				}
+				return nil
+
+			case "toolresult":
+				if parsed.ToolResultName != "" {
+					pres.LastTool = parsed.ToolResultName
+				}
+				if lineTsNs > 0 {
+					prevStepNs = lineTsNs
+				}
+				return nil
+
+			case "assistant":
+				sid := pres.SessionID
+				if sid == "" {
+					sid = fallbackSessionID
+					pres.SessionID = sid
+				}
+
+				model := strings.TrimSpace(parsed.Model)
+				if model != "" {
+					pres.Model = model
+					sawModel = true
+				} else {
+					model = pres.Model
+				}
+				provider := strings.TrimSpace(parsed.Provider)
+				if provider != "" {
+					pres.Provider = provider
+					sawProvider = true
+				} else {
+					provider = pres.Provider
+				}
+
+				if strings.EqualFold(parsed.StopReason, "error") || parsed.ErrorMessage != "" {
+					pres.Status = "failed"
+				} else {
+					pres.Status = "working"
+				}
+
+				deltaInput += parsed.InputTokens
+				deltaOutput += parsed.OutputTokens
+				deltaCacheRead += parsed.CacheReadTokens
+
+				startNs, durMs := computePiSpanTiming(parsed.MessageTimestamp, lineTsNs, parsed.DurationMs, prevStepNs)
+				if startNs <= 0 {
+					startNs = time.Now().UTC().UnixNano()
+				}
+				endNs := startNs + durMs*int64(time.Millisecond)
+				if endNs > prevStepNs {
+					prevStepNs = endNs
+				} else if startNs > prevStepNs {
+					prevStepNs = startNs
+				}
+
+				spans := t.buildSpansFromAssistant(sid, deriveTraceID(sid), generation, lineOffset, startNs, durMs, model, provider, pendingUserPrompt, parsed)
+				pendingUserPrompt = ""
+				for _, tc := range parsed.ToolCalls {
+					if tc.Name != "" {
+						pres.LastTool = tc.Name
+					}
+				}
+				batch = append(batch, spans...)
+				if len(batch) >= t.batchSize {
+					return flushBatch()
+				}
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if ackedChanged {
+			ackedCur.Generation = scanRes.Cursor.Generation
+			ackedCur.Inode = scanRes.Cursor.Inode
+			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
+			ackedCur.Size = scanRes.Cursor.Size
+			return stats, ackedCur, true, err
+		}
+		return stats, cur, false, err
+	}
+	if err := flushBatch(); err != nil {
+		if pendingAckOffset {
+			var base piCursor
+			base.applyFileCursor(scanRes.Cursor)
+			ackedCur = commitAckedMeta(base, scanRes.Cursor.Offset)
+			ackedChanged = true
+		}
+		if ackedChanged {
+			ackedCur.Generation = scanRes.Cursor.Generation
+			ackedCur.Inode = scanRes.Cursor.Inode
+			ackedCur.ModTimeNs = scanRes.Cursor.ModTimeNs
+			ackedCur.Size = scanRes.Cursor.Size
+			return stats, ackedCur, true, err
+		}
+		return stats, cur, false, err
+	}
+
+	if scanRes.Rotated {
+		pres.InputTokens = deltaInput
+		pres.OutputTokens = deltaOutput
+		pres.CacheReadTokens = deltaCacheRead
+		if !sawSessionID {
+			pres.SessionID = fallbackSessionID
+		}
+		if !sawCWD {
+			pres.CWD = ""
+		}
+		if !sawDisplayName {
+			pres.DisplayName = ""
+		}
+		if !sawPromptPreview {
+			pres.LatestPromptPreview = ""
+		}
+		if !sawActiveRepo {
+			pres.ActiveRepo = ""
+		}
+		if !sawModel {
+			pres.Model = ""
+		}
+		if !sawProvider {
+			pres.Provider = ""
+		}
+	} else {
+		pres.InputTokens = cur.TokenInputTotal + deltaInput
+		pres.OutputTokens = cur.TokenOutputTotal + deltaOutput
+		pres.CacheReadTokens = cur.TokenCacheRead + deltaCacheRead
+	}
+
+	stats.LinesRead = scanRes.LinesRead
+	stats.BytesRead = scanRes.BytesRead
+	var newCur piCursor
+	newCur.applyFileCursor(scanRes.Cursor)
+	newCur.LastStepNs = prevStepNs
+	newCur.SessionID = pres.SessionID
+	newCur.CWD = pres.CWD
+	newCur.Model = pres.Model
+	newCur.Provider = pres.Provider
+	newCur.DisplayName = pres.DisplayName
+	newCur.LatestPromptPreview = pres.LatestPromptPreview
+	newCur.ActiveRepo = pres.ActiveRepo
+	newCur.TokenInputTotal = pres.InputTokens
+	newCur.TokenOutputTotal = pres.OutputTokens
+	newCur.TokenCacheRead = pres.CacheReadTokens
+
+	changed := scanRes.LinesRead > 0 || scanRes.BytesRead > 0 || scanRes.Rotated || newCur.Offset != cur.Offset || newCur.Inode != cur.Inode
+	if scanRes.LinesRead > 0 && pres.SessionID != "" {
+		agentID := piAgentID(pres.SessionID)
+		if pres.DisplayName == "" {
+			pres.DisplayName = agentID
+		}
+		if err := t.postPresenceHeartbeat(ctx, pres.SessionID, agentID, pres); err != nil {
+			t.logPresenceWarn("non-fatal pi presence heartbeat error (%s): %v", pres.SessionID, err)
+		} else {
+			stats.PresenceSent++
+		}
+	}
+	return stats, newCur, changed, nil
+}
+
+func computePiSpanTiming(msgTs, lineTsNs, durationMs, prevStepNs int64) (startNs, durMs int64) {
+	durMs = durationMs
+	var msgStartNs int64
+	if msgTs > 0 {
+		if msgTs >= 1_000_000_000_000 {
+			msgStartNs = msgTs * int64(time.Millisecond)
+		} else {
+			msgStartNs = msgTs * int64(time.Second)
+		}
+	}
+	switch {
+	case msgStartNs > 0:
+		startNs = msgStartNs
+		if durMs <= 0 && lineTsNs > msgStartNs {
+			deltaMs := (lineTsNs - msgStartNs) / int64(time.Millisecond)
+			if deltaMs > 0 && deltaMs < int64((30*time.Minute)/time.Millisecond) {
+				durMs = deltaMs
+			}
+		}
+	case lineTsNs > 0:
+		startNs = lineTsNs
+		if durMs > 0 {
+			// lineTsNs is logged when the assistant message completes; back-date start by durMs
+			// while keeping durationMs exact.
+			if candidate := lineTsNs - durMs*int64(time.Millisecond); candidate > 0 {
+				startNs = candidate
+			}
+		} else if prevStepNs > 0 && lineTsNs > prevStepNs {
+			deltaMs := (lineTsNs - prevStepNs) / int64(time.Millisecond)
+			if deltaMs > 0 && deltaMs < int64((30*time.Minute)/time.Millisecond) {
+				durMs = deltaMs
+			}
+		}
+	default:
+		startNs = time.Now().UTC().UnixNano()
+	}
+	if durMs < 0 {
+		durMs = 0
+	}
+	return startNs, durMs
+}
+
+func (t *PiTailer) buildSpansFromAssistant(
+	sessionID, traceID string,
+	generation uint64,
+	lineOffset, startNs, durMs int64,
+	model, provider, userPrompt string,
+	line piSessionLine,
+) []piOTLPJSONSpan {
+	endNs := startNs + durMs*int64(time.Millisecond)
+	if endNs < startNs {
+		endNs = startNs
+	}
+
+	parentSpanID := deriveSpanID(sessionID, generation, 0, lineOffset, -1)
+
+	attrs := make([]piOTLPJSONKV, 0, 14)
+	attrs = append(attrs,
+		piOTLPStrAttr("gen_ai.operation.name", "chat"),
+		piOTLPStrAttr("gen_ai.conversation.id", sessionID),
+	)
+	if line.ID != "" {
+		attrs = append(attrs, piOTLPStrAttr("pi.entry_id", line.ID))
+	}
+	if line.StopReason != "" {
+		attrs = append(attrs, piOTLPStrAttr("pi.stop_reason", line.StopReason))
+	}
+	if provider != "" {
+		attrs = append(attrs, piOTLPStrAttr("gen_ai.provider.name", provider))
+	}
+	if model != "" {
+		attrs = append(attrs, piOTLPStrAttr("gen_ai.request.model", model))
+	}
+	if line.InputTokens > 0 {
+		attrs = append(attrs, piOTLPIntAttr("gen_ai.usage.input_tokens", line.InputTokens))
+	}
+	if line.OutputTokens > 0 {
+		attrs = append(attrs, piOTLPIntAttr("gen_ai.usage.output_tokens", line.OutputTokens))
+	}
+	if line.CacheReadTokens > 0 {
+		attrs = append(attrs, piOTLPIntAttr("gen_ai.usage.cache_read.input_tokens", line.CacheReadTokens))
+	}
+	if line.CacheWriteTokens > 0 {
+		attrs = append(attrs, piOTLPIntAttr("gen_ai.usage.cache_creation.input_tokens", line.CacheWriteTokens))
+	}
+	if line.ReasoningTokens > 0 {
+		attrs = append(attrs, piOTLPIntAttr("gen_ai.usage.reasoning_tokens", line.ReasoningTokens))
+	}
+	if line.CostUSD > 0 && !math.IsNaN(line.CostUSD) && !math.IsInf(line.CostUSD, 0) {
+		attrs = append(attrs, piOTLPFloatAttr("gen_ai.cost.usd", line.CostUSD))
+	}
+	if promptRedacted := t.redactPayload(userPrompt); promptRedacted != "" {
+		attrs = append(attrs, piOTLPStrAttr("gen_ai.prompt", promptRedacted))
+	}
+	if completionRedacted := t.redactPayload(line.TextContent); completionRedacted != "" {
+		attrs = append(attrs, piOTLPStrAttr("gen_ai.completion", completionRedacted))
+	}
+
+	status := otlpJSONStatus{Code: 1}
+	if strings.EqualFold(line.StopReason, "error") || strings.EqualFold(line.StopReason, "aborted") || line.ErrorMessage != "" {
+		status.Code = 2
+		status.Message = t.redactPayload(line.ErrorMessage)
+		if status.Message == "" {
+			if line.StopReason != "" {
+				status.Message = line.StopReason
+			} else {
+				status.Message = "assistant error"
+			}
+		}
+	}
+
+	spans := make([]piOTLPJSONSpan, 0, 1+len(line.ToolCalls))
+	spans = append(spans, piOTLPJSONSpan{
+		TraceID:           traceID,
+		SpanID:            parentSpanID,
+		Name:              "chat",
+		StartTimeUnixNano: strconv.FormatInt(startNs, 10),
+		EndTimeUnixNano:   strconv.FormatInt(endNs, 10),
+		Attributes:        attrs,
+		Status:            status,
+	})
+
+	for idx, tc := range line.ToolCalls {
+		toolName := strings.TrimSpace(tc.Name)
+		if toolName == "" {
+			continue
+		}
+		toolSpanID := deriveSpanID(sessionID, generation, 0, lineOffset, idx)
+		tAttrs := []piOTLPJSONKV{
+			piOTLPStrAttr("gen_ai.operation.name", "execute_tool"),
+			piOTLPStrAttr("gen_ai.tool.name", toolName),
+			piOTLPStrAttr("gen_ai.conversation.id", sessionID),
+		}
+		if tc.ID != "" {
+			tAttrs = append(tAttrs, piOTLPStrAttr("pi.tool_call_id", tc.ID))
+		}
+		if tc.ArgsJSON != "" {
+			tAttrs = append(tAttrs, piOTLPStrAttr("gen_ai.tool.call.arguments", t.redactPayload(tc.ArgsJSON)))
+		}
+		spans = append(spans, piOTLPJSONSpan{
+			TraceID:           traceID,
+			SpanID:            toolSpanID,
+			ParentSpanID:      parentSpanID,
+			Name:              "execute_tool " + toolName,
+			StartTimeUnixNano: strconv.FormatInt(startNs, 10),
+			EndTimeUnixNano:   strconv.FormatInt(startNs, 10),
+			Attributes:        tAttrs,
+			Status:            otlpJSONStatus{Code: 1},
+		})
+	}
+	return spans
+}
+
+func (t *PiTailer) redactPayload(s string) string {
+	if s == "" {
+		return ""
+	}
+	cleaned, _ := memory.RedactSecrets(s)
+	if len(cleaned) > t.maxPayloadBytes {
+		cleaned = truncateUTF8Bytes(cleaned, t.maxPayloadBytes)
+	}
+	return cleaned
+}
+
+type piOTLPJSONExportRequest struct {
+	ResourceSpans []piOTLPJSONResourceSpans `json:"resourceSpans"`
+}
+
+type piOTLPJSONResourceSpans struct {
+	Resource   piOTLPJSONResource     `json:"resource"`
+	ScopeSpans []piOTLPJSONScopeSpans `json:"scopeSpans"`
+}
+
+type piOTLPJSONResource struct {
+	Attributes []piOTLPJSONKV `json:"attributes"`
+}
+
+type piOTLPJSONScopeSpans struct {
+	Spans []piOTLPJSONSpan `json:"spans"`
+}
+
+type piOTLPJSONSpan struct {
+	TraceID           string         `json:"traceId"`
+	SpanID            string         `json:"spanId"`
+	ParentSpanID      string         `json:"parentSpanId,omitempty"`
+	Name              string         `json:"name"`
+	StartTimeUnixNano string         `json:"startTimeUnixNano"`
+	EndTimeUnixNano   string         `json:"endTimeUnixNano"`
+	Attributes        []piOTLPJSONKV `json:"attributes,omitempty"`
+	Status            otlpJSONStatus `json:"status"`
+}
+
+type piOTLPJSONKV struct {
+	Key   string         `json:"key"`
+	Value piOTLPJSONAttr `json:"value"`
+}
+
+type piOTLPJSONAttr struct {
+	StringValue *string  `json:"stringValue,omitempty"`
+	IntValue    *string  `json:"intValue,omitempty"`
+	DoubleValue *float64 `json:"doubleValue,omitempty"`
+}
+
+func piOTLPStrAttr(k, v string) piOTLPJSONKV {
+	val := v
+	return piOTLPJSONKV{Key: k, Value: piOTLPJSONAttr{StringValue: &val}}
+}
+
+func piOTLPIntAttr(k string, v int64) piOTLPJSONKV {
+	s := strconv.FormatInt(v, 10)
+	return piOTLPJSONKV{Key: k, Value: piOTLPJSONAttr{IntValue: &s}}
+}
+
+func piOTLPFloatAttr(k string, v float64) piOTLPJSONKV {
+	val := v
+	return piOTLPJSONKV{Key: k, Value: piOTLPJSONAttr{DoubleValue: &val}}
+}
+
+func (t *PiTailer) postOTLPTraces(ctx context.Context, sessionID, agentID, activeRepo string, spans []piOTLPJSONSpan) error {
+	resAttrs := []piOTLPJSONKV{
+		piOTLPStrAttr("service.name", "pi"),
+		piOTLPStrAttr("treedb.client", "pi"),
+		piOTLPStrAttr("treedb.session_id", sessionID),
+		piOTLPStrAttr("treedb.agent_id", agentID),
+	}
+	if t.host != "" {
+		resAttrs = append(resAttrs, piOTLPStrAttr("host.name", t.host))
+	}
+	if activeRepo != "" {
+		resAttrs = append(resAttrs, piOTLPStrAttr("treedb.repo", activeRepo))
+	}
+
+	payload := piOTLPJSONExportRequest{
+		ResourceSpans: []piOTLPJSONResourceSpans{
+			{
+				Resource:   piOTLPJSONResource{Attributes: resAttrs},
+				ScopeSpans: []piOTLPJSONScopeSpans{{Spans: spans}},
+			},
+		},
+	}
+	raw, err := jsoncodec.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("traces: marshal pi OTLP payload: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint+"/v1/traces", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("traces: POST %s/v1/traces: %w", t.endpoint, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("traces: POST %s/v1/traces returned HTTP %d", t.endpoint, resp.StatusCode)
+	}
+	return nil
+}
+
+func (t *PiTailer) postPresenceHeartbeat(ctx context.Context, sessionID, agentID string, pres piPresenceState) error {
+	payload := agyPresenceHeartbeatPayload{
+		AgentID:             agentID,
+		SessionID:           sessionID,
+		Host:                t.host,
+		Client:              "pi",
+		Model:               pres.Model,
+		Repo:                pres.ActiveRepo,
+		Status:              pres.Status,
+		LastTool:            pres.LastTool,
+		TokenInputTotal:     pres.InputTokens + pres.CacheReadTokens,
+		TokenCacheRead:      pres.CacheReadTokens,
+		TokenOutputTotal:    pres.OutputTokens,
+		DisplayName:         pres.DisplayName,
+		LatestPromptPreview: pres.LatestPromptPreview,
+		ActiveRepo:          pres.ActiveRepo,
+		ResumeCommand:       "pi --session " + sessionID,
+	}
+	raw, err := jsoncodec.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint+"/api/agents/heartbeat", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (t *PiTailer) logWarn(format string, args ...any) {
+	if t.logf != nil {
+		t.logf(format, args...)
+	}
+}
+
+func (t *PiTailer) logPresenceWarn(format string, args ...any) {
+	if t.logf == nil {
+		return
+	}
+	now := time.Now()
+	t.warnMu.Lock()
+	shouldLog := t.lastPresenceWarn.IsZero() || now.Sub(t.lastPresenceWarn) >= t.presenceWarnEvery
+	if shouldLog {
+		t.lastPresenceWarn = now
+	}
+	t.warnMu.Unlock()
+	if shouldLog {
+		t.logf(format, args...)
+	}
+}
+
+func parsePiSessionLine(raw []byte, scratch *[]byte) (piSessionLine, bool) {
+	var out piSessionLine
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "type":
+			out.Type, fErr = jsoncodec.String(val, dt, scratch)
+		case "id":
+			out.ID, fErr = jsoncodec.String(val, dt, scratch)
+		case "timestamp":
+			switch dt {
+			case jsonparser.String:
+				out.Timestamp, fErr = jsoncodec.String(val, dt, scratch)
+			case jsonparser.Number:
+				out.MessageTimestamp, fErr = parsePiInt64Flex(val, dt)
+			}
+		case "cwd":
+			out.CWD, fErr = jsoncodec.String(val, dt, scratch)
+		case "provider":
+			out.Provider, fErr = jsoncodec.String(val, dt, scratch)
+		case "modelId":
+			out.ModelID, fErr = jsoncodec.String(val, dt, scratch)
+		case "message":
+			if dt == jsonparser.Object {
+				fErr = parsePiMessageObject(val, &out, scratch)
+			}
+		}
+		return fErr
+	})
+	if err != nil {
+		return piSessionLine{}, false
+	}
+	switch out.Type {
+	case "session", "model_change", "message":
+		return out, true
+	default:
+		return piSessionLine{}, false
+	}
+}
+
+func parsePiMessageObject(raw []byte, out *piSessionLine, scratch *[]byte) error {
+	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "role":
+			out.Role, fErr = jsoncodec.String(val, dt, scratch)
+		case "model":
+			out.Model, fErr = jsoncodec.String(val, dt, scratch)
+		case "provider":
+			out.Provider, fErr = jsoncodec.String(val, dt, scratch)
+		case "stopReason":
+			out.StopReason, fErr = jsoncodec.String(val, dt, scratch)
+		case "errorMessage":
+			out.ErrorMessage, fErr = jsoncodec.String(val, dt, scratch)
+		case "error":
+			if out.ErrorMessage == "" && dt == jsonparser.String {
+				out.ErrorMessage, fErr = jsoncodec.String(val, dt, scratch)
+			}
+		case "toolName":
+			out.ToolResultName, fErr = jsoncodec.String(val, dt, scratch)
+		case "durationMs":
+			out.DurationMs, fErr = parsePiInt64Flex(val, dt)
+		case "timestamp":
+			switch dt {
+			case jsonparser.Number:
+				out.MessageTimestamp, fErr = parsePiInt64Flex(val, dt)
+			case jsonparser.String:
+				if out.Timestamp == "" {
+					out.Timestamp, fErr = jsoncodec.String(val, dt, scratch)
+				}
+			}
+		case "usage":
+			if dt == jsonparser.Object {
+				fErr = parsePiUsageObject(val, out)
+			}
+		case "content":
+			switch dt {
+			case jsonparser.String:
+				out.TextContent, fErr = jsoncodec.String(val, dt, scratch)
+			case jsonparser.Array:
+				fErr = parsePiContentArray(val, out, scratch)
+			}
+		}
+		return fErr
+	})
+}
+
+func parsePiUsageObject(raw []byte, out *piSessionLine) error {
+	return jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		var fErr error
+		switch string(key) {
+		case "input":
+			out.InputTokens, fErr = parsePiInt64Flex(val, dt)
+		case "output":
+			out.OutputTokens, fErr = parsePiInt64Flex(val, dt)
+		case "cacheRead":
+			out.CacheReadTokens, fErr = parsePiInt64Flex(val, dt)
+		case "cacheWrite":
+			out.CacheWriteTokens, fErr = parsePiInt64Flex(val, dt)
+		case "reasoning":
+			out.ReasoningTokens, fErr = parsePiInt64Flex(val, dt)
+		case "cost":
+			switch dt {
+			case jsonparser.Number:
+				out.CostUSD, fErr = jsoncodec.Float64(val, dt)
+			case jsonparser.Object:
+				out.CostUSD, fErr = parsePiCostObject(val)
+			}
+		}
+		return fErr
+	})
+}
+
+func parsePiCostObject(raw []byte) (float64, error) {
+	var total float64
+	var partsSum float64
+	err := jsoncodec.DecodeObject(raw, func(key, val []byte, dt jsonparser.ValueType) error {
+		if dt != jsonparser.Number {
+			return nil
+		}
+		v, err := jsoncodec.Float64(val, dt)
+		if err != nil {
+			return err
+		}
+		switch string(key) {
+		case "total":
+			total = v
+		case "input", "output", "cacheRead", "cacheWrite":
+			partsSum += v
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if total > 0 {
+		return total, nil
+	}
+	return partsSum, nil
+}
+
+func parsePiContentArray(raw []byte, out *piSessionLine, scratch *[]byte) error {
+	var textParts []string
+	err := jsoncodec.DecodeArray(raw, func(elem []byte, edt jsonparser.ValueType) error {
+		if edt == jsonparser.String {
+			s, sErr := jsoncodec.String(elem, edt, scratch)
+			if sErr != nil {
+				return sErr
+			}
+			if s != "" {
+				textParts = append(textParts, s)
+			}
+			return nil
+		}
+		if edt != jsonparser.Object {
+			return nil
+		}
+		var (
+			itemType string
+			text     string
+			id       string
+			name     string
+			argsJSON string
+		)
+		if err := jsoncodec.DecodeObject(elem, func(k, v []byte, dt jsonparser.ValueType) error {
+			var fErr error
+			switch string(k) {
+			case "type":
+				itemType, fErr = jsoncodec.String(v, dt, scratch)
+			case "text":
+				text, fErr = jsoncodec.String(v, dt, scratch)
+			case "id":
+				id, fErr = jsoncodec.String(v, dt, scratch)
+			case "name":
+				name, fErr = jsoncodec.String(v, dt, scratch)
+			case "arguments", "args":
+				if dt == jsonparser.String {
+					argsJSON, fErr = jsoncodec.String(v, dt, scratch)
+				} else if dt != jsonparser.Null {
+					argsJSON = string(jsoncodec.RawValue(v, dt))
+				}
+			}
+			return fErr
+		}); err != nil {
+			return err
+		}
+		switch itemType {
+		case "toolCall":
+			if name != "" {
+				out.ToolCalls = append(out.ToolCalls, piToolCall{
+					ID:       id,
+					Name:     name,
+					ArgsJSON: argsJSON,
+				})
+			}
+		case "text", "":
+			if text != "" {
+				textParts = append(textParts, text)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(textParts) > 0 {
+		out.TextContent = strings.Join(textParts, "\n")
+	}
+	return nil
+}
+
+func parsePiInt64Flex(val []byte, dt jsonparser.ValueType) (int64, error) {
+	switch dt {
+	case jsonparser.Null:
+		return 0, nil
+	case jsonparser.Number:
+		if v, err := jsoncodec.Int64(val, dt); err == nil {
+			return v, nil
+		}
+		f, err := jsoncodec.Float64(val, dt)
+		if err != nil {
+			return 0, err
+		}
+		return int64(f), nil
+	default:
+		return 0, nil
+	}
+}
+
+func piAgentID(sessionID string) string {
+	short := strings.TrimSpace(sessionID)
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	if short == "" {
+		return "pi-session"
+	}
+	return "pi-" + short
+}
+
+func piFallbackSessionID(sessionPath string) string {
+	base := filepath.Base(sessionPath)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if idx := strings.LastIndexByte(stem, '_'); idx >= 0 && idx+1 < len(stem) {
+		return stem[idx+1:]
+	}
+	return stem
+}
+
+func (t *PiTailer) deriveActiveRepo(cwd string) string {
+	clean := filepath.Clean(strings.TrimSpace(cwd))
+	if clean == "" || clean == "." || clean == "/" {
+		return ""
+	}
+	t.repoCacheMu.RLock()
+	if cached, ok := t.repoCache[clean]; ok {
+		t.repoCacheMu.RUnlock()
+		return cached
+	}
+	t.repoCacheMu.RUnlock()
+
+	repo := derivePiActiveRepo(clean)
+
+	t.repoCacheMu.Lock()
+	if len(t.repoCache) >= 256 {
+		clear(t.repoCache)
+	}
+	t.repoCache[clean] = repo
+	t.repoCacheMu.Unlock()
+	return repo
+}
+
+// derivePiActiveRepo resolves an "owner/repo" slug (or fallback repo directory
+// name) from a Pi session's cwd by checking local git origin config first
+// (supporting both regular checkouts and git worktrees) and falling back to
+// path heuristics when cwd is not present on disk.
+func derivePiActiveRepo(cwd string) string {
+	clean := filepath.Clean(strings.TrimSpace(cwd))
+	if clean == "" || clean == "." || clean == "/" {
+		return ""
+	}
+
+	// 1. Walk up looking for .git directory or worktree pointer file.
+	dir := clean
+	for depth := 0; depth < 16; depth++ {
+		gitPath := filepath.Join(dir, ".git")
+		if fi, err := os.Stat(gitPath); err == nil {
+			if remoteURL := readGitOriginURL(dir, gitPath, fi.IsDir()); remoteURL != "" {
+				if slug := parseGitHubSlugFromRemoteURL(remoteURL); slug != "" {
+					return slug
+				}
+			}
+			base := filepath.Base(dir)
+			if base != "" && base != "." && base != "/" {
+				return base
+			}
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+
+	// 2. Fallback path heuristic when cwd is unavailable on disk or not a git checkout.
+	slashed := filepath.ToSlash(clean)
+	parts := strings.Split(strings.Trim(slashed, "/"), "/")
+	if len(parts) == 0 {
+		return ""
+	}
+	// Bare home directories like /Users/<user>, /home/<user>, /root are not repos.
+	if len(parts) == 1 && parts[0] == "root" {
+		return ""
+	}
+	if len(parts) == 2 && (parts[0] == "Users" || parts[0] == "home") {
+		return ""
+	}
+	for i, seg := range parts {
+		switch seg {
+		case "dev", "repos", "github.com", "gitlab.com":
+			rem := len(parts) - (i + 1)
+			if rem >= 2 && parts[i+1] != "" && parts[i+2] != "" && !strings.HasPrefix(parts[i+1], ".") {
+				return parts[i+1] + "/" + parts[i+2]
+			}
+			if rem == 1 && parts[i+1] != "" && !strings.HasPrefix(parts[i+1], ".") {
+				return parts[i+1]
+			}
+		}
+	}
+	last := parts[len(parts)-1]
+	if last == "" || strings.HasPrefix(last, ".") {
+		return ""
+	}
+	return last
+}
+
+func readGitOriginURL(repoDir, gitPath string, isDir bool) string {
+	var configPaths []string
+	if isDir {
+		configPaths = append(configPaths, filepath.Join(gitPath, "config"))
+	} else {
+		raw, err := os.ReadFile(gitPath)
+		if err != nil {
+			return ""
+		}
+		line := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(line, "gitdir:") {
+			return ""
+		}
+		gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+		if gitDir == "" {
+			return ""
+		}
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(repoDir, gitDir)
+		}
+		configPaths = append(configPaths, filepath.Join(gitDir, "config"))
+		if commonRaw, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+			common := strings.TrimSpace(string(commonRaw))
+			if common != "" {
+				if !filepath.IsAbs(common) {
+					common = filepath.Join(gitDir, common)
+				}
+				configPaths = append(configPaths, filepath.Join(common, "config"))
+			}
+		}
+	}
+	for _, cfgPath := range configPaths {
+		if u := parseOriginURLFromGitConfig(cfgPath); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
+func parseOriginURLFromGitConfig(cfgPath string) string {
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return ""
+	}
+	inOrigin := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			inOrigin = strings.EqualFold(inner, `remote "origin"`)
+			continue
+		}
+		if !inOrigin {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "url") {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func parseGitHubSlugFromRemoteURL(remoteURL string) string {
+	trimmed := strings.TrimSpace(remoteURL)
+	if trimmed == "" {
+		return ""
+	}
+	// SCP-like SSH syntax: git@github.com:owner/repo(.git)
+	if !strings.Contains(trimmed, "://") {
+		if at := strings.IndexByte(trimmed, '@'); at >= 0 {
+			rest := trimmed[at+1:]
+			if colon := strings.IndexByte(rest, ':'); colon >= 0 && colon+1 < len(rest) {
+				pathPart := strings.Trim(rest[colon+1:], "/")
+				pathPart = strings.TrimSuffix(pathPart, ".git")
+				segs := strings.Split(pathPart, "/")
+				if len(segs) >= 2 && segs[0] != "" && segs[1] != "" {
+					return segs[0] + "/" + segs[1]
+				}
+			}
+		}
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "ssh", "git":
+	default:
+		return ""
+	}
+	pathPart := strings.Trim(u.Path, "/")
+	pathPart = strings.TrimSuffix(pathPart, ".git")
+	segs := strings.Split(pathPart, "/")
+	if len(segs) >= 2 && segs[0] != "" && segs[1] != "" {
+		return segs[0] + "/" + segs[1]
+	}
+	return ""
+}
