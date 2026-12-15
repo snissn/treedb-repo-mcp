@@ -348,15 +348,19 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 		}
 		const mountedPageLimit = 200
 		const mountedMaxPages = 10
-		openOpts := search.GitHubOpenOptions{
-			Scope: "prs",
-			State: "open",
-			Limit: mountedPageLimit,
-		}
+		baseUpdatedAfter := ""
 		if !skipBefore.IsZero() {
-			openOpts.UpdatedAfter = skipBefore.UTC().Format(time.RFC3339)
+			baseUpdatedAfter = skipBefore.UTC().Format(time.RFC3339)
+		}
+		openOpts := search.GitHubOpenOptions{
+			Scope:        "prs",
+			State:        "open",
+			UpdatedAfter: baseUpdatedAfter,
+			Limit:        mountedPageLimit,
 		}
 		seenMountedPR := make(map[int]struct{})
+		inTiedSecond := false
+		var tiedTimestamp time.Time
 		for page := 0; page < mountedMaxPages; page++ {
 			if ctx.Err() != nil {
 				return submitted
@@ -412,6 +416,21 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 					submitted++
 				}
 			}
+			if inTiedSecond {
+				if len(resp.Items) == mountedPageLimit && newItems > 0 && minNumber > 1 {
+					openOpts.NumberMax = minNumber - 1
+					continue
+				}
+				// Finished exhausting tiedTimestamp; clear NumberMax before scanning older timestamps.
+				inTiedSecond = false
+				openOpts.UpdatedAfter = baseUpdatedAfter
+				openOpts.UpdatedBefore = tiedTimestamp.UTC().Add(-time.Second).Format(time.RFC3339)
+				openOpts.NumberMax = 0
+				if !skipBefore.IsZero() && tiedTimestamp.UTC().Add(-time.Second).Before(skipBefore.UTC()) {
+					break
+				}
+				continue
+			}
 			if len(resp.Items) < mountedPageLimit || newItems == 0 || oldestUpdated.IsZero() {
 				break
 			}
@@ -419,7 +438,13 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				openOpts.UpdatedBefore = oldestUpdated.UTC().Format(time.RFC3339)
 				openOpts.NumberMax = 0
 			} else if minNumber > 1 {
-				openOpts.UpdatedBefore = oldestUpdated.UTC().Format(time.RFC3339)
+				// Exhaust the tied second with UpdatedAfter==UpdatedBefore==T and NumberMax,
+				// then clear NumberMax before traversing timestamps < T.
+				inTiedSecond = true
+				tiedTimestamp = oldestUpdated
+				tiedISO := tiedTimestamp.UTC().Format(time.RFC3339)
+				openOpts.UpdatedAfter = tiedISO
+				openOpts.UpdatedBefore = tiedISO
 				openOpts.NumberMax = minNumber - 1
 			} else {
 				openOpts.UpdatedBefore = oldestUpdated.UTC().Add(-time.Second).Format(time.RFC3339)

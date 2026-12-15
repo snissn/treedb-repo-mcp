@@ -877,6 +877,13 @@ func (m *MultiDaemon) RegistryConfigSnapshot() config.RegistryConfig {
 // Close stops dynamic repos and closes every mounted repository's TreeDB store + ControlStore.
 func (m *MultiDaemon) Close() error {
 	m.StopAutoReview()
+	m.autoReviewMu.Lock()
+	arStore := m.autoReviewStore
+	m.autoReviewStore = nil
+	m.autoReviewMu.Unlock()
+	if arStore != nil {
+		_ = arStore.Close()
+	}
 	m.mu.Lock()
 	repos := append([]*MountedRepo(nil), m.repos...)
 	m.repos = nil
