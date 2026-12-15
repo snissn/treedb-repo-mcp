@@ -656,3 +656,131 @@ func TestPiAliasPrunePreservesHighestTokenCounters(t *testing.T) {
 		t.Fatalf("expected follow-up zero-token heartbeat to retain fleet totals (67500 / 10), got %+v (agents=%+v)", sum, agents)
 	}
 }
+
+func TestPruneCarrySkipsReboundSurvivorSessionAndRetainsSourceAlias(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "coord-pi-rebind-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	svc, err := OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer svc.Close()
+
+	baseNow := time.Date(2026, 12, 15, 20, 30, 0, 0, time.UTC)
+	curNow := baseNow
+	svc.nowFn = func() time.Time { return curNow }
+	ctx := context.Background()
+
+	const sessOld = "90dbc0c1-ad90-4444-8888-111111111111"
+	const sessNew = "fedcba98-7654-4321-8bbb-999999999999"
+
+	// Seed source alias (pi-90dbc0c1) with old session counters and survivor row (pi-treedb-opt) in sessOld.
+	srcRec, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:          "pi-90dbc0c1",
+		SessionID:        sessOld,
+		Client:           "pi",
+		Status:           "idle",
+		TokenInputTotal:  40000,
+		TokenCacheRead:   30000,
+		TokenOutputTotal: 1500,
+		TokenTotal:       41500,
+		LLMCalls:         6,
+		LLMCacheHits:     5,
+	})
+	if err != nil {
+		t.Fatalf("TouchPresence source: %v", err)
+	}
+	curNow = baseNow.Add(10 * time.Second)
+	targetSnap, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi-treedb-opt",
+		SessionID: sessOld,
+		Client:    "pi",
+		Status:    "idle",
+		IncTurns:  true,
+	})
+	if err != nil {
+		t.Fatalf("TouchPresence target initial: %v", err)
+	}
+
+	// Simulate the carry snapshot captured before presenceWriteMu.Lock().
+	merged := targetSnap
+	if !mergePresenceTokenCounters(&merged, srcRec) {
+		t.Fatal("expected mergePresenceTokenCounters to update snapshot")
+	}
+	carryUpdates := map[string]AgentPresenceRecord{
+		targetSnap.AgentLower: merged,
+	}
+	carrySourceDeps := map[string][]string{
+		targetSnap.AgentLower: {srcRec.AgentLower},
+	}
+	toDelete := map[string]bool{
+		srcRec.AgentLower: true,
+	}
+
+	// Simulate concurrent rebind of the retained agent ID to a brand-new session BEFORE presenceWriteMu is acquired.
+	curNow = baseNow.Add(20 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:          "pi-treedb-opt",
+		SessionID:        sessNew,
+		Client:           "pi",
+		Status:           "working",
+		TokenInputTotal:  900,
+		TokenOutputTotal: 100,
+		TokenTotal:       1000,
+		LLMCalls:         1,
+		LLMCacheHits:     0,
+	}); err != nil {
+		t.Fatalf("TouchPresence target rebind: %v", err)
+	}
+
+	svc.presenceWriteMu.Lock()
+	updated, closed := svc.applyPruneCarryUpdatesLocked(carryUpdates, carrySourceDeps, toDelete)
+	svc.presenceWriteMu.Unlock()
+
+	if closed {
+		t.Fatal("unexpected closed=true from applyPruneCarryUpdatesLocked")
+	}
+	if len(updated) != 0 {
+		t.Fatalf("expected rebound target NOT to be updated with old session counters, got %+v", updated)
+	}
+	if toDelete[srcRec.AgentLower] {
+		t.Fatalf("expected source alias %q removed from toDelete when target session rebound", srcRec.AgentLower)
+	}
+
+	agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{Limit: 20})
+	if len(agents) != 2 {
+		t.Fatalf("expected 2 separate sessions (rebound pi-treedb-opt + retained pi-90dbc0c1), got %d: %+v", len(agents), agents)
+	}
+	byID := make(map[string]AgentSummary, len(agents))
+	for _, a := range agents {
+		byID[a.AgentID] = a
+	}
+
+	newRow, ok := byID["pi-treedb-opt"]
+	if !ok {
+		t.Fatalf("missing rebound pi-treedb-opt: %+v", agents)
+	}
+	if newRow.SessionID != sessNew || newRow.TokenTotal != 1000 || newRow.LLMCalls != 1 {
+		t.Fatalf("rebound session must NOT be inflated by old session counters: got %+v", newRow)
+	}
+
+	oldRow, ok := byID["pi-90dbc0c1"]
+	if !ok {
+		t.Fatalf("missing retained source alias pi-90dbc0c1: %+v", agents)
+	}
+	if oldRow.SessionID != sessOld || oldRow.TokenTotal != 41500 || oldRow.LLMCalls != 6 {
+		t.Fatalf("old session source alias must retain its counters: got %+v", oldRow)
+	}
+	if sum.TokenTotal != 42500 || sum.LLMCalls != 7 {
+		t.Fatalf("expected exact combined fleet totals (42500 / 7), got %+v", sum)
+	}
+}

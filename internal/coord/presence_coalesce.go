@@ -696,66 +696,10 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 	}
 
 	s.presenceWriteMu.Lock()
-	updatedRecords := make(map[string]AgentPresenceRecord, len(carryUpdates))
-	for targetLow, carry := range carryUpdates {
-		preserved := false
-		const maxPruneCarryAttempts = 16
-		for attempt := 0; attempt < maxPruneCarryAttempts; attempt++ {
-			var unlock func()
-			if attempt >= 2 {
-				unlock = s.lockWriteExclusive()
-			} else {
-				unlock = s.lockWrite()
-			}
-			if s.closed || s.presenceCol == nil {
-				unlock()
-				s.presenceWriteMu.Unlock()
-				return 0, nil
-			}
-			if attempt > 0 && s.manager != nil {
-				if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
-					s.presenceCol = reopened
-				}
-			}
-			curRaw, gErr := doccodec.GetJSON(s.presenceCol, []byte(targetLow))
-			if gErr != nil || len(curRaw) == 0 {
-				unlock()
-				break
-			}
-			var latest AgentPresenceRecord
-			if DecodeAgentPresenceRecord(curRaw, &latest) != nil {
-				unlock()
-				break
-			}
-			if !mergePresenceTokenCounters(&latest, carry) {
-				unlock()
-				preserved = true
-				break
-			}
-			encoded, mErr := jsoncodec.Marshal(latest)
-			if mErr != nil {
-				unlock()
-				break
-			}
-			_, uErr := doccodec.UpsertJSON(s.presenceCol, []byte(targetLow), encoded)
-			unlock()
-			if uErr == nil {
-				updatedRecords[targetLow] = latest
-				preserved = true
-				break
-			}
-			if !isRetriableRootPublishErr(uErr) {
-				break
-			}
-			if attempt+1 < maxPruneCarryAttempts {
-				time.Sleep(retryBackoff(attempt))
-			}
-		}
-		if !preserved {
-			for _, depLow := range carrySourceDeps[targetLow] {
-				delete(toDelete, depLow)
-			}
-		}
+	updatedRecords, closed := s.applyPruneCarryUpdatesLocked(carryUpdates, carrySourceDeps, toDelete)
+	if closed {
+		s.presenceWriteMu.Unlock()
+		return 0, nil
 	}
 
 	deleted := 0
@@ -803,7 +747,7 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		s.presence.cacheMu.Lock()
 		for low, rec := range updatedRecords {
 			if existing, ok := s.presence.cache[low]; ok {
-				if mergePresenceTokenCounters(&existing.rec, rec) {
+				if strings.EqualFold(strings.TrimSpace(existing.rec.SessionID), strings.TrimSpace(rec.SessionID)) && mergePresenceTokenCounters(&existing.rec, rec) {
 					existing.lastPersisted = nowUnix
 					s.presence.putCacheLocked(low, existing, nowUnix)
 				}
@@ -817,4 +761,81 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		s.presence.cacheMu.Unlock()
 	}
 	return deleted, nil
+}
+
+// applyPruneCarryUpdatesLocked persists monotonic token/LLM counter carryovers
+// onto surviving session rows while holding s.presenceWriteMu. If a retained
+// target row disappeared or was concurrently rebound to a different SessionID,
+// its counters are not modified and its dependent source rows are removed from
+// toDelete so the original session's counters are preserved.
+func (s *Service) applyPruneCarryUpdatesLocked(
+	carryUpdates map[string]AgentPresenceRecord,
+	carrySourceDeps map[string][]string,
+	toDelete map[string]bool,
+) (map[string]AgentPresenceRecord, bool) {
+	updatedRecords := make(map[string]AgentPresenceRecord, len(carryUpdates))
+	for targetLow, carry := range carryUpdates {
+		preserved := false
+		const maxPruneCarryAttempts = 16
+		for attempt := 0; attempt < maxPruneCarryAttempts; attempt++ {
+			var unlock func()
+			if attempt >= 2 {
+				unlock = s.lockWriteExclusive()
+			} else {
+				unlock = s.lockWrite()
+			}
+			if s.closed || s.presenceCol == nil {
+				unlock()
+				return updatedRecords, true
+			}
+			if attempt > 0 && s.manager != nil {
+				if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
+					s.presenceCol = reopened
+				}
+			}
+			curRaw, gErr := doccodec.GetJSON(s.presenceCol, []byte(targetLow))
+			if gErr != nil || len(curRaw) == 0 {
+				unlock()
+				break
+			}
+			var latest AgentPresenceRecord
+			if DecodeAgentPresenceRecord(curRaw, &latest) != nil {
+				unlock()
+				break
+			}
+			if !strings.EqualFold(strings.TrimSpace(latest.SessionID), strings.TrimSpace(carry.SessionID)) {
+				unlock()
+				break
+			}
+			if !mergePresenceTokenCounters(&latest, carry) {
+				unlock()
+				preserved = true
+				break
+			}
+			encoded, mErr := jsoncodec.Marshal(latest)
+			if mErr != nil {
+				unlock()
+				break
+			}
+			_, uErr := doccodec.UpsertJSON(s.presenceCol, []byte(targetLow), encoded)
+			unlock()
+			if uErr == nil {
+				updatedRecords[targetLow] = latest
+				preserved = true
+				break
+			}
+			if !isRetriableRootPublishErr(uErr) {
+				break
+			}
+			if attempt+1 < maxPruneCarryAttempts {
+				time.Sleep(retryBackoff(attempt))
+			}
+		}
+		if !preserved {
+			for _, depLow := range carrySourceDeps[targetLow] {
+				delete(toDelete, depLow)
+			}
+		}
+	}
+	return updatedRecords, false
 }
