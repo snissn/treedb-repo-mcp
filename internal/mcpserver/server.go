@@ -2827,7 +2827,7 @@ func enrichReviewContextMemories(
 	packResp, err := memSvc.Pack(ctx, memory.PackOptions{
 		ChangedPaths:            probePaths,
 		Ref:                     headSHA,
-		MaxTokens:               maxMemoryTokens,
+		MaxTokens:               max(maxMemoryTokens*4, 4000),
 		IncludeHandoff:          &includeHandoff,
 		GraphHops:               &graphHops,
 		ExcludeInjectionFlagged: &excludeInj,
