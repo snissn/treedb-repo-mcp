@@ -220,10 +220,8 @@ func buildRWTreeDBOptions(profile treedb.Profile, dbDir string, bulkSync, backgr
 	// so finite jobs (snapshot, import, bulk sync) run compaction deterministically
 	// via explicit Maintain() -> CompactStorage.
 	opts.BackgroundIndexVacuumInterval = -1
-	// Disable autonomous background storage compaction and generational value-log
-	// maintenance so compaction runs deterministically inside explicit
-	// Maintain() -> CompactStorage without racing concurrent root publication.
-	opts.BackgroundStorageCompactionInterval = -1
+	// Disable background generational value-log maintenance so compaction
+	// runs deterministically inside explicit Maintain() -> CompactStorage.
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if bulkSync {
 		// Bound bulk-ingest read/frame cache memory so one-shot syncs keep peak
