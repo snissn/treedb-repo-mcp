@@ -234,6 +234,7 @@ function renderRegisterHostForm(ctx) {
     return;
   }
   host.hidden = false;
+  if (host.firstChild) return;
 
   const hostIdInput = el('input', { type: 'text', name: 'host_id', placeholder: 'host_id (e.g. host185)', required: true });
   const sshInput = el('input', { type: 'text', name: 'ssh_target', placeholder: 'ssh_target (e.g. user@192.168.0.185 or local)' });
@@ -796,6 +797,7 @@ function renderClaimLeaseForm(ctx) {
     return;
   }
   host.hidden = false;
+  if (host.firstChild) return;
 
   const resourceInput = el('input', { type: 'text', name: 'resource', placeholder: 'resource (e.g. issue:470 or file:path)', required: true });
   const repoInput = el('input', { type: 'text', name: 'repo', placeholder: 'repo (owner/name)', value: st.leaseRepo || ctx.state?.repo || '' });
@@ -1444,6 +1446,8 @@ function mount(ctx) {
 
 async function refresh(ctx, signal) {
   if (!st.mounted) return;
+  const myGen = (st.refreshGen = (st.refreshGen || 0) + 1);
+  const mySt = st;
   st.ctx = ctx;
   st.search = String(ctx?.state?.search || '');
   applyDeepLinkParams(ctx);
@@ -1455,7 +1459,7 @@ async function refresh(ctx, signal) {
 
   try {
     const res = await ctx.api.batch(requests, { signal });
-    if (signal?.aborted || !st.mounted) return;
+    if (signal?.aborted || st !== mySt || !mySt.mounted || myGen !== mySt.refreshGen) return;
     const results = res?.results || {};
 
     if (isSubOK(results.compute)) {
@@ -1472,7 +1476,7 @@ async function refresh(ctx, signal) {
       st.leasesError = results.leases?.body?.error || `HTTP ${results.leases?.status || 503}`;
     }
   } catch (err) {
-    if (signal?.aborted || !st.mounted) return;
+    if (signal?.aborted || st !== mySt || !mySt.mounted || myGen !== mySt.refreshGen) return;
     const msg = err?.message || 'Batch request failed';
     st.computeError = msg;
     st.leasesError = msg;
