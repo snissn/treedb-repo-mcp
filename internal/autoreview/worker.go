@@ -31,6 +31,7 @@ type PRCandidate struct {
 	IsBot     bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	Mode      string // optional override ("dry_run", "shadow", "comment"); defaults to Config.EffectiveMode()
 	Force     bool
 }
 
@@ -328,6 +329,14 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	mode := m.cfg.EffectiveMode()
+	if ovMode := strings.ToLower(strings.TrimSpace(cand.Mode)); ovMode != "" {
+		switch ovMode {
+		case config.AutoReviewModeDryRun, config.AutoReviewModeShadow, config.AutoReviewModeComment:
+			mode = ovMode
+		default:
+			return ReviewRecord{}, fmt.Errorf("autoreview: invalid mode override %q", cand.Mode)
+		}
+	}
 	runnerName := m.cfg.EffectiveRunner()
 	modelName := strings.TrimSpace(m.cfg.RunnerModel)
 	minSev := m.cfg.EffectiveMinSeverity()

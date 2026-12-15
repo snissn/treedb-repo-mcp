@@ -662,6 +662,12 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleDashboardJSON(w, r)
 
+	case "/api/auto-reviews":
+		h.handleAutoReviews(w, r)
+
+	case "/api/auto-reviews/run":
+		h.handleAutoReviewsRun(w, r)
+
 	case "/api/turns":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1423,6 +1429,7 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 		"leases":              leases,
 		"messages_summary":    mSum,
 		"recent_messages":     recentMessages,
+		"auto_review":         h.autoReviewSummary(),
 		"repos":               repoSummaries,
 		"sessions":            sessions,
 		"recent_turns":        recentTurns,

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"github.com/tree-db/treedb-repo-mcp/internal/autoreview"
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/memory"
@@ -528,6 +529,16 @@ type MultiDaemon struct {
 	statusClosed         bool
 	statusRefreshWg      sync.WaitGroup
 	multiStatusFn        func() MultiStatusReport // optional test hook; defaults to m.MultiStatus
+
+	autoReviewMu         sync.Mutex
+	autoReviewStore      *autoreview.Store
+	autoReviewMgr        *autoreview.Manager
+	autoReviewCancel     context.CancelFunc
+	autoReviewWg         sync.WaitGroup
+	autoReviewAPIBase    string
+	autoReviewHTTPClient *http.Client
+	autoReviewRunner     autoreview.Runner
+	autoReviewPoster     autoreview.Poster
 }
 
 type multiStatusCacheEntry struct {
@@ -597,6 +608,7 @@ func NewMultiWithRegistryOTLP(registryPath string, reg config.RegistryConfig, co
 		cs.SetRepoCanonicalizer(md.CanonicalRepoName)
 		cs.SetRepoAliasesResolver(md.RepoAliasesFor)
 		md.control = cs
+		md.initAutoReviewStore()
 
 		globalDir := filepath.Join(controlDir, "global-memory")
 		globalCfg := config.Config{
@@ -858,6 +870,7 @@ func (m *MultiDaemon) RegistryConfigSnapshot() config.RegistryConfig {
 
 // Close stops dynamic repos and closes every mounted repository's TreeDB store + ControlStore.
 func (m *MultiDaemon) Close() error {
+	m.StopAutoReview()
 	m.mu.Lock()
 	repos := append([]*MountedRepo(nil), m.repos...)
 	m.repos = nil
@@ -2854,6 +2867,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	if len(servers) == 0 {
 		return errors.New("multi-daemon: neither socket_path nor http_addr is configured")
 	}
+	_ = m.StartAutoReview(ctx)
 	if onReady != nil {
 		onReady()
 	}
@@ -2864,6 +2878,7 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 	case serveErr = <-errCh:
 	}
 
+	m.StopAutoReview()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for _, srv := range servers {
