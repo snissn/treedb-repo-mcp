@@ -79,8 +79,8 @@
 }
 
 .tool-summary-card.is-active {
-  border-color: var(--accent);
-  background: var(--tint);
+  border-color: var(--control);
+  background: var(--selected);
 }
 
 .tool-card-head {
