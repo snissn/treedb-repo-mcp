@@ -421,7 +421,9 @@ function renderCallsTab(ctx) {
   }
 
   // Calm top-6 clickable tool summary cards from authoritative server-computed tool_health / tool_breakdown
-  const toolHealth = [...getToolHealthList(st.dashboardData)].sort((a, b) => Number(b.count || 0) - Number(a.count || 0));
+  const toolHealth = hasDashForScope
+    ? [...getToolHealthList(st.dashboardData)].sort((a, b) => Number(b.count || 0) - Number(a.count || 0))
+    : [];
   const top6 = toolHealth.slice(0, 6);
   if (top6.length > 0) {
     nodes.push(el('div', { class: 'panel-card' },
@@ -1722,8 +1724,8 @@ function applyDeepLinkParams(ctx) {
   if ((sid || aid) && sig !== st.deepLinkSig) {
     st.deepLinkSig = sig;
     st.deepLinkActive = { session_id: sid, agent_id: aid };
-    if (sid) st.tracesFilters.session_id = sid;
-    if (aid) st.tracesFilters.agent_id = aid;
+    st.tracesFilters.session_id = sid;
+    st.tracesFilters.agent_id = aid;
   }
 }
 
