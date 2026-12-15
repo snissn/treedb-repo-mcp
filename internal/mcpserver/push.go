@@ -198,14 +198,13 @@ func (s *Server) lookupSessionAgent(mcpSessionID string) requestAgentMeta {
 // Harness -> non-generic inferred harness (ClientName/UserAgent/agentID) ->
 // explicit/bound generic fallback.
 func resolveHarnessFromMeta(reqMeta, bound requestAgentMeta, agentID string) string {
-	if h := strings.TrimSpace(reqMeta.Harness); h != "" {
-		if !isGenericHarness(h) {
-			return strings.ToLower(h)
-		}
-		if bh := strings.TrimSpace(bound.Harness); bh != "" && !isGenericHarness(bh) {
-			return strings.ToLower(bh)
-		}
-		return strings.ToLower(h)
+	reqH := strings.TrimSpace(reqMeta.Harness)
+	if reqH != "" && !isGenericHarness(reqH) {
+		return strings.ToLower(reqH)
+	}
+	boundH := strings.TrimSpace(bound.Harness)
+	if boundH != "" && !isGenericHarness(boundH) {
+		return strings.ToLower(boundH)
 	}
 	clientName := strings.TrimSpace(reqMeta.ClientName)
 	if clientName == "" {
@@ -215,16 +214,17 @@ func resolveHarnessFromMeta(reqMeta, bound requestAgentMeta, agentID string) str
 	if userAgent == "" {
 		userAgent = strings.TrimSpace(bound.UserAgent)
 	}
-	if bh := strings.TrimSpace(bound.Harness); bh != "" {
-		if !isGenericHarness(bh) {
-			return strings.ToLower(bh)
-		}
-		if inferred := inferHarness(clientName, userAgent, agentID); inferred != "" && !isGenericHarness(inferred) {
-			return inferred
-		}
-		return strings.ToLower(bh)
+	inferred := inferHarness(clientName, userAgent, agentID)
+	if inferred != "" && !isGenericHarness(inferred) {
+		return inferred
 	}
-	return inferHarness(clientName, userAgent, agentID)
+	if reqH != "" {
+		return strings.ToLower(reqH)
+	}
+	if boundH != "" {
+		return strings.ToLower(boundH)
+	}
+	return inferred
 }
 
 // resolveRequestHarness resolves the active client harness for the request with

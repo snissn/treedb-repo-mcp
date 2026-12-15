@@ -1360,6 +1360,11 @@ func TestPiHarnessClassificationAndWatcherOfflineNudge(t *testing.T) {
 			agentID: "stateless-pi-client",
 		},
 		{
+			name:    "generic-x-harness-node-refined-by-x-client-name-pi",
+			headers: map[string]string{"X-Harness": "node", "X-Client-Name": "pi", "User-Agent": "undici"},
+			agentID: "stateless-pi-over-generic-harness",
+		},
+		{
 			name:    "ua-pi-coding-agent-over-undici",
 			headers: map[string]string{"User-Agent": "pi-coding-agent/1.9.0 undici"},
 			agentID: "stateless-pi-ua",
