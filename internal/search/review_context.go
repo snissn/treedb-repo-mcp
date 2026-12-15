@@ -978,14 +978,25 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 		return nil, fmt.Errorf("commit-pinned ref failed closed: indexed base commit %s is unavailable in git (%w); run sync first", baseSHA, err)
 	}
 
-	key := overlayKey{
+	fullKey := overlayKey{
 		repoDir:     repoDir,
 		baseSHA:     baseSHA,
 		targetSHA:   targetSHA,
 		chunkConfig: cfg.ChunkConfigFingerprint(),
 	}
+	reviewKey := overlayKey{
+		repoDir:     repoDir,
+		baseSHA:     baseSHA,
+		targetSHA:   targetSHA,
+		chunkConfig: cfg.ChunkConfigFingerprint() + "|review",
+	}
 	if e.overlays != nil {
-		if cached, found := e.overlays.get(key); found {
+		if cached, found := e.overlays.get(fullKey); found {
+			cp := *cached
+			cp.BaseSyncedAt = rec.SyncedAt
+			return &cp, nil
+		}
+		if cached, found := e.overlays.get(reviewKey); found {
 			cp := *cached
 			cp.BaseSyncedAt = rec.SyncedAt
 			return &cp, nil
@@ -997,7 +1008,7 @@ func (e *Engine) resolveReviewOverlay(ctx context.Context, cfg config.Config, re
 		return nil, err
 	}
 	if e.overlays != nil {
-		e.overlays.put(key, ov)
+		e.overlays.put(reviewKey, ov)
 	}
 	return ov, nil
 }
