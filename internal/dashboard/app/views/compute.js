@@ -130,6 +130,12 @@ function createViewState() {
 let st = createViewState();
 
 function clearPauseCleanups() {
+  try {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (active && st.els?.rootWrap?.contains?.(active) && typeof active.blur === 'function') {
+      active.blur();
+    }
+  } catch {}
   for (const fn of st.pauseCleanups) {
     try { fn(); } catch {}
   }
