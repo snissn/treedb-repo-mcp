@@ -1302,4 +1302,156 @@ func TestRunSetupPiClient(t *testing.T) {
 			t.Fatalf("unreadable AGENTS.md was clobbered! got: %s", string(gotAgents))
 		}
 	})
+
+	t.Run("preserve_user_settings_and_auth_across_reruns_and_transport_switches", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mcpPath := filepath.Join(piDir, "mcp.json")
+
+		readTreeDBEntry := func(t *testing.T) map[string]any {
+			t.Helper()
+			raw, err := os.ReadFile(mcpPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", mcpPath, err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatalf("unmarshal %s: %v", mcpPath, err)
+			}
+			return cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		}
+
+		// 1. Seed existing HTTP treedb entry with auth headers, oauth, disabled state, timeout, custom key, and stale toolExposure.
+		initialHTTP := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "type": "http",
+      "enabled": false,
+      "timeout": 30000,
+      "customTag": "keep-me",
+      "headers": {
+        "Authorization": "Bearer secret-token"
+      },
+      "oauth": {
+        "clientId": "pi-client"
+      },
+      "auth": {
+        "type": "bearer"
+      },
+      "toolExposure": {
+        "search_code": "codemode"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialHTTP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Same HTTP URL rerun must preserve headers, oauth, auth, enabled=false, timeout, customTag AND update toolExposure.
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("same-URL rerun failed: %v", err)
+		}
+		entry := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry)
+		if entry["url"] != "http://192.168.0.185:7337/mcp" {
+			t.Fatalf("url = %v, want http://192.168.0.185:7337/mcp", entry["url"])
+		}
+		if entry["enabled"] != false {
+			t.Fatalf("enabled = %v, want false preserved", entry["enabled"])
+		}
+		if entry["customTag"] != "keep-me" {
+			t.Fatalf("customTag = %v, want keep-me preserved", entry["customTag"])
+		}
+		if hdrs, ok := entry["headers"].(map[string]any); !ok || hdrs["Authorization"] != "Bearer secret-token" {
+			t.Fatalf("same-URL headers were not preserved: %#v", entry["headers"])
+		}
+		if oauth, ok := entry["oauth"].(map[string]any); !ok || oauth["clientId"] != "pi-client" {
+			t.Fatalf("same-URL oauth was not preserved: %#v", entry["oauth"])
+		}
+		if auth, ok := entry["auth"].(map[string]any); !ok || auth["type"] != "bearer" {
+			t.Fatalf("same-URL auth was not preserved: %#v", entry["auth"])
+		}
+
+		// 2. Different HTTP URL must strip all auth/credential keys while preserving enabled=false and custom non-auth keys.
+		if err := runSetup([]string{"--client", "pi", "--url", "http://other-host:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("different-URL rerun failed: %v", err)
+		}
+		entry2 := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry2)
+		if entry2["url"] != "http://other-host:7337/mcp" {
+			t.Fatalf("url = %v, want http://other-host:7337/mcp", entry2["url"])
+		}
+		if entry2["enabled"] != false || entry2["customTag"] != "keep-me" {
+			t.Fatalf("non-auth user settings not preserved across URL change: %#v", entry2)
+		}
+		for _, authKey := range piHTTPAuthKeys {
+			if _, exists := entry2[authKey]; exists {
+				t.Fatalf("expected auth key %q stripped when changing HTTP endpoint, got %#v", authKey, entry2)
+			}
+		}
+
+		// 3. Switching HTTP (with auth + type=http) -> stdio strips url, auth keys, and type=http, sets command/args, preserves enabled=false & customTag.
+		if err := os.WriteFile(mcpPath, []byte(initialHTTP), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("HTTP->stdio switch failed: %v", err)
+		}
+		entry3 := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry3)
+		if entry3["command"] != "~/.local/bin/treedb-repo-mcp" {
+			t.Fatalf("command = %v, want ~/.local/bin/treedb-repo-mcp", entry3["command"])
+		}
+		if entry3["enabled"] != false || entry3["customTag"] != "keep-me" {
+			t.Fatalf("non-auth user settings not preserved on HTTP->stdio: %#v", entry3)
+		}
+		for _, badKey := range append([]string{"url", "type"}, piHTTPAuthKeys...) {
+			if _, exists := entry3[badKey]; exists {
+				t.Fatalf("expected HTTP key %q stripped on HTTP->stdio switch, got %#v", badKey, entry3)
+			}
+		}
+
+		// 4. Switching stdio (with cwd, env, type=stdio) -> HTTP strips command/args/cwd/env/type=stdio, sets url, preserves enabled=false & customTag.
+		initialStdio := `{
+  "mcpServers": {
+    "treedb": {
+      "command": "/usr/local/bin/treedb-repo-mcp",
+      "args": ["mcp"],
+      "cwd": "/tmp/work",
+      "env": {"FOO": "bar"},
+      "type": "stdio",
+      "enabled": false,
+      "customTag": "keep-stdio-meta"
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialStdio), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("stdio->HTTP switch failed: %v", err)
+		}
+		entry4 := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry4)
+		if entry4["url"] != "http://192.168.0.185:7337/mcp" {
+			t.Fatalf("url = %v, want http://192.168.0.185:7337/mcp", entry4["url"])
+		}
+		if entry4["enabled"] != false || entry4["customTag"] != "keep-stdio-meta" {
+			t.Fatalf("user settings not preserved on stdio->HTTP: %#v", entry4)
+		}
+		for _, badKey := range append([]string{"type"}, piStdioTransportKeys...) {
+			if _, exists := entry4[badKey]; exists {
+				t.Fatalf("expected stdio key %q stripped on stdio->HTTP switch, got %#v", badKey, entry4)
+			}
+		}
+	})
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -220,7 +221,7 @@ func runSetup(args []string) error {
 			piDir := resolvePiAgentDir(home)
 			p := filepath.Join(piDir, "mcp.json")
 			entry := piMCPEntry(home, url, regArg)
-			if err := upsertJSONMCPServer(p, "treedb", entry, *dryRun); err != nil {
+			if err := upsertJSONMCPServerWith(p, "treedb", entry, mergePiMCPServerEntry, *dryRun); err != nil {
 				return err
 			}
 			if !*noDirective {
@@ -374,6 +375,99 @@ func piMCPEntry(home, httpURL, cfgPath string) map[string]any {
 	return entry
 }
 
+var piHTTPAuthKeys = []string{
+	"headers",
+	"auth",
+	"oauth",
+	"authProvider",
+	"oauthClient",
+	"bearerToken",
+	"token",
+}
+
+var piStdioTransportKeys = []string{
+	"command",
+	"args",
+	"cwd",
+	"env",
+}
+
+func sameMCPHTTPURL(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" || ua.Host == "" || ub.Host == "" {
+		return a == b
+	}
+	schemeA := strings.ToLower(ua.Scheme)
+	schemeB := strings.ToLower(ub.Scheme)
+	if schemeA != schemeB {
+		return false
+	}
+	normHost := func(scheme string, u *url.URL) string {
+		host := strings.ToLower(u.Hostname())
+		port := u.Port()
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+			port = ""
+		}
+		if port != "" {
+			if strings.Contains(host, ":") {
+				return "[" + host + "]:" + port
+			}
+			return host + ":" + port
+		}
+		return host
+	}
+	if normHost(schemeA, ua) != normHost(schemeB, ub) {
+		return false
+	}
+	return ua.User.String() == ub.User.String() && ua.Path == ub.Path && ua.RawQuery == ub.RawQuery
+}
+
+func mergePiMCPServerEntry(existing, desired map[string]any) map[string]any {
+	merged := make(map[string]any, len(existing)+len(desired))
+	for k, v := range existing {
+		merged[k] = v
+	}
+
+	desiredURL, _ := desired["url"].(string)
+	desiredURL = strings.TrimSpace(desiredURL)
+	if desiredURL != "" {
+		for _, k := range piStdioTransportKeys {
+			delete(merged, k)
+		}
+		if t, ok := merged["type"].(string); ok && strings.EqualFold(strings.TrimSpace(t), "stdio") {
+			delete(merged, "type")
+		}
+		existingURL, _ := existing["url"].(string)
+		if !sameMCPHTTPURL(existingURL, desiredURL) {
+			for _, k := range piHTTPAuthKeys {
+				delete(merged, k)
+			}
+		}
+	} else {
+		delete(merged, "url")
+		for _, k := range piHTTPAuthKeys {
+			delete(merged, k)
+		}
+		if t, ok := merged["type"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(t)) {
+			case "http", "streamable-http", "streamable_http", "sse":
+				delete(merged, "type")
+			}
+		}
+	}
+
+	for k, v := range desired {
+		merged[k] = v
+	}
+	return merged
+}
+
 func jsonMCPEntry(httpURL, cfgPath string, claudeHTTPType bool) map[string]any {
 	if httpURL != "" {
 		m := map[string]any{"url": httpURL}
@@ -389,6 +483,10 @@ func jsonMCPEntry(httpURL, cfgPath string, claudeHTTPType bool) map[string]any {
 }
 
 func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun bool) error {
+	return upsertJSONMCPServerWith(path, serverName, entry, nil, dryRun)
+}
+
+func upsertJSONMCPServerWith(path, serverName string, entry map[string]any, mergeFn func(existing, desired map[string]any) map[string]any, dryRun bool) error {
 	if dryRun {
 		fmt.Printf("[dry-run] upsert mcpServers.%s in %s\n", serverName, path)
 		return nil
@@ -415,7 +513,12 @@ func upsertJSONMCPServer(path, serverName string, entry map[string]any, dryRun b
 		servers = map[string]any{}
 		root["mcpServers"] = servers
 	}
-	servers[serverName] = entry
+	if mergeFn != nil {
+		existing, _ := servers[serverName].(map[string]any)
+		servers[serverName] = mergeFn(existing, entry)
+	} else {
+		servers[serverName] = entry
+	}
 	out, err := jsoncodec.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err
