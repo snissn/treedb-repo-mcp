@@ -1042,3 +1042,77 @@ func TestComputeLeaseAffirm20mCheckInAndAutoStale(t *testing.T) {
 		t.Fatalf("expected stale rejection from affirm on stale lease, got err=%v", err)
 	}
 }
+
+func TestComputeWaitlistMultiHostSelectorDrainAndOffer(t *testing.T) {
+	ctx := context.Background()
+	svc, closeFn := openTestCoord(t)
+	defer closeFn()
+
+	now := time.Date(2026, 12, 15, 19, 15, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	for _, h := range []RegisterComputeHostInput{
+		{HostID: "host111", Kind: "lan", OS: "linux", Cores: 16, MemTotalGB: 29, MaxSlots: 4, Tags: []string{"bench", "fast-nvme", "gpu", "linux"}},
+		{HostID: "host171", Kind: "lan", OS: "linux", Cores: 10, MemTotalGB: 30, MaxSlots: 3, Tags: []string{"bench", "fast-nvme", "gpu", "linux"}},
+		{HostID: "host185", Kind: "lan", OS: "linux", Cores: 12, MemTotalGB: 31, MaxSlots: 2, Tags: []string{"bench", "fast-nvme", "gpu", "linux"}},
+	} {
+		if _, err := svc.RegisterComputeHost(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Occupy host111 exclusively and host171 with a shared lease; host185 stays free.
+	exclTrue := true
+	l111, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host111", AgentID: "holder-111", Workload: "bench", Exclusive: &exclTrue,
+	})
+	if err != nil || !l111.Acquired {
+		t.Fatalf("holder-111 acquire failed: err=%v res=%+v", err, l111)
+	}
+	l171, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host171", AgentID: "holder-171", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !l171.Acquired {
+		t.Fatalf("holder-171 acquire failed: err=%v res=%+v", err, l171)
+	}
+
+	// agy-flex wants an exclusive benchmark on ANY of [host111, host171] (NOT host185).
+	q, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostIDs:    []string{"host111", "host171"},
+		AgentID:    "agy-flex",
+		Workload:   "bench",
+		Exclusive:  &exclTrue,
+		WaitIfBusy: true,
+	})
+	if err != nil || q.Acquired || !q.Queued || q.Waiter == nil {
+		t.Fatalf("expected agy-flex queued for host_ids=[host111,host171], got err=%v res=%+v", err, q)
+	}
+	if len(q.Waiter.HostIDs) != 2 || q.Waiter.HostIDs[0] != "host111" || q.Waiter.HostIDs[1] != "host171" {
+		t.Fatalf("unexpected persisted waiter host_ids: %+v", q.Waiter.HostIDs)
+	}
+
+	// New shared job on host171 is blocked (draining for agy-flex), while host185 is NOT blocked!
+	blocked171, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host171", AgentID: "agy-shared", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || blocked171.Acquired || !strings.Contains(blocked171.Reason, "draining for queued exclusive waiter agy-flex") {
+		t.Fatalf("expected host171 draining for agy-flex, got err=%v res=%+v", err, blocked171)
+	}
+	ok185, err := svc.AcquireComputeLease(ctx, ComputeAcquireInput{
+		HostID: "host185", AgentID: "agy-shared", Workload: "go-build", Slots: 1,
+	})
+	if err != nil || !ok185.Acquired || ok185.Host == nil || ok185.Host.HostID != "host185" {
+		t.Fatalf("expected host185 unaffected by [host111,host171] exclusive waiter, got err=%v res=%+v", err, ok185)
+	}
+
+	// Releasing holder-171 immediately offers host171 to agy-flex (even though host111 is still busy!).
+	if _, err := svc.ReleaseComputeLease(ctx, ComputeReleaseInput{
+		LeaseID: l171.Lease.LeaseID, AgentID: "holder-171",
+	}); err != nil {
+		t.Fatalf("release holder-171: %v", err)
+	}
+	pending, err := svc.ListComputeLeases(ctx, "host171", "agy-flex", "pending_ack")
+	if err != nil || len(pending) != 1 || !pending[0].Exclusive {
+		t.Fatalf("expected pending_ack exclusive offer on host171 for agy-flex, got err=%v leases=%+v", err, pending)
+	}
+}

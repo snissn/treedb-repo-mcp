@@ -23,6 +23,7 @@ const (
 	MaxComputePressureTTLSec                      = 600     // 10 minutes
 	computeShadowDecaySec                         = 20.0    // anti-thundering-herd shadow decay
 	defaultCloudBias                              = 0.35    // prefer free LAN/local unless cloud requested
+	defaultLocalBias                              = 5.0     // strictly prefer LAN/remote servers over interactive local laptop unless targeted
 	defaultCPUOverloadRatio                       = 1.25    // load1/cores threshold marking host overloaded
 	defaultUnleasedLoadWarnRatio                  = 0.75    // load1/cores threshold warning on 0-lease CPU load
 	defaultComputeProbeUnreachableThreshold       = 3       // consecutive probe failures before marking host unreachable
@@ -165,24 +166,27 @@ type ComputeLeaseRecord struct {
 
 // ComputeAcquireInput requests a compute lease or recommendation.
 type ComputeAcquireInput struct {
-	HostID       string                `json:"host_id,omitempty"`
-	AutoPick     bool                  `json:"auto_pick,omitempty"`
-	AgentID      string                `json:"agent_id"`
-	SessionID    string                `json:"session_id,omitempty"`
-	Repo         string                `json:"repo,omitempty"`
-	TaskRef      string                `json:"task_ref,omitempty"`
-	Workload     string                `json:"workload,omitempty"` // go-test-light | go-build | go-test-race | bench | custom
-	Slots        int                   `json:"slots,omitempty"`
-	Exclusive    *bool                 `json:"exclusive,omitempty"`
-	EstMemGB     float64               `json:"est_mem_gb,omitempty"`
-	AllowCloud   bool                  `json:"allow_cloud,omitempty"`
-	PreferTags   []string              `json:"prefer_tags,omitempty"`
-	RequireTags  []string              `json:"require_tags,omitempty"`
-	Force        bool                  `json:"force,omitempty"`
-	TTLSec       int64                 `json:"ttl_sec,omitempty"`
-	WaitIfBusy   bool                  `json:"wait_if_busy,omitempty"`
-	WaitTTLSec   int64                 `json:"wait_ttl_sec,omitempty"`
-	HostPressure *ComputePressureInput `json:"host_pressure,omitempty"`
+	HostID         string                `json:"host_id,omitempty"`
+	HostIDs        []string              `json:"host_ids,omitempty"`
+	ExcludeHosts   []string              `json:"exclude_hosts,omitempty"`
+	AutoPick       bool                  `json:"auto_pick,omitempty"`
+	AgentID        string                `json:"agent_id"`
+	SessionID      string                `json:"session_id,omitempty"`
+	Repo           string                `json:"repo,omitempty"`
+	TaskRef        string                `json:"task_ref,omitempty"`
+	Workload       string                `json:"workload,omitempty"` // go-test-light | go-build | go-test-race | bench | custom
+	Slots          int                   `json:"slots,omitempty"`
+	Exclusive      *bool                 `json:"exclusive,omitempty"`
+	EstMemGB       float64               `json:"est_mem_gb,omitempty"`
+	AllowCloud     bool                  `json:"allow_cloud,omitempty"`
+	PreferTags     []string              `json:"prefer_tags,omitempty"`
+	RequireTags    []string              `json:"require_tags,omitempty"`
+	RequireAnyTags []string              `json:"require_any_tags,omitempty"`
+	Force          bool                  `json:"force,omitempty"`
+	TTLSec         int64                 `json:"ttl_sec,omitempty"`
+	WaitIfBusy     bool                  `json:"wait_if_busy,omitempty"`
+	WaitTTLSec     int64                 `json:"wait_ttl_sec,omitempty"`
+	HostPressure   *ComputePressureInput `json:"host_pressure,omitempty"`
 }
 
 // ComputeHeartbeatInput renews a held compute lease.
@@ -313,6 +317,68 @@ func normalizeHostID(raw string) string {
 	return strings.ToLower(strings.TrimSpace(raw))
 }
 
+func normalizeHostIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := normalizeHostID(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func containsString(slice []string, target string) bool {
+	target = strings.ToLower(strings.TrimSpace(target))
+	if target == "" {
+		return false
+	}
+	for _, s := range slice {
+		if strings.ToLower(strings.TrimSpace(s)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveHostSelector(hostID string, hostIDs, excludeHosts []string) (explicitHost string, allowHosts []string, denyHosts []string, err error) {
+	explicitHost = normalizeHostID(hostID)
+	allowHosts = normalizeHostIDs(hostIDs)
+	denyHosts = normalizeHostIDs(excludeHosts)
+	if explicitHost != "" && len(allowHosts) > 0 {
+		if !containsString(allowHosts, explicitHost) {
+			return "", nil, nil, fmt.Errorf("host_id %q is not in host_ids %v", explicitHost, allowHosts)
+		}
+		allowHosts = nil
+	}
+	if explicitHost != "" && containsString(denyHosts, explicitHost) {
+		return "", nil, nil, fmt.Errorf("host_id %q is also listed in exclude_hosts", explicitHost)
+	}
+	if len(allowHosts) > 0 && len(denyHosts) > 0 {
+		remaining := make([]string, 0, len(allowHosts))
+		for _, id := range allowHosts {
+			if !containsString(denyHosts, id) {
+				remaining = append(remaining, id)
+			}
+		}
+		if len(remaining) == 0 {
+			return "", nil, nil, errors.New("all hosts in host_ids are excluded by exclude_hosts")
+		}
+		allowHosts = remaining
+	}
+	return explicitHost, allowHosts, denyHosts, nil
+}
+
 func normalizeHostKind(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "local":
@@ -387,6 +453,28 @@ func hasAllTags(hostTags, required []string) bool {
 		}
 	}
 	return true
+}
+
+func hasAnyTag(hostTags, anyRequired []string) bool {
+	if len(anyRequired) == 0 {
+		return true
+	}
+	set := make(map[string]struct{}, len(hostTags))
+	for _, t := range hostTags {
+		set[strings.ToLower(t)] = struct{}{}
+	}
+	hasNonEmpty := false
+	for _, req := range anyRequired {
+		req = strings.ToLower(strings.TrimSpace(req))
+		if req == "" {
+			continue
+		}
+		hasNonEmpty = true
+		if _, ok := set[req]; ok {
+			return true
+		}
+	}
+	return !hasNonEmpty
 }
 
 func countMatchingTags(hostTags, prefer []string) int {
@@ -962,6 +1050,31 @@ func (s *Service) loadComputeLeasesLocked(now time.Time) []ComputeLeaseRecord {
 	return leases
 }
 
+func waiterMatchesHost(w ComputeWaiterRecord, h ComputeHostRecord) bool {
+	if !hasAllTags(h.Tags, w.RequireTags) {
+		return false
+	}
+	if !hasAnyTag(h.Tags, w.RequireAnyTags) {
+		return false
+	}
+	if h.MemTotalGB > 0 && w.EstMemGB > 0 && h.MemTotalGB < h.MemReserveGB+w.EstMemGB {
+		return false
+	}
+	if deny := normalizeHostIDs(w.ExcludeHosts); len(deny) > 0 && containsString(deny, h.HostID) {
+		return false
+	}
+	if wh := normalizeHostID(w.HostID); wh != "" {
+		return wh == h.HostID
+	}
+	if allow := normalizeHostIDs(w.HostIDs); len(allow) > 0 {
+		return containsString(allow, h.HostID)
+	}
+	if h.Kind == "cloud" && !w.AllowCloud && len(w.RequireTags) == 0 && len(w.RequireAnyTags) == 0 {
+		return false
+	}
+	return true
+}
+
 func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRecord) *ComputeWaiterRecord {
 	if !h.AllowExclusive || h.Status != "active" {
 		return nil
@@ -971,19 +1084,7 @@ func exclusiveWaiterBlockingHost(waiters []ComputeWaiterRecord, h ComputeHostRec
 		if !w.Exclusive {
 			continue
 		}
-		if !hasAllTags(h.Tags, w.RequireTags) {
-			continue
-		}
-		if h.MemTotalGB > 0 && w.EstMemGB > 0 && h.MemTotalGB < h.MemReserveGB+w.EstMemGB {
-			continue
-		}
-		if wh := normalizeHostID(w.HostID); wh != "" {
-			if wh == h.HostID {
-				return &w
-			}
-			continue
-		}
-		if h.Kind != "cloud" || w.AllowCloud || len(w.RequireTags) > 0 {
+		if waiterMatchesHost(w, h) {
 			return &w
 		}
 	}
@@ -1016,6 +1117,9 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 	if len(preferTags) == 0 {
 		preferTags = wd.PreferTags
 	}
+	allowHosts := normalizeHostIDs(req.HostIDs)
+	denyHosts := normalizeHostIDs(req.ExcludeHosts)
+	reqHostID := normalizeHostID(req.HostID)
 
 	activeByHost := make(map[string][]ComputeLeaseRecord)
 	staleByHost := make(map[string][]ComputeLeaseRecord)
@@ -1130,6 +1234,7 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 			blockingExcl = exclusiveWaiterBlockingHost(waitersAhead, h)
 		}
 
+		explicitlyTargetsHost := reqHostID == h.HostID || containsString(allowHosts, h.HostID)
 		// Check eligibility for this request.
 		st.Eligible = true
 		switch {
@@ -1139,6 +1244,12 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 		case h.Status != "active":
 			st.Eligible = false
 			st.SkipReason = "host status=" + h.Status
+		case len(allowHosts) > 0 && !containsString(allowHosts, h.HostID):
+			st.Eligible = false
+			st.SkipReason = "host not in requested host_ids"
+		case len(denyHosts) > 0 && containsString(denyHosts, h.HostID):
+			st.Eligible = false
+			st.SkipReason = "excluded by exclude_hosts"
 		case unreachable && !req.Force:
 			st.Eligible = false
 			if msg := truncateProbeError(health.LastError, 80); msg != "" {
@@ -1146,12 +1257,15 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 			} else {
 				st.SkipReason = fmt.Sprintf("unreachable (%d consecutive probe failures)", health.ConsecutiveFailures)
 			}
-		case h.Kind == "cloud" && !req.AllowCloud && len(req.RequireTags) == 0 && req.HostID == "":
+		case h.Kind == "cloud" && !req.AllowCloud && len(req.RequireTags) == 0 && len(req.RequireAnyTags) == 0 && !explicitlyTargetsHost:
 			st.Eligible = false
 			st.SkipReason = "cloud host requires allow_cloud=true or require_tags"
 		case !hasAllTags(h.Tags, req.RequireTags):
 			st.Eligible = false
 			st.SkipReason = "missing required tags"
+		case !hasAnyTag(h.Tags, req.RequireAnyTags):
+			st.Eligible = false
+			st.SkipReason = "missing any of require_any_tags"
 		case st.ExclusiveHeld && !req.Force:
 			st.Eligible = false
 			st.SkipReason = "exclusive lease held"
@@ -1190,12 +1304,16 @@ func (s *Service) evaluateHostsWithWaitersLocked(req ComputeAcquireInput, now ti
 			}
 		}
 		baseScore := math.Max(postSlots, math.Max(loadRatio, swapPenalty))
+		interactiveBias := h.InteractiveBias
+		if h.Kind == "local" && interactiveBias < defaultLocalBias {
+			interactiveBias = defaultLocalBias
+		}
 		cloudBias := 0.0
 		if h.Kind == "cloud" {
 			cloudBias = defaultCloudBias
 		}
 		tagBonus := float64(countMatchingTags(h.Tags, preferTags)) * 0.08
-		st.Score = math.Round((baseScore+h.InteractiveBias+cloudBias-tagBonus)*1000) / 1000
+		st.Score = math.Round((baseScore+interactiveBias+cloudBias-tagBonus)*1000) / 1000
 
 		// Recommended go test -p parallelism scaled by cores and pressure.
 		st.RecommendedGoP = computeRecommendedGoP(h, st.UsedSlots+reqSlots, freshPressure)
@@ -1274,15 +1392,23 @@ func (s *Service) RecommendComputeHost(_ context.Context, in ComputeAcquireInput
 	if s == nil {
 		return ComputeRecommendation{}, errors.New("coord: service not initialized")
 	}
+	explicitHost, allowHosts, denyHosts, selErr := resolveHostSelector(in.HostID, in.HostIDs, in.ExcludeHosts)
+	if selErr != nil {
+		return ComputeRecommendation{}, selErr
+	}
+	in.HostID = explicitHost
+	in.HostIDs = allowHosts
+	in.ExcludeHosts = denyHosts
+
 	now := s.nowFn()
 	s.mu.Lock()
 	if in.HostPressure != nil {
-		s.recordPressureLocked(in.HostPressure, in.HostID, in.AgentID, now)
+		s.recordPressureLocked(in.HostPressure, explicitHost, in.AgentID, now)
 	}
 	candidates := s.evaluateHostsLocked(in, now)
 	s.mu.Unlock()
 
-	best := pickBestCandidate(candidates, normalizeHostID(in.HostID))
+	best := pickBestCandidate(candidates, explicitHost)
 	rec := ComputeRecommendation{Candidates: candidates}
 	if best == nil {
 		rec.Reason = "no eligible compute hosts available"
@@ -1348,9 +1474,15 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	if agentID == "" {
 		return ComputeLeaseResult{}, errors.New("agent_id is required")
 	}
-	explicitHost := normalizeHostID(in.HostID)
-	if !in.AutoPick && explicitHost == "" {
-		return ComputeLeaseResult{}, errors.New("host_id or auto_pick=true is required")
+	explicitHost, allowHosts, denyHosts, selErr := resolveHostSelector(in.HostID, in.HostIDs, in.ExcludeHosts)
+	if selErr != nil {
+		return ComputeLeaseResult{}, selErr
+	}
+	in.HostID = explicitHost
+	in.HostIDs = allowHosts
+	in.ExcludeHosts = denyHosts
+	if !in.AutoPick && explicitHost == "" && len(allowHosts) == 0 {
+		return ComputeLeaseResult{}, errors.New("host_id, host_ids, or auto_pick=true is required")
 	}
 
 	wd := resolveWorkloadDefaults(in.Workload)
@@ -1390,7 +1522,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 		s.recordPressureLocked(in.HostPressure, explicitHost, agentID, now)
 	}
 	if in.WaitIfBusy {
-		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, now); existingOffer != nil {
+		if existingOffer := s.findMatchingPendingOfferLocked(agentID, wd.Name, explicitHost, allowHosts, denyHosts, now); existingOffer != nil {
 			s.mu.Unlock()
 			return ComputeLeaseResult{
 				Acquired: false,
@@ -1478,7 +1610,7 @@ func (s *Service) AcquireComputeLease(_ context.Context, in ComputeAcquireInput)
 	}
 	// Atomically remove any matching queued waiter or expired pending_ack offer
 	// now fulfilled by this direct grant.
-	s.removeMatchingWaitersLocked(agentID, wd.Name, explicitHost, chosen.Host.HostID, now)
+	s.removeMatchingWaitersLocked(agentID, wd.Name, explicitHost, allowHosts, chosen.Host.HostID, now)
 	// Record 20s pending-reservation shadow in memory to prevent thundering herds.
 	if s.computeShadows == nil {
 		s.computeShadows = make(map[string][]computeShadowEntry)
