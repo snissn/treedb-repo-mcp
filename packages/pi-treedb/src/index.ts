@@ -402,8 +402,9 @@ function formatPeersReport(parsed?: Record<string, unknown>, rawText?: string): 
   if (activeLeases.length > 0) {
     lines.push("Active Leases:");
     for (const l of activeLeases) {
+      const holder = String(l.holder_agent_id ?? l.agent_id ?? "?");
       lines.push(
-        `- ${String(l.resource ?? l.lease_id ?? "lease")} by ${String(l.agent_id ?? "?")} (${String(l.repo ?? "*")})`,
+        `- ${String(l.resource ?? l.lease_id ?? "lease")} by ${holder} (${String(l.repo ?? "*")})`,
       );
     }
   }
@@ -576,7 +577,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       if (discovered.unsupportedAuthReason) return undefined;
 
       const cfg: TransportConfig = discovered.transport;
-      if (cfg.mode === "stdio" && !resolveBinaryPath(cfg.binaryPath)) {
+      if (cfg.mode === "stdio" && !resolveBinaryPath(cfg.binaryPath, cfg.cwd)) {
         // Binary is not installed/executable; skip creating a client and let callers fail closed.
         return undefined;
       }
@@ -1038,12 +1039,20 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         }
         if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
       } else if (mcpToolName === "agent_lease") {
-        if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
-        if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
-        if (!hasNonEmptyString(input.host)) input.host = piHost;
+        const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+        const isList = !action || action === "list";
+        if (!isList) {
+          if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
+          if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+          if (!hasNonEmptyString(input.host)) input.host = piHost;
+        }
       } else if (mcpToolName === "compute_lease") {
-        if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
-        if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+        const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+        const isList = !action || action === "list";
+        if (!isList) {
+          if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
+          if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
+        }
       }
 
       // Prune stale pending entries (> 5 min) in case an earlier call was abandoned.

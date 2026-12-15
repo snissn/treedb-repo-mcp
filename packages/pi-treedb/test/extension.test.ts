@@ -31,6 +31,7 @@ import {
   formatMemoryPackBlock,
   INSTRUMENTATION_VERSION,
   parseGitHubSlug,
+  resolveBinaryPath,
   SessionTelemetry,
   TreeDBClient,
 } from "../src/index.js";
@@ -567,7 +568,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
             },
           ],
           active_leases: [
-            { resource: "packages/pi-treedb", agent_id: "peer-worker", repo: "tree-db/treedb-repo-mcp" },
+            { resource: "packages/pi-treedb", holder_agent_id: "peer-worker", repo: "tree-db/treedb-repo-mcp" },
           ],
         }),
       };
@@ -883,6 +884,22 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(leaseInput.agent_id, expectedAgentId);
     assert.equal(leaseInput.session_id, sessionUuid);
 
+    // compute_lease & agent_lease MUST NOT inject agent_id when listing (omitted action or action="list"),
+    // while preserving any explicitly supplied agent_id filter.
+    for (const toolName of ["mcp__treedb__agent_lease", "mcp__treedb__compute_lease"] as const) {
+      const omittedAction: Record<string, unknown> = {};
+      await toolCall({ type: "tool_call", toolCallId: `tc-omitted-${toolName}`, toolName, input: omittedAction }, ctx);
+      assert.equal("agent_id" in omittedAction, false, `${toolName} with omitted action must not filter by activeAgentId`);
+
+      const explicitList: Record<string, unknown> = { action: "list" };
+      await toolCall({ type: "tool_call", toolCallId: `tc-list-${toolName}`, toolName, input: explicitList }, ctx);
+      assert.equal("agent_id" in explicitList, false, `${toolName}(action="list") must not filter by activeAgentId`);
+
+      const filteredList: Record<string, unknown> = { action: "list", agent_id: "other-peer" };
+      await toolCall({ type: "tool_call", toolCallId: `tc-list-filt-${toolName}`, toolName, input: filteredList }, ctx);
+      assert.equal(filteredList.agent_id, "other-peer", `${toolName}(action="list") must preserve explicit agent_id`);
+    }
+
     const agentLeaseInput: Record<string, unknown> = { action: "acquire", resource: "packages/pi-treedb" };
     await toolCall({ type: "tool_call", toolCallId: "tc-al", toolName: "mcp__treedb__agent_lease", input: agentLeaseInput }, ctx);
     assert.equal(agentLeaseInput.agent_id, expectedAgentId);
@@ -897,7 +914,7 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
 
     // TREEDB_AGENT_ID env override takes precedence over deterministic pi-<repo>-<sid8>.
     process.env.TREEDB_AGENT_ID = "custom-pi-override";
-    const overrideInput: Record<string, unknown> = { action: "list" };
+    const overrideInput: Record<string, unknown> = { action: "acquire", auto_pick: true };
     await toolCall({ type: "tool_call", toolCallId: "tc-ovr", toolName: "mcp__treedb__compute_lease", input: overrideInput }, ctx);
     assert.equal(overrideInput.agent_id, "custom-pi-override");
     delete process.env.TREEDB_AGENT_ID;
@@ -970,7 +987,15 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.ok(notifications.some((n) => n.msg.includes("TreeDB Inbox (1 message)") && n.msg.includes("peer-coordinator")));
 
     await harness.commands.get("treedb-peers")!.handler("", ctx);
-    assert.ok(notifications.some((n) => n.msg.includes("TreeDB Peers (1 agent, 1 active lease)") && n.msg.includes("peer-worker")));
+    assert.ok(
+      notifications.some(
+        (n) =>
+          n.msg.includes("TreeDB Peers (1 agent, 1 active lease)") &&
+          n.msg.includes("peer-worker") &&
+          n.msg.includes("packages/pi-treedb by peer-worker"),
+      ),
+      "expected /treedb-peers to display holder_agent_id on active leases",
+    );
 
     await harness.commands.get("treedb-refresh")!.handler("", ctx);
     assert.ok(notifications.some((n) => n.msg.includes("memory & repo cache cleared")));
@@ -1424,6 +1449,81 @@ rl.on("line", (line) => {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression PR#501-rel-bin: relative stdio executable resolves against configured mcp.json cwd in both index and TreeDBClient", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-relbin-"));
+  const serverCwd = join(dir, "server-root");
+  const sessionCwd = join(dir, "session-cwd");
+  const binDir = join(serverCwd, "bin");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(sessionCwd, { recursive: true });
+
+  const mockBin = join(binDir, "fake-treedb.mjs");
+  writeFileSync(
+    mockBin,
+    `#!${process.execPath}
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");
+    return;
+  }
+  if (msg.method !== "tools/call") return;
+  const name = msg.params?.name;
+  const payload = name === "status" ? { health: "green", cwd: process.cwd() } : { repos: [] };
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0",
+    id: msg.id,
+    result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false }
+  }) + "\\n");
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const userMcpPath = join(dir, "mcp.json");
+  writeFileSync(
+    userMcpPath,
+    JSON.stringify({
+      mcpServers: {
+        treedb: {
+          command: "./bin/fake-treedb.mjs",
+          args: ["mcp"],
+          cwd: serverCwd,
+        },
+      },
+    }),
+  );
+
+  try {
+    // Direct unit check: fails against sessionCwd, succeeds against serverCwd.
+    assert.equal(resolveBinaryPath("./bin/fake-treedb.mjs", sessionCwd), undefined);
+    assert.equal(resolveBinaryPath("./bin/fake-treedb.mjs", serverCwd), mockBin);
+
+    // End-to-end extension check: session runs in sessionCwd, mcp.json specifies cwd=serverCwd + ./bin/fake-treedb.mjs.
+    const notifications: Array<{ msg: string; level: string }> = [];
+    const ctx = makeMockContext({ cwd: sessionCwd, notifications });
+    const harness = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => undefined,
+    })(harness.pi);
+
+    await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+    await harness.commands.get("treedb-status")!.handler("", ctx);
+    assert.ok(
+      notifications.some((n) => n.msg.includes('"health":"green"')),
+      "expected relative stdio executable in mcp.json cwd to spawn and answer /treedb-status",
+    );
+    await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

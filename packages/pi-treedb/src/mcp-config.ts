@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { McpServerConfig, RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
 import {
   defaultRegistryPath,
@@ -252,7 +252,10 @@ function entryToTransport(
         binaryPath,
         extraArgs,
         env: resolveStringMap(entry.env, env),
-        cwd: typeof entry.cwd === "string" && entry.cwd.trim() ? expandHomePath(entry.cwd.trim()) : cwd,
+        cwd:
+          typeof entry.cwd === "string" && entry.cwd.trim()
+            ? resolve(cwd, expandHomePath(entry.cwd.trim()))
+            : cwd,
       },
       httpBaseUrl: undefined,
     };
@@ -383,7 +386,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
   const explicitBin = opts.flagBin?.trim() || env.TREEDB_MCP_BIN?.trim();
   const repoDir = opts.repoRoot || opts.cwd;
 
-  const resolvedBin = resolveBinaryPath(explicitBin);
+  const resolvedBin = resolveBinaryPath(explicitBin, opts.cwd);
   const command = resolvedBin ?? (explicitBin ? expandHomePath(explicitBin) : "treedb-repo-mcp");
   const args = configPath
     ? ["mcp", "--config", expandHomePath(configPath)]
