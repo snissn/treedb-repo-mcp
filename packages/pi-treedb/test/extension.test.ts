@@ -1089,7 +1089,14 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.ok(presenceCalls.some((c) => c.arguments.status === "online" && c.arguments.session_id === sessionUuid));
     assert.ok(presenceCalls.some((c) => c.arguments.status === "working" && c.arguments.branch === "feat/pi-495"));
     assert.ok(presenceCalls.some((c) => c.arguments.status === "idle" && c.arguments.client === "pi"));
-    assert.ok(presenceCalls.some((c) => c.arguments.status === "offline" && String(c.arguments.summary).includes("claude-sonnet-4")));
+    assert.ok(presenceCalls.some((c) => c.arguments.status === "offline" && c.arguments.session_id === sessionUuid));
+    for (const pc of presenceCalls) {
+      assert.equal(
+        "summary" in pc.arguments,
+        false,
+        `routine presence heartbeat (status=${String(pc.arguments.status)}) must omit summary so register_turn task summaries are preserved`,
+      );
+    }
     assert.equal(statuses.get("treedb"), undefined, "session_shutdown must clear TUI status bar");
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {

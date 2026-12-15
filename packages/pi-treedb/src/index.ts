@@ -690,11 +690,12 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       status: "online" | "working" | "idle" | "offline",
       repo?: string,
       branch?: string,
-      modelLabel?: string,
+      _modelLabel?: string,
     ): Promise<void> => {
       if (!client || !isAutoPresence()) return;
-      const summary = modelLabel ? `pi (${modelLabel})` : "pi session";
       try {
+        // Omit `summary` from routine presence heartbeats so TouchPresence preserves
+        // any task-specific summary recorded via `register_turn`.
         await client.callTool(
           "agent_activity",
           {
@@ -704,7 +705,6 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             client: "pi",
             heartbeat: true,
             status,
-            summary,
             ...(repo ? { repo } : {}),
             ...(branch ? { branch } : {}),
           },

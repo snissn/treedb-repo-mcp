@@ -39,7 +39,7 @@ pi -e ./packages/pi-treedb
   - Injects incoming messages via `pi.sendMessage({ customType: "treedb-push", ... }, { triggerTurn: true, deliverAs })` — routing urgent alerts, `treedb-compute-scheduler` 60s lease offers, and 20m lease check-ins as `"steer"`, and normal peer messages as `"followUp"`.
 - **Prompt-cache-safe `memory_pack` + real session presence**:
   - Prefers `memory_pack` (falling back to `memory_recall`) on the first turn, keeping `<treedb_memories>` byte-identical across turns until `session_compact` or `/treedb-refresh`.
-  - Emits lifecycle presence (`online` / `working` / `idle` / `offline`) with `client: "pi"`, real `session_id`, `repo`, `branch`, and active model on `session_start`, `before_agent_start`, `agent_end`, and `session_shutdown`.
+  - Emits lifecycle presence (`online` / `working` / `idle` / `offline`) with `client: "pi"`, real `session_id`, `repo`, and `branch` on `session_start`, `before_agent_start`, `agent_end`, and `session_shutdown` (omitting `summary` so task summaries from `register_turn` are preserved).
 - **5 bundled official TreeDB skills**:
   - `treedb-repo-mcp-search` (with Pi `codemode` usage tip)
   - `treedb-agent-memory`
