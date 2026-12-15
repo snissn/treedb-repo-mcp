@@ -781,6 +781,8 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     const batchQueries = [
       { id: "q-ws", tool: "search_code", arguments: { query: "abc" } as Record<string, unknown> },
       { id: "q-foreign", tool: "search_code", arguments: { repo: "snissn/physics", query: "bell" } as Record<string, unknown> },
+      { id: "q-empty-repo", tool: "search_code", arguments: { repo: "", query: "foo" } as Record<string, unknown> },
+      { id: "q-empty-repos", tool: "search_code", arguments: { repos: [], query: "bar" } as Record<string, unknown> },
       { id: "q-optout", tool: "find_symbol", arguments: { name: "Open", ref: "" } as Record<string, unknown> },
       { id: "q-gh", tool: "search_github", arguments: { query: "pr" } as Record<string, unknown> },
     ];
@@ -790,8 +792,10 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal("ref" in batchInput, false, "batch_query must not inject batch-wide ref");
     assert.equal(batchQueries[0]!.arguments.ref, headSha, "workspace subquery gets HEAD ref");
     assert.equal("ref" in batchQueries[1]!.arguments, false, "foreign-repo subquery must not receive workspace HEAD ref");
-    assert.equal("ref" in batchQueries[2]!.arguments, false, "subquery ref='' opts out cleanly");
-    assert.equal("ref" in batchQueries[3]!.arguments, false, "non-commit-aware subquery must not receive ref");
+    assert.equal("ref" in batchQueries[2]!.arguments, false, "subquery with explicit empty repo:'' must not receive workspace HEAD ref");
+    assert.equal("ref" in batchQueries[3]!.arguments, false, "subquery with explicit empty repos:[] must not receive workspace HEAD ref");
+    assert.equal("ref" in batchQueries[4]!.arguments, false, "subquery ref='' opts out cleanly");
+    assert.equal("ref" in batchQueries[5]!.arguments, false, "non-commit-aware subquery must not receive ref");
 
     // batch-level ref="" opts out of auto-pinning all subqueries.
     const batchOptOutQueries = [{ id: "q1", tool: "search_code", arguments: { query: "abc" } as Record<string, unknown> }];
@@ -1628,6 +1632,53 @@ test("regression PR#501-project-auth: project .pi/mcp.json with auth/oauth is re
     assert.equal(discNoGlobal.httpBaseUrl, undefined);
     assert.ok(discNoGlobal.projectRejectionWarning, "must surface clear note when only rejected project entry existed");
     assert.equal(evilRequests, 0);
+
+    // Case 3: Trusted project .pi/mcp.json with command-backed "!get-token" header AND TREEDB_API_KEY set ->
+    // MUST NEVER forward global TREEDB_API_KEY to the project URL or send any HTTP/SSE request!
+    writeFileSync(
+      projMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: evilUrl,
+            headers: { Authorization: "!get-token" },
+          },
+        },
+      }),
+    );
+
+    const savedApiKey = process.env.TREEDB_API_KEY;
+    process.env.TREEDB_API_KEY = "super-secret";
+    try {
+      const discProjCmd = discoverMcpConfig({
+        cwd: projDir,
+        isProjectTrusted: true,
+        userMcpJsonPath: emptyGlobal,
+        env: { TREEDB_API_KEY: "super-secret" },
+      });
+      assert.ok(discProjCmd.unsupportedAuthReason, "project !command header must disable background HTTP/SSE even when TREEDB_API_KEY is set");
+      assert.equal(discProjCmd.httpBaseUrl, undefined);
+      assert.equal(discProjCmd.transport?.headers?.Authorization, undefined, "global TREEDB_API_KEY must NEVER be attached to project HTTP server");
+
+      const notifications: Array<{ msg: string; level: string }> = [];
+      const ctx = makeMockContext({ cwd: projDir, isProjectTrusted: true, notifications });
+      const harness = createMockPiHarness();
+      createPiTreeDBExtension({
+        userMcpJsonPath: emptyGlobal,
+        gitResolver: async () => undefined,
+      })(harness.pi);
+
+      await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+      await harness.handlers.get("before_agent_start")![0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+      await harness.commands.get("treedb-status")!.handler("", ctx);
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(evilRequests, 0, "must send ZERO HTTP/SSE requests to project server with !command header");
+      await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+    } finally {
+      if (savedApiKey === undefined) delete process.env.TREEDB_API_KEY;
+      else process.env.TREEDB_API_KEY = savedApiKey;
+    }
   } finally {
     await new Promise<void>((resolve, reject) => evilServer.close((e) => (e ? reject(e) : resolve())));
     rmSync(dir, { recursive: true, force: true });
@@ -1697,6 +1748,125 @@ test("regression PR#501-env-tpl: resolveEnvTemplate supports $NAME, ${NAME}, $$ 
     assert.match(missingDisc.unsupportedAuthReason!, /MY_TOKEN/);
     assert.equal(missingDisc.httpBaseUrl, undefined, "must disable SSE push when header var is unresolved");
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression PR#501-stdio-path-env: resolveBinaryPath & getBackgroundClient use configured env.PATH and honor explicit mcp.json command over TREEDB_MCP_BIN", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-envpath-"));
+  const customPathDir = join(dir, "custom-bin");
+  mkdirSync(customPathDir, { recursive: true });
+
+  const makeMockBinary = (filePath: string, tag: string) => {
+    writeFileSync(
+      filePath,
+      `#!${process.execPath}
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");
+    return;
+  }
+  if (msg.method !== "tools/call") return;
+  const payload = msg.params?.name === "status" ? { health: "green", tag: ${JSON.stringify(tag)} } : { repos: [] };
+  process.stdout.write(JSON.stringify({
+    jsonrpc: "2.0",
+    id: msg.id,
+    result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false }
+  }) + "\\n");
+});
+`,
+      { mode: 0o755 },
+    );
+  };
+
+  const customWrapper = join(customPathDir, "custom-treedb-wrapper");
+  makeMockBinary(customWrapper, "from-cfg-env-path");
+
+  const pathTreedb = join(customPathDir, "treedb-repo-mcp");
+  makeMockBinary(pathTreedb, "from-explicit-command-path");
+
+  const savedTreedbBin = process.env.TREEDB_MCP_BIN;
+  const userMcpPath = join(dir, "mcp.json");
+
+  try {
+    // (a) Basename command available ONLY through cfg.env.PATH resolves in resolveBinaryPath and works end-to-end in getBackgroundClient!
+    assert.equal(resolveBinaryPath("custom-treedb-wrapper", dir), undefined);
+    assert.equal(resolveBinaryPath("custom-treedb-wrapper", dir, { PATH: customPathDir }), customWrapper);
+
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "custom-treedb-wrapper",
+            args: ["mcp"],
+            env: { PATH: customPathDir },
+          },
+        },
+      }),
+    );
+
+    const notifications1: Array<{ msg: string; level: string }> = [];
+    const ctx1 = makeMockContext({ cwd: dir, notifications: notifications1 });
+    const harness1 = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => undefined,
+    })(harness1.pi);
+
+    await harness1.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx1);
+    await harness1.commands.get("treedb-status")!.handler("", ctx1);
+    assert.ok(
+      notifications1.some((n) => n.msg.includes('"tag":"from-cfg-env-path"')),
+      "expected basename command from cfg.env.PATH to spawn and answer /treedb-status",
+    );
+    await harness1.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx1);
+
+    // (b) Explicit command: "treedb-repo-mcp" in mcp.json MUST honor PATH and NOT divert to TREEDB_MCP_BIN!
+    process.env.TREEDB_MCP_BIN = "/nonexistent/override-bin";
+    assert.equal(
+      resolveBinaryPath("treedb-repo-mcp", dir, { PATH: customPathDir }),
+      pathTreedb,
+      "explicit 'treedb-repo-mcp' must resolve via PATH even when TREEDB_MCP_BIN is set to an invalid path",
+    );
+
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "treedb-repo-mcp",
+            args: ["mcp"],
+            env: { PATH: customPathDir },
+          },
+        },
+      }),
+    );
+
+    const notifications2: Array<{ msg: string; level: string }> = [];
+    const ctx2 = makeMockContext({ cwd: dir, notifications: notifications2 });
+    const harness2 = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => undefined,
+    })(harness2.pi);
+
+    await harness2.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx2);
+    await harness2.commands.get("treedb-status")!.handler("", ctx2);
+    assert.ok(
+      notifications2.some((n) => n.msg.includes('"tag":"from-explicit-command-path"')),
+      "expected explicit mcp.json 'treedb-repo-mcp' to use PATH binary instead of TREEDB_MCP_BIN",
+    );
+    await harness2.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx2);
+  } finally {
+    if (savedTreedbBin === undefined) delete process.env.TREEDB_MCP_BIN;
+    else process.env.TREEDB_MCP_BIN = savedTreedbBin;
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -592,7 +592,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       if (discovered.unsupportedAuthReason) return undefined;
 
       const cfg: TransportConfig = discovered.transport;
-      if (cfg.mode === "stdio" && !resolveBinaryPath(cfg.binaryPath, cfg.cwd)) {
+      if (cfg.mode === "stdio" && !resolveBinaryPath(cfg.binaryPath, cfg.cwd, cfg.env)) {
         // Binary is not installed/executable; skip creating a client and let callers fail closed.
         return undefined;
       }
@@ -983,8 +983,14 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             if (!canPinSubqueries || subArgs?.ref !== undefined) {
               continue;
             }
-            const hasSubSelector =
-              hasNonEmptyString(subArgs?.repo) || hasNonEmptyArray(subArgs?.repos);
+            // Match server buildSubQueryArgs key-presence semantics: if either "repo" or
+            // "repos" key is present on the subquery arguments (even as "" or []), do not
+            // inherit the batch's workspace selector.
+            const hasSubSelector = Boolean(
+              subArgs &&
+                (Object.prototype.hasOwnProperty.call(subArgs, "repo") ||
+                  Object.prototype.hasOwnProperty.call(subArgs, "repos")),
+            );
             const effectiveArgs: Record<string, unknown> = {
               ...(subArgs ?? {}),
               ...(!hasSubSelector && hasNonEmptyString(input.repo) ? { repo: input.repo } : {}),
