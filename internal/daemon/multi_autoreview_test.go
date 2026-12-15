@@ -182,6 +182,27 @@ func TestMultiDaemon_OrgDiscoveryHydrationAndAutoReviewRun(t *testing.T) {
 			if recs[0].FindingsCount != 1 || recs[0].HeadSHA != headSHA {
 				t.Fatalf("unexpected shadow review record: %+v", recs[0])
 			}
+			// Second poll must neither re-hydrate unchanged PR via REST nor re-enqueue completed record.
+			if sub2 := md.PollAutoReviewOnce(ctx); sub2 != 0 {
+				t.Fatalf("expected 0 submissions on second poll for completed PR, got %d", sub2)
+			}
+			if gotHits := prHits.Load(); gotHits != 1 {
+				t.Fatalf("expected hydration cache to keep REST prHits=1, got %d", gotHits)
+			}
+			// Simulate a previously dropped/unreviewed PR still in hydration cache
+			// (no store record for its head SHA): next poll must retry it WITHOUT
+			// issuing another REST hydration call.
+			md.autoReviewMu.Lock()
+			cached := md.autoReviewHydrated["tree-db/demo#42"]
+			cached.cand.HeadSHA = baseSHA
+			md.autoReviewHydrated["tree-db/demo#42"] = cached
+			md.autoReviewMu.Unlock()
+			if sub3 := md.PollAutoReviewOnce(ctx); sub3 != 1 {
+				t.Fatalf("expected cached unreviewed PR to retry on next poll (submitted=1), got %d", sub3)
+			}
+			if gotHits := prHits.Load(); gotHits != 1 {
+				t.Fatalf("expected cached retry to avoid repeat REST hydration (prHits=1), got %d", gotHits)
+			}
 			return
 		}
 		time.Sleep(50 * time.Millisecond)

@@ -378,6 +378,9 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 			if !candidatePassesFilters(cand, cfg, skipBefore) {
 				continue
 			}
+			if m.autoReviewRecordExists(cand) {
+				continue
+			}
 			if mgr.Submit(cand) {
 				submitted++
 			}
@@ -397,6 +400,9 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				continue
 			}
 			for _, cand := range cands {
+				if m.autoReviewRecordExists(cand) {
+					continue
+				}
 				if mgr.Submit(cand) {
 					submitted++
 				}
@@ -646,29 +652,40 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 			break
 		}
 		hKey := fmt.Sprintf("%s#%d", h.repo, h.prNumber)
+		var (
+			cand     autoreview.PRCandidate
+			fromCache bool
+		)
 		if !h.updatedAt.IsZero() {
 			m.autoReviewMu.Lock()
-			prevUpd, seen := m.autoReviewHydrated[hKey]
+			entry, seen := m.autoReviewHydrated[hKey]
 			m.autoReviewMu.Unlock()
-			if seen && !h.updatedAt.After(prevUpd) {
+			if seen && !h.updatedAt.After(entry.updatedAt) {
+				cand = entry.cand
+				fromCache = true
+			}
+		}
+		if !fromCache {
+			var err error
+			cand, _, err = m.hydrateGitHubPR(ctx, h.repo, h.prNumber)
+			if err != nil {
+				m.logf("[auto-review] hydrate %s#%d warning: %v", h.repo, h.prNumber, err)
 				continue
 			}
-		}
-		cand, _, err := m.hydrateGitHubPR(ctx, h.repo, h.prNumber)
-		if err != nil {
-			m.logf("[auto-review] hydrate %s#%d warning: %v", h.repo, h.prNumber, err)
-			continue
-		}
-		if !h.updatedAt.IsZero() {
-			m.autoReviewMu.Lock()
-			if m.autoReviewHydrated == nil {
-				m.autoReviewHydrated = make(map[string]time.Time, 64)
+			if !h.updatedAt.IsZero() {
+				m.autoReviewMu.Lock()
+				if m.autoReviewHydrated == nil {
+					m.autoReviewHydrated = make(map[string]autoReviewHydratedEntry, 64)
+				}
+				if len(m.autoReviewHydrated) >= 2048 {
+					clear(m.autoReviewHydrated)
+				}
+				m.autoReviewHydrated[hKey] = autoReviewHydratedEntry{
+					updatedAt: h.updatedAt,
+					cand:      cand,
+				}
+				m.autoReviewMu.Unlock()
 			}
-			if len(m.autoReviewHydrated) >= 2048 {
-				clear(m.autoReviewHydrated)
-			}
-			m.autoReviewHydrated[hKey] = h.updatedAt
-			m.autoReviewMu.Unlock()
 		}
 		if !candidatePassesFilters(cand, cfg, skipBefore) {
 			continue
@@ -676,6 +693,19 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 		out = append(out, cand)
 	}
 	return out, nil
+}
+
+func (m *MultiDaemon) autoReviewRecordExists(cand autoreview.PRCandidate) bool {
+	st := m.AutoReviewStore()
+	if st == nil {
+		return false
+	}
+	recID := autoreview.ReviewRecordID(cand.Repo, cand.PRNumber, cand.HeadSHA)
+	if recID == "" {
+		return false
+	}
+	_, ok, err := st.Get(recID)
+	return err == nil && ok
 }
 
 func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, int, error) {
