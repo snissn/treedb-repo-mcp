@@ -50,6 +50,10 @@ func isCanonicalSessionID(sid string) bool {
 	return true
 }
 
+func normalizePresenceSessionKey(sessionID string) string {
+	return strings.ToLower(strings.TrimSpace(sessionID))
+}
+
 func isHarnessHookClient(client string) bool {
 	switch strings.ToLower(strings.TrimSpace(client)) {
 	case "antigravity", "codex", "claude-code", "pi", "agent-hook":
@@ -80,7 +84,10 @@ func isGeneratedHookAgentID(agentID, sessionID string) bool {
 	}
 	shortSID := sb.String()
 	if shortSID != "" && strings.HasSuffix(aid, "-"+shortSID) {
-		if strings.HasPrefix(aid, "agy-") || strings.HasPrefix(aid, "codex-") || strings.HasPrefix(aid, "claude-") || strings.HasPrefix(aid, "pi-") || strings.HasPrefix(aid, "agent-hook-") {
+		if strings.HasPrefix(aid, "agy-") || strings.HasPrefix(aid, "codex-") || strings.HasPrefix(aid, "claude-") || strings.HasPrefix(aid, "agent-hook-") {
+			return true
+		}
+		if len(shortSID) == 8 && strings.HasPrefix(aid, "pi-") {
 			return true
 		}
 	}
@@ -143,7 +150,7 @@ func coalesceAgentsBySession(byAgent map[string]*AgentSummary) []*AgentSummary {
 			continue
 		}
 		if isCanonicalSessionID(a.SessionID) {
-			key := strings.ToLower(strings.TrimSpace(a.SessionID))
+			key := normalizePresenceSessionKey(a.SessionID)
 			groups[key] = append(groups[key], a)
 		} else {
 			standalone = append(standalone, a)
@@ -595,7 +602,7 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 			if toDelete[rec.AgentLower] || !isCanonicalSessionID(rec.SessionID) {
 				continue
 			}
-			key := strings.ToLower(strings.TrimSpace(rec.SessionID))
+			key := normalizePresenceSessionKey(rec.SessionID)
 			bySess[key] = append(bySess[key], rec)
 		}
 		for _, members := range bySess {
@@ -642,20 +649,20 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 	}
 
 	// 3. Before deleting any pruned alias in a canonical session that still has
-	//    a surviving member, carry forward the session's highest monotonic token
-	//    and LLM counter snapshots onto the retained row so duplicate/stale hook
-	//    pruning never drops session or fleet token totals.
-	carryUpdates := make(map[string]AgentPresenceRecord)
-	carrySourceDeps := make(map[string][]string)
+	//    a surviving member, plan survivor validation and monotonic token/LLM
+	//    counter carryover onto the retained row so duplicate/stale hook pruning
+	//    never drops session/fleet token totals or deletes the last row of a
+	//    session whose selected survivor was concurrently rebound.
+	carryPlans := make(map[string]pruneCarryPlan)
 	bySessionAll := make(map[string][]AgentPresenceRecord)
 	for _, rec := range all {
 		if !isCanonicalSessionID(rec.SessionID) {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(rec.SessionID))
+		key := normalizePresenceSessionKey(rec.SessionID)
 		bySessionAll[key] = append(bySessionAll[key], rec)
 	}
-	for _, members := range bySessionAll {
+	for sessionKey, members := range bySessionAll {
 		var survivors, pruned []AgentPresenceRecord
 		for _, m := range members {
 			if toDelete[m.AgentLower] {
@@ -683,20 +690,24 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 		})
 		target := survivors[0]
 		merged := target
-		var deps []string
+		needsCarry := false
+		dependentRows := make([]string, 0, len(pruned))
 		for _, p := range pruned {
+			dependentRows = append(dependentRows, p.AgentLower)
 			if mergePresenceTokenCounters(&merged, p) {
-				deps = append(deps, p.AgentLower)
+				needsCarry = true
 			}
 		}
-		if len(deps) > 0 {
-			carryUpdates[target.AgentLower] = merged
-			carrySourceDeps[target.AgentLower] = deps
+		carryPlans[target.AgentLower] = pruneCarryPlan{
+			sessionKey:    sessionKey,
+			carry:         merged,
+			needsCarry:    needsCarry,
+			dependentRows: dependentRows,
 		}
 	}
 
 	s.presenceWriteMu.Lock()
-	updatedRecords, closed := s.applyPruneCarryUpdatesLocked(carryUpdates, carrySourceDeps, toDelete)
+	updatedRecords, closed := s.applyPruneCarryUpdatesLocked(carryPlans, toDelete)
 	if closed {
 		s.presenceWriteMu.Unlock()
 		return 0, nil
@@ -744,37 +755,50 @@ func (s *Service) PruneStalePresence(_ context.Context, maxAgeSec int64, removeD
 	}
 
 	if deleted > 0 || len(updatedRecords) > 0 {
-		s.presence.cacheMu.Lock()
-		for low, rec := range updatedRecords {
-			if existing, ok := s.presence.cache[low]; ok {
-				if strings.EqualFold(strings.TrimSpace(existing.rec.SessionID), strings.TrimSpace(rec.SessionID)) && mergePresenceTokenCounters(&existing.rec, rec) {
-					existing.lastPersisted = nowUnix
-					s.presence.putCacheLocked(low, existing, nowUnix)
-				}
-			} else {
-				s.presence.putCacheLocked(low, presenceCacheEntry{rec: rec, lastPersisted: nowUnix}, nowUnix)
-			}
-		}
-		for low := range deletedLow {
-			delete(s.presence.cache, low)
-		}
-		s.presence.cacheMu.Unlock()
+		s.syncPruneCacheUpdates(updatedRecords, deletedLow, nowUnix)
 	}
 	return deleted, nil
 }
 
-// applyPruneCarryUpdatesLocked persists monotonic token/LLM counter carryovers
-// onto surviving session rows while holding s.presenceWriteMu. If a retained
-// target row disappeared or was concurrently rebound to a different SessionID,
-// its counters are not modified and its dependent source rows are removed from
-// toDelete so the original session's counters are preserved.
+type pruneCarryPlan struct {
+	sessionKey    string
+	carry         AgentPresenceRecord
+	needsCarry    bool
+	dependentRows []string
+}
+
+func (s *Service) syncPruneCacheUpdates(updatedRecords map[string]AgentPresenceRecord, deletedLow map[string]bool, nowUnix int64) {
+	s.presence.cacheMu.Lock()
+	for low, rec := range updatedRecords {
+		// Only refresh an existing cache entry whose normalized session key
+		// still matches. Never populate a cache miss from an earlier carry
+		// record after releasing presenceWriteMu, so the next heartbeat reads
+		// the authoritative stored row from TreeDB.
+		if existing, ok := s.presence.cache[low]; ok {
+			if normalizePresenceSessionKey(existing.rec.SessionID) == normalizePresenceSessionKey(rec.SessionID) && mergePresenceTokenCounters(&existing.rec, rec) {
+				existing.lastPersisted = nowUnix
+				s.presence.putCacheLocked(low, existing, nowUnix)
+			}
+		}
+	}
+	for low := range deletedLow {
+		delete(s.presence.cache, low)
+	}
+	s.presence.cacheMu.Unlock()
+}
+
+// applyPruneCarryUpdatesLocked validates every planned surviving session row
+// (including no-op carry targets) and persists monotonic token/LLM counter
+// carryovers while holding s.presenceWriteMu. If a retained target row
+// disappeared or was concurrently rebound to a different normalized session
+// key, its counters are not modified and its dependent source rows are removed
+// from toDelete so the original session's row and counters are preserved.
 func (s *Service) applyPruneCarryUpdatesLocked(
-	carryUpdates map[string]AgentPresenceRecord,
-	carrySourceDeps map[string][]string,
+	carryPlans map[string]pruneCarryPlan,
 	toDelete map[string]bool,
 ) (map[string]AgentPresenceRecord, bool) {
-	updatedRecords := make(map[string]AgentPresenceRecord, len(carryUpdates))
-	for targetLow, carry := range carryUpdates {
+	updatedRecords := make(map[string]AgentPresenceRecord, len(carryPlans))
+	for targetLow, plan := range carryPlans {
 		preserved := false
 		const maxPruneCarryAttempts = 16
 		for attempt := 0; attempt < maxPruneCarryAttempts; attempt++ {
@@ -803,11 +827,11 @@ func (s *Service) applyPruneCarryUpdatesLocked(
 				unlock()
 				break
 			}
-			if !strings.EqualFold(strings.TrimSpace(latest.SessionID), strings.TrimSpace(carry.SessionID)) {
+			if normalizePresenceSessionKey(latest.SessionID) != plan.sessionKey {
 				unlock()
 				break
 			}
-			if !mergePresenceTokenCounters(&latest, carry) {
+			if !plan.needsCarry || !mergePresenceTokenCounters(&latest, plan.carry) {
 				unlock()
 				preserved = true
 				break
@@ -832,7 +856,7 @@ func (s *Service) applyPruneCarryUpdatesLocked(
 			}
 		}
 		if !preserved {
-			for _, depLow := range carrySourceDeps[targetLow] {
+			for _, depLow := range plan.dependentRows {
 				delete(toDelete, depLow)
 			}
 		}

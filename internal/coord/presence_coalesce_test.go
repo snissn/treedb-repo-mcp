@@ -342,6 +342,9 @@ func TestPiPresenceCoalescingAndGeneratedAgentIDs(t *testing.T) {
 		{agentID: "pi", sessionID: "", want: true},
 		// Descriptive pi-* names MUST NOT be misclassified as generated hook IDs.
 		{agentID: "pi-treedb-opt", sessionID: sessA, want: false},
+		{agentID: "pi-treedb-opt", sessionID: "opt-----", want: false},
+		{agentID: "pi-opt-----", sessionID: "opt-----", want: true},
+		{agentID: "pi", sessionID: "opt-----", want: true},
 		{agentID: "pi-server-worker", sessionID: sessA, want: false},
 		// Session suffix must actually match shortSID.
 		{agentID: "pi-90dbc0c1", sessionID: sessB, want: false},
@@ -716,11 +719,13 @@ func TestPruneCarrySkipsReboundSurvivorSessionAndRetainsSourceAlias(t *testing.T
 	if !mergePresenceTokenCounters(&merged, srcRec) {
 		t.Fatal("expected mergePresenceTokenCounters to update snapshot")
 	}
-	carryUpdates := map[string]AgentPresenceRecord{
-		targetSnap.AgentLower: merged,
-	}
-	carrySourceDeps := map[string][]string{
-		targetSnap.AgentLower: {srcRec.AgentLower},
+	carryPlans := map[string]pruneCarryPlan{
+		targetSnap.AgentLower: {
+			sessionKey:    normalizePresenceSessionKey(sessOld),
+			carry:         merged,
+			needsCarry:    true,
+			dependentRows: []string{srcRec.AgentLower},
+		},
 	}
 	toDelete := map[string]bool{
 		srcRec.AgentLower: true,
@@ -743,7 +748,7 @@ func TestPruneCarrySkipsReboundSurvivorSessionAndRetainsSourceAlias(t *testing.T
 	}
 
 	svc.presenceWriteMu.Lock()
-	updated, closed := svc.applyPruneCarryUpdatesLocked(carryUpdates, carrySourceDeps, toDelete)
+	updated, closed := svc.applyPruneCarryUpdatesLocked(carryPlans, toDelete)
 	svc.presenceWriteMu.Unlock()
 
 	if closed {
@@ -783,4 +788,397 @@ func TestPruneCarrySkipsReboundSurvivorSessionAndRetainsSourceAlias(t *testing.T
 	if sum.TokenTotal != 42500 || sum.LLMCalls != 7 {
 		t.Fatalf("expected exact combined fleet totals (42500 / 7), got %+v", sum)
 	}
+}
+
+func TestPruneCarryAndPresenceRebindEdgeCases(t *testing.T) {
+	openSvc := func(t *testing.T, name string) (*Service, *time.Time) {
+		t.Helper()
+		tmp := t.TempDir()
+		st, err := store.Open(config.Config{
+			DataDir:       filepath.Join(tmp, name),
+			DisableGitHub: true,
+			DisableWatch:  true,
+		}, false)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		svc, err := OpenOnManager(st.Manager(), st.SyncDurable, false)
+		if err != nil {
+			t.Fatalf("OpenOnManager: %v", err)
+		}
+		t.Cleanup(func() { svc.Close() })
+		cur := time.Date(2026, 12, 15, 21, 0, 0, 0, time.UTC)
+		svc.nowFn = func() time.Time { return cur }
+		return svc, &cur
+	}
+
+	// 1. Unicode session key normalization: "sess-abcs" vs "sess-abcſ" (U+017F long-s).
+	//    strings.EqualFold treats them as equal, but normalizePresenceSessionKey (ToLower)
+	//    keeps them distinct consistently across grouping, carry validation, and cache sync.
+	t.Run("unicode_session_key_consistency", func(t *testing.T) {
+		svc, cur := openSvc(t, "unicode-sess")
+		ctx := context.Background()
+		const sessASCII = "sess-abcs"
+		const sessLongS = "sess-abc\u017f" // 'ſ' folds to 's' under EqualFold, stays 'ſ' under ToLower.
+		if normalizePresenceSessionKey(sessASCII) == normalizePresenceSessionKey(sessLongS) {
+			t.Fatalf("expected distinct normalized keys for %q vs %q", sessASCII, sessLongS)
+		}
+
+		srcRec, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:    "pi-src-unicode",
+			SessionID:  sessASCII,
+			Client:     "pi",
+			Status:     "idle",
+			TokenTotal: 5000,
+			LLMCalls:   3,
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence src: %v", err)
+		}
+		*cur = cur.Add(10 * time.Second)
+		targetRec, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:    "pi-target-unicode",
+			SessionID:  sessLongS,
+			Client:     "pi",
+			Status:     "idle",
+			TokenTotal: 200,
+			LLMCalls:   1,
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence target: %v", err)
+		}
+
+		// Carry planned for sessASCII must NOT match target bound to sessLongS.
+		carryPlans := map[string]pruneCarryPlan{
+			targetRec.AgentLower: {
+				sessionKey:    normalizePresenceSessionKey(sessASCII),
+				carry:         srcRec,
+				needsCarry:    true,
+				dependentRows: []string{srcRec.AgentLower},
+			},
+		}
+		toDelete := map[string]bool{srcRec.AgentLower: true}
+		svc.presenceWriteMu.Lock()
+		updated, closed := svc.applyPruneCarryUpdatesLocked(carryPlans, toDelete)
+		svc.presenceWriteMu.Unlock()
+		if closed || len(updated) != 0 {
+			t.Fatalf("expected unicode-distinct session NOT to merge: closed=%v updated=%+v", closed, updated)
+		}
+		if toDelete[srcRec.AgentLower] {
+			t.Fatal("expected source alias retained when target session key differs under ToLower")
+		}
+
+		// Cache sync guard must also reject sessASCII -> sessLongS.
+		svc.syncPruneCacheUpdates(map[string]AgentPresenceRecord{
+			targetRec.AgentLower: {
+				AgentID:    targetRec.AgentID,
+				AgentLower: targetRec.AgentLower,
+				SessionID:  sessASCII,
+				TokenTotal: 5000,
+				LLMCalls:   3,
+			},
+		}, nil, cur.Unix())
+		svc.presence.cacheMu.Lock()
+		gotCached := svc.presence.cache[targetRec.AgentLower].rec
+		svc.presence.cacheMu.Unlock()
+		if gotCached.TokenTotal != 200 || gotCached.LLMCalls != 1 {
+			t.Fatalf("expected cache sync NOT to merge across sess-abcs vs sess-abcſ, got %+v", gotCached)
+		}
+	})
+
+	// 2. Friendly ID rebinding to session S2 with a zero-token heartbeat after prune
+	//    carried S1 usage onto it must clear S1 counters on S2 and avoid double-counting.
+	t.Run("rebind_clears_previous_session_counters", func(t *testing.T) {
+		svc, cur := openSvc(t, "rebind-clear")
+		ctx := context.Background()
+		const sess1 = "90dbc0c1-ad90-4444-8888-111111111111"
+		const sess2 = "fedcba98-7654-4321-8bbb-222222222222"
+
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:          "pi-90dbc0c1",
+			SessionID:        sess1,
+			Client:           "pi",
+			Status:           "idle",
+			TokenInputTotal:  40000,
+			TokenCacheRead:   30000,
+			TokenCacheWrite:  1000,
+			TokenOutputTotal: 1500,
+			TokenTotal:       41500,
+			LLMCalls:         6,
+			LLMCacheHits:     5,
+		}); err != nil {
+			t.Fatalf("TouchPresence stale hook: %v", err)
+		}
+		*cur = cur.Add(10 * time.Second)
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:          "pi-treedb-90dbc0c1",
+			SessionID:        sess1,
+			Client:           "pi",
+			Status:           "idle",
+			TokenInputTotal:  40000,
+			TokenCacheRead:   30000,
+			TokenCacheWrite:  1000,
+			TokenOutputTotal: 1500,
+			TokenTotal:       41500,
+			LLMCalls:         6,
+			LLMCacheHits:     5,
+		}); err != nil {
+			t.Fatalf("TouchPresence fresh hook: %v", err)
+		}
+		*cur = cur.Add(20 * time.Second)
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:   "pi-treedb-opt",
+			SessionID: sess1,
+			Client:    "pi",
+			Status:    "idle",
+			IncTurns:  true,
+		}); err != nil {
+			t.Fatalf("TouchPresence friendly S1: %v", err)
+		}
+
+		// Prune >1h later: carries S1's 41500/6 onto friendly pi-treedb-opt and prunes pi-90dbc0c1,
+		// while pi-treedb-90dbc0c1 remains in S1.
+		*cur = cur.Add(3700 * time.Second)
+		if _, err := svc.PruneStalePresence(ctx, presenceExpirySec, true); err != nil {
+			t.Fatalf("PruneStalePresence: %v", err)
+		}
+
+		// Friendly ID is reused for a brand-new canonical session S2 with a zero-token heartbeat.
+		*cur = cur.Add(30 * time.Second)
+		rebound, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:   "pi-treedb-opt",
+			SessionID: sess2,
+			Client:    "pi",
+			Status:    "working",
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence friendly S2 zero-token: %v", err)
+		}
+		if rebound.TokenTotal != 0 || rebound.TokenInputTotal != 0 || rebound.TokenCacheRead != 0 ||
+			rebound.TokenCacheWrite != 0 || rebound.TokenOutputTotal != 0 || rebound.TokenCacheHitPct != 0 ||
+			rebound.LLMCalls != 0 || rebound.LLMCacheHits != 0 || rebound.LLMCacheHitPct != 0 {
+			t.Fatalf("expected S2 rebound row counters cleared to 0, got %+v", rebound)
+		}
+
+		agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{Limit: 20})
+		if len(agents) != 2 {
+			t.Fatalf("expected 2 sessions (S1 hook + S2 friendly), got %d: %+v", len(agents), agents)
+		}
+		byID := make(map[string]AgentSummary, len(agents))
+		for _, a := range agents {
+			byID[a.AgentID] = a
+		}
+		if s2 := byID["pi-treedb-opt"]; s2.SessionID != sess2 || s2.TokenTotal != 0 || s2.LLMCalls != 0 {
+			t.Fatalf("expected S2 to have 0 tokens/LLM calls, got %+v", s2)
+		}
+		if s1 := byID["pi-treedb-90dbc0c1"]; s1.SessionID != sess1 || s1.TokenTotal != 41500 || s1.LLMCalls != 6 {
+			t.Fatalf("expected S1 to retain 41500/6, got %+v", s1)
+		}
+		if sum.TokenTotal != 41500 || sum.LLMCalls != 6 {
+			t.Fatalf("expected fleet totals NOT double-counted (41500 / 6), got %+v", sum)
+		}
+	})
+
+	// 3. In-flight zero-token heartbeat built before pruning must NOT clobber carried
+	//    same-session counters persisted by PruneStalePresence.
+	t.Run("inflight_heartbeat_preserves_carried_counters", func(t *testing.T) {
+		svc, cur := openSvc(t, "inflight-hb")
+		ctx := context.Background()
+		const sess = "aaaaaaaa-1111-2222-3333-444444444444"
+
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:          "pi-aaaaaaaa",
+			SessionID:        sess,
+			Client:           "pi",
+			Status:           "idle",
+			TokenInputTotal:  30000,
+			TokenCacheRead:   20000,
+			TokenOutputTotal: 1000,
+			TokenTotal:       31000,
+			LLMCalls:         5,
+			LLMCacheHits:     4,
+		}); err != nil {
+			t.Fatalf("TouchPresence src: %v", err)
+		}
+		*cur = cur.Add(10 * time.Second)
+		targetBeforePrune, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:   "pi-treedb-aaaaaaaa",
+			SessionID: sess,
+			Client:    "pi",
+			Status:    "idle",
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence target: %v", err)
+		}
+
+		// Snapshot an in-flight zero-token heartbeat built from the pre-prune record.
+		inFlight := targetBeforePrune
+		inFlight.Status = "working"
+		inFlight.LastSeenAt = cur.Add(3710 * time.Second).Unix()
+		inFlight.LastSeenISO = cur.Add(3710 * time.Second).Format(time.RFC3339)
+
+		// Prune runs first, carrying 31000/5 onto pi-treedb-aaaaaaaa and deleting pi-aaaaaaaa.
+		*cur = cur.Add(3700 * time.Second)
+		pruned, err := svc.PruneStalePresence(ctx, presenceExpirySec, true)
+		if err != nil || pruned != 1 {
+			t.Fatalf("PruneStalePresence: pruned=%d err=%v", pruned, err)
+		}
+
+		// Now the paused in-flight heartbeat acquires presenceWriteMu and persists.
+		svc.presenceWriteMu.Lock()
+		merged, _, pErr := svc.persistPresenceRecordLocked(targetBeforePrune.AgentLower, inFlight)
+		svc.presenceWriteMu.Unlock()
+		if pErr != nil {
+			t.Fatalf("persistPresenceRecordLocked: %v", pErr)
+		}
+		if merged.TokenTotal != 31000 || merged.LLMCalls != 5 || merged.Status != "working" {
+			t.Fatalf("expected in-flight heartbeat to preserve carried 31000/5 and working status, got %+v", merged)
+		}
+
+		agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{Limit: 20})
+		if len(agents) != 1 || agents[0].TokenTotal != 31000 || agents[0].LLMCalls != 5 || sum.TokenTotal != 31000 {
+			t.Fatalf("expected stored & listed counters preserved at 31000/5, got agents=%+v sum=%+v", agents, sum)
+		}
+	})
+
+	// 4. Survivor with higher tokens (no-op carry) that rebinds before presenceWriteMu
+	//    must still be revalidated so the old session's alias is NOT deleted.
+	t.Run("noop_carry_survivor_rebind_retains_old_alias", func(t *testing.T) {
+		svc, cur := openSvc(t, "noop-rebind")
+		ctx := context.Background()
+		const sessOld = "bbbbbbbb-1111-2222-3333-444444444444"
+		const sessNew = "cccccccc-5555-6666-7777-888888888888"
+
+		oldAlias, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:    "pi-bbbbbbbb",
+			SessionID:  sessOld,
+			Client:     "pi",
+			Status:     "idle",
+			TokenTotal: 50,
+			LLMCalls:   1,
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence oldAlias: %v", err)
+		}
+		*cur = cur.Add(10 * time.Second)
+		survivor, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:    "pi-treedb-bbbbbbbb",
+			SessionID:  sessOld,
+			Client:     "pi",
+			Status:     "idle",
+			TokenTotal: 100,
+			LLMCalls:   2,
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence survivor: %v", err)
+		}
+
+		// Plan with needsCarry=false because survivor (100) already exceeds oldAlias (50).
+		carryPlans := map[string]pruneCarryPlan{
+			survivor.AgentLower: {
+				sessionKey:    normalizePresenceSessionKey(sessOld),
+				carry:         survivor,
+				needsCarry:    false,
+				dependentRows: []string{oldAlias.AgentLower},
+			},
+		}
+		toDelete := map[string]bool{oldAlias.AgentLower: true}
+
+		// Survivor rebinds to sessNew before presenceWriteMu is acquired.
+		*cur = cur.Add(20 * time.Second)
+		if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:    "pi-treedb-bbbbbbbb",
+			SessionID:  sessNew,
+			Client:     "pi",
+			Status:     "working",
+			TokenTotal: 200,
+			LLMCalls:   4,
+		}); err != nil {
+			t.Fatalf("TouchPresence survivor rebind: %v", err)
+		}
+
+		svc.presenceWriteMu.Lock()
+		updated, closed := svc.applyPruneCarryUpdatesLocked(carryPlans, toDelete)
+		svc.presenceWriteMu.Unlock()
+		if closed || len(updated) != 0 {
+			t.Fatalf("expected no write on rebound no-op carry survivor: closed=%v updated=%+v", closed, updated)
+		}
+		if toDelete[oldAlias.AgentLower] {
+			t.Fatalf("expected old session alias %q removed from toDelete when no-op survivor rebound", oldAlias.AgentLower)
+		}
+	})
+
+	// 5. Cache miss during post-prune cache sync must NOT populate a stale S1 carry record
+	//    when a concurrent S2 rebind already persisted to TreeDB.
+	t.Run("cache_miss_does_not_populate_stale_s1_carry", func(t *testing.T) {
+		svc, cur := openSvc(t, "cache-miss")
+		ctx := context.Background()
+		const sess1 = "dddddddd-1111-2222-3333-444444444444"
+		const sess2 = "eeeeeeee-5555-6666-7777-888888888888"
+
+		target, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:   "pi-treedb-opt",
+			SessionID: sess1,
+			Client:    "pi",
+			Status:    "idle",
+			IncTurns:  true,
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence target S1: %v", err)
+		}
+
+		staleS1Carry := target
+		staleS1Carry.TokenTotal = 41500
+		staleS1Carry.TokenInputTotal = 40000
+		staleS1Carry.TokenOutputTotal = 1500
+		staleS1Carry.LLMCalls = 6
+
+		// Simulate S2 rebind persisted directly to TreeDB while cache entry is absent (miss).
+		reboundS2 := target
+		reboundS2.SessionID = sess2
+		reboundS2.TokenTotal = 1000
+		reboundS2.TokenInputTotal = 900
+		reboundS2.TokenOutputTotal = 100
+		reboundS2.LLMCalls = 1
+		reboundS2.Status = "working"
+		populatePresenceLowerFields(&reboundS2)
+
+		svc.presenceWriteMu.Lock()
+		_, _, pErr := svc.persistPresenceRecordLocked(target.AgentLower, reboundS2)
+		svc.presenceWriteMu.Unlock()
+		if pErr != nil {
+			t.Fatalf("persistPresenceRecordLocked S2: %v", pErr)
+		}
+		svc.presence.cacheMu.Lock()
+		delete(svc.presence.cache, target.AgentLower)
+		svc.presence.cacheMu.Unlock()
+
+		// Run post-prune cache sync with the stale S1 carry record: must leave cache miss empty.
+		svc.syncPruneCacheUpdates(map[string]AgentPresenceRecord{
+			target.AgentLower: staleS1Carry,
+		}, nil, cur.Unix())
+
+		svc.presence.cacheMu.Lock()
+		_, populated := svc.presence.cache[target.AgentLower]
+		svc.presence.cacheMu.Unlock()
+		if populated {
+			t.Fatal("expected cache miss NOT to be populated from stale S1 carry record")
+		}
+
+		// Subsequent zero-token heartbeat for S2 must read authoritative S2 counters (1000/1), not S1 (41500/6).
+		*cur = cur.Add(15 * time.Second)
+		afterHB, err := svc.TouchPresence(ctx, TouchPresenceInput{
+			AgentID:   "pi-treedb-opt",
+			SessionID: sess2,
+			Client:    "pi",
+			Status:    "working",
+		})
+		if err != nil {
+			t.Fatalf("TouchPresence S2 follow-up: %v", err)
+		}
+		if afterHB.SessionID != sess2 || afterHB.TokenTotal != 1000 || afterHB.LLMCalls != 1 {
+			t.Fatalf("expected S2 follow-up heartbeat to keep authoritative S2 counters (1000/1), got %+v", afterHB)
+		}
+	})
 }

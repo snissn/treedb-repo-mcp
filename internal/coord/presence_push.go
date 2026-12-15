@@ -2023,6 +2023,23 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	if v := trimRunes(in.SessionID, 120); v != "" {
 		rec.SessionID = v
 	}
+	// Clear session-scoped cumulative token/LLM counters whenever an agent row
+	// transitions between two distinct canonical sessions so reusing a friendly
+	// agent ID with a zero-token heartbeat never inherits or double-counts the
+	// previous session's carried usage.
+	prevSessionKey := normalizePresenceSessionKey(prevSession)
+	newSessionKey := normalizePresenceSessionKey(rec.SessionID)
+	if isCanonicalSessionID(prevSession) && isCanonicalSessionID(rec.SessionID) && prevSessionKey != newSessionKey {
+		rec.TokenInputTotal = 0
+		rec.TokenCacheRead = 0
+		rec.TokenCacheWrite = 0
+		rec.TokenOutputTotal = 0
+		rec.TokenTotal = 0
+		rec.TokenCacheHitPct = 0
+		rec.LLMCalls = 0
+		rec.LLMCacheHits = 0
+		rec.LLMCacheHitPct = 0
+	}
 	if v := trimRunes(in.Host, 120); v != "" {
 		rec.Host = v
 	}
@@ -2193,52 +2210,11 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 
 	persistedAt := cached.lastPersisted
 	if dueForPersist && !s.readOnly {
-		raw, err := jsoncodec.Marshal(rec)
-		if err != nil {
-			return rec, err
-		}
-		var (
-			inserted bool
-			pErr     error
-		)
+		var pErr error
 		s.presenceWriteMu.Lock()
-		const maxPresenceWriteAttempts = 16
-		for attempt := 0; attempt < maxPresenceWriteAttempts; attempt++ {
-			var unlock func()
-			if attempt >= 2 {
-				unlock = s.lockWriteExclusive()
-			} else {
-				unlock = s.lockWrite()
-			}
-			if s.closed {
-				unlock()
-				s.presenceWriteMu.Unlock()
-				return rec, errors.New("coord: service closed")
-			}
-			if s.presenceCol == nil {
-				unlock()
-				pErr = nil
-				break
-			}
-			if attempt > 0 && s.manager != nil {
-				if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
-					s.presenceCol = reopened
-				}
-			}
-			inserted, pErr = doccodec.UpsertJSON(s.presenceCol, []byte(low), raw)
-			if pErr == nil && inserted {
-				s.presenceCount.Add(1)
-			}
-			unlock()
-			if pErr == nil || !isRetriableRootPublishErr(pErr) {
-				break
-			}
-			if attempt+1 < maxPresenceWriteAttempts {
-				time.Sleep(retryBackoff(attempt))
-			}
-		}
+		rec, _, pErr = s.persistPresenceRecordLocked(low, rec)
 		s.presenceWriteMu.Unlock()
-		err = pErr
+		err := pErr
 		if err == nil && flush {
 			err = s.flushUnlocked()
 		}
@@ -2249,12 +2225,82 @@ func (s *Service) upsertPresence(in TouchPresenceInput, forcePersist, flush bool
 	}
 
 	s.presence.cacheMu.Lock()
+	if existing, ok := s.presence.cache[low]; ok {
+		recKey := normalizePresenceSessionKey(rec.SessionID)
+		if recKey != "" && normalizePresenceSessionKey(existing.rec.SessionID) == recKey {
+			mergePresenceTokenCounters(&rec, existing.rec)
+		}
+	}
 	s.presence.putCacheLocked(low, presenceCacheEntry{rec: rec, lastPersisted: persistedAt}, nowUnix)
 	s.presence.cacheMu.Unlock()
 	if rec.SessionID != prevSession && isCanonicalSessionID(rec.SessionID) {
 		s.presence.msgSeq.Add(1)
 	}
 	return rec, nil
+}
+
+// persistPresenceRecordLocked re-reads any currently stored presence record
+// under s.presenceWriteMu, merges monotonic same-session token/LLM counters so
+// concurrent carryovers from PruneStalePresence are never overwritten by an
+// in-flight heartbeat, and upserts the merged record into TreeDB.
+func (s *Service) persistPresenceRecordLocked(low string, rec AgentPresenceRecord) (AgentPresenceRecord, bool, error) {
+	recSessKey := normalizePresenceSessionKey(rec.SessionID)
+	var (
+		inserted bool
+		pErr     error
+	)
+	const maxPresenceWriteAttempts = 16
+	for attempt := 0; attempt < maxPresenceWriteAttempts; attempt++ {
+		var unlock func()
+		if attempt >= 2 {
+			unlock = s.lockWriteExclusive()
+		} else {
+			unlock = s.lockWrite()
+		}
+		if s.closed {
+			unlock()
+			return rec, false, errors.New("coord: service closed")
+		}
+		if s.presenceCol == nil {
+			unlock()
+			return rec, false, nil
+		}
+		if attempt > 0 && s.manager != nil {
+			if reopened, rErr := s.manager.OpenCollection(ColAgentPresence); rErr == nil && reopened != nil {
+				s.presenceCol = reopened
+			}
+		}
+		merged := rec
+		if recSessKey != "" {
+			if curRaw, gErr := doccodec.GetJSON(s.presenceCol, []byte(low)); gErr == nil && len(curRaw) > 0 {
+				var stored AgentPresenceRecord
+				if DecodeAgentPresenceRecord(curRaw, &stored) == nil &&
+					normalizePresenceSessionKey(stored.SessionID) == recSessKey {
+					mergePresenceTokenCounters(&merged, stored)
+				}
+			}
+		}
+		raw, mErr := jsoncodec.Marshal(merged)
+		if mErr != nil {
+			unlock()
+			return rec, false, mErr
+		}
+		inserted, pErr = doccodec.UpsertJSON(s.presenceCol, []byte(low), raw)
+		if pErr == nil && inserted {
+			s.presenceCount.Add(1)
+		}
+		unlock()
+		if pErr == nil {
+			return merged, inserted, nil
+		}
+		if !isRetriableRootPublishErr(pErr) {
+			return rec, inserted, pErr
+		}
+		if attempt+1 < maxPresenceWriteAttempts {
+			time.Sleep(retryBackoff(attempt))
+		}
+	}
+	return rec, inserted, pErr
 }
 
 func (p *presenceState) putCacheLocked(low string, entry presenceCacheEntry, nowUnix int64) {
