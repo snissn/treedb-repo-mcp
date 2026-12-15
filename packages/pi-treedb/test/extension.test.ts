@@ -1864,6 +1864,47 @@ rl.on("line", (line) => {
       "expected explicit mcp.json 'treedb-repo-mcp' to use PATH binary instead of TREEDB_MCP_BIN",
     );
     await harness2.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx2);
+
+    // (c) Relative PATH entry (env: { PATH: "bin" }) resolves against configured child cwd and returns an absolute path!
+    const childDir = join(dir, "child-root");
+    const childBinDir = join(childDir, "bin");
+    mkdirSync(childBinDir, { recursive: true });
+    const relPathBin = join(childBinDir, "fake-treedb-relpath");
+    makeMockBinary(relPathBin, "from-relative-env-path");
+
+    assert.equal(resolveBinaryPath("fake-treedb-relpath", dir, { PATH: "bin" }), undefined);
+    assert.equal(resolveBinaryPath("fake-treedb-relpath", childDir, { PATH: "bin" }), relPathBin);
+
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "fake-treedb-relpath",
+            args: ["mcp"],
+            cwd: childDir,
+            env: { PATH: "bin" },
+          },
+        },
+      }),
+    );
+
+    const notifications3: Array<{ msg: string; level: string }> = [];
+    const ctx3 = makeMockContext({ cwd: dir, notifications: notifications3 });
+    const harness3 = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => undefined,
+    })(harness3.pi);
+
+    await harness3.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx3);
+    await harness3.commands.get("treedb-status")!.handler("", ctx3);
+    assert.ok(
+      notifications3.some((n) => n.msg.includes('"tag":"from-relative-env-path"')),
+      "expected relative env.PATH ('bin') to resolve against child cwd and answer /treedb-status",
+    );
+    await harness3.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx3);
   } finally {
     if (savedTreedbBin === undefined) delete process.env.TREEDB_MCP_BIN;
     else process.env.TREEDB_MCP_BIN = savedTreedbBin;

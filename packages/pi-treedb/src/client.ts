@@ -155,7 +155,8 @@ export function resolveBinaryPath(
   const lookupInPath = (basenameCmd: string): string | undefined => {
     for (const dir of pathEnv.split(pathSep)) {
       if (!dir) continue;
-      const candidate = join(expandHomePath(dir), basenameCmd);
+      const resolvedDir = resolve(baseCwd, expandHomePath(dir));
+      const candidate = join(resolvedDir, basenameCmd);
       if (isExecutable(candidate)) return candidate;
     }
     return undefined;
