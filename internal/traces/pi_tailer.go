@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -82,7 +81,6 @@ type piCursor struct {
 	ModTimeNs           int64  `json:"mod_time_ns,omitempty"`
 	Size                int64  `json:"size,omitempty"`
 	ContentSHA256       string `json:"content_sha256,omitempty"`
-	ContentSHA256State  string `json:"content_sha256_state,omitempty"`
 	PartialLineOffset   int64  `json:"partial_line_offset,omitempty"`
 	PartialLineSHA256   string `json:"partial_line_sha256,omitempty"`
 	PartialSpansSent    int    `json:"partial_spans_sent,omitempty"`
@@ -191,8 +189,6 @@ func (cs *piCursorStore) Load() error {
 				pc.Size, fErr = jsoncodec.Int64(fv, fdt)
 			case "content_sha256":
 				pc.ContentSHA256, fErr = jsoncodec.String(fv, fdt, &scratch)
-			case "content_sha256_state":
-				pc.ContentSHA256State, fErr = jsoncodec.String(fv, fdt, &scratch)
 			case "partial_line_offset":
 				pc.PartialLineOffset, fErr = jsoncodec.Int64(fv, fdt)
 			case "partial_line_sha256":
@@ -763,15 +759,15 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	}
 
 	type piBufferedSpanOrigin struct {
-		lineStartOffset  int64
-		lineEndOffset    int64
-		preDigest        piContentDigest
-		postDigest       piContentDigest
-		lineSHA256       string
-		spanIndexInLine  int
-		totalSpansInLine int
-		preLineSnap      piCursorSnapshot
-		postLineSnap     piCursorSnapshot
+		lineStartOffset   int64
+		lineEndOffset     int64
+		preContentSHA256  string
+		postContentSHA256 string
+		lineSHA256        string
+		spanIndexInLine   int
+		totalSpansInLine  int
+		preLineSnap       piCursorSnapshot
+		postLineSnap      piCursorSnapshot
 	}
 	batchOrigins := make([]piBufferedSpanOrigin, 0, t.batchSize)
 
@@ -811,8 +807,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 			if lastOrigin.spanIndexInLine+1 >= lastOrigin.totalSpansInLine {
 				// Last accepted span completed its line.
 				ackedCur = buildCursorFromSnap(ackedCur, lastOrigin.lineEndOffset, lastOrigin.postLineSnap, true)
-				ackedCur.ContentSHA256 = lastOrigin.postDigest.SHA256
-				ackedCur.ContentSHA256State = lastOrigin.postDigest.State
+				ackedCur.ContentSHA256 = lastOrigin.postContentSHA256
 				ackedChanged = true
 				ackedHasCompletedLine = true
 				ackedCompHeartbeat = ackedCur.HeartbeatPending
@@ -824,8 +819,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 				completedEarlierInBatch := batchOrigins[0].lineStartOffset < lastOrigin.lineStartOffset
 				preserveHB := completedEarlierInBatch
 				ackedCur = buildCursorFromSnap(ackedCur, lastOrigin.lineStartOffset, lastOrigin.preLineSnap, preserveHB)
-				ackedCur.ContentSHA256 = lastOrigin.preDigest.SHA256
-				ackedCur.ContentSHA256State = lastOrigin.preDigest.State
+				ackedCur.ContentSHA256 = lastOrigin.preContentSHA256
 				if !completedEarlierInBatch && ackedHasCompletedLine && ackedCompHeartbeat && !lastOrigin.preLineSnap.rotated && lastOrigin.preLineSnap.generation == ackedCur.Generation {
 					ackedCur.HeartbeatPending = true
 					ackedCur.PendingStatus = ackedCompStatus
@@ -853,11 +847,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	resumePartialOffset := cur.PartialLineOffset
 	resumePartialSHA256 := cur.PartialLineSHA256
 	resumePartialSent := cur.PartialSpansSent
-	curDigest := piContentDigest{
-		SHA256: cur.ContentSHA256,
-		State:  cur.ContentSHA256State,
-	}
-	scanRes, err := scanPiCompleteLines(sessionPath, cur.toFileCursor(), curDigest, cur.HeartbeatPending, t.maxLineBytes, func(nextGeneration uint64) {
+	scanRes, err := scanPiCompleteLines(sessionPath, cur.toFileCursor(), cur.ContentSHA256, cur.HeartbeatPending, t.maxLineBytes, func(nextGeneration uint64) {
 		generation = nextGeneration
 		resetForRotation = true
 		resumePartialOffset = 0
@@ -1064,15 +1054,15 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 				for idx := alreadySent; idx < totalInLine; idx++ {
 					batch = append(batch, allSpans[idx])
 					batchOrigins = append(batchOrigins, piBufferedSpanOrigin{
-						lineStartOffset:  lineOffset,
-						lineEndOffset:    lineEndOffset,
-						preDigest:        lineMeta.PreDigest,
-						postDigest:       lineMeta.PostDigest,
-						lineSHA256:       lineSHA256,
-						spanIndexInLine:  idx,
-						totalSpansInLine: totalInLine,
-						preLineSnap:      preLineSnap,
-						postLineSnap:     postLineSnap,
+						lineStartOffset:   lineOffset,
+						lineEndOffset:     lineEndOffset,
+						preContentSHA256:  lineMeta.PreContentSHA256,
+						postContentSHA256: lineMeta.PostContentSHA256,
+						lineSHA256:        lineSHA256,
+						spanIndexInLine:   idx,
+						totalSpansInLine:  totalInLine,
+						preLineSnap:       preLineSnap,
+						postLineSnap:      postLineSnap,
 					})
 					if len(batch) >= t.batchSize {
 						if err := flushBufferedBatch(); err != nil {
@@ -1156,7 +1146,6 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	newCur.applyFileCursor(scanRes.Cursor)
 	newCur.Generation = generation
 	newCur.ContentSHA256 = scanRes.ContentSHA256
-	newCur.ContentSHA256State = scanRes.ContentSHA256State
 	// Preserve a partial-line checkpoint until the file rotates or the cursor advances
 	// strictly past that checkpointed line (e.g. if the line is currently unterminated or
 	// truncated back to exact PartialLineOffset).
@@ -1218,7 +1207,6 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		newCur.Offset != cur.Offset || newCur.Inode != cur.Inode ||
 		newCur.ModTimeNs != cur.ModTimeNs ||
 		newCur.ContentSHA256 != cur.ContentSHA256 ||
-		newCur.ContentSHA256State != cur.ContentSHA256State ||
 		newCur.PendingUserPrompt != cur.PendingUserPrompt ||
 		newCur.PartialLineOffset != cur.PartialLineOffset ||
 		newCur.PartialLineSHA256 != cur.PartialLineSHA256 ||
@@ -1265,22 +1253,16 @@ func (t *PiTailer) isRecentActivity(modTimeNs, lastEventNs int64) bool {
 	return modTimeNs >= cutoffNs || lastEventNs >= cutoffNs
 }
 
-type piContentDigest struct {
-	SHA256 string
-	State  string
-}
-
 type piScannedLineMeta struct {
-	StartOffset int64
-	EndOffset   int64
-	PreDigest   piContentDigest
-	PostDigest  piContentDigest
+	StartOffset       int64
+	EndOffset         int64
+	PreContentSHA256  string
+	PostContentSHA256 string
 }
 
 type piScanResult struct {
 	ScanCompleteLinesResult
-	ContentSHA256      string
-	ContentSHA256State string
+	ContentSHA256 string
 }
 
 func sha256Hex(data []byte) string {
@@ -1303,19 +1285,11 @@ func clonePiContentHasher(src hash.Hash) hash.Hash {
 	return dst
 }
 
-func snapshotPiContentDigest(h hash.Hash, offset int64) piContentDigest {
+func snapshotPiContentSHA256(h hash.Hash, offset int64) string {
 	if h == nil || offset <= 0 {
-		return piContentDigest{}
+		return ""
 	}
-	sum := h.Sum(nil)
-	stateB64 := ""
-	if rawState, err := h.(encoding.BinaryMarshaler).MarshalBinary(); err == nil {
-		stateB64 = base64.StdEncoding.EncodeToString(rawState)
-	}
-	return piContentDigest{
-		SHA256: hex.EncodeToString(sum),
-		State:  stateB64,
-	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func hashFilePrefixExact(f *os.File, n int64) (hash.Hash, int64, error) {
@@ -1336,17 +1310,17 @@ func hashFilePrefixExact(f *os.File, n int64) (hash.Hash, int64, error) {
 // scanPiCompleteLines mirrors scanCompleteLines while strictly enforcing maxLineBytes
 // on every line (including final newline-terminated fragments), verifying a full
 // acknowledged-content SHA-256 digest captured strictly from bytes actually scanned
-// before any callback/POST (never reopening or rereading the file after a POST),
-// notifying onOversizedLine when complete oversized lines are discarded, and bounding
-// reads to initial fi.Size() so fi.ModTime() covers all consumed bytes.
-func scanPiCompleteLines(path string, cur FileCursor, prevDigest piContentDigest, forceVerify bool, maxLineBytes int, onRotation func(uint64), onOversizedLine func(int64), fn func(meta piScannedLineMeta, line []byte) error) (piScanResult, error) {
+// before any callback/POST (never reopening or rereading the file after a POST and
+// never persisting raw SHA-256 internal buffer state), notifying onOversizedLine when
+// complete oversized lines are discarded, and bounding reads to initial fi.Size() so
+// fi.ModTime() covers all consumed bytes.
+func scanPiCompleteLines(path string, cur FileCursor, prevContentSHA256 string, forceVerify bool, maxLineBytes int, onRotation func(uint64), onOversizedLine func(int64), fn func(meta piScannedLineMeta, line []byte) error) (piScanResult, error) {
 	if maxLineBytes <= 0 {
 		maxLineBytes = DefaultTailerMaxLineBytes
 	}
 	res := piScanResult{
 		ScanCompleteLinesResult: ScanCompleteLinesResult{Cursor: cur},
-		ContentSHA256:           prevDigest.SHA256,
-		ContentSHA256State:      prevDigest.State,
+		ContentSHA256:           prevContentSHA256,
 	}
 	lfi, err := os.Lstat(path)
 	if err != nil {
@@ -1378,7 +1352,7 @@ func scanPiCompleteLines(path string, cur FileCursor, prevDigest piContentDigest
 	// content digest, no heartbeat retry is pending, and mtime is outside the coarse-tick
 	// racy window, skip re-hashing the unchanged file.
 	if !rotated && cur.Offset > 0 && size == cur.Offset && modNs == cur.ModTimeNs &&
-		prevDigest.SHA256 != "" && !forceVerify && time.Since(fi.ModTime()) > piRacyMtimeGuardWindow {
+		prevContentSHA256 != "" && !forceVerify && time.Since(fi.ModTime()) > piRacyMtimeGuardWindow {
 		res.Cursor.Inode = inode
 		res.Cursor.ModTimeNs = modNs
 		res.Cursor.Size = size
@@ -1398,7 +1372,7 @@ func scanPiCompleteLines(path string, cur FileCursor, prevDigest piContentDigest
 			rotated = true
 		} else {
 			actualSHA := hex.EncodeToString(h.Sum(nil))
-			if prevDigest.SHA256 != "" && actualSHA != prevDigest.SHA256 {
+			if prevContentSHA256 != "" && actualSHA != prevContentSHA256 {
 				rotated = true
 			} else {
 				contentHasher = h
@@ -1415,7 +1389,6 @@ func scanPiCompleteLines(path string, cur FileCursor, prevDigest piContentDigest
 		res.Cursor.TokenOutputTotal = 0
 		res.Cursor.TokenCacheRead = 0
 		res.ContentSHA256 = ""
-		res.ContentSHA256State = ""
 		contentHasher = sha256.New()
 		res.Rotated = true
 		res.Cursor.Generation++
@@ -1428,9 +1401,7 @@ func scanPiCompleteLines(path string, cur FileCursor, prevDigest piContentDigest
 	res.Cursor.Size = size
 
 	finalizeDigest := func() {
-		d := snapshotPiContentDigest(contentHasher, res.Cursor.Offset)
-		res.ContentSHA256 = d.SHA256
-		res.ContentSHA256State = d.State
+		res.ContentSHA256 = snapshotPiContentSHA256(contentHasher, res.Cursor.Offset)
 	}
 
 	if size <= res.Cursor.Offset {
@@ -1542,17 +1513,17 @@ func scanPiCompleteLines(path string, cur FileCursor, prevDigest piContentDigest
 		lineEnd := lineStart + lineLen
 		// Capture pre-line and post-line full content digests strictly from the
 		// actually-scanned bytes BEFORE invoking callback/POST.
-		preDigest := snapshotPiContentDigest(contentHasher, lineStart)
+		preSHA := snapshotPiContentSHA256(contentHasher, lineStart)
 		postHasher := clonePiContentHasher(contentHasher)
 		_, _ = postHasher.Write(complete)
-		postDigest := snapshotPiContentDigest(postHasher, lineEnd)
+		postSHA := snapshotPiContentSHA256(postHasher, lineEnd)
 
 		trimmed := bytes.TrimRight(complete, "\r\n")
 		meta := piScannedLineMeta{
-			StartOffset: lineStart,
-			EndOffset:   lineEnd,
-			PreDigest:   preDigest,
-			PostDigest:  postDigest,
+			StartOffset:       lineStart,
+			EndOffset:         lineEnd,
+			PreContentSHA256:  preSHA,
+			PostContentSHA256: postSHA,
 		}
 		if err := fn(meta, trimmed); err != nil {
 			finalizeDigest()

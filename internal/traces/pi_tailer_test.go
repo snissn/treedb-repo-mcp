@@ -2047,7 +2047,7 @@ func TestScanPiCompleteLines_BoundsReadToInitialStatSize(t *testing.T) {
 	}
 
 	var seen []string
-	res1, err := scanPiCompleteLines(p, FileCursor{}, piContentDigest{}, false, DefaultTailerMaxLineBytes, nil, nil, func(_ piScannedLineMeta, line []byte) error {
+	res1, err := scanPiCompleteLines(p, FileCursor{}, "", false, DefaultTailerMaxLineBytes, nil, nil, func(_ piScannedLineMeta, line []byte) error {
 		seen = append(seen, string(line))
 		// Concurrently append line2 AFTER initial f.Stat()!
 		f, aErr := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -2066,11 +2066,7 @@ func TestScanPiCompleteLines_BoundsReadToInitialStatSize(t *testing.T) {
 	}
 
 	// Scan 2 must pick up line2 cleanly with updated Stat metadata.
-	d1 := piContentDigest{
-		SHA256: res1.ContentSHA256,
-		State:  res1.ContentSHA256State,
-	}
-	res2, err := scanPiCompleteLines(p, res1.Cursor, d1, false, DefaultTailerMaxLineBytes, nil, nil, func(_ piScannedLineMeta, line []byte) error {
+	res2, err := scanPiCompleteLines(p, res1.Cursor, res1.ContentSHA256, false, DefaultTailerMaxLineBytes, nil, nil, func(_ piScannedLineMeta, line []byte) error {
 		seen = append(seen, string(line))
 		return nil
 	})
@@ -2859,11 +2855,11 @@ func TestPiTailer_DetectsSameInodeRewriteBeyondFirst4096Bytes(t *testing.T) {
 		t.Fatalf("ScanOnce(1): %v", err)
 	}
 
-	// Verify cursor persisted full acknowledged content SHA-256 and incremental state.
+	// Verify cursor persisted full acknowledged content SHA-256 digest (and no raw hash state).
 	curKey := "2026-12-15_" + sessionID + ".jsonl"
 	cur1, ok := tailer.cursors.Get(curKey)
-	if !ok || cur1.ContentSHA256 == "" || cur1.ContentSHA256State == "" {
-		t.Fatalf("expected persisted ContentSHA256 and ContentSHA256State, got ok=%v cur=%+v", ok, cur1)
+	if !ok || len(cur1.ContentSHA256) != 64 {
+		t.Fatalf("expected persisted 64-hex ContentSHA256, got ok=%v cur=%+v", ok, cur1)
 	}
 
 	// Case 1: Same-inode in-place rewrite preserving first >4096 bytes with EQUAL total size.
@@ -3460,5 +3456,56 @@ func TestPiTailer_InvalidatesPendingUserPromptOnOversizedLineDiscard(t *testing.
 				t.Fatalf("stale user prompt leaked across discarded oversized line: gen_ai.prompt=%q", gotPrompts[0])
 			}
 		})
+	}
+}
+
+func TestPiTailer_CursorFileDoesNotLeakRawSHA256StateOrTrailingSecret(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-9201-7000-8000-000000000001"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	// Place a secret token right at the very end of the scanned file (inside the final
+	// incomplete 64-byte SHA-256 block where MarshalBinary would otherwise copy raw input bytes).
+	const secretToken = "ghp_9x8y7z6w5v4u3t2s1r0q9p8o7n6m5l4k3j2i"
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T21:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"u1","timestamp":"2026-12-15T21:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Use token ` + secretToken + `"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tailer.ScanOnce(context.Background()); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+
+	rawCursor, err := os.ReadFile(cursorFile)
+	if err != nil {
+		t.Fatalf("read cursor file: %v", err)
+	}
+	cursorText := string(rawCursor)
+	if strings.Contains(cursorText, "content_sha256_state") {
+		t.Fatalf("cursor file must not persist raw SHA-256 internal state: %s", cursorText)
+	}
+	if strings.Contains(cursorText, secretToken) {
+		t.Fatalf("cursor file leaked raw secret token from trailing scanned line: %s", cursorText)
+	}
+	if !strings.Contains(cursorText, `"content_sha256"`) {
+		t.Fatalf("expected content_sha256 digest persisted in cursor file: %s", cursorText)
 	}
 }
