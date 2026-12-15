@@ -869,7 +869,58 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       // Auto-pin HEAD ref on commit-aware tools (explicit ref="" opts out cleanly).
       let autoPinnedRef = false;
-      if (COMMIT_AWARE_TOOLS.has(mcpToolName)) {
+      if (mcpToolName === "batch_query") {
+        const batchOptedOut = input.ref === "";
+        if (batchOptedOut) {
+          delete input.ref;
+        }
+        const canPinSubqueries =
+          !batchOptedOut &&
+          input.ref === undefined &&
+          isAutoPinRef() &&
+          Boolean(git?.headSha);
+        if (Array.isArray(input.queries)) {
+          for (const rawQuery of input.queries) {
+            if (!rawQuery || typeof rawQuery !== "object" || Array.isArray(rawQuery)) continue;
+            const queryObj = rawQuery as Record<string, unknown>;
+            const subTool = typeof queryObj.tool === "string" ? queryObj.tool.trim() : "";
+            if (!subTool || subTool === "batch_query" || !COMMIT_AWARE_TOOLS.has(subTool)) {
+              continue;
+            }
+            const subArgs =
+              queryObj.arguments &&
+              typeof queryObj.arguments === "object" &&
+              !Array.isArray(queryObj.arguments)
+                ? (queryObj.arguments as Record<string, unknown>)
+                : undefined;
+            if (subArgs?.ref === "") {
+              delete subArgs.ref;
+              continue;
+            }
+            if (!canPinSubqueries || subArgs?.ref !== undefined) {
+              continue;
+            }
+            const hasSubSelector =
+              hasNonEmptyString(subArgs?.repo) || hasNonEmptyArray(subArgs?.repos);
+            const effectiveArgs: Record<string, unknown> = {
+              ...(subArgs ?? {}),
+              ...(!hasSubSelector && hasNonEmptyString(input.repo) ? { repo: input.repo } : {}),
+              ...(!hasSubSelector && hasNonEmptyArray(input.repos) ? { repos: input.repos } : {}),
+            };
+            if (
+              isTargetingWorkspaceRepo(effectiveArgs, targetInfo) &&
+              allowsAutoRefForCall(subTool, effectiveArgs)
+            ) {
+              if (!subArgs) {
+                queryObj.arguments = { ref: git!.headSha };
+              } else {
+                subArgs.ref = git!.headSha;
+              }
+              autoPinnedRef = true;
+            }
+          }
+        }
+      } else if (COMMIT_AWARE_TOOLS.has(mcpToolName)) {
         if (input.ref === "") {
           delete input.ref;
         } else if (
@@ -900,8 +951,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
         if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
         if (!hasNonEmptyString(input.host)) input.host = piHost;
-        if (!hasNonEmptyString(input.branch) && git?.branch) input.branch = git.branch;
-        if (!hasNonEmptyString(input.head_sha) && git?.headSha) input.head_sha = git.headSha;
+        if (targetingWorkspace) {
+          if (!hasNonEmptyString(input.branch) && git?.branch) input.branch = git.branch;
+          if (!hasNonEmptyString(input.head_sha) && git?.headSha) input.head_sha = git.headSha;
+        }
       } else if (mcpToolName === "agent_activity") {
         if (!hasNonEmptyString(input.agent_id)) input.agent_id = activeAgentId;
         if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;
@@ -913,10 +966,18 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
         const isSend = action === "send" || (!action && typeof input.body === "string");
         if (isSend) {
-          if (!hasNonEmptyString(input.from_agent_id) && !hasNonEmptyString(input.from)) {
+          if (
+            !hasNonEmptyString(input.from_agent_id) &&
+            !hasNonEmptyString(input.from) &&
+            !hasNonEmptyString(input.agent_id)
+          ) {
             input.from_agent_id = activeAgentId;
           }
-        } else if (!hasNonEmptyString(input.agent_id)) {
+        } else if (
+          !hasNonEmptyString(input.agent_id) &&
+          !hasNonEmptyString(input.to_agent_id) &&
+          !hasNonEmptyString(input.to)
+        ) {
           input.agent_id = activeAgentId;
         }
         if (!hasNonEmptyString(input.session_id)) input.session_id = activeSessionId;

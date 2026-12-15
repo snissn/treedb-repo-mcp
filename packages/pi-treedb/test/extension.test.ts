@@ -744,10 +744,28 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     await toolCall({ type: "tool_call", toolCallId: "tc-phr-gh", toolName: "mcp__treedb__phrase_search", input: ghPhraseInput }, ctx);
     assert.equal("ref" in ghPhraseInput, false);
 
-    const batchInput: Record<string, unknown> = { queries: [{ id: "q1", tool: "search_code", arguments: { query: "abc" } }] };
+    // batch_query pins per-subquery only for commit-aware workspace subqueries (never batch-wide across foreign repos).
+    const batchQueries = [
+      { id: "q-ws", tool: "search_code", arguments: { query: "abc" } as Record<string, unknown> },
+      { id: "q-foreign", tool: "search_code", arguments: { repo: "snissn/physics", query: "bell" } as Record<string, unknown> },
+      { id: "q-optout", tool: "find_symbol", arguments: { name: "Open", ref: "" } as Record<string, unknown> },
+      { id: "q-gh", tool: "search_github", arguments: { query: "pr" } as Record<string, unknown> },
+    ];
+    const batchInput: Record<string, unknown> = { queries: batchQueries };
     await toolCall({ type: "tool_call", toolCallId: "tc-batch", toolName: "mcp__treedb__batch_query", input: batchInput }, ctx);
     assert.equal(batchInput.repo, "tree-db/treedb-repo-mcp");
-    assert.equal(batchInput.ref, headSha);
+    assert.equal("ref" in batchInput, false, "batch_query must not inject batch-wide ref");
+    assert.equal(batchQueries[0]!.arguments.ref, headSha, "workspace subquery gets HEAD ref");
+    assert.equal("ref" in batchQueries[1]!.arguments, false, "foreign-repo subquery must not receive workspace HEAD ref");
+    assert.equal("ref" in batchQueries[2]!.arguments, false, "subquery ref='' opts out cleanly");
+    assert.equal("ref" in batchQueries[3]!.arguments, false, "non-commit-aware subquery must not receive ref");
+
+    // batch-level ref="" opts out of auto-pinning all subqueries.
+    const batchOptOutQueries = [{ id: "q1", tool: "search_code", arguments: { query: "abc" } as Record<string, unknown> }];
+    const batchOptOut: Record<string, unknown> = { ref: "", queries: batchOptOutQueries };
+    await toolCall({ type: "tool_call", toolCallId: "tc-batch-optout", toolName: "mcp__treedb__batch_query", input: batchOptOut }, ctx);
+    assert.equal("ref" in batchOptOut, false);
+    assert.equal("ref" in batchOptOutQueries[0]!.arguments, false);
 
     // --treedb-no-auto-ref disables ref auto-pinning.
     harness.flags.set("treedb-no-auto-ref", true);
@@ -774,15 +792,38 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(regTurnInput.branch, "feat/pi-495");
     assert.equal(regTurnInput.head_sha, headSha);
 
+    // register_turn targeting a foreign repo MUST NOT attach current checkout's branch or head_sha.
+    const regTurnForeign: Record<string, unknown> = { repo: "snissn/physics", status: "working", summary: "cross-repo" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-rt-foreign", toolName: "mcp__treedb__register_turn", input: regTurnForeign }, ctx);
+    assert.equal(regTurnForeign.agent_id, expectedAgentId);
+    assert.equal(regTurnForeign.session_id, sessionUuid);
+    assert.equal(regTurnForeign.repo, "snissn/physics");
+    assert.equal("branch" in regTurnForeign, false, "foreign register_turn must not inherit workspace branch");
+    assert.equal("head_sha" in regTurnForeign, false, "foreign register_turn must not inherit workspace head_sha");
+
     const sendMsgInput: Record<string, unknown> = { action: "send", to_agent_id: "peer", body: "hello" };
     await toolCall({ type: "tool_call", toolCallId: "tc-msg1", toolName: "mcp__treedb__agent_message", input: sendMsgInput }, ctx);
     assert.equal(sendMsgInput.from_agent_id, expectedAgentId);
     assert.equal(sendMsgInput.session_id, sessionUuid);
 
+    // agent_message send with explicit agent_id alias MUST NOT overwrite with from_agent_id.
+    const sendAliasInput: Record<string, unknown> = { action: "send", agent_id: "custom-sender", to_agent_id: "peer", body: "hi" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-msg1-alias", toolName: "mcp__treedb__agent_message", input: sendAliasInput }, ctx);
+    assert.equal(sendAliasInput.agent_id, "custom-sender");
+    assert.equal("from_agent_id" in sendAliasInput, false, "send with agent_id alias must not inject from_agent_id");
+
     const inboxMsgInput: Record<string, unknown> = { action: "inbox" };
     await toolCall({ type: "tool_call", toolCallId: "tc-msg2", toolName: "mcp__treedb__agent_message", input: inboxMsgInput }, ctx);
     assert.equal(inboxMsgInput.agent_id, expectedAgentId);
     assert.equal(inboxMsgInput.session_id, sessionUuid);
+
+    // agent_message inbox/wait/ack with explicit to_agent_id alias MUST NOT inject agent_id.
+    for (const action of ["inbox", "wait", "ack"] as const) {
+      const aliasInput: Record<string, unknown> = { action, to_agent_id: "custom-recipient" };
+      await toolCall({ type: "tool_call", toolCallId: `tc-msg-${action}-alias`, toolName: "mcp__treedb__agent_message", input: aliasInput }, ctx);
+      assert.equal(aliasInput.to_agent_id, "custom-recipient");
+      assert.equal("agent_id" in aliasInput, false, `${action} with to_agent_id alias must not inject agent_id`);
+    }
 
     const leaseInput: Record<string, unknown> = { action: "acquire", auto_pick: true };
     await toolCall({ type: "tool_call", toolCallId: "tc-cl", toolName: "mcp__treedb__compute_lease", input: leaseInput }, ctx);
