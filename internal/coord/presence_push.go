@@ -174,7 +174,7 @@ func (s *Service) CurrentAgents(ctx context.Context, repo, query string, limit i
 	return s.ListActiveAgents(ctx, ActiveAgentsOptions{
 		Repo: repo, Query: query, Limit: limit, State: "active_only",
 		SinceUnix:    s.now().Unix() - activeThresholdSec,
-		PresenceOnly: true, IncludeSubagentChildren: "none",
+		PresenceOnly: true, IncludeSubagentChildren: "active_only",
 	})
 }
 

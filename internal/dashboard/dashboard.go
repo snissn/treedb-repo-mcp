@@ -90,6 +90,8 @@ type Handler struct {
 	slowHTTPThreshold    time.Duration
 	slowHTTPThresholdSet bool
 	slowLogf             func(string, ...any)
+
+	overviewCache overviewSWRStore
 }
 
 const defaultSlowHTTPThreshold = 500 * time.Millisecond
@@ -668,6 +670,13 @@ func (h *Handler) serveHTTPRoute(w http.ResponseWriter, r *http.Request) {
 	case "/api/auto-reviews/run":
 		h.handleAutoReviewsRun(w, r)
 
+	case "/api/overview":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.handleOverview(w, r)
+
 	case "/api/turns":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -959,6 +968,8 @@ func parseWindowParam(raw string) (string, time.Duration) {
 		return "1h", time.Hour
 	case "7d":
 		return "7d", 7 * 24 * time.Hour
+	case "30d":
+		return "30d", 30 * 24 * time.Hour
 	case "all":
 		return "all", 0
 	default:
@@ -1441,9 +1452,189 @@ func (h *Handler) handleDashboardJSON(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isValidRepoSlugPart(s string) bool {
+	if s == "" || len(s) > 100 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// extractRepoFromTaskRef extracts an explicit owner/repo from a task_ref such as
+// "owner/repo#123" or "https://github.com/owner/repo/issues/123".
+func extractRepoFromTaskRef(taskRef string) string {
+	trimmed := strings.TrimSpace(taskRef)
+	if trimmed == "" {
+		return ""
+	}
+	for _, tok := range strings.Fields(trimmed) {
+		tok = strings.Trim(tok, "()[]<>,;\"'")
+		if tok == "" {
+			continue
+		}
+		low := strings.ToLower(tok)
+		if idx := strings.Index(low, "github.com/"); idx >= 0 {
+			rest := tok[idx+len("github.com/"):]
+			parts := strings.Split(rest, "/")
+			if len(parts) >= 2 && isValidRepoSlugPart(parts[0]) && isValidRepoSlugPart(parts[1]) {
+				repo := strings.TrimSuffix(parts[1], ".git")
+				if isValidRepoSlugPart(repo) {
+					return parts[0] + "/" + repo
+				}
+			}
+			continue
+		}
+		if hashIdx := strings.IndexByte(tok, '#'); hashIdx > 0 {
+			prefix := tok[:hashIdx]
+			if slashIdx := strings.IndexByte(prefix, '/'); slashIdx > 0 && strings.LastIndexByte(prefix, '/') == slashIdx {
+				owner := prefix[:slashIdx]
+				repo := prefix[slashIdx+1:]
+				if isValidRepoSlugPart(owner) && isValidRepoSlugPart(repo) {
+					return owner + "/" + repo
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (h *Handler) buildTurnPresenceRepoMaps(ctx context.Context) (bySession map[string]string, byAgent map[string]string) {
+	coordSvc := h.coordService()
+	if coordSvc == nil {
+		return nil, nil
+	}
+	agents, _ := coordSvc.ListActiveAgents(ctx, coord.ActiveAgentsOptions{
+		PresenceOnly: true,
+		Limit:        500,
+	})
+	if len(agents) == 0 {
+		return nil, nil
+	}
+	bySession = make(map[string]string, len(agents))
+	agentRepos := make(map[string]map[string]struct{}, len(agents))
+	addAgentRepo := func(id, canonRepo string) {
+		low := strings.ToLower(strings.TrimSpace(id))
+		if low == "" || canonRepo == "" {
+			return
+		}
+		set := agentRepos[low]
+		if set == nil {
+			set = make(map[string]struct{}, 1)
+			agentRepos[low] = set
+		}
+		set[canonRepo] = struct{}{}
+	}
+	for _, a := range agents {
+		rawRepo := strings.TrimSpace(a.Repo)
+		if rawRepo == "" {
+			rawRepo = strings.TrimSpace(a.ActiveRepo)
+		}
+		if rawRepo == "" {
+			continue
+		}
+		canonRepo := h.canonicalRepoFilter(rawRepo)
+		if canonRepo == "" {
+			continue
+		}
+		if sid := strings.ToLower(strings.TrimSpace(a.SessionID)); sid != "" {
+			if _, exists := bySession[sid]; !exists {
+				bySession[sid] = canonRepo
+			}
+		}
+		addAgentRepo(a.AgentID, canonRepo)
+		for _, alias := range a.AliasIDs {
+			addAgentRepo(alias, canonRepo)
+		}
+	}
+	byAgent = make(map[string]string, len(agentRepos))
+	for aid, set := range agentRepos {
+		if len(set) == 1 {
+			for r := range set {
+				byAgent[aid] = r
+			}
+		}
+	}
+	return bySession, byAgent
+}
+
+func (h *Handler) fillTelemetryTurnRepos(ctx context.Context, turns []telemetry.TurnRecord) {
+	needPresence := false
+	for i := range turns {
+		if strings.TrimSpace(turns[i].Repo) != "" {
+			continue
+		}
+		if extracted := extractRepoFromTaskRef(turns[i].TaskRef); extracted != "" {
+			turns[i].Repo = h.canonicalRepoFilter(extracted)
+			continue
+		}
+		needPresence = true
+	}
+	if !needPresence {
+		return
+	}
+	bySession, byAgent := h.buildTurnPresenceRepoMaps(ctx)
+	for i := range turns {
+		if strings.TrimSpace(turns[i].Repo) != "" {
+			continue
+		}
+		if sid := strings.ToLower(strings.TrimSpace(turns[i].SessionID)); sid != "" {
+			if r := bySession[sid]; r != "" {
+				turns[i].Repo = r
+				continue
+			}
+		}
+		if aid := strings.ToLower(strings.TrimSpace(turns[i].AgentID)); aid != "" {
+			if r := byAgent[aid]; r != "" {
+				turns[i].Repo = r
+			}
+		}
+	}
+}
+
+func (h *Handler) fillCoordTurnRepos(ctx context.Context, turns []coord.TurnRecord) {
+	needPresence := false
+	for i := range turns {
+		if strings.TrimSpace(turns[i].Repo) != "" {
+			continue
+		}
+		if extracted := extractRepoFromTaskRef(turns[i].TaskRef); extracted != "" {
+			turns[i].Repo = h.canonicalRepoFilter(extracted)
+			continue
+		}
+		needPresence = true
+	}
+	if !needPresence {
+		return
+	}
+	bySession, byAgent := h.buildTurnPresenceRepoMaps(ctx)
+	for i := range turns {
+		if strings.TrimSpace(turns[i].Repo) != "" {
+			continue
+		}
+		if sid := strings.ToLower(strings.TrimSpace(turns[i].SessionID)); sid != "" {
+			if r := bySession[sid]; r != "" {
+				turns[i].Repo = r
+				continue
+			}
+		}
+		if aid := strings.ToLower(strings.TrimSpace(turns[i].AgentID)); aid != "" {
+			if r := byAgent[aid]; r != "" {
+				turns[i].Repo = r
+			}
+		}
+	}
+}
+
 func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	q := r.URL.Query()
+	repoFilter := h.canonicalRepoFilter(q.Get("repo"))
 	limit := 100
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
@@ -1464,7 +1655,7 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		turns, err := cs.ListTurns(telemetry.TurnFilter{
-			Repo:      q.Get("repo"),
+			Repo:      repoFilter,
 			AgentID:   q.Get("agent_id"),
 			Status:    q.Get("status"),
 			Query:     q.Get("q"),
@@ -1478,6 +1669,7 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 		if turns == nil {
 			turns = []telemetry.TurnRecord{}
 		}
+		h.fillTelemetryTurnRepos(r.Context(), turns)
 		if strings.EqualFold(q.Get("format"), "csv") {
 			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 			w.Header().Set("Content-Disposition", `attachment; filename="treedb-turns.csv"`)
@@ -1498,12 +1690,27 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 			sinceMin = int(now.Sub(time.Unix(sinceUnix, 0)).Minutes())
 		}
 		_, turns := coordSvc.ListTurnsAndSessions(
-			q.Get("repo"),
+			repoFilter,
 			q.Get("agent_id"),
 			q.Get("status"),
 			sinceMin,
 			limit,
 		)
+		if turns == nil {
+			turns = []coord.TurnRecord{}
+		}
+		h.fillCoordTurnRepos(r.Context(), turns)
+		if strings.EqualFold(q.Get("format"), "csv") {
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			w.Header().Set("Content-Disposition", `attachment; filename="treedb-turns.csv"`)
+			cw := csv.NewWriter(w)
+			_ = cw.Write([]string{"created_at_iso", "agent_id", "host", "session_id", "repo", "task_ref", "status", "summary", "next_action"})
+			for _, t := range turns {
+				_ = cw.Write([]string{t.CreatedAtISO, t.AgentID, t.Host, t.SessionID, t.Repo, t.TaskRef, t.Status, t.Summary, t.NextAction})
+			}
+			cw.Flush()
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"turns": turns, "count": len(turns)})
 		return
 	}
@@ -1850,6 +2057,10 @@ func (h *Handler) collectMemories(
 		}
 	}
 
+	topK := 100
+	if limit > 0 && limit < topK {
+		topK = limit
+	}
 	results := make([][]memory.MemoryView, len(targets))
 	opts := memory.RecallOptions{
 		Query:              strings.TrimSpace(query),
@@ -1858,7 +2069,7 @@ func (h *Handler) collectMemories(
 		VerificationStatus: strings.TrimSpace(verFilter),
 		IncludeInactive:    includeInactive,
 		ExcludeHandoffs:    strings.TrimSpace(tierFilter) == "",
-		TopK:               100,
+		TopK:               topK,
 	}
 	if len(targets) <= 1 {
 		for i, t := range targets {
