@@ -95,28 +95,66 @@ export function buildAgentTree(agents) {
     }
   }
 
-  const roots = [];
-  for (const a of list) {
-    if (attachedChildren.has(a)) continue;
-    const key = a.agent_id || a.session_id;
-    const kids = [...(childrenByParent.get(key) || [])];
-    const seenChildIds = new Set(kids.map((c) => c.agent_id || c.session_id).filter(Boolean));
-    if (Array.isArray(a.subagent_children)) {
-      for (const link of a.subagent_children) {
+  const placed = new Set();
+
+  function collectDescendants(parentAgent, depth, visitedObjs, visitedIds, out) {
+    const parentKey = parentAgent.agent_id || parentAgent.session_id || '';
+    const direct = childrenByParent.get(parentKey) || [];
+    for (const child of direct) {
+      if (visitedObjs.has(child)) continue;
+      const cid = child.agent_id || child.session_id;
+      if (cid && visitedIds.has(cid)) continue;
+      visitedObjs.add(child);
+      if (cid) visitedIds.add(cid);
+      placed.add(child);
+      out.push({
+        ...child,
+        _depth: depth,
+        _parentId: parentKey,
+      });
+      collectDescendants(child, depth + 1, visitedObjs, visitedIds, out);
+    }
+    if (Array.isArray(parentAgent.subagent_children)) {
+      for (const link of parentAgent.subagent_children) {
         if (!link || typeof link !== 'object') continue;
         const cid = link.agent_id || link.session_id;
-        if (cid && seenChildIds.has(cid)) continue;
-        if (cid) seenChildIds.add(cid);
-        kids.push({
+        if (cid && visitedIds.has(cid)) continue;
+        if (cid) visitedIds.add(cid);
+        out.push({
           agent_id: link.agent_id || link.session_id || 'subagent',
           session_id: link.session_id || '',
           subagent_role: link.role || '',
+          parent_agent_id: parentAgent.agent_id || '',
+          parent_session_id: parentAgent.session_id || '',
           status: 'working',
           _linkOnly: true,
+          _depth: depth,
+          _parentId: parentKey,
         });
       }
     }
+  }
+
+  const roots = [];
+  const pushRoot = (a) => {
+    const visitedObjs = new Set([a]);
+    const visitedIds = new Set();
+    const rootKey = a.agent_id || a.session_id;
+    if (rootKey) visitedIds.add(rootKey);
+    placed.add(a);
+    const kids = [];
+    collectDescendants(a, 1, visitedObjs, visitedIds, kids);
     roots.push({ agent: a, children: kids });
+  };
+
+  for (const a of list) {
+    if (attachedChildren.has(a)) continue;
+    pushRoot(a);
+  }
+  // Cycle fallback: preserve any agents stuck in a parent cycle without dropping them.
+  for (const a of list) {
+    if (placed.has(a)) continue;
+    pushRoot(a);
   }
   return roots;
 }
@@ -255,9 +293,9 @@ function createViewState() {
     statusFilter: 'all',
     expandedCards: new Set(),
     expandedSubagents: new Set(),
-    openComposers: new Map(), // targetKey -> { priority, subject, task_ref, body, sending, error, receipt }
+    openComposers: new Map(), // targetKey -> { priority, subject, task_ref, body, sending, error, receipt, warning }
     broadcastOpen: false,
-    broadcastDraft: { priority: 'normal', subject: '', task_ref: '', body: '', sending: false, error: '', receipt: '' },
+    broadcastDraft: { priority: 'normal', subject: '', task_ref: '', body: '', sending: false, error: '', receipt: '', warning: '' },
     // Lazy drawers
     inactiveOpen: false,
     inactiveLoaded: false,
@@ -281,10 +319,53 @@ function createViewState() {
 }
 
 let vs = createViewState();
+let mountGen = 0;
+let activeInactiveController = null;
+
+function abortInactiveFetch() {
+  if (activeInactiveController) {
+    try { activeInactiveController.abort(); } catch {}
+    activeInactiveController = null;
+  }
+}
+
+function isElementInside(container, target) {
+  if (!container || !target) return false;
+  if (typeof container.contains === 'function') return container.contains(target);
+  let cur = target;
+  while (cur) {
+    if (cur === container) return true;
+    cur = cur.parentNode || null;
+  }
+  return false;
+}
 
 function clearFormCleanups() {
-  for (const fn of vs.formCleanups) {
-    try { fn(); } catch {}
+  for (const entry of vs.formCleanups) {
+    const form = typeof entry === 'function' ? null : entry?.form;
+    const cleanup = typeof entry === 'function' ? entry : entry?.cleanup;
+    try {
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      if (form && active && isElementInside(form, active)) {
+        let focusOutFired = false;
+        const probe = () => { focusOutFired = true; };
+        if (typeof form.addEventListener === 'function') {
+          form.addEventListener('focusout', probe);
+        }
+        try {
+          if (typeof active.blur === 'function') active.blur();
+        } finally {
+          if (typeof form.removeEventListener === 'function') {
+            form.removeEventListener('focusout', probe);
+          }
+        }
+        if (!focusOutFired && typeof form.dispatchEvent === 'function') {
+          const ev = typeof Event === 'function' ? new Event('focusout', { bubbles: true }) : { type: 'focusout' };
+          form.dispatchEvent(ev);
+        }
+      }
+    } catch {}
+    try { cleanup?.(); } catch {}
   }
   vs.formCleanups = [];
 }
@@ -337,9 +418,11 @@ function renderComposerForm(ctx, { targetId, defaultRepo, defaultTaskRef, draft,
       if (!bodyText) {
         draft.error = 'Message body is required.';
         draft.receipt = '';
+        draft.warning = '';
         onStateChange();
         return;
       }
+      const myGen = mountGen;
       draft.priority = prioritySelect.value || 'normal';
       draft.subject = subjectInput.value || '';
       draft.task_ref = taskInput.value || '';
@@ -347,6 +430,7 @@ function renderComposerForm(ctx, { targetId, defaultRepo, defaultTaskRef, draft,
       draft.sending = true;
       draft.error = '';
       draft.receipt = '';
+      draft.warning = '';
       onStateChange();
 
       const payload = {
@@ -360,18 +444,26 @@ function renderComposerForm(ctx, { targetId, defaultRepo, defaultTaskRef, draft,
       };
       try {
         const res = await ctx.api.post('/api/messages', payload);
+        if (myGen !== mountGen || !vs.mounted) return;
         draft.sending = false;
         draft.error = '';
         draft.body = '';
         draft.subject = '';
-        const via = res?.delivered_live ? 'live push' : 'inbox queued';
+        const deliveredLive =
+          res?.delivery_mode === 'live_push' ||
+          Number(res?.pushed_live_count || 0) > 0 ||
+          Boolean(res?.delivered_live);
+        const via = deliveredLive ? 'live push' : 'inbox queued';
         const idNote = res?.id ? ` (${res.id})` : '';
         draft.receipt = `Delivered to ${targetId} via ${via}${idNote}`;
-        emitToast(draft.receipt, 'ok');
+        draft.warning = res?.truncated ? 'Message was truncated to fit backend size limit.' : '';
+        emitToast(draft.warning ? `${draft.receipt} — ${draft.warning}` : draft.receipt, draft.warning ? 'warn' : 'ok');
         onStateChange();
       } catch (err) {
+        if (myGen !== mountGen || !vs.mounted) return;
         draft.sending = false;
         draft.receipt = '';
+        draft.warning = '';
         draft.error = err?.message || 'Failed to send message';
         onStateChange();
       }
@@ -389,6 +481,7 @@ function renderComposerForm(ctx, { targetId, defaultRepo, defaultTaskRef, draft,
     el('div', { class: 'form-row compose-body-row' }, bodyArea),
     draft.error ? el('div', { class: 'compose-feedback tone-danger', role: 'alert' }, draft.error) : null,
     draft.receipt ? el('div', { class: 'compose-feedback tone-ok', role: 'status' }, draft.receipt) : null,
+    draft.warning ? el('div', { class: 'compose-feedback tone-warn', role: 'alert' }, draft.warning) : null,
     el('div', { class: 'form-row compose-actions' },
       el('button', { type: 'submit', class: 'btn btn-primary btn-sm', disabled: draft.sending }, draft.sending ? 'Sending…' : 'Send'),
       el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onClick: onClose }, 'Cancel'),
@@ -397,7 +490,7 @@ function renderComposerForm(ctx, { targetId, defaultRepo, defaultTaskRef, draft,
 
   if (typeof pauseAutoRefreshWhileEditing === 'function') {
     const cleanup = pauseAutoRefreshWhileEditing(form);
-    if (typeof cleanup === 'function') vs.formCleanups.push(cleanup);
+    if (typeof cleanup === 'function') vs.formCleanups.push({ form, cleanup });
   }
   return form;
 }
@@ -422,7 +515,10 @@ function renderSubagentList(ctx, parentKey, children) {
     ? el('div', { class: 'subagent-list' }, children.map((child) => {
         const cls = classifyAgent(child);
         const childHead = headlineForAgent(child);
-        return el('div', { class: 'subagent-row' },
+        const depth = Number(child._depth || 1);
+        const rowClass = depth > 1 ? 'subagent-row subagent-nested' : 'subagent-row';
+        return el('div', { class: rowClass, 'data-depth': String(depth) },
+          depth > 1 ? el('span', { class: 'muted mono subagent-depth-marker', 'aria-hidden': 'true' }, '↳'.repeat(Math.min(depth - 1, 3))) : null,
           el('span', { class: `sdot ${cls.tone}`, 'aria-hidden': 'true' }),
           el('code', { class: 'agent-id-code' }, child.agent_id || child.session_id || 'subagent'),
           child.subagent_role ? makeBadge(ctx.ui, child.subagent_role, 'info') : null,
@@ -504,6 +600,7 @@ function renderAgentCard(ctx, node) {
             sending: false,
             error: '',
             receipt: '',
+            warning: '',
           });
         }
         renderView(ctx);
@@ -625,21 +722,40 @@ function renderAgentCard(ctx, node) {
 }
 
 async function fetchInactiveAgents(ctx, signal) {
+  const myGen = mountGen;
+  if (!vs.mounted || signal?.aborted) return;
+  abortInactiveFetch();
+  const controller = new AbortController();
+  activeInactiveController = controller;
+  const onExternalAbort = () => controller.abort();
+  if (signal && typeof signal.addEventListener === 'function') {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
   const scopeKey = `${ctx.state.window || '24h'}|${ctx.state.repo || ''}`;
   vs.inactiveLoading = true;
   vs.inactiveError = null;
   renderView(ctx);
   try {
-    const data = await ctx.api.get(buildInactiveAgentsURL(ctx.state.window || '24h', ctx.state.repo || ''), { signal });
-    if (signal?.aborted) return;
+    const data = await ctx.api.get(buildInactiveAgentsURL(ctx.state.window || '24h', ctx.state.repo || ''), {
+      signal: controller.signal,
+    });
+    if (myGen !== mountGen || !vs.mounted || controller.signal.aborted) return;
     vs.inactiveAgents = Array.isArray(data?.agents) ? data.agents : [];
     vs.inactiveLoaded = true;
     vs.inactiveScopeKey = scopeKey;
     vs.inactiveError = null;
   } catch (err) {
-    if (signal?.aborted) return;
+    if (myGen !== mountGen || !vs.mounted || controller.signal.aborted) return;
     vs.inactiveError = err?.message || 'Failed to load inactive agents';
   } finally {
+    if (signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+    if (activeInactiveController === controller) {
+      activeInactiveController = null;
+    }
+    if (myGen !== mountGen || !vs.mounted || controller.signal.aborted) return;
     vs.inactiveLoading = false;
     renderView(ctx);
   }
@@ -1089,7 +1205,7 @@ function renderCheckpoints(ctx) {
 }
 
 function renderView(ctx) {
-  if (!ctx?.root) return;
+  if (!vs.mounted || !ctx?.root) return;
   clearFormCleanups();
   const { el, clearAndAppend, setSubview } = ctx.ui;
   const sub = activeSubview(ctx);
@@ -1130,6 +1246,9 @@ function renderView(ctx) {
 }
 
 function mount(ctx) {
+  mountGen++;
+  abortInactiveFetch();
+  clearFormCleanups();
   vs = createViewState();
   vs.mounted = true;
   vs.latestCtx = ctx;
@@ -1137,6 +1256,8 @@ function mount(ctx) {
 }
 
 async function refresh(ctx, signal) {
+  const myGen = mountGen;
+  if (!vs.mounted || signal?.aborted) return;
   vs.latestCtx = ctx;
   const sub = activeSubview(ctx);
 
@@ -1146,16 +1267,17 @@ async function refresh(ctx, signal) {
     try {
       const url = buildCheckpointsURL(ctx.state.window || '24h', ctx.state.repo || '');
       const data = await ctx.api.get(url, { signal });
-      if (signal?.aborted) return;
+      if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
       const turns = Array.isArray(data?.turns) ? data.turns : (Array.isArray(data) ? data : []);
       vs.checkpointsRaw = turns;
       vs.checkpointsItems = outcomes(turns);
       vs.checkpointsLoaded = true;
       vs.checkpointsError = null;
     } catch (err) {
-      if (signal?.aborted) return;
+      if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
       vs.checkpointsError = err?.message || 'Failed to load completed checkpoints';
     } finally {
+      if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
       vs.checkpointsLoading = false;
       renderView(ctx);
     }
@@ -1166,15 +1288,16 @@ async function refresh(ctx, signal) {
   try {
     const url = buildLiveAgentsURL(ctx.state.repo || '');
     const data = await ctx.api.get(url, { signal });
-    if (signal?.aborted) return;
+    if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
     vs.liveAgents = Array.isArray(data?.agents) ? data.agents : [];
     vs.liveSummary = data?.summary || null;
     vs.liveLoaded = true;
     vs.liveError = null;
   } catch (err) {
-    if (signal?.aborted) return;
+    if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
     vs.liveError = err?.message || 'Failed to load active agents';
   }
+  if (myGen !== mountGen || !vs.mounted || signal?.aborted) return;
   renderView(ctx);
 
   // Only refresh Inactive drawer if the user has already expanded it and scope changed
@@ -1187,11 +1310,14 @@ async function refresh(ctx, signal) {
 }
 
 function onSearch(ctx) {
+  if (!vs.mounted) return;
   vs.latestCtx = ctx;
   renderView(ctx);
 }
 
 function unmount() {
+  mountGen++;
+  abortInactiveFetch();
   clearFormCleanups();
   vs = createViewState();
 }

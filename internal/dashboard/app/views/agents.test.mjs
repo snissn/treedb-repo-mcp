@@ -43,6 +43,14 @@ class FakeNode {
     if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
     this.parentNode = null;
   }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
 }
 
 class FakeText extends FakeNode {
@@ -114,6 +122,24 @@ class FakeElement extends FakeNode {
   click() {
     this.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
   }
+  focus() {
+    if (globalThis.document) globalThis.document.activeElement = this;
+    let cur = this;
+    while (cur) {
+      if (typeof cur.dispatchEvent === 'function') cur.dispatchEvent({ type: 'focusin', target: this });
+      cur = cur.parentNode || null;
+    }
+  }
+  blur() {
+    if (globalThis.document && globalThis.document.activeElement === this) {
+      globalThis.document.activeElement = null;
+    }
+    let cur = this;
+    while (cur) {
+      if (typeof cur.dispatchEvent === 'function') cur.dispatchEvent({ type: 'focusout', target: this });
+      cur = cur.parentNode || null;
+    }
+  }
   get textContent() {
     return this.childNodes.map((c) => c.textContent).join('');
   }
@@ -172,6 +198,7 @@ function installFakeDOM() {
   const prevNode = globalThis.Node;
   globalThis.Node = FakeNode;
   globalThis.document = {
+    activeElement: null,
     createElement: (tag) => new FakeElement(tag),
     createTextNode: (txt) => new FakeText(txt),
   };
@@ -241,15 +268,15 @@ function createFakeCtx(overrides = {}) {
   };
 
   const api = {
-    get: async (url) => {
+    get: async (url, opts) => {
       calls.get.push(url);
-      if (overrides.onGet) return overrides.onGet(url);
+      if (overrides.onGet) return overrides.onGet(url, opts);
       return { agents: [], summary: {} };
     },
-    post: async (url, body) => {
+    post: async (url, body, opts) => {
       calls.post.push({ url, body });
-      if (overrides.onPost) return overrides.onPost(url, body);
-      return { ok: true, id: 'msg-1', delivered_live: true };
+      if (overrides.onPost) return overrides.onPost(url, body, opts);
+      return { ok: true, id: 'msg-1', delivery_mode: 'live_push', pushed_live_count: 1 };
     },
     del: async () => ({}),
     batch: async () => ({ results: {} }),
@@ -293,10 +320,10 @@ function createFakeCtx(overrides = {}) {
     },
     navigate: (v, opts) => calls.navigations.push({ view: v, opts }),
     refreshOverview: async () => null,
-    pauseAutoRefreshWhileEditing: (formEl) => {
+    pauseAutoRefreshWhileEditing: overrides.pauseAutoRefreshWhileEditing || ((formEl) => {
       calls.pausedForms.push(formEl);
       return () => {};
-    },
+    }),
   };
 
   return { ctx: { root, state, api, ui }, calls };
@@ -521,7 +548,12 @@ test('Quick Push sends exact POST /api/messages payload, pauses auto-refresh, an
           err.status = 400;
           throw err;
         }
-        return { id: 'msg-99', delivered_live: true, to_agent_id: body.to_agent_id };
+        return {
+          id: 'msg-99',
+          delivery_mode: 'live_push',
+          pushed_live_count: 1,
+          to_agent_id: body.to_agent_id,
+        };
       },
     });
 
@@ -553,7 +585,7 @@ test('Quick Push sends exact POST /api/messages payload, pauses auto-refresh, an
       subject: 'Rebase notice',
       body: 'PR #480 merged, please rebase.',
     });
-    assert.match(ctx.root.textContent, /Delivered to agent-target/i);
+    assert.match(ctx.root.textContent, /Delivered to agent-target via live push \(msg-99\)/i);
 
     // Test 400 secret-scanner error surfacing inline
     failNext = true;
@@ -694,6 +726,188 @@ test('Completed Checkpoints separates With measurements toggle from Subsystem pi
     assert.equal(filtered.length, 1);
 
     agentsView.unmount(ctx);
+  } finally {
+    restore();
+  }
+});
+
+test('buildAgentTree preserves 3-level subagent chains (A -> B -> C), protects against cycles, and Live Fleet search matches grandchildren', async () => {
+  const a = { agent_id: 'root-a', session_id: 's-a', status: 'working', current_work: 'Coordinating' };
+  const b = { agent_id: 'mid-b', session_id: 's-b', parent_agent_id: 'root-a', subagent_role: 'lead', status: 'working', current_work: 'Delegating' };
+  const c = { agent_id: 'leaf-c', session_id: 's-c', parent_agent_id: 'mid-b', subagent_role: 'verifier', status: 'working', current_work: 'Running race-detector-xyz' };
+
+  const tree = buildAgentTree([a, b, c]);
+  assert.equal(tree.length, 1, 'A -> B -> C must produce a single root A');
+  assert.equal(tree[0].agent.agent_id, 'root-a');
+  assert.equal(tree[0].children.length, 2, 'Both B and C must be preserved under root A');
+  assert.equal(tree[0].children[0].agent_id, 'mid-b');
+  assert.equal(tree[0].children[0]._depth, 1);
+  assert.equal(tree[0].children[0]._parentId, 'root-a');
+  assert.equal(tree[0].children[1].agent_id, 'leaf-c');
+  assert.equal(tree[0].children[1]._depth, 2);
+  assert.equal(tree[0].children[1]._parentId, 'mid-b');
+
+  // Cycle protection: X -> Y -> X must not hang or drop agents
+  const x = { agent_id: 'cyc-x', parent_agent_id: 'cyc-y', status: 'working' };
+  const y = { agent_id: 'cyc-y', parent_agent_id: 'cyc-x', status: 'working' };
+  const cycTree = buildAgentTree([x, y]);
+  const allIds = cycTree.flatMap((n) => [n.agent.agent_id, ...n.children.map((ch) => ch.agent_id)]);
+  assert.equal(allIds.includes('cyc-x'), true);
+  assert.equal(allIds.includes('cyc-y'), true);
+
+  // Live Fleet search for grandchild C matches root A card
+  const restore = installFakeDOM();
+  try {
+    const { ctx } = createFakeCtx({
+      onGet: async () => ({ agents: [a, b, c] }),
+    });
+    agentsView.mount(ctx);
+    await agentsView.refresh(ctx);
+    ctx.state.search = 'race-detector-xyz';
+    agentsView.onSearch(ctx);
+    const cards = ctx.root.querySelectorAll('.agent-card');
+    assert.equal(cards.length, 1, 'Searching for grandchild C must keep root A visible');
+    assert.match(cards[0].textContent, /root-a/);
+    assert.match(cards[0].textContent, /2 active subagents/);
+    agentsView.unmount(ctx);
+  } finally {
+    restore();
+  }
+});
+
+test('Quick Push surfaces inbox queued delivery and truncated warning note when res.truncated is true', async () => {
+  const restore = installFakeDOM();
+  try {
+    const { ctx } = createFakeCtx({
+      onGet: async () => ({
+        agents: [{ agent_id: 'agent-queued', repo: 'tree-db/treedb', status: 'idle', last_seen_at: 1700000000 }],
+      }),
+      onPost: async () => ({
+        id: 'msg-trunc-1',
+        delivery_mode: 'inbox',
+        pushed_live_count: 0,
+        truncated: true,
+      }),
+    });
+
+    agentsView.mount(ctx);
+    await agentsView.refresh(ctx);
+    ctx.root.querySelector('.btn-msg-toggle').click();
+    const form = ctx.root.querySelector('form.quick-push-form');
+    form.querySelector('[name="body"]').value = 'x'.repeat(200);
+    form.dispatchEvent({ type: 'submit', preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.match(ctx.root.textContent, /Delivered to agent-queued via inbox queued \(msg-trunc-1\)/i);
+    assert.match(ctx.root.textContent, /truncated/i);
+    agentsView.unmount(ctx);
+  } finally {
+    restore();
+  }
+});
+
+test('unmount aborts inactive fetch and mount-generation guards prevent unmounted async callbacks from overwriting viewRoot', async () => {
+  const restore = installFakeDOM();
+  try {
+    let resolveInactive;
+    let inactiveSignal = null;
+    let resolvePost;
+    let resolveCheckpoints;
+
+    const { ctx } = createFakeCtx({
+      onGet: async (url, opts) => {
+        if (url.includes('state=inactive')) {
+          inactiveSignal = opts?.signal || null;
+          return new Promise((r) => { resolveInactive = r; });
+        }
+        if (url.startsWith('/api/turns')) {
+          return new Promise((r) => { resolveCheckpoints = r; });
+        }
+        return { agents: [{ agent_id: 'a-live', status: 'working', last_seen_at: 1700000000 }] };
+      },
+      onPost: async () => new Promise((r) => { resolvePost = r; }),
+    });
+
+    // 1) In-flight inactive drawer fetch + Quick Push POST
+    agentsView.mount(ctx);
+    await agentsView.refresh(ctx);
+    ctx.root.querySelector('.inactive-drawer-toggle').click();
+    ctx.root.querySelector('.btn-msg-toggle').click();
+    const form = ctx.root.querySelector('form.quick-push-form');
+    form.querySelector('[name="body"]').value = 'hello while unmounting';
+    form.dispatchEvent({ type: 'submit', preventDefault() {} });
+
+    // Unmount and simulate another view taking over ctx.root
+    agentsView.unmount(ctx);
+    assert.ok(inactiveSignal, 'inactive fetch must pass an AbortSignal');
+    assert.equal(inactiveSignal.aborted, true, 'unmount must abort in-flight inactive fetch');
+    ctx.root.replaceChildren(ctx.ui.el('div', { class: 'other-view' }, 'Compute View'));
+
+    // Resolve stale in-flight promises
+    resolveInactive({ agents: [{ agent_id: 'stale-inactive' }] });
+    resolvePost({ id: 'msg-stale', delivery_mode: 'live_push', pushed_live_count: 1 });
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.ok(ctx.root.querySelector('.other-view'), 'stale inactive/post callbacks must NOT overwrite another view');
+    assert.equal(ctx.root.querySelector('.agents-view'), null);
+
+    // 2) In-flight Completed Checkpoints fetch
+    ctx.state.subview = 'checkpoints';
+    agentsView.mount(ctx);
+    const cpPromise = agentsView.refresh(ctx);
+    agentsView.unmount(ctx);
+    ctx.root.replaceChildren(ctx.ui.el('div', { class: 'other-view' }, 'Repos View'));
+    resolveCheckpoints({ turns: [{ status: 'done', repo: 'tree-db/treedb', work_summary: 'done' }] });
+    await cpPromise;
+
+    assert.ok(ctx.root.querySelector('.other-view'), 'stale checkpoints callback must NOT overwrite another view');
+    assert.equal(ctx.root.querySelector('.agents-view'), null);
+  } finally {
+    restore();
+  }
+});
+
+test('re-rendering or unmounting a focused composer cleanly decrements editPauseDepth without leaking', async () => {
+  const restore = installFakeDOM();
+  try {
+    let editPauseDepth = 0;
+    const pauseAutoRefreshWhileEditing = (formEl) => {
+      const onFocusIn = () => { editPauseDepth++; };
+      const onFocusOut = () => { editPauseDepth = Math.max(0, editPauseDepth - 1); };
+      formEl.addEventListener('focusin', onFocusIn);
+      formEl.addEventListener('focusout', onFocusOut);
+      return () => {
+        formEl.removeEventListener('focusin', onFocusIn);
+        formEl.removeEventListener('focusout', onFocusOut);
+      };
+    };
+
+    const { ctx } = createFakeCtx({
+      pauseAutoRefreshWhileEditing,
+      onGet: async () => ({
+        agents: [{ agent_id: 'agent-focus', status: 'working', last_seen_at: 1700000000 }],
+      }),
+    });
+
+    agentsView.mount(ctx);
+    await agentsView.refresh(ctx);
+
+    ctx.root.querySelector('.btn-msg-toggle').click();
+    const bodyArea = ctx.root.querySelector('form.quick-push-form [name="body"]');
+    assert.ok(bodyArea);
+    bodyArea.focus();
+    assert.equal(editPauseDepth, 1, 'focusing inside composer increments editPauseDepth');
+
+    // Re-render while focused
+    agentsView.onSearch(ctx);
+    assert.equal(editPauseDepth, 0, 're-rendering focused composer must cleanly decrement editPauseDepth');
+
+    // Focus again and unmount
+    const bodyArea2 = ctx.root.querySelector('form.quick-push-form [name="body"]');
+    bodyArea2.focus();
+    assert.equal(editPauseDepth, 1);
+    agentsView.unmount(ctx);
+    assert.equal(editPauseDepth, 0, 'unmounting focused composer must cleanly decrement editPauseDepth');
   } finally {
     restore();
   }
