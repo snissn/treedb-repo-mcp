@@ -336,6 +336,67 @@ func TestTraceTailCLI_DisablePiAndRejectCollidingCursorFiles(t *testing.T) {
 		t.Fatalf("expected error when --cursor-file and --pi-cursor-file point to the same path")
 	}
 
+	// Relative vs absolute path to the exact same cursor file must also be rejected.
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	absCursor := filepath.Join(workDir, "cursors.json")
+	if err := runTraceTail([]string{
+		"--brain-dir", t.TempDir(),
+		"--pi-sessions-dir", t.TempDir(),
+		"--cursor-file", "cursors.json",
+		"--pi-cursor-file", absCursor,
+		"--once",
+	}); err == nil {
+		t.Fatalf("expected error when relative --cursor-file and absolute --pi-cursor-file resolve to the same path")
+	}
+
+	// Symlinked directory pointing to the same cursor file must also be rejected.
+	realDir := filepath.Join(workDir, "real-dir")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(workDir, "sym-dir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTraceTail([]string{
+		"--brain-dir", t.TempDir(),
+		"--pi-sessions-dir", t.TempDir(),
+		"--cursor-file", filepath.Join(realDir, "sub", "cursors.json"),
+		"--pi-cursor-file", filepath.Join(symDir, "sub", "cursors.json"),
+		"--once",
+	}); err == nil {
+		t.Fatalf("expected error when symlinked --cursor-file and --pi-cursor-file resolve to the same path")
+	}
+
+	// Passing empty --cursor-file "" with omitted --pi-cursor-file must keep the default Pi cursor path.
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	piOnlyDir := t.TempDir()
+	piSession := `{"type":"session","version":3,"id":"01a27b31-0000-7000-8000-000000000003","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"ok"}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(piOnlyDir, "s.jsonl"), []byte(piSession), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	if err := runTraceTail([]string{
+		"--brain-dir", filepath.Join(t.TempDir(), "missing-brain"),
+		"--pi-sessions-dir", piOnlyDir,
+		"--cursor-file", "",
+		"--endpoint", srv.URL,
+		"--once",
+	}); err != nil {
+		t.Fatalf("runTraceTail with --cursor-file '' failed: %v", err)
+	}
+	defaultPiCursor := filepath.Join(homeDir, ".local", "share", "treedb-repo-mcp", "trace-tail-pi-cursors.json")
+	if _, err := os.Stat(defaultPiCursor); err != nil {
+		t.Fatalf("expected default Pi cursor persisted at %s when --cursor-file='' and --pi-cursor-file omitted: %v", defaultPiCursor, err)
+	}
+
 	// Passing empty string for --pi-sessions-dir disables Pi tailing cleanly.
 	err = runTraceTail([]string{
 		"--brain-dir", filepath.Join(t.TempDir(), "missing-brain"),

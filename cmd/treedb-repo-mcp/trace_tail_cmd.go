@@ -69,16 +69,14 @@ func runTraceTailWithContext(ctx context.Context, args []string) error {
 	switch {
 	case piCursorFlagSet:
 		resolvedPiCursor = config.ExpandHomePath(strings.TrimSpace(*piCursorFile))
-	case cursorFlagSet:
-		if resolvedCursor != "" {
-			resolvedPiCursor = resolvedCursor + ".pi.json"
-		}
+	case cursorFlagSet && resolvedCursor != "":
+		resolvedPiCursor = resolvedCursor + ".pi.json"
 	default:
 		resolvedPiCursor = config.ExpandHomePath(defaultTraceTailPiCursorFile)
 	}
 
 	if resolvedBrain != "" && resolvedPiSessions != "" && resolvedCursor != "" && resolvedPiCursor != "" &&
-		filepath.Clean(resolvedCursor) == filepath.Clean(resolvedPiCursor) {
+		canonicalCursorPath(resolvedCursor) == canonicalCursorPath(resolvedPiCursor) {
 		return errors.New("trace-tail: --cursor-file and --pi-cursor-file must be distinct paths")
 	}
 
@@ -186,4 +184,27 @@ func runTraceTailWithContext(ctx context.Context, args []string) error {
 		return agyTailer.Run(ctx, *pollInterval)
 	}
 	return piTailer.Run(ctx, *pollInterval)
+}
+
+func canonicalCursorPath(p string) string {
+	canon := config.CanonicalPath(p)
+	if canon == "" {
+		return ""
+	}
+	cur := canon
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return canon
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }

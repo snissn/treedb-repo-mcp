@@ -161,8 +161,8 @@ func TestPiTailer_EndToEndTraceStorePresencePartialLineAndRedaction(t *testing.T
 	if got := hb1["session_id"]; got != sessionID {
 		t.Fatalf("heartbeat session_id = %v, want %q", got, sessionID)
 	}
-	if got := hb1["agent_id"]; got != "pi-01a27b31" {
-		t.Fatalf("heartbeat agent_id = %v, want pi-01a27b31", got)
+	if got := hb1["agent_id"]; got != "pi-"+sessionID {
+		t.Fatalf("heartbeat agent_id = %v, want %q", got, "pi-"+sessionID)
 	}
 	if got := hb1["model"]; got != "gpt-5.6-sol" {
 		t.Fatalf("heartbeat model = %v, want gpt-5.6-sol", got)
@@ -288,8 +288,8 @@ func TestPiTailer_EndToEndTraceStorePresencePartialLineAndRedaction(t *testing.T
 		if sp.Client != "pi" {
 			t.Fatalf("span %s Client = %q, want pi", sp.SpanID, sp.Client)
 		}
-		if sp.AgentID != "pi-01a27b31" {
-			t.Fatalf("span %s AgentID = %q, want pi-01a27b31", sp.SpanID, sp.AgentID)
+		if sp.AgentID != "pi-"+sessionID {
+			t.Fatalf("span %s AgentID = %q, want %q", sp.SpanID, sp.AgentID, "pi-"+sessionID)
 		}
 		if sp.SessionID != sessionID {
 			t.Fatalf("span %s SessionID = %q, want %q", sp.SpanID, sp.SessionID, sessionID)
@@ -403,6 +403,9 @@ func TestPiTailer_RotationGenerationSurvivesRetryAndRestart(t *testing.T) {
 				http.Error(w, "bad", 400)
 				return
 			}
+			if sp[1].Status.Code != 0 {
+				t.Errorf("expected request-only toolCall span status code 0 (UNSET), got %d", sp[1].Status.Code)
+			}
 			posts <- ids{sp[0].SpanID, sp[1].SpanID, sp[1].ParentSpanID}
 			if posted.Add(1) == rejectAt.Load() {
 				http.Error(w, "retry", http.StatusTooManyRequests)
@@ -501,7 +504,19 @@ func TestDerivePiActiveRepo(t *testing.T) {
 		t.Fatalf("derivePiActiveRepo(worktree) = %q, want tree-db/treedb-repo-mcp", got)
 	}
 
-	// 3. Synthetic non-existent paths and bare home dirs.
+	// 3. Quoted url = "..." in .git/config (including inline comment).
+	quotedRepo := filepath.Join(t.TempDir(), "quoted-repo")
+	if err := os.MkdirAll(filepath.Join(quotedRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(quotedRepo, ".git", "config"), []byte("[remote \"origin\"]\n\turl = \"https://github.com/tree-db/treedb-repo-mcp.git\" # comment\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := derivePiActiveRepo(quotedRepo); got != "tree-db/treedb-repo-mcp" {
+		t.Fatalf("derivePiActiveRepo(quoted url) = %q, want tree-db/treedb-repo-mcp", got)
+	}
+
+	// 4. Synthetic non-existent paths and bare home dirs.
 	if got := derivePiActiveRepo("/Users/alice/dev/tree-db/treedb-repo-mcp"); got != "tree-db/treedb-repo-mcp" {
 		t.Fatalf("derivePiActiveRepo(synthetic /dev) = %q, want tree-db/treedb-repo-mcp", got)
 	}
@@ -510,5 +525,319 @@ func TestDerivePiActiveRepo(t *testing.T) {
 	}
 	if got := derivePiActiveRepo("/"); got != "" {
 		t.Fatalf("derivePiActiveRepo(/) = %q, want empty", got)
+	}
+}
+
+func TestPiTailer_PendingUserPromptPersistsAcrossScans(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "cccccccc-1111-2222-3333-444444444444"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	otlpHandler := NewOTLPHandler(ts, OTLPOptions{
+		BatchSize:     8,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	defer func() { _ = otlpHandler.Shutdown(context.Background()) }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/traces":
+			otlpHandler.ServeHTTP(w, r)
+		case "/api/agents/heartbeat":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	secret := "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	scan1Lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T10:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb-repo-mcp"}` + "\n" +
+		`{"type":"message","id":"u1","timestamp":"2026-12-15T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Explain cache miss with ` + secret + `"}],"timestamp":1797328801000}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(scan1Lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	tailer1, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer(1): %v", err)
+	}
+	if _, err := tailer1.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(1): %v", err)
+	}
+
+	// Persisted cursor must retain the redacted pending user prompt and never leak raw secrets on disk.
+	rawCursor, err := os.ReadFile(cursorFile)
+	if err != nil {
+		t.Fatalf("read cursor file: %v", err)
+	}
+	if strings.Contains(string(rawCursor), secret) {
+		t.Fatalf("cursor file leaked unredacted secret: %s", string(rawCursor))
+	}
+	cs := newPiCursorStore(cursorFile)
+	if err := cs.Load(); err != nil {
+		t.Fatalf("piCursorStore.Load: %v", err)
+	}
+	cur1, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl")
+	if !ok || !strings.Contains(cur1.PendingUserPrompt, "Explain cache miss") {
+		t.Fatalf("expected persisted PendingUserPrompt after scan 1, got ok=%v cur=%+v", ok, cur1)
+	}
+
+	// Append the assistant reply and scan with a fresh PiTailer instance (simulating poll boundary / restart).
+	assistLine := `{"type":"message","id":"a1","timestamp":"2026-12-15T10:00:04Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","timestamp":1797328801000,"durationMs":3000,"usage":{"input":200,"output":40,"cacheRead":100},"content":[{"type":"text","text":"Cache miss explained"}]}}` + "\n"
+	f, err := os.OpenFile(sessionPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(assistLine); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	tailer2, err := NewPiTailer(PiTailerOptions{
+		SessionsDir: sessionsDir,
+		Endpoint:    srv.URL,
+		CursorFile:  cursorFile,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer(2): %v", err)
+	}
+	if _, err := tailer2.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+
+	// After consumption, PendingUserPrompt must be cleared in persisted cursor.
+	cs2 := newPiCursorStore(cursorFile)
+	if err := cs2.Load(); err != nil {
+		t.Fatalf("piCursorStore.Load(2): %v", err)
+	}
+	if cur2, _ := cs2.Get("2026-12-15_" + sessionID + ".jsonl"); cur2.PendingUserPrompt != "" {
+		t.Fatalf("expected PendingUserPrompt cleared after assistant turn, got %q", cur2.PendingUserPrompt)
+	}
+
+	if err := otlpHandler.Shutdown(ctx); err != nil {
+		t.Fatalf("otlpHandler.Shutdown: %v", err)
+	}
+
+	spans, err := ts.ListByTraceID(ctx, deriveTraceID(sessionID))
+	if err != nil {
+		t.Fatalf("ListByTraceID: %v", err)
+	}
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 chat span, got %d", len(spans))
+	}
+	if !strings.Contains(spans[0].InputText, "Explain cache miss") {
+		t.Fatalf("expected InputText populated across scan boundary, got %q", spans[0].InputText)
+	}
+	if strings.Contains(spans[0].InputText, secret) {
+		t.Fatalf("secret leaked into persisted InputText: %q", spans[0].InputText)
+	}
+}
+
+func TestComputePiSpanTiming_BackdatesToPrevStepWhenDurationOmitted(t *testing.T) {
+	t.Parallel()
+
+	prevStep := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC).UnixNano()
+	completion := time.Date(2026, 12, 15, 10, 0, 5, 0, time.UTC).UnixNano()
+
+	startNs, durMs := computePiSpanTiming(0, completion, 0, prevStep)
+	if startNs != prevStep {
+		t.Fatalf("startNs = %d (%s), want prevStep %d (%s)", startNs, time.Unix(0, startNs).UTC(), prevStep, time.Unix(0, prevStep).UTC())
+	}
+	if durMs != 5000 {
+		t.Fatalf("durMs = %d, want 5000", durMs)
+	}
+	if endNs := startNs + durMs*int64(time.Millisecond); endNs != completion {
+		t.Fatalf("endNs = %d (%s), want completion %d (%s)", endNs, time.Unix(0, endNs).UTC(), completion, time.Unix(0, completion).UTC())
+	}
+
+	// Verify end-to-end through PiTailer + TraceStore and cursor LastStepNs.
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "dddddddd-1111-2222-3333-444444444444"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T09:59:59Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"u1","timestamp":"2026-12-15T10:00:00Z","message":{"role":"user","content":[{"type":"text","text":"ping"}]}}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T10:00:05Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","usage":{"input":10,"output":5},"content":[{"type":"text","text":"pong"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	otlpHandler := NewOTLPHandler(ts, OTLPOptions{BatchSize: 8, FlushInterval: 10 * time.Millisecond})
+	defer func() { _ = otlpHandler.Shutdown(context.Background()) }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/traces":
+			otlpHandler.ServeHTTP(w, r)
+		case "/api/agents/heartbeat":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	if _, err := tailer.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if err := otlpHandler.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	spans, err := ts.ListByTraceID(ctx, deriveTraceID(sessionID))
+	if err != nil {
+		t.Fatalf("ListByTraceID: %v", err)
+	}
+	if len(spans) != 1 {
+		t.Fatalf("expected 1 span, got %d", len(spans))
+	}
+	if spans[0].StartNs != prevStep || spans[0].DurationMs != 5000 {
+		t.Fatalf("span timing = [start=%d, dur=%dms], want [start=%d, dur=5000ms]", spans[0].StartNs, spans[0].DurationMs, prevStep)
+	}
+
+	cs := newPiCursorStore(cursorFile)
+	if err := cs.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cur, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl"); !ok || cur.LastStepNs != completion {
+		t.Fatalf("persisted LastStepNs = %d, want completion %d", cur.LastStepNs, completion)
+	}
+}
+
+func TestPiTailer_UUIDv7DistinctAgentIDsSymlinkRootHeartbeatAndSaveRetryAndMaxLineBytes(t *testing.T) {
+	t.Parallel()
+
+	// 1. UUIDv7 session IDs sharing an 8-char timestamp prefix must never collide on agent_id.
+	idA := piAgentID("01a27b31-1111-7000-8000-000000000001")
+	idB := piAgentID("01a27b31-2222-7000-8000-000000000002")
+	if idA == idB {
+		t.Fatalf("UUIDv7 session IDs collided on piAgentID: %q", idA)
+	}
+	if idA != "pi-01a27b31-1111-7000-8000-000000000001" {
+		t.Fatalf("unexpected piAgentID: %q", idA)
+	}
+
+	// 2. Symlinked SessionsDir + MaxLineBytes enforcement on final fragment + HeartbeatPending retry + Save retry.
+	realSessions := filepath.Join(t.TempDir(), "real-sessions")
+	if err := os.MkdirAll(filepath.Join(realSessions, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symSessions := filepath.Join(t.TempDir(), "sym-sessions")
+	if err := os.Symlink(realSessions, symSessions); err != nil {
+		t.Fatal(err)
+	}
+
+	sessionID := "01a27b31-aaaa-7000-8000-000000000099"
+	sessionPath := filepath.Join(realSessions, "nested", "2026-12-15_"+sessionID+".jsonl")
+	header := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T10:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n"
+	oversized := `{"type":"message","id":"big","timestamp":"2026-12-15T10:00:01Z","message":{"role":"assistant","model":"gpt-5.6-sol","content":[{"type":"text","text":"` + strings.Repeat("A", 400) + `"}]}}` + "\n"
+	valid := `{"type":"message","id":"ok1","timestamp":"2026-12-15T10:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":100,"usage":{"input":10,"output":5},"content":[{"type":"text","text":"small"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(header+oversized+valid), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		failHeartbeat atomic.Bool
+		hbCount       atomic.Int32
+		tracePosts    atomic.Int32
+	)
+	failHeartbeat.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.URL.Path {
+		case "/v1/traces":
+			tracePosts.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		case "/api/agents/heartbeat":
+			if failHeartbeat.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			hbCount.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	cursorPath := filepath.Join(t.TempDir(), "pi-cursors.json")
+	tailer, err := NewPiTailer(PiTailerOptions{
+		SessionsDir:  symSessions,
+		Endpoint:     srv.URL,
+		CursorFile:   cursorPath,
+		MaxLineBytes: 300,
+	})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+
+	// Block cursorPath with a directory right before ScanOnce(1) so Save() fails transiently,
+	// then remove it so ScanOnce(2) retries Save() with 0 new bytes.
+	if err := os.MkdirAll(cursorPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	stats1, err := tailer.ScanOnce(ctx)
+	if err == nil {
+		t.Fatalf("expected Save() error when cursor path is a directory")
+	}
+	if stats1.FilesScanned != 1 {
+		t.Fatalf("symlinked SessionsDir FilesScanned = %d, want 1", stats1.FilesScanned)
+	}
+	// Oversized line (> 300 bytes) must be skipped while header + valid line are processed.
+	if stats1.LinesRead != 2 || stats1.SpansShipped != 1 {
+		t.Fatalf("expected oversized line skipped (LinesRead=2, SpansShipped=1), got %+v", stats1)
+	}
+	if hbCount.Load() != 0 {
+		t.Fatalf("expected 0 successful heartbeats while 503 active, got %d", hbCount.Load())
+	}
+
+	// Unblock both cursor Save() and heartbeat endpoint, then scan again with 0 new file bytes.
+	if err := os.Remove(cursorPath); err != nil {
+		t.Fatal(err)
+	}
+	failHeartbeat.Store(false)
+
+	stats2, err := tailer.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(2) retry failed: %v", err)
+	}
+	if stats2.BytesRead != 0 || stats2.LinesRead != 0 {
+		t.Fatalf("ScanOnce(2) expected 0 new bytes/lines, got %+v", stats2)
+	}
+	if hbCount.Load() != 1 {
+		t.Fatalf("expected pending heartbeat retried on ScanOnce(2), got hbCount=%d", hbCount.Load())
+	}
+	if fi, err := os.Stat(cursorPath); err != nil || fi.IsDir() {
+		t.Fatalf("expected pending dirty cursor Save() retried and persisted to regular file %s: err=%v", cursorPath, err)
 	}
 }

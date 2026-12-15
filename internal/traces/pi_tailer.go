@@ -1,6 +1,7 @@
 package traces
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -54,10 +56,12 @@ type piCursor struct {
 	Provider            string `json:"provider,omitempty"`
 	DisplayName         string `json:"display_name,omitempty"`
 	LatestPromptPreview string `json:"latest_prompt_preview,omitempty"`
+	PendingUserPrompt   string `json:"pending_user_prompt,omitempty"`
 	ActiveRepo          string `json:"active_repo,omitempty"`
 	TokenInputTotal     int64  `json:"token_input_total,omitempty"`
 	TokenOutputTotal    int64  `json:"token_output_total,omitempty"`
 	TokenCacheRead      int64  `json:"token_cache_read,omitempty"`
+	HeartbeatPending    bool   `json:"heartbeat_pending,omitempty"`
 }
 
 func (c piCursor) toFileCursor() FileCursor {
@@ -158,6 +162,8 @@ func (cs *piCursorStore) Load() error {
 				pc.DisplayName, fErr = jsoncodec.String(fv, fdt, &scratch)
 			case "latest_prompt_preview":
 				pc.LatestPromptPreview, fErr = jsoncodec.String(fv, fdt, &scratch)
+			case "pending_user_prompt":
+				pc.PendingUserPrompt, fErr = jsoncodec.String(fv, fdt, &scratch)
 			case "active_repo":
 				pc.ActiveRepo, fErr = jsoncodec.String(fv, fdt, &scratch)
 			case "token_input_total":
@@ -166,6 +172,8 @@ func (cs *piCursorStore) Load() error {
 				pc.TokenOutputTotal, fErr = jsoncodec.Int64(fv, fdt)
 			case "token_cache_read":
 				pc.TokenCacheRead, fErr = jsoncodec.Int64(fv, fdt)
+			case "heartbeat_pending":
+				pc.HeartbeatPending, fErr = jsoncodec.Bool(fv, fdt)
 			}
 			return fErr
 		}); err != nil {
@@ -262,6 +270,8 @@ type PiTailer struct {
 	warnMu           sync.Mutex
 	lastPresenceWarn time.Time
 
+	dirtyCursors atomic.Bool
+
 	repoCacheMu sync.RWMutex
 	repoCache   map[string]string
 }
@@ -356,19 +366,29 @@ func (t *PiTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 		return total, nil
 	}
 
+	walkRoot := t.sessionsDir
+	if resolved, evalErr := filepath.EvalSymlinks(t.sessionsDir); evalErr == nil && resolved != "" {
+		walkRoot = resolved
+	}
+
 	var paths []string
-	walkErr := filepath.WalkDir(t.sessionsDir, func(path string, d fs.DirEntry, err error) error {
+	var firstWalkErr error
+	walkErr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil
 			}
+			if firstWalkErr == nil {
+				firstWalkErr = fmt.Errorf("traces: walk pi sessions path %s: %w", path, err)
+			}
+			t.logWarn("pi tailer walk error (%s): %v", path, err)
 			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if d.IsDir() {
-			if path != t.sessionsDir && strings.HasPrefix(d.Name(), ".") {
+			if path != walkRoot && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -386,13 +406,12 @@ func (t *PiTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 
 	sort.Strings(paths)
 
-	dirtyCursors := false
-	var firstErr error
+	firstErr := firstWalkErr
 	for _, sessionPath := range paths {
 		if ctx.Err() != nil {
 			break
 		}
-		rel, relErr := filepath.Rel(t.sessionsDir, sessionPath)
+		rel, relErr := filepath.Rel(walkRoot, sessionPath)
 		cursorKey := sessionPath
 		if relErr == nil && rel != "" {
 			cursorKey = filepath.ToSlash(rel)
@@ -407,16 +426,20 @@ func (t *PiTailer) ScanOnce(ctx context.Context) (TailerScanStats, error) {
 		total.PresenceSent += fileStats.PresenceSent
 		if changed {
 			t.cursors.Set(cursorKey, newCur)
-			dirtyCursors = true
+			t.dirtyCursors.Store(true)
 		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 
-	if dirtyCursors {
-		if saveErr := t.cursors.Save(); saveErr != nil && firstErr == nil {
-			return total, saveErr
+	if t.dirtyCursors.Load() {
+		if saveErr := t.cursors.Save(); saveErr != nil {
+			if firstErr == nil {
+				return total, saveErr
+			}
+		} else {
+			t.dirtyCursors.Store(false)
 		}
 	}
 	return total, firstErr
@@ -498,7 +521,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		sawModel          bool
 		sawProvider       bool
 		resetForRotation  bool
-		pendingUserPrompt string
+		pendingUserPrompt = cur.PendingUserPrompt
 	)
 
 	batch := make([]piOTLPJSONSpan, 0, t.batchSize)
@@ -509,25 +532,27 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	ackedChanged := false
 	pendingAckOffset := false
 	var (
-		ackedDeltaInput     int64
-		ackedDeltaOutput    int64
-		ackedDeltaCacheRead int64
-		ackedPrevStepNs     int64
-		ackedPres           piPresenceState
-		ackedRotated        bool
-		ackedSawSessionID   bool
-		ackedSawCWD         bool
-		ackedSawDisplayName bool
-		ackedSawPrompt      bool
-		ackedSawActiveRepo  bool
-		ackedSawModel       bool
-		ackedSawProvider    bool
+		ackedDeltaInput        int64
+		ackedDeltaOutput       int64
+		ackedDeltaCacheRead    int64
+		ackedPrevStepNs        int64
+		ackedPres              piPresenceState
+		ackedPendingUserPrompt string
+		ackedRotated           bool
+		ackedSawSessionID      bool
+		ackedSawCWD            bool
+		ackedSawDisplayName    bool
+		ackedSawPrompt         bool
+		ackedSawActiveRepo     bool
+		ackedSawModel          bool
+		ackedSawProvider       bool
 	)
 
 	commitAckedMeta := func(base piCursor, offset int64) piCursor {
 		next := base
 		next.Offset = offset
 		next.LastStepNs = ackedPrevStepNs
+		next.PendingUserPrompt = ackedPendingUserPrompt
 		if ackedRotated {
 			next.TokenInputTotal = ackedDeltaInput
 			next.TokenOutputTotal = ackedDeltaOutput
@@ -600,6 +625,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		ackedDeltaCacheRead = deltaCacheRead
 		ackedPrevStepNs = prevStepNs
 		ackedPres = pres
+		ackedPendingUserPrompt = pendingUserPrompt
 		ackedRotated = resetForRotation
 		ackedSawSessionID = sawSessionID
 		ackedSawCWD = sawCWD
@@ -613,7 +639,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	}
 
 	generation := cur.Generation
-	scanRes, err := scanCompleteLines(sessionPath, cur.toFileCursor(), t.maxLineBytes, func(nextGeneration uint64) {
+	scanRes, err := scanPiCompleteLines(sessionPath, cur.toFileCursor(), t.maxLineBytes, func(nextGeneration uint64) {
 		generation = nextGeneration
 		resetForRotation = true
 		prevStepNs = 0
@@ -687,7 +713,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 						pres.DisplayName = redactAndClip(text, 60)
 						sawDisplayName = true
 					}
-					pendingUserPrompt = text
+					pendingUserPrompt = t.redactPayload(text)
 				}
 				if lineTsNs > 0 {
 					prevStepNs = lineTsNs
@@ -744,6 +770,9 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 					prevStepNs = endNs
 				} else if startNs > prevStepNs {
 					prevStepNs = startNs
+				}
+				if lineTsNs > prevStepNs {
+					prevStepNs = lineTsNs
 				}
 
 				spans := t.buildSpansFromAssistant(sid, deriveTraceID(sid), generation, lineOffset, startNs, durMs, model, provider, pendingUserPrompt, parsed)
@@ -831,24 +860,171 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	newCur.Provider = pres.Provider
 	newCur.DisplayName = pres.DisplayName
 	newCur.LatestPromptPreview = pres.LatestPromptPreview
+	newCur.PendingUserPrompt = pendingUserPrompt
 	newCur.ActiveRepo = pres.ActiveRepo
 	newCur.TokenInputTotal = pres.InputTokens
 	newCur.TokenOutputTotal = pres.OutputTokens
 	newCur.TokenCacheRead = pres.CacheReadTokens
+	newCur.HeartbeatPending = cur.HeartbeatPending && !scanRes.Rotated
 
-	changed := scanRes.LinesRead > 0 || scanRes.BytesRead > 0 || scanRes.Rotated || newCur.Offset != cur.Offset || newCur.Inode != cur.Inode
-	if scanRes.LinesRead > 0 && pres.SessionID != "" {
+	needHeartbeat := scanRes.LinesRead > 0 || newCur.HeartbeatPending
+	if needHeartbeat && pres.SessionID != "" {
 		agentID := piAgentID(pres.SessionID)
 		if pres.DisplayName == "" {
 			pres.DisplayName = agentID
 		}
 		if err := t.postPresenceHeartbeat(ctx, pres.SessionID, agentID, pres); err != nil {
+			newCur.HeartbeatPending = true
 			t.logPresenceWarn("non-fatal pi presence heartbeat error (%s): %v", pres.SessionID, err)
 		} else {
+			newCur.HeartbeatPending = false
 			stats.PresenceSent++
 		}
 	}
+	changed := scanRes.LinesRead > 0 || scanRes.BytesRead > 0 || scanRes.Rotated ||
+		newCur.Offset != cur.Offset || newCur.Inode != cur.Inode ||
+		newCur.HeartbeatPending != cur.HeartbeatPending
 	return stats, newCur, changed, nil
+}
+
+// scanPiCompleteLines mirrors scanCompleteLines while strictly enforcing maxLineBytes
+// on every line, including final newline-terminated fragments and callers configuring
+// maxLineBytes smaller than DefaultTailerScanBufBytes.
+func scanPiCompleteLines(path string, cur FileCursor, maxLineBytes int, onRotation func(uint64), fn func(lineOffset int64, line []byte) error) (ScanCompleteLinesResult, error) {
+	if maxLineBytes <= 0 {
+		maxLineBytes = DefaultTailerMaxLineBytes
+	}
+	res := ScanCompleteLinesResult{Cursor: cur}
+	f, err := os.Open(path)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return res, err
+	}
+	size := fi.Size()
+	inode := statInode(fi)
+	modNs := fi.ModTime().UnixNano()
+
+	if (cur.Inode != 0 && inode != 0 && cur.Inode != inode) || size < cur.Offset {
+		res.Cursor.Offset = 0
+		res.Cursor.LastStepNs = 0
+		res.Cursor.DisplayName = ""
+		res.Cursor.LatestPromptPreview = ""
+		res.Cursor.ActiveRepo = ""
+		res.Cursor.TokenInputTotal = 0
+		res.Cursor.TokenOutputTotal = 0
+		res.Cursor.TokenCacheRead = 0
+		res.Rotated = true
+		res.Cursor.Generation++
+		if onRotation != nil {
+			onRotation(res.Cursor.Generation)
+		}
+	}
+	res.Cursor.Inode = inode
+	res.Cursor.ModTimeNs = modNs
+	res.Cursor.Size = size
+
+	if size <= res.Cursor.Offset {
+		return res, nil
+	}
+	if _, err := f.Seek(res.Cursor.Offset, io.SeekStart); err != nil {
+		return res, err
+	}
+
+	bufSize := DefaultTailerScanBufBytes
+	if maxLineBytes < bufSize {
+		bufSize = maxLineBytes
+	}
+	reader := bufio.NewReaderSize(f, bufSize)
+	offset := res.Cursor.Offset
+	var lineBuf []byte
+
+	for {
+		frag, readErr := reader.ReadSlice('\n')
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			if len(lineBuf)+len(frag) <= maxLineBytes {
+				lineBuf = append(lineBuf, frag...)
+			} else {
+				dropped := int64(len(lineBuf) + len(frag))
+				lineBuf = lineBuf[:0]
+				for errors.Is(readErr, bufio.ErrBufferFull) {
+					frag, readErr = reader.ReadSlice('\n')
+					dropped += int64(len(frag))
+				}
+				if readErr == nil {
+					offset += dropped
+					res.BytesRead += dropped
+					res.Cursor.Offset = offset
+					continue
+				}
+				if errors.Is(readErr, io.EOF) {
+					return res, nil
+				}
+				return res, readErr
+			}
+			continue
+		}
+
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return res, readErr
+		}
+
+		totalLen := len(lineBuf) + len(frag)
+		if totalLen == 0 {
+			if errors.Is(readErr, io.EOF) {
+				return res, nil
+			}
+			continue
+		}
+
+		// Partial-line safety: never consume or advance past an unterminated trailing line.
+		endsWithNL := (len(frag) > 0 && frag[len(frag)-1] == '\n') ||
+			(len(frag) == 0 && len(lineBuf) > 0 && lineBuf[len(lineBuf)-1] == '\n')
+		if !endsWithNL {
+			return res, nil
+		}
+
+		// Strictly enforce maxLineBytes on the final newline-terminated fragment too.
+		if totalLen > maxLineBytes {
+			dropped := int64(totalLen)
+			lineBuf = lineBuf[:0]
+			offset += dropped
+			res.BytesRead += dropped
+			res.Cursor.Offset = offset
+			if errors.Is(readErr, io.EOF) {
+				return res, nil
+			}
+			continue
+		}
+
+		var complete []byte
+		if len(lineBuf) > 0 {
+			lineBuf = append(lineBuf, frag...)
+			complete = lineBuf
+		} else {
+			complete = frag
+		}
+
+		lineStart := offset
+		lineLen := int64(len(complete))
+		trimmed := bytes.TrimRight(complete, "\r\n")
+		if err := fn(lineStart, trimmed); err != nil {
+			return res, err
+		}
+		offset += lineLen
+		res.BytesRead += lineLen
+		res.LinesRead++
+		res.Cursor.Offset = offset
+		lineBuf = lineBuf[:0]
+
+		if errors.Is(readErr, io.EOF) {
+			return res, nil
+		}
+	}
 }
 
 func computePiSpanTiming(msgTs, lineTsNs, durationMs, prevStepNs int64) (startNs, durMs int64) {
@@ -881,6 +1057,7 @@ func computePiSpanTiming(msgTs, lineTsNs, durationMs, prevStepNs int64) (startNs
 		} else if prevStepNs > 0 && lineTsNs > prevStepNs {
 			deltaMs := (lineTsNs - prevStepNs) / int64(time.Millisecond)
 			if deltaMs > 0 && deltaMs < int64((30*time.Minute)/time.Millisecond) {
+				startNs = prevStepNs
 				durMs = deltaMs
 			}
 		}
@@ -998,7 +1175,7 @@ func (t *PiTailer) buildSpansFromAssistant(
 			StartTimeUnixNano: strconv.FormatInt(startNs, 10),
 			EndTimeUnixNano:   strconv.FormatInt(startNs, 10),
 			Attributes:        tAttrs,
-			Status:            otlpJSONStatus{Code: 1},
+			Status:            otlpJSONStatus{Code: 0},
 		})
 	}
 	return spans
@@ -1403,14 +1580,25 @@ func parsePiInt64Flex(val []byte, dt jsonparser.ValueType) (int64, error) {
 }
 
 func piAgentID(sessionID string) string {
-	short := strings.TrimSpace(sessionID)
-	if len(short) > 8 {
-		short = short[:8]
-	}
-	if short == "" {
+	clean := strings.TrimSpace(sessionID)
+	if clean == "" {
 		return "pi-session"
 	}
-	return "pi-" + short
+	var b strings.Builder
+	b.Grow(len(clean))
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		} else if c == ' ' || c == '\t' || c == '/' {
+			b.WriteByte('-')
+		}
+	}
+	sanitized := strings.Trim(b.String(), "-")
+	if sanitized == "" {
+		return "pi-session"
+	}
+	return "pi-" + sanitized
 }
 
 func piFallbackSessionID(sessionPath string) string {
@@ -1574,10 +1762,44 @@ func parseOriginURLFromGitConfig(cfgPath string) string {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(k), "url") {
-			return strings.TrimSpace(v)
+			return unquoteGitConfigValue(v)
 		}
 	}
 	return ""
+}
+
+func unquoteGitConfigValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	if len(val) >= 2 && val[0] == '"' {
+		// Find matching unescaped closing quote (ignoring any trailing inline comment).
+		var b strings.Builder
+		b.Grow(len(val))
+		escaped := false
+		for i := 1; i < len(val); i++ {
+			c := val[i]
+			if escaped {
+				b.WriteByte(c)
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				return strings.TrimSpace(b.String())
+			}
+			b.WriteByte(c)
+		}
+	}
+	// Strip unquoted trailing inline comment (# or ;).
+	if idx := strings.IndexAny(val, "#;"); idx >= 0 {
+		val = val[:idx]
+	}
+	return strings.TrimSpace(val)
 }
 
 func parseGitHubSlugFromRemoteURL(remoteURL string) string {
