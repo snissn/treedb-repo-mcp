@@ -102,10 +102,10 @@ export function buildAgentTree(agents) {
     const direct = childrenByParent.get(parentKey) || [];
     for (const child of direct) {
       if (visitedObjs.has(child)) continue;
-      const cid = child.agent_id || child.session_id;
-      if (cid && visitedIds.has(cid)) continue;
+      if ((child.agent_id && visitedIds.has(child.agent_id)) || (child.session_id && visitedIds.has(child.session_id))) continue;
       visitedObjs.add(child);
-      if (cid) visitedIds.add(cid);
+      if (child.agent_id) visitedIds.add(child.agent_id);
+      if (child.session_id) visitedIds.add(child.session_id);
       placed.add(child);
       out.push({
         ...child,
@@ -117,9 +117,9 @@ export function buildAgentTree(agents) {
     if (Array.isArray(parentAgent.subagent_children)) {
       for (const link of parentAgent.subagent_children) {
         if (!link || typeof link !== 'object') continue;
-        const cid = link.agent_id || link.session_id;
-        if (cid && visitedIds.has(cid)) continue;
-        if (cid) visitedIds.add(cid);
+        if ((link.agent_id && visitedIds.has(link.agent_id)) || (link.session_id && visitedIds.has(link.session_id))) continue;
+        if (link.agent_id) visitedIds.add(link.agent_id);
+        if (link.session_id) visitedIds.add(link.session_id);
         out.push({
           agent_id: link.agent_id || link.session_id || 'subagent',
           session_id: link.session_id || '',
@@ -139,8 +139,8 @@ export function buildAgentTree(agents) {
   const pushRoot = (a) => {
     const visitedObjs = new Set([a]);
     const visitedIds = new Set();
-    const rootKey = a.agent_id || a.session_id;
-    if (rootKey) visitedIds.add(rootKey);
+    if (a.agent_id) visitedIds.add(a.agent_id);
+    if (a.session_id) visitedIds.add(a.session_id);
     placed.add(a);
     const kids = [];
     collectDescendants(a, 1, visitedObjs, visitedIds, kids);
@@ -1205,6 +1205,7 @@ function renderCheckpoints(ctx) {
 }
 
 function renderView(ctx) {
+  ctx = vs.latestCtx || ctx;
   if (!vs.mounted || !ctx?.root) return;
   clearFormCleanups();
   const { el, clearAndAppend, setSubview } = ctx.ui;
