@@ -215,12 +215,8 @@ type overviewResponse struct {
 }
 
 // overviewAutoReviewSummary returns the auto-review status summary for /api/overview.
-// Provisional stub until PR #463 (#438) merges and exposes h.autoReviewSummary().
 func (h *Handler) overviewAutoReviewSummary() map[string]any {
-	return map[string]any{
-		"enabled": false,
-		"counts":  map[string]any{},
-	}
+	return h.autoReviewSummary()
 }
 
 func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request) {

@@ -792,6 +792,78 @@ func TestHandleTurns_RepoFilterMatchesFallbackAttribution(t *testing.T) {
 	})
 }
 
+func TestHandleTurns_RepoFilterPreservesRepoTurnsBeyondGlobalLimit(t *testing.T) {
+	t.Run("standalone-beyond-200", func(t *testing.T) {
+		h, cleanup := newTestBatchHandler(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		svc := h.coordService()
+		// Record 1 older turn for target repo first.
+		_, err := svc.RecordTurn(ctx, coord.TurnInput{
+			AgentID: "target-agent", SessionID: "target-sess", Repo: "tree-db/treedb-repo-mcp", Status: "done", Summary: "older-target-turn",
+		})
+		if err != nil {
+			t.Fatalf("RecordTurn(target): %v", err)
+		}
+		// Record 210 newer turns in another repo (exceeding the 200 unfiltered limit).
+		for i := 0; i < 210; i++ {
+			_, _ = svc.RecordTurn(ctx, coord.TurnInput{
+				AgentID: "other-agent", SessionID: "other-sess", Repo: "tree-db/other", Status: "done", Summary: fmt.Sprintf("other-%d", i),
+			})
+		}
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/turns?repo=tree-db/treedb-repo-mcp&limit=50", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/turns status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Turns []coord.TurnRecord `json:"turns"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode /api/turns: %v", err)
+		}
+		if len(payload.Turns) != 1 || payload.Turns[0].Summary != "older-target-turn" {
+			t.Fatalf("expected older-target-turn preserved despite 210 newer other-repo turns, got %+v", payload.Turns)
+		}
+	})
+
+	t.Run("multi-repo-beyond-500", func(t *testing.T) {
+		h, md, cleanup := newOverviewTestMultiHandler(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		cs := md.ControlStore()
+		_, err := cs.RecordTurn(ctx, telemetry.TurnInput{
+			AgentID: "target-agent", SessionID: "target-sess", Repo: "tree-db/treedb-repo-mcp", Status: "done", Summary: "older-multi-target",
+		})
+		if err != nil {
+			t.Fatalf("RecordTurn(target): %v", err)
+		}
+		for i := 0; i < 510; i++ {
+			_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
+				AgentID: "other-agent", SessionID: "other-sess", Repo: "tree-db/other", Status: "done", Summary: fmt.Sprintf("other-%d", i),
+			})
+		}
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/turns?repo=snissn/treedb-repo-mcp&limit=50", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/turns status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Turns []telemetry.TurnRecord `json:"turns"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode /api/turns: %v", err)
+		}
+		if len(payload.Turns) != 1 || payload.Turns[0].Summary != "older-multi-target" {
+			t.Fatalf("expected older-multi-target preserved despite 510 newer other-repo turns, got %+v", payload.Turns)
+		}
+	})
+}
+
 func TestHandleTurns_RepoFallbackExcludesInactivePresence(t *testing.T) {
 	h, cleanup := newTestBatchHandler(t)
 	defer cleanup()

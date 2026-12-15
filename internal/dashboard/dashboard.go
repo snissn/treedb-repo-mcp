@@ -1655,41 +1655,86 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"turns": []any{}})
 			return
 		}
-		queryRepo := repoFilter
-		queryLimit := limit
-		if repoFilter != "" {
-			// Fetch unfiltered candidates first so empty-repo turns attributed via
-			// TaskRef or active presence are included before applying ?repo= filter.
-			queryRepo = ""
-			queryLimit = 500
-		}
-		turns, err := cs.ListTurns(telemetry.TurnFilter{
-			Repo:      queryRepo,
-			AgentID:   q.Get("agent_id"),
-			Status:    q.Get("status"),
-			Query:     q.Get("q"),
-			SinceUnix: sinceUnix,
-			Limit:     queryLimit,
-		})
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		if turns == nil {
-			turns = []telemetry.TurnRecord{}
-		}
-		h.fillTelemetryTurnRepos(r.Context(), turns)
-		if repoFilter != "" {
-			filtered := make([]telemetry.TurnRecord, 0, min(len(turns), limit))
-			for _, t := range turns {
+		var turns []telemetry.TurnRecord
+		if repoFilter == "" {
+			var err error
+			turns, err = cs.ListTurns(telemetry.TurnFilter{
+				Repo:      "",
+				AgentID:   q.Get("agent_id"),
+				Status:    q.Get("status"),
+				Query:     q.Get("q"),
+				SinceUnix: sinceUnix,
+				Limit:     limit,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			if turns == nil {
+				turns = []telemetry.TurnRecord{}
+			}
+			h.fillTelemetryTurnRepos(r.Context(), turns)
+		} else {
+			// Query both repo-indexed turns directly (preserving older repo-scoped
+			// turns beyond global limits) and bounded unfiltered recent candidates
+			// (catching empty-stored-Repo turns whose fallback resolves to repoFilter).
+			directTurns, err := cs.ListTurns(telemetry.TurnFilter{
+				Repo:      repoFilter,
+				AgentID:   q.Get("agent_id"),
+				Status:    q.Get("status"),
+				Query:     q.Get("q"),
+				SinceUnix: sinceUnix,
+				Limit:     limit,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			recentTurns, err := cs.ListTurns(telemetry.TurnFilter{
+				Repo:      "",
+				AgentID:   q.Get("agent_id"),
+				Status:    q.Get("status"),
+				Query:     q.Get("q"),
+				SinceUnix: sinceUnix,
+				Limit:     500,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			h.fillTelemetryTurnRepos(r.Context(), recentTurns)
+
+			seen := make(map[string]struct{}, len(directTurns)+len(recentTurns))
+			merged := make([]telemetry.TurnRecord, 0, len(directTurns))
+			addTurn := func(t telemetry.TurnRecord) {
+				key := t.ID
+				if key == "" {
+					key = strconv.FormatInt(t.CreatedAt, 10) + "|" + t.AgentID + "|" + t.SessionID
+				}
+				if _, dup := seen[key]; dup {
+					return
+				}
+				seen[key] = struct{}{}
+				merged = append(merged, t)
+			}
+			for _, t := range directTurns {
+				addTurn(t)
+			}
+			for _, t := range recentTurns {
 				if strings.EqualFold(h.canonicalRepoFilter(t.Repo), repoFilter) {
-					filtered = append(filtered, t)
-					if len(filtered) >= limit {
-						break
-					}
+					addTurn(t)
 				}
 			}
-			turns = filtered
+			sort.Slice(merged, func(i, j int) bool {
+				if merged[i].CreatedAt != merged[j].CreatedAt {
+					return merged[i].CreatedAt > merged[j].CreatedAt
+				}
+				return merged[i].ID > merged[j].ID
+			})
+			if len(merged) > limit {
+				merged = merged[:limit]
+			}
+			turns = merged
 		}
 		if strings.EqualFold(q.Get("format"), "csv") {
 			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
@@ -1710,34 +1755,67 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 		if sinceUnix > 0 {
 			sinceMin = int(now.Sub(time.Unix(sinceUnix, 0)).Minutes())
 		}
-		queryRepo := repoFilter
-		queryLimit := limit
-		if repoFilter != "" {
-			queryRepo = ""
-			queryLimit = 200
-		}
-		_, turns := coordSvc.ListTurnsAndSessions(
-			queryRepo,
-			q.Get("agent_id"),
-			q.Get("status"),
-			sinceMin,
-			queryLimit,
-		)
-		if turns == nil {
-			turns = []coord.TurnRecord{}
-		}
-		h.fillCoordTurnRepos(r.Context(), turns)
-		if repoFilter != "" {
-			filtered := make([]coord.TurnRecord, 0, min(len(turns), limit))
-			for _, t := range turns {
+		var turns []coord.TurnRecord
+		if repoFilter == "" {
+			_, turns = coordSvc.ListTurnsAndSessions(
+				"",
+				q.Get("agent_id"),
+				q.Get("status"),
+				sinceMin,
+				limit,
+			)
+			if turns == nil {
+				turns = []coord.TurnRecord{}
+			}
+			h.fillCoordTurnRepos(r.Context(), turns)
+		} else {
+			_, directTurns := coordSvc.ListTurnsAndSessions(
+				repoFilter,
+				q.Get("agent_id"),
+				q.Get("status"),
+				sinceMin,
+				limit,
+			)
+			_, recentTurns := coordSvc.ListTurnsAndSessions(
+				"",
+				q.Get("agent_id"),
+				q.Get("status"),
+				sinceMin,
+				200,
+			)
+			h.fillCoordTurnRepos(r.Context(), recentTurns)
+
+			seen := make(map[string]struct{}, len(directTurns)+len(recentTurns))
+			merged := make([]coord.TurnRecord, 0, len(directTurns))
+			addTurn := func(t coord.TurnRecord) {
+				key := t.ID
+				if key == "" {
+					key = strconv.FormatInt(t.CreatedAt, 10) + "|" + t.AgentID + "|" + t.SessionID
+				}
+				if _, dup := seen[key]; dup {
+					return
+				}
+				seen[key] = struct{}{}
+				merged = append(merged, t)
+			}
+			for _, t := range directTurns {
+				addTurn(t)
+			}
+			for _, t := range recentTurns {
 				if strings.EqualFold(h.canonicalRepoFilter(t.Repo), repoFilter) {
-					filtered = append(filtered, t)
-					if len(filtered) >= limit {
-						break
-					}
+					addTurn(t)
 				}
 			}
-			turns = filtered
+			sort.Slice(merged, func(i, j int) bool {
+				if merged[i].CreatedAt != merged[j].CreatedAt {
+					return merged[i].CreatedAt > merged[j].CreatedAt
+				}
+				return merged[i].ID > merged[j].ID
+			})
+			if len(merged) > limit {
+				merged = merged[:limit]
+			}
+			turns = merged
 		}
 		if strings.EqualFold(q.Get("format"), "csv") {
 			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
