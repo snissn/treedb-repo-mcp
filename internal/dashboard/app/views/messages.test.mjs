@@ -498,18 +498,36 @@ test('quick target selection (* broadcast + max 8 live rail + +N more) updates T
   assert.equal(repoInput.value, 'org/repo-1');
   assert.equal(document.activeElement, bodyInput);
 
-  // Click live-02 when Repo is already filled -> keeps existing Repo
+  // Click live-02 when Repo was auto-filled -> updates Repo to live-02's repo
   railBtns[2].click();
   assert.equal(toInput.value, 'live-02');
-  assert.equal(repoInput.value, 'org/repo-1');
+  assert.equal(repoInput.value, 'org/repo-2');
 
-  // Select an overflow agent from "+4 more"
+  // Click * Broadcast when Repo was auto-filled -> clears Repo
+  railBtns[0].click();
+  assert.equal(toInput.value, '*');
+  assert.equal(repoInput.value, '');
+
+  // Manual edit to Repo is preserved when switching recipient pills
+  repoInput.value = 'custom/manual-repo';
+  repoInput.dispatchEvent(new Event('input', { bubbles: true }));
+  railBtns[1].click();
+  assert.equal(toInput.value, 'live-01');
+  assert.equal(repoInput.value, 'custom/manual-repo');
+
+  // Select an overflow agent from "+4 more" after clearing Repo -> auto-fills again
   const overflowItems = h.root.querySelectorAll('.msg-more-item');
   assert.equal(overflowItems.length, 4);
   repoInput.value = '';
   overflowItems[0].click();
   assert.equal(toInput.value, 'live-09');
   assert.equal(repoInput.value, 'org/repo-9');
+
+  // Recipient rail must live outside <form id="messageComposer"> so rebuilding it cannot leak editPauseDepth
+  const formEl = h.root.querySelector('#messageComposer');
+  const railEl = h.root.querySelector('.msg-recipient-rail');
+  assert.ok(formEl && railEl);
+  assert.equal(railEl.closest('form'), null, 'recipient rail must be outside <form>');
 
   messagesView.unmount(h.ctx);
   assert.deepEqual(h.getPauseStats(), { pauseCalls: 1, unpauseCalls: 1 });
@@ -832,4 +850,212 @@ test('long message disclosure, filter controls, and repo-scoped agents batch pat
   expCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
   await new Promise((r) => setTimeout(r, 10));
   assert.match(h.batchCalls[h.batchCalls.length - 1][0].path, /include_expired=true/);
+  messagesView.unmount(h.ctx);
+});
+
+test('in-flight Send preserves newer draft edited while POST is pending and guards against unmount', async () => {
+  let resolvePost;
+  const h = createHarness({
+    messages: [makeMessage('m1')],
+    agents: [makeAgent('worker-1')],
+    postImpl: async () => new Promise((resolve) => { resolvePost = resolve; }),
+  });
+
+  messagesView.mount(h.ctx);
+  await messagesView.refresh(h.ctx);
+
+  const form = h.root.querySelector('#messageComposer');
+  const toInput = h.root.querySelector('#msgTo');
+  const subjInput = h.root.querySelector('#msgSubject');
+  const bodyInput = h.root.querySelector('#msgBody');
+
+  toInput.value = 'worker-1';
+  subjInput.value = 'First subject';
+  bodyInput.value = 'First body';
+
+  form.dispatchEvent(new Event('submit', { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 5));
+
+  // User starts typing a new draft while first POST is still in-flight
+  subjInput.value = 'Second subject WIP';
+  bodyInput.value = 'Second body WIP';
+
+  resolvePost(makeMessage('m-first', { delivery_mode: 'live_push', pushed_live_count: 1 }));
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(subjInput.value, 'Second subject WIP', 'newer subject typed during POST must NOT be cleared');
+  assert.equal(bodyInput.value, 'Second body WIP', 'newer body typed during POST must NOT be cleared');
+  assert.match(h.root.querySelector('#msgComposeStatus').textContent, /Sent · live push/);
+
+  // Now verify unmounting while a POST is in-flight does not throw or touch detached DOM
+  let resolveSecond;
+  h.ctx.api.post = async () => new Promise((resolve) => { resolveSecond = resolve; });
+  form.dispatchEvent(new Event('submit', { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 5));
+  messagesView.unmount(h.ctx);
+  resolveSecond(makeMessage('m-second'));
+  await new Promise((r) => setTimeout(r, 15));
+});
+
+test('out-of-order refresh responses are discarded by monotonic refreshGen guard', async () => {
+  const resolvers = [];
+  const h = createHarness({
+    batchImpl: async (reqs) => new Promise((resolve) => {
+      resolvers.push({ reqs, resolve });
+    }),
+  });
+
+  messagesView.mount(h.ctx);
+
+  // Kick off slow refresh #1 (priority=urgent)
+  h.root.querySelector('#msgFilterPriority').value = 'urgent';
+  const p1 = messagesView.refresh(h.ctx);
+
+  // Kick off faster refresh #2 (priority=normal)
+  h.root.querySelector('#msgFilterPriority').value = 'normal';
+  const p2 = messagesView.refresh(h.ctx);
+
+  assert.equal(resolvers.length, 2);
+
+  // Resolve #2 first with newer data
+  resolvers[1].resolve({
+    elapsed_ms: 3,
+    count: 2,
+    results: {
+      messages: { status: 200, body: { messages: [makeMessage('m-new', { subject: 'Fresh result' })] } },
+      agents: { status: 200, body: { agents: [makeAgent('worker-new')] } },
+    },
+  });
+  await p2;
+  assert.match(h.root.querySelector('#messagesFeed').textContent, /Fresh result/);
+
+  // Now resolve stale #1 later -> must be discarded!
+  resolvers[0].resolve({
+    elapsed_ms: 50,
+    count: 2,
+    results: {
+      messages: { status: 200, body: { messages: [makeMessage('m-stale', { subject: 'Stale result' })] } },
+      agents: { status: 200, body: { agents: [makeAgent('worker-stale')] } },
+    },
+  });
+  await p1;
+
+  const feedText = h.root.querySelector('#messagesFeed').textContent;
+  assert.match(feedText, /Fresh result/, 'newer refresh result must remain displayed');
+  assert.doesNotMatch(feedText, /Stale result/, 'stale out-of-order response must be discarded');
+  messagesView.unmount(h.ctx);
+});
+
+test('post-success refreshOverview failure preserves send receipt and ack status', async () => {
+  const h = createHarness({
+    messages: [makeMessage('m1')],
+    agents: [makeAgent('worker-1')],
+  });
+  h.ctx.ui.refreshOverview = async () => {
+    throw new Error('overview temporary 503');
+  };
+
+  messagesView.mount(h.ctx);
+  await messagesView.refresh(h.ctx);
+
+  const form = h.root.querySelector('#messageComposer');
+  h.root.querySelector('#msgTo').value = 'worker-1';
+  h.root.querySelector('#msgBody').value = 'Hello worker';
+
+  form.dispatchEvent(new Event('submit', { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 20));
+
+  const statusEl = h.root.querySelector('#msgComposeStatus');
+  assert.match(statusEl.textContent, /Sent · live push/, 'send receipt must NOT be overwritten by refreshOverview failure');
+  assert.ok(statusEl.className.includes('tone-ok'));
+
+  // Ack post-success refreshOverview failure must also not emit Ack failed
+  const ackBtn = h.root.querySelector('.msg-ack-btn');
+  ackBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(!h.toasts.some((t) => t.tone === 'danger'), 'ack must not emit danger toast when only refreshOverview fails');
+  assert.match(statusEl.textContent, /Sent · live push/, 'compose status must not be overwritten with Ack failed');
+  messagesView.unmount(h.ctx);
+});
+
+test('filtering thread by msg.id retains original root message when server returns only replies', async () => {
+  const rootMsg = makeMessage('root-1', {
+    subject: 'Original root message',
+    thread_id: '',
+  });
+  const replyMsg = makeMessage('reply-1', {
+    subject: 'Re: Original root message',
+    thread_id: 'root-1',
+  });
+
+  const h = createHarness({
+    batchImpl: async (reqs) => {
+      const msgPath = reqs[0].path;
+      const isThreadFiltered = msgPath.includes('thread_id=root-1');
+      return {
+        elapsed_ms: 4,
+        count: reqs.length,
+        results: {
+          messages: {
+            status: 200,
+            body: { messages: isThreadFiltered ? [replyMsg] : [rootMsg, replyMsg] },
+          },
+          agents: { status: 200, body: { agents: [] } },
+        },
+      };
+    },
+  });
+
+  messagesView.mount(h.ctx);
+  await messagesView.refresh(h.ctx);
+
+  // Click Thread on rootMsg (which has empty thread_id, so threadRef = 'root-1')
+  const threadBtns = h.root.querySelectorAll('.msg-thread-btn');
+  threadBtns[0].click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const feedText = h.root.querySelector('#messagesFeed').textContent;
+  assert.match(feedText, /Re: Original root message/);
+  assert.match(feedText, /Original root message/, 'root message must be retained when filtering thread by msg.id');
+  assert.equal(h.root.querySelectorAll('#messagesFeed tbody tr').length, 2);
+
+  // Clearing thread filter removes activeThreadRoot
+  h.root.querySelector('#clearThreadBtn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.root.querySelector('#activeThreadBanner').hidden, true);
+  messagesView.unmount(h.ctx);
+});
+
+test('onSearch triggers debounced server refresh with updated q param and clears timer on unmount', async () => {
+  const h = createHarness({
+    messages: [makeMessage('m1', { subject: 'Alpha' })],
+  });
+
+  messagesView.mount(h.ctx);
+  await messagesView.refresh(h.ctx);
+  assert.equal(h.batchCalls.length, 1);
+
+  h.ctx.state.search = 'needle';
+  messagesView.onSearch(h.ctx, 'needle');
+  // Immediate: still 1 batch call (debounced)
+  assert.equal(h.batchCalls.length, 1);
+
+  // Wait > 250ms debounce
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(h.batchCalls.length, 2, 'onSearch must trigger debounced server refresh');
+  assert.match(h.batchCalls[1][0].path, /q=needle/);
+
+  // Clearing search also triggers debounced server refresh without q=
+  h.ctx.state.search = '';
+  messagesView.onSearch(h.ctx, '');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(h.batchCalls.length, 3);
+  assert.equal(new URL(h.batchCalls[2][0].path, 'http://localhost').searchParams.has('q'), false);
+
+  // Unmounting cancels pending search timer
+  h.ctx.state.search = 'cancelled';
+  messagesView.onSearch(h.ctx, 'cancelled');
+  messagesView.unmount(h.ctx);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(h.batchCalls.length, 3, 'unmount must cancel pending debounced search refresh');
 });

@@ -3,7 +3,11 @@ import { isSubOK } from '../api.js';
 const PAGE_SIZE = 30;
 const MAX_RAIL_LIVE_AGENTS = 8;
 const BODY_PREVIEW_MAX = 160;
+const SEARCH_DEBOUNCE_MS = 250;
 
+let mountGen = 0;
+let refreshGen = 0;
+let searchTimer = null;
 let lastCtx = null;
 let unpauseEditing = null;
 let hasLoaded = false;
@@ -11,6 +15,8 @@ let lastMessages = [];
 let lastAgents = [];
 let visibleLimit = PAGE_SIZE;
 let appliedParamsSig = '';
+let repoManuallyEdited = false;
+let activeThreadRoot = null;
 let filters = {
   priority: 'all',
   agent: '',
@@ -19,12 +25,21 @@ let filters = {
 };
 let dom = null;
 
+function clearSearchTimer() {
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+}
+
 function resetState() {
   hasLoaded = false;
   lastMessages = [];
   lastAgents = [];
   visibleLimit = PAGE_SIZE;
   appliedParamsSig = '';
+  repoManuallyEdited = false;
+  activeThreadRoot = null;
   filters = {
     priority: 'all',
     agent: '',
@@ -101,8 +116,9 @@ function updateRailSelection() {
 function selectRecipient(agentId, repo = '') {
   if (!dom) return;
   dom.toInput.value = agentId;
-  if (repo && !dom.repoInput.value.trim()) {
-    dom.repoInput.value = repo;
+  if (!repoManuallyEdited || !dom.repoInput.value.trim()) {
+    dom.repoInput.value = repo || '';
+    repoManuallyEdited = false;
   }
   updateRailSelection();
   dom.bodyInput.focus();
@@ -131,6 +147,9 @@ function applyDeepLinkParams(ctx) {
   }
   if (p.thread_id) {
     filters.threadId = String(p.thread_id).trim();
+    if (!activeThreadRoot || String(activeThreadRoot.id || '').trim() !== filters.threadId) {
+      activeThreadRoot = null;
+    }
     if (dom?.filterThread) dom.filterThread.value = filters.threadId;
     syncThreadBanner();
   }
@@ -178,6 +197,13 @@ function renderRecipientRail(ctx) {
         el('span', { class: 'msg-rail-label mono' }, id),
       ),
     );
+  }
+
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  if (activeEl && typeof activeEl.blur === 'function') {
+    if (dom.recipientRail.contains?.(activeEl) || dom.moreSlot.contains?.(activeEl)) {
+      activeEl.blur();
+    }
   }
 
   clearAndAppend(dom.recipientRail, railNodes);
@@ -328,6 +354,7 @@ function handleReply(msg) {
   if (!dom) return;
   dom.toInput.value = String(msg.from_agent_id || '*');
   dom.repoInput.value = String(msg.repo || '');
+  repoManuallyEdited = false;
   dom.taskRefInput.value = String(msg.task_ref || '');
   dom.threadIdInput.value = String(msg.thread_id || msg.id || '');
   const rawSubj = String(msg.subject || '').trim();
@@ -343,7 +370,8 @@ function handleReply(msg) {
 }
 
 async function handleAck(ctx, msg, btn) {
-  if (!msg?.id) return;
+  if (!ctx || !msg?.id) return;
+  const myGen = mountGen;
   const agentId = msg.to_agent_id === '*' ? 'owner' : (String(msg.to_agent_id || '').trim() || 'owner');
   if (btn) btn.disabled = true;
   try {
@@ -351,22 +379,35 @@ async function handleAck(ctx, msg, btn) {
       agent_id: agentId,
       message_id: msg.id,
     });
-    ctx.ui.emitToast?.(`Acknowledged message as ${agentId}`, 'ok');
-    await Promise.all([
-      refresh(lastCtx),
-      ctx.ui.refreshOverview?.() || Promise.resolve(),
-    ]);
   } catch (err) {
+    if (myGen !== mountGen || !dom) return;
     const errText = err?.message || 'Ack failed';
     ctx.ui.emitToast?.(errText, 'danger');
     setComposeStatus(`Ack failed: ${errText}`, 'danger');
+    return;
   } finally {
     if (btn) btn.disabled = false;
   }
+  if (myGen !== mountGen || !dom) return;
+  ctx.ui.emitToast?.(`Acknowledged message as ${agentId}`, 'ok');
+  try {
+    await Promise.allSettled([
+      refresh(lastCtx),
+      Promise.resolve().then(() => ctx.ui.refreshOverview?.()),
+    ]);
+  } catch {
+    // Non-fatal: ack already succeeded; preserve ack status.
+  }
 }
 
-function handleFilterThread(threadId) {
-  filters.threadId = String(threadId || '').trim();
+function handleFilterThread(threadId, rootMsg = null) {
+  const nextId = String(threadId || '').trim();
+  filters.threadId = nextId;
+  if (rootMsg && nextId && String(rootMsg.id || '').trim() === nextId) {
+    activeThreadRoot = rootMsg;
+  } else if (!nextId || !activeThreadRoot || String(activeThreadRoot.id || '').trim() !== nextId) {
+    activeThreadRoot = null;
+  }
   if (dom?.filterThread) dom.filterThread.value = filters.threadId;
   visibleLimit = PAGE_SIZE;
   syncThreadBanner();
@@ -376,12 +417,22 @@ function handleFilterThread(threadId) {
 function renderFeed(ctx) {
   if (!dom?.feedContainer) return;
   const { el, clearAndAppend, relTime, fmtLocalTime, emptyState, renderPagination } = ctx.ui;
+  const activeThreadId = filters.threadId.trim();
+  let sourceMessages = lastMessages;
+  if (
+    activeThreadRoot &&
+    activeThreadId &&
+    String(activeThreadRoot.id || '').trim() === activeThreadId &&
+    !lastMessages.some((m) => String(m?.id || '') === activeThreadId)
+  ) {
+    sourceMessages = [...lastMessages, activeThreadRoot];
+  }
   const query = String(ctx?.state?.search || '').trim().toLowerCase();
   const filtered = query
-    ? lastMessages.filter((m) => matchesSearch(m, query))
-    : lastMessages;
+    ? sourceMessages.filter((m) => matchesSearch(m, query))
+    : sourceMessages;
 
-  ctx.ui.setSearchSummary?.(filtered.length, lastMessages.length, 'messages');
+  ctx.ui.setSearchSummary?.(filtered.length, sourceMessages.length, 'messages');
 
   if (filtered.length === 0) {
     const hasFilter = Boolean(
@@ -400,6 +451,7 @@ function renderFeed(ctx) {
         label: 'Reset filters',
         onClick: () => {
           filters = { priority: 'all', agent: '', threadId: '', includeExpired: false };
+          activeThreadRoot = null;
           if (dom.filterPriority) dom.filterPriority.value = 'all';
           if (dom.filterAgent) dom.filterAgent.value = '';
           if (dom.filterThread) dom.filterThread.value = '';
@@ -448,6 +500,7 @@ function renderFeed(ctx) {
     }, 'Ack');
 
     const threadRef = String(m.thread_id || m.id || '');
+    const rootMsg = !String(m.thread_id || '').trim() && m.id ? m : null;
     return el('tr', null,
       el('td', { class: 'mono muted msg-time-cell', title: fmtLocalTime(ts) }, relTime(ts)),
       el('td', { class: 'msg-route-cell' },
@@ -471,7 +524,7 @@ function renderFeed(ctx) {
           el('button', {
             type: 'button',
             class: 'btn btn-sm btn-ghost msg-thread-btn',
-            onClick: () => handleFilterThread(threadRef),
+            onClick: () => handleFilterThread(threadRef, rootMsg),
           }, 'Thread'),
         ),
       ),
@@ -545,31 +598,46 @@ async function handleSend(ev) {
   if (taskRefVal) payload.task_ref = taskRefVal;
   if (threadIdVal) payload.thread_id = threadIdVal;
 
+  const ctx = lastCtx;
+  const myGen = mountGen;
+  const sentSubject = dom.subjectInput.value;
+  const sentBody = dom.bodyInput.value;
+
   dom.sendBtn.disabled = true;
   setComposeStatus('Sending…', 'neutral');
+  let res;
   try {
-    const res = await lastCtx.api.post('/api/messages', payload);
-    dom.subjectInput.value = '';
-    dom.bodyInput.value = '';
-    const receipt = formatSendReceipt(res);
-    setComposeStatus(receipt, 'ok');
-    lastCtx.ui.emitToast?.(receipt, 'ok');
-    await Promise.all([
-      refresh(lastCtx),
-      lastCtx.ui.refreshOverview?.() || Promise.resolve(),
-    ]);
+    res = await ctx.api.post('/api/messages', payload);
   } catch (err) {
+    if (myGen !== mountGen || !dom) return;
     // Preserve draft intact on any error (including secret-scanner 400).
     const msg = err?.message || 'Failed to send message';
     setComposeStatus(msg, 'danger');
+    return;
   } finally {
-    if (dom?.sendBtn) dom.sendBtn.disabled = false;
+    if (myGen === mountGen && dom?.sendBtn) dom.sendBtn.disabled = false;
+  }
+
+  if (myGen !== mountGen || !dom) return;
+  if (dom.subjectInput.value === sentSubject) dom.subjectInput.value = '';
+  if (dom.bodyInput.value === sentBody) dom.bodyInput.value = '';
+  const receipt = formatSendReceipt(res);
+  setComposeStatus(receipt, 'ok');
+  ctx.ui.emitToast?.(receipt, 'ok');
+  try {
+    await Promise.allSettled([
+      refresh(lastCtx),
+      Promise.resolve().then(() => ctx.ui.refreshOverview?.()),
+    ]);
+  } catch {
+    // Non-fatal: message was already delivered; preserve receipt status.
   }
 }
 
 function mount(ctx) {
   unmount();
   resetState();
+  mountGen++;
   lastCtx = ctx;
   const { el, clearAndAppend, skeletonRows } = ctx.ui;
 
@@ -629,6 +697,9 @@ function mount(ctx) {
     name: 'repo',
     type: 'text',
     placeholder: 'owner/repo (optional)',
+    onInput: () => {
+      repoManuallyEdited = Boolean(repoInput.value.trim());
+    },
   });
   const taskRefInput = el('input', {
     id: 'msgTaskRef',
@@ -655,16 +726,17 @@ function mount(ctx) {
     'aria-live': 'polite',
   });
 
+  const railWrap = el('div', { class: 'msg-rail-wrap' },
+    el('span', { class: 'msg-rail-title muted' }, 'Target'),
+    recipientRail,
+    moreSlot,
+  );
+
   const formEl = el('form', {
     id: 'messageComposer',
-    class: 'compose-panel msg-composer',
+    class: 'msg-composer-form',
     onSubmit: (ev) => { void handleSend(ev); },
   },
-    el('div', { class: 'msg-rail-wrap' },
-      el('span', { class: 'msg-rail-title muted' }, 'Target'),
-      recipientRail,
-      moreSlot,
-    ),
     recipientList,
     el('div', { class: 'form-row msg-primary-row' },
       el('label', { class: 'msg-field msg-field-to' },
@@ -749,6 +821,9 @@ function mount(ctx) {
     'aria-label': 'Filter by thread ID',
     onChange: () => {
       filters.threadId = filterThread.value.trim();
+      if (!filters.threadId || !activeThreadRoot || String(activeThreadRoot.id || '').trim() !== filters.threadId) {
+        activeThreadRoot = null;
+      }
       visibleLimit = PAGE_SIZE;
       syncThreadBanner();
       void refresh(lastCtx);
@@ -818,7 +893,10 @@ function mount(ctx) {
         el('h2', { class: 'panel-title' }, 'Live Push Composer'),
         liveCountBadge,
       ),
-      formEl,
+      el('div', { class: 'compose-panel msg-composer' },
+        railWrap,
+        formEl,
+      ),
     ),
     el('div', { class: 'panel-card' },
       el('div', { class: 'panel-head' },
@@ -846,6 +924,8 @@ function mount(ctx) {
 
 async function refresh(ctx, signal) {
   if (!ctx || !dom) return;
+  const myGen = mountGen;
+  const myRefreshGen = ++refreshGen;
   lastCtx = ctx;
   applyDeepLinkParams(ctx);
 
@@ -858,7 +938,7 @@ async function refresh(ctx, signal) {
   try {
     res = await ctx.api.batch(reqs, { signal });
   } catch (err) {
-    if (signal?.aborted) return;
+    if (signal?.aborted || myRefreshGen !== refreshGen || myGen !== mountGen || !dom) return;
     const msg = err?.message || 'Unable to load messages';
     if (hasLoaded) {
       renderInlineError(ctx, msg);
@@ -867,7 +947,7 @@ async function refresh(ctx, signal) {
     }
     return;
   }
-  if (signal?.aborted) return;
+  if (signal?.aborted || myRefreshGen !== refreshGen || myGen !== mountGen || !dom) return;
 
   const agentsSub = res?.results?.agents;
   if (isSubOK(agentsSub)) {
@@ -897,9 +977,19 @@ function onSearch(ctx) {
   if (hasLoaded) {
     renderFeed(ctx);
   }
+  clearSearchTimer();
+  const myGen = mountGen;
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    if (myGen !== mountGen || !dom || !lastCtx) return;
+    void refresh(lastCtx);
+  }, SEARCH_DEBOUNCE_MS);
 }
 
 function unmount() {
+  mountGen++;
+  refreshGen++;
+  clearSearchTimer();
   if (typeof unpauseEditing === 'function') {
     try { unpauseEditing(); } catch {}
   }
