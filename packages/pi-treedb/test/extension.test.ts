@@ -934,6 +934,183 @@ rl.on("line", (line) => {
   }
 });
 
+test("regression PR#501-1: agent_message and agent_activity preserve git-slug agent_id in mismatched directory/subdirectory", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-id-"));
+  const userMcpPath = join(dir, "mcp.json");
+  writeFileSync(userMcpPath, JSON.stringify({ mcpServers: {} }));
+
+  const savedAgent = process.env.TREEDB_AGENT_ID;
+  delete process.env.TREEDB_AGENT_ID;
+
+  try {
+    const harness = createMockPiHarness();
+    const sessionUuid = "abcdef01-2345-6789-abcd-ef0123456789";
+    // Checkout folder name ("wt-pi-495") and subdirectory ("packages/pi-treedb")
+    // both differ from GitHub repo slug ("tree-db/treedb-repo-mcp").
+    const subdir = "/workspace/wt-pi-495/packages/pi-treedb";
+    const ctx = makeMockContext({ cwd: subdir, sessionId: sessionUuid });
+
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => ({
+        repoRoot: "/workspace/wt-pi-495",
+        headSha: "1111111111111111111111111111111111111111",
+        isDirty: false,
+        repoSlug: "tree-db/treedb-repo-mcp",
+        branch: "feat/pi-495",
+      }),
+    })(harness.pi);
+
+    await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+
+    const expectedAgentId = "pi-treedb-repo-mcp-abcdef01";
+    const toolCall = harness.handlers.get("tool_call")![0]!;
+
+    // agent_message and agent_activity skip needsGit; they MUST NOT downgrade agent_id to basename(cwd) ("pi-treedb").
+    const msgSend: Record<string, unknown> = { action: "send", to_agent_id: "peer", body: "ping" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-m1", toolName: "mcp__treedb__agent_message", input: msgSend }, ctx);
+    assert.equal(msgSend.from_agent_id, expectedAgentId);
+    assert.equal(msgSend.session_id, sessionUuid);
+
+    const msgInbox: Record<string, unknown> = { action: "inbox" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-m2", toolName: "mcp__treedb__agent_message", input: msgInbox }, ctx);
+    assert.equal(msgInbox.agent_id, expectedAgentId);
+
+    const actCall: Record<string, unknown> = { limit: 10 };
+    await toolCall({ type: "tool_call", toolCallId: "tc-a1", toolName: "mcp__treedb__agent_activity", input: actCall }, ctx);
+    assert.equal(actCall.agent_id, expectedAgentId);
+    assert.equal(actCall.session_id, sessionUuid);
+
+    await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+  } finally {
+    if (savedAgent === undefined) delete process.env.TREEDB_AGENT_ID;
+    else process.env.TREEDB_AGENT_ID = savedAgent;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression PR#501-2: external mcp.json stdio server fails closed and never injects repo B HEAD into repo A or multi-repo config", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-stdio-failclosed-"));
+  const repoA = join(dir, "repoA");
+  const repoB = join(dir, "repoB");
+  mkdirSync(repoA, { recursive: true });
+  mkdirSync(repoB, { recursive: true });
+  const userMcpPath = join(dir, "mcp.json");
+
+  const repoBHead = "2222222222222222222222222222222222222222";
+
+  try {
+    // Case 1: External mcp.json stdio targets repoA (--dir repoA), while Pi runs in repoB -> MUST NOT inject repoB HEAD!
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "treedb-repo-mcp",
+            args: ["mcp", "--dir", repoA],
+          },
+        },
+      }),
+    );
+
+    const harness1 = createMockPiHarness();
+    const ctxB = makeMockContext({ cwd: repoB });
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => ({
+        repoRoot: repoB,
+        headSha: repoBHead,
+        isDirty: false,
+        repoSlug: "org/repo-b",
+        branch: "main",
+      }),
+    })(harness1.pi);
+
+    await harness1.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctxB);
+    const searchInput1: Record<string, unknown> = { query: "foo" };
+    await harness1.handlers.get("tool_call")![0]!(
+      { type: "tool_call", toolCallId: "tc-1", toolName: "mcp__treedb__search_code", input: searchInput1 },
+      ctxB,
+    );
+    assert.equal("ref" in searchInput1, false, "must not inject repoB HEAD when stdio mcp.json targets repoA");
+    await harness1.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
+
+    // Case 2: External mcp.json stdio uses --config (multi-repo without list_repos) -> MUST fail closed (no ref)!
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "treedb-repo-mcp",
+            args: ["mcp", "--config", join(dir, "repos.toml")],
+          },
+        },
+      }),
+    );
+
+    const harness2 = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => ({
+        repoRoot: repoB,
+        headSha: repoBHead,
+        isDirty: false,
+        repoSlug: "org/repo-b",
+        branch: "main",
+      }),
+    })(harness2.pi);
+
+    await harness2.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctxB);
+    const searchInput2: Record<string, unknown> = { query: "foo" };
+    await harness2.handlers.get("tool_call")![0]!(
+      { type: "tool_call", toolCallId: "tc-2", toolName: "mcp__treedb__search_code", input: searchInput2 },
+      ctxB,
+    );
+    assert.equal("ref" in searchInput2, false, "must fail closed when stdio mcp.json uses --config without list_repos");
+    await harness2.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
+
+    // Case 3: External mcp.json stdio explicitly targets repoB (--repo repoB) -> canonical path matches, safely pins HEAD!
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "treedb-repo-mcp",
+            args: ["mcp", "--repo", repoB],
+          },
+        },
+      }),
+    );
+
+    const harness3 = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => ({
+        repoRoot: repoB,
+        headSha: repoBHead,
+        isDirty: false,
+        repoSlug: "org/repo-b",
+        branch: "main",
+      }),
+    })(harness3.pi);
+
+    await harness3.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctxB);
+    const searchInput3: Record<string, unknown> = { query: "foo" };
+    await harness3.handlers.get("tool_call")![0]!(
+      { type: "tool_call", toolCallId: "tc-3", toolName: "mcp__treedb__search_code", input: searchInput3 },
+      ctxB,
+    );
+    assert.equal(searchInput3.ref, repoBHead, "matching stdio --repo should safely auto-pin HEAD");
+    await harness3.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("package bundles all 5 official TreeDB skills with valid frontmatter and Pi codemode tip", () => {
   // dist/test/extension.test.js -> package root is two levels up
   const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");

@@ -1,10 +1,11 @@
 import { realpathSync } from "node:fs";
 import { hostname } from "node:os";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   countStaleMemories,
   deriveHttpBaseUrl,
+  expandHomePath,
   extractSnapshotMeta,
   resolveBinaryPath,
   resolveTransportConfig,
@@ -115,6 +116,42 @@ function canonicalizePath(p: string | undefined): string {
   } catch {
     return p;
   }
+}
+
+function isStdioMultiRepoConfig(cfg: TransportConfig | undefined): boolean {
+  if (!cfg) return false;
+  if (cfg.configPath) return true;
+  if (!Array.isArray(cfg.extraArgs)) return false;
+  return cfg.extraArgs.some(
+    (a) =>
+      a === "--config" ||
+      a === "-config" ||
+      a.startsWith("--config=") ||
+      a.startsWith("-config="),
+  );
+}
+
+function extractStdioRepoDir(cfg: TransportConfig | undefined): string | undefined {
+  if (!cfg || cfg.mode !== "stdio" || isStdioMultiRepoConfig(cfg)) return undefined;
+  if (cfg.repoDir) {
+    return resolve(cfg.cwd || process.cwd(), expandHomePath(cfg.repoDir));
+  }
+  if (!Array.isArray(cfg.extraArgs)) return undefined;
+  const baseCwd = cfg.cwd ? expandHomePath(cfg.cwd) : process.cwd();
+  for (let i = 0; i < cfg.extraArgs.length; i += 1) {
+    const arg = cfg.extraArgs[i]!;
+    if (arg === "--repo" || arg === "-repo" || arg === "--dir" || arg === "-dir") {
+      const next = cfg.extraArgs[i + 1];
+      if (next && !next.startsWith("-")) {
+        return resolve(baseCwd, expandHomePath(next));
+      }
+    }
+    const eqMatch = arg.match(/^--?(?:repo|dir)=(.+)$/);
+    if (eqMatch?.[1]) {
+      return resolve(baseCwd, expandHomePath(eqMatch[1]));
+    }
+  }
+  return undefined;
 }
 
 function normalizeSymbolLang(lang: string | undefined): string | undefined {
@@ -347,6 +384,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
     let activeSessionId = `pi-${process.pid}`;
     let activeAgentId = process.env.TREEDB_AGENT_ID?.trim() || `pi-workspace-${process.pid}`;
+    let identitySessionId: string | undefined;
+    let identityCwd: string | undefined;
+    let identityGitSlug: string | undefined;
+    let identityGitRoot: string | undefined;
     let lastPresenceClient: TreeDBClient | undefined;
     let lastPresenceRepo: string | undefined;
     let lastPresenceBranch: string | undefined;
@@ -406,9 +447,29 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     const isAutoPresence = (): boolean => !envFlagDisabled("TREEDB_PI_AUTO_PRESENCE");
 
     const refreshIdentity = (ctx?: Partial<ExtensionContext>, git?: GitWorkspaceContext): void => {
-      activeSessionId = resolveSessionId(ctx);
+      const nextSessionId = resolveSessionId(ctx);
+      const nextCwd = ctx?.cwd;
+      const sameScope =
+        identitySessionId === nextSessionId &&
+        (!nextCwd || !identityCwd || identityCwd === nextCwd);
+      if (!sameScope) {
+        identityGitSlug = undefined;
+        identityGitRoot = undefined;
+      }
+      identitySessionId = nextSessionId;
+      if (nextCwd) {
+        identityCwd = nextCwd;
+      }
+      if (git) {
+        identityGitSlug = git.repoSlug;
+        identityGitRoot = git.repoRoot;
+      }
+
+      activeSessionId = nextSessionId;
       const envAgent = process.env.TREEDB_AGENT_ID?.trim();
-      activeAgentId = envAgent || deriveDefaultAgentId(activeSessionId, git?.repoSlug, git?.repoRoot || ctx?.cwd);
+      const effectiveSlug = git?.repoSlug ?? identityGitSlug;
+      const effectiveRoot = git?.repoRoot ?? identityGitRoot ?? nextCwd;
+      activeAgentId = envAgent || deriveDefaultAgentId(activeSessionId, effectiveSlug, effectiveRoot);
       const modelLabel = formatModelLabel(ctx);
       if (modelLabel) {
         lastPresenceModel = modelLabel;
@@ -485,16 +546,27 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       signal?: AbortSignal,
     ): Promise<WorkspaceTargetInfo> => {
       if (!client) {
-        // Stdio mode without a background HTTP client: infer single vs multi-repo cleanly
-        // without spawning a duplicate stdio subprocess.
+        // Stdio mode without a background HTTP client: fail closed unless we can prove
+        // a single-repo stdio server's configured repoDir matches git.repoRoot.
         const cfg = discoveredMcp?.transport;
-        const hasMultiConfig = Boolean(
-          cfg?.configPath || cfg?.extraArgs?.some((a) => a === "--config" || a.startsWith("--config=")),
-        );
+        if (!cfg || cfg.mode !== "stdio" || !git?.repoRoot) {
+          return { multiRepo: false, workspaceMatched: false };
+        }
+        const hasMultiConfig = isStdioMultiRepoConfig(cfg);
+        if (hasMultiConfig) {
+          return {
+            multiRepo: true,
+            workspaceMatched: false,
+          };
+        }
+        const configuredRepoDir = extractStdioRepoDir(cfg);
+        const workspaceMatched =
+          Boolean(configuredRepoDir) &&
+          canonicalizePath(configuredRepoDir) === canonicalizePath(git.repoRoot);
         return {
-          matchedRepoName: git?.repoSlug,
-          multiRepo: hasMultiConfig,
-          workspaceMatched: Boolean(git?.repoRoot),
+          matchedRepoName: workspaceMatched ? git.repoSlug : undefined,
+          multiRepo: false,
+          workspaceMatched,
         };
       }
 
@@ -680,6 +752,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       await stopPushBridge();
 
       const git = await gitResolver(ctx.cwd);
+      identitySessionId = undefined;
+      identityCwd = undefined;
+      identityGitSlug = undefined;
+      identityGitRoot = undefined;
       refreshIdentity(ctx, git);
       const discovered = resolveDiscovery(ctx, git);
 
@@ -948,6 +1024,10 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
       const hookSignal = AbortSignal.timeout(3000);
       const git = await gitResolver(ctx.cwd);
+      identitySessionId = undefined;
+      identityCwd = undefined;
+      identityGitSlug = undefined;
+      identityGitRoot = undefined;
       refreshIdentity(ctx, git);
 
       const client = getBackgroundClient(ctx, git);
