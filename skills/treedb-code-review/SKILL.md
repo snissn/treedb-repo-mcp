@@ -24,7 +24,7 @@ Use `treedb` MCP (`--profile=review` or `?profile=review`) **first** when review
      - `memories` — path-linked architectural invariants and `[STALE CODE]` drift alerts.
    - If `impact.truncated: true` (or the PR changes more symbols than `max_symbols`), follow up with targeted `code_graph` / `find_symbol` calls on omitted symbols so large PRs do not miss downstream callers.
 3. **Step 2 — Complete Changed Hunks & Targeted Caller Verification (`get_file_context` / `code_graph`):**
-   - Because `review_context` returns hunk line coordinates rather than raw source text, read each complete changed hunk plus targeted ~40-line spans around high-risk `untouched_callers` in **ONE** batched `get_file_context(repo=..., ref="<head_sha>", paths=[{"path": ..., "start_line": ..., "end_line": ...}, ...])` call.
+   - Because `review_context` returns hunk line coordinates rather than raw source text, read each complete changed hunk plus targeted ~40-line spans around high-risk `untouched_callers` in **ONE** batched `get_file_context(repo=..., ref="<head_sha>", paths=[{"path": ..., "start_line": ..., "end_line": ...}, ...])` call. For any changed hunk longer than 120 lines, pass `full: true` (or split the hunk into `<= 120`-line spans within the 16-path batch limit) so range clamping never drops changed lines.
    - If HTTP routes or clients changed, run `code_graph(repo=..., mode="contracts", ref="<head_sha>")` to verify provider/consumer parity at the exact PR head commit.
    - Never run redundant sequential `find_symbol` or `search_code` calls when `review_context` already answered the question.
 4. **Step 3 — Drift-Aware Memory Check (`[STALE CODE]`):**
