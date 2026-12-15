@@ -174,11 +174,14 @@ func TestPiTailer_EndToEndTraceStorePresencePartialLineAndRedaction(t *testing.T
 	if got := hb1["resume_command"]; got != "pi --session "+sessionID {
 		t.Fatalf("heartbeat resume_command = %v, want %q", got, "pi --session "+sessionID)
 	}
-	if got := hb1["token_input_total"]; got != float64(1200+5400) {
-		t.Fatalf("heartbeat token_input_total = %v, want 6600 (1200 input + 5400 cacheRead)", got)
+	if got := hb1["token_input_total"]; got != float64(1200+5400+200) {
+		t.Fatalf("heartbeat token_input_total = %v, want 6800 (1200 input + 5400 cacheRead + 200 cacheWrite)", got)
 	}
 	if got := hb1["token_cache_read"]; got != float64(5400) {
 		t.Fatalf("heartbeat token_cache_read = %v, want 5400", got)
+	}
+	if got := hb1["token_cache_write"]; got != float64(200) {
+		t.Fatalf("heartbeat token_cache_write = %v, want 200", got)
 	}
 	if got := hb1["token_output_total"]; got != float64(150) {
 		t.Fatalf("heartbeat token_output_total = %v, want 150", got)
@@ -247,11 +250,14 @@ func TestPiTailer_EndToEndTraceStorePresencePartialLineAndRedaction(t *testing.T
 	mu.Lock()
 	hb2 := heartbeats[len(heartbeats)-1]
 	mu.Unlock()
-	if got := hb2["token_input_total"]; got != float64(1350+5900) {
-		t.Fatalf("hb2 cumulative token_input_total = %v, want 7250", got)
+	if got := hb2["token_input_total"]; got != float64(1350+5900+200) {
+		t.Fatalf("hb2 cumulative token_input_total = %v, want 7450", got)
 	}
 	if got := hb2["token_cache_read"]; got != float64(5900) {
 		t.Fatalf("hb2 cumulative token_cache_read = %v, want 5900", got)
+	}
+	if got := hb2["token_cache_write"]; got != float64(200) {
+		t.Fatalf("hb2 cumulative token_cache_write = %v, want 200", got)
 	}
 	if got := hb2["token_output_total"]; got != float64(180) {
 		t.Fatalf("hb2 cumulative token_output_total = %v, want 180", got)
@@ -1049,5 +1055,432 @@ func TestPiTailer_SkipsNonRegularFIFOWithoutBlocking(t *testing.T) {
 	}
 	if stats.FilesScanned != 1 || stats.SpansShipped != 1 {
 		t.Fatalf("expected only the 1 regular .jsonl file scanned (FIFOs skipped), got %+v", stats)
+	}
+}
+
+func TestPiTailer_RedactsEscapedSecretsInsideToolArguments(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-5001-7000-8000-000000000001"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	const leakedPass = "correct-horse-battery-staple"
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":300,"usage":{"input":50,"output":20},"content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"export PASSWORD=\"` + leakedPass + `\"","nested":["auth_token=\"` + leakedPass + `\""]}}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts, err := OpenTraceStore(filepath.Join(t.TempDir(), "traces-db"), TraceStoreOptions{})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer ts.Close()
+
+	otlpHandler := NewOTLPHandler(ts, OTLPOptions{BatchSize: 8, FlushInterval: 10 * time.Millisecond})
+	defer func() { _ = otlpHandler.Shutdown(context.Background()) }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/traces":
+			otlpHandler.ServeHTTP(w, r)
+		case "/api/agents/heartbeat":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	if _, err := tailer.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if err := otlpHandler.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	spans, err := ts.ListByTraceID(ctx, deriveTraceID(sessionID))
+	if err != nil {
+		t.Fatalf("ListByTraceID: %v", err)
+	}
+	foundTool := false
+	for _, sp := range spans {
+		if sp.ToolName == "bash" {
+			foundTool = true
+			if strings.Contains(sp.ToolArgsJSON, leakedPass) {
+				t.Fatalf("escaped secret leaked in ToolArgsJSON: %s", sp.ToolArgsJSON)
+			}
+			if !strings.Contains(sp.ToolArgsJSON, "[REDACTED]") {
+				t.Fatalf("expected [REDACTED] in ToolArgsJSON, got: %s", sp.ToolArgsJSON)
+			}
+		}
+	}
+	if !foundTool {
+		t.Fatalf("expected bash execute_tool span in TraceStore")
+	}
+}
+
+func TestPiTailer_EnforcesBatchSizeWithinOversizedAssistantTurn(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-5002-7000-8000-000000000002"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	// Build 1 assistant turn with 9 tool calls -> 10 spans total, with BatchSize=4 -> chunks 4, 4, 2.
+	var toolCalls []string
+	for i := 0; i < 9; i++ {
+		toolCalls = append(toolCalls, `{"type":"toolCall","id":"c`+itoa(i)+`","name":"read","arguments":{"idx":`+itoa(i)+`}}`)
+	}
+	header := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n"
+	oversizedTurn := `{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"toolUse","durationMs":400,"usage":{"input":100,"output":20},"content":[` + strings.Join(toolCalls, ",") + `]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(header+oversizedTurn), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		batchSizes  []int
+		spanIDLists [][]string
+		postNum     atomic.Int32
+		failPostNum atomic.Int32
+	)
+	failPostNum.Store(2) // Fail chunk 2 on first scan; cursor must NOT advance past oversizedTurn.
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			var req piOTLPJSONExportRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode OTLP: %v", err)
+				http.Error(w, "bad", 400)
+				return
+			}
+			spans := req.ResourceSpans[0].ScopeSpans[0].Spans
+			ids := make([]string, len(spans))
+			for i, s := range spans {
+				ids[i] = s.SpanID
+			}
+			mu.Lock()
+			batchSizes = append(batchSizes, len(spans))
+			spanIDLists = append(spanIDLists, ids)
+			mu.Unlock()
+			if postNum.Add(1) == failPostNum.Load() {
+				http.Error(w, "too many requests", http.StatusTooManyRequests)
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer1, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 4})
+	if err != nil {
+		t.Fatalf("NewPiTailer(1): %v", err)
+	}
+	if _, err := tailer1.ScanOnce(ctx); err == nil {
+		t.Fatalf("expected ScanOnce(1) to fail on chunk 2 HTTP 429")
+	}
+
+	// Cursor must NOT have advanced past oversizedTurn.
+	cs := newPiCursorStore(cursorFile)
+	if err := cs.Load(); err != nil {
+		t.Fatalf("Load(1): %v", err)
+	}
+	if cur, ok := cs.Get("2026-12-15_" + sessionID + ".jsonl"); ok && cur.Offset >= int64(len(header)+len(oversizedTurn)) {
+		t.Fatalf("cursor improperly advanced past failed oversized turn: offset=%d", cur.Offset)
+	}
+
+	// Retry: all 3 chunks (4, 4, 2) must succeed with <= BatchSize spans and deterministic span IDs.
+	failPostNum.Store(0)
+	tailer2, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile, BatchSize: 4})
+	if err != nil {
+		t.Fatalf("NewPiTailer(2): %v", err)
+	}
+	stats2, err := tailer2.ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce(2) retry failed: %v", err)
+	}
+	if stats2.SpansShipped != 10 {
+		t.Fatalf("ScanOnce(2) SpansShipped = %d, want 10", stats2.SpansShipped)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// Posts: [4, 4(failed)] from ScanOnce(1), then [4, 4, 2] from ScanOnce(2).
+	wantSizes := []int{4, 4, 4, 4, 2}
+	if len(batchSizes) != len(wantSizes) {
+		t.Fatalf("batchSizes = %v, want %v", batchSizes, wantSizes)
+	}
+	for i, want := range wantSizes {
+		if batchSizes[i] != want {
+			t.Fatalf("batchSizes[%d] = %d, want %d (all=%v)", i, batchSizes[i], want, batchSizes)
+		}
+	}
+	// Deterministic span IDs: chunk 1 and chunk 2 on retry match the exact IDs from attempt 1.
+	for i := 0; i < 4; i++ {
+		if spanIDLists[0][i] != spanIDLists[2][i] || spanIDLists[1][i] != spanIDLists[3][i] {
+			t.Fatalf("span IDs not deterministic across retry: attempt1=%v,%v attempt2=%v,%v", spanIDLists[0], spanIDLists[1], spanIDLists[2], spanIDLists[3])
+		}
+	}
+
+	cs2 := newPiCursorStore(cursorFile)
+	if err := cs2.Load(); err != nil {
+		t.Fatalf("Load(2): %v", err)
+	}
+	if cur, ok := cs2.Get("2026-12-15_" + sessionID + ".jsonl"); !ok || cur.Offset != int64(len(header)+len(oversizedTurn)) {
+		t.Fatalf("cursor did not advance after all chunks succeeded: ok=%v cur=%+v", ok, cur)
+	}
+}
+
+func TestPiTailer_NoHeartbeatForMalformedOrUnrelatedJSONL(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	path := filepath.Join(sessionsDir, "2026-12-15_unrelated.jsonl")
+	content := "\n{not valid json\n{\"foo\":\"bar\"}\n{\"type\":\"unknown\",\"id\":\"x\"}\n{\"type\":\"message\",\"message\":{\"role\":\"invalid\"}}\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var hbPosts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/api/agents/heartbeat" {
+			hbPosts.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	stats, err := tailer.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if stats.PresenceSent != 0 || hbPosts.Load() != 0 {
+		t.Fatalf("expected 0 heartbeats for malformed/unrelated JSONL, got stats=%+v hbPosts=%d", stats, hbPosts.Load())
+	}
+}
+
+func TestPiTailer_CumulativeCacheWriteTokensAcrossScansAndRestart(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-5004-7000-8000-000000000004"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	var (
+		mu         sync.Mutex
+		heartbeats []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/agents/heartbeat" {
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				mu.Lock()
+				heartbeats = append(heartbeats, m)
+				mu.Unlock()
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	scan1 := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"claude-sonnet-4","stopReason":"stop","durationMs":300,"usage":{"input":100,"output":40,"cacheRead":200,"cacheWrite":300},"content":[{"type":"text","text":"turn 1"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(scan1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	tailer1, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer(1): %v", err)
+	}
+	if _, err := tailer1.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(1): %v", err)
+	}
+
+	// Append turn 2 and scan with a fresh tailer loaded from cursor file.
+	turn2 := `{"type":"message","id":"a2","timestamp":"2026-12-15T20:00:05Z","message":{"role":"assistant","model":"claude-sonnet-4","stopReason":"stop","durationMs":200,"usage":{"input":50,"output":20,"cacheRead":100,"cacheWrite":150},"content":[{"type":"text","text":"turn 2"}]}}` + "\n"
+	f, err := os.OpenFile(sessionPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(turn2); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	tailer2, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer(2): %v", err)
+	}
+	if _, err := tailer2.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(heartbeats) != 2 {
+		t.Fatalf("expected 2 heartbeats, got %d", len(heartbeats))
+	}
+	if got := heartbeats[0]["token_cache_write"]; got != float64(300) {
+		t.Fatalf("hb1 token_cache_write = %v, want 300", got)
+	}
+	if got := heartbeats[0]["token_input_total"]; got != float64(600) {
+		t.Fatalf("hb1 token_input_total = %v, want 600 (100+200+300)", got)
+	}
+	if got := heartbeats[1]["token_cache_write"]; got != float64(450) {
+		t.Fatalf("hb2 cumulative token_cache_write = %v, want 450", got)
+	}
+	if got := heartbeats[1]["token_input_total"]; got != float64(900) {
+		t.Fatalf("hb2 cumulative token_input_total = %v, want 900 (150+300+450)", got)
+	}
+}
+
+func TestPiTailer_NewUserMessageResetsPendingFailedStatusToWorking(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-5005-7000-8000-000000000005"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	scan1 := `{"type":"session","version":3,"id":"` + sessionID + `","timestamp":"2026-12-15T20:00:00Z","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","timestamp":"2026-12-15T20:00:02Z","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"error","errorMessage":"boom","durationMs":100,"usage":{"input":10,"output":5},"content":[]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(scan1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		failHB     atomic.Bool
+		mu         sync.Mutex
+		heartbeats []map[string]any
+	)
+	failHB.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/agents/heartbeat" {
+			if failHB.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err == nil {
+				mu.Lock()
+				heartbeats = append(heartbeats, m)
+				mu.Unlock()
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tailer1, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer(1): %v", err)
+	}
+	if _, err := tailer1.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(1): %v", err)
+	}
+
+	// Append a new user message starting a fresh turn, then allow heartbeat to succeed.
+	newUserLine := `{"type":"message","id":"u2","timestamp":"2026-12-15T20:00:10Z","message":{"role":"user","content":[{"type":"text","text":"Try again please"}]}}` + "\n"
+	f, err := os.OpenFile(sessionPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(newUserLine); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	failHB.Store(false)
+	tailer2, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer(2): %v", err)
+	}
+	if _, err := tailer2.ScanOnce(ctx); err != nil {
+		t.Fatalf("ScanOnce(2): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(heartbeats) != 1 {
+		t.Fatalf("expected 1 heartbeat, got %d", len(heartbeats))
+	}
+	if got := heartbeats[0]["status"]; got != "working" {
+		t.Fatalf("expected new user message to reset status from failed to working, got %v", got)
+	}
+}
+
+func TestPiTailer_OldMtimeWithTimestamplessAssistantDoesNotSendHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	sessionsDir := t.TempDir()
+	cursorFile := filepath.Join(t.TempDir(), "pi-cursors.json")
+	sessionID := "01a27b31-5006-7000-8000-000000000006"
+	sessionPath := filepath.Join(sessionsDir, "2026-12-15_"+sessionID+".jsonl")
+
+	fixedNow := time.Date(2026, 12, 15, 21, 0, 0, 0, time.UTC)
+	twoHoursAgo := fixedNow.Add(-2 * time.Hour)
+
+	// Assistant message intentionally omits both top-level timestamp and message.timestamp.
+	lines := `{"type":"session","version":3,"id":"` + sessionID + `","cwd":"/Users/alice/dev/tree-db/treedb"}` + "\n" +
+		`{"type":"message","id":"a1","message":{"role":"assistant","model":"gpt-5.6-sol","stopReason":"stop","durationMs":300,"usage":{"input":40,"output":10},"content":[{"type":"text","text":"old no-ts reply"}]}}` + "\n"
+	if err := os.WriteFile(sessionPath, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sessionPath, twoHoursAgo, twoHoursAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	var tracePosts, hbPosts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.URL.Path {
+		case "/v1/traces":
+			tracePosts.Add(1)
+		case "/api/agents/heartbeat":
+			hbPosts.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tailer, err := NewPiTailer(PiTailerOptions{SessionsDir: sessionsDir, Endpoint: srv.URL, CursorFile: cursorFile})
+	if err != nil {
+		t.Fatalf("NewPiTailer: %v", err)
+	}
+	tailer.nowFn = func() time.Time { return fixedNow }
+
+	stats, err := tailer.ScanOnce(context.Background())
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if stats.SpansShipped != 1 || tracePosts.Load() != 1 {
+		t.Fatalf("expected OTLP span shipped for timestamp-less old file, got stats=%+v tracePosts=%d", stats, tracePosts.Load())
+	}
+	if stats.PresenceSent != 0 || hbPosts.Load() != 0 {
+		t.Fatalf("expected 0 heartbeats for old-mtime file with timestamp-less assistant message, got stats=%+v hbPosts=%d", stats, hbPosts.Load())
 	}
 }

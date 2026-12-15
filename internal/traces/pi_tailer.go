@@ -57,6 +57,7 @@ type piCursor struct {
 	ModTimeNs           int64  `json:"mod_time_ns,omitempty"`
 	Size                int64  `json:"size,omitempty"`
 	LastStepNs          int64  `json:"last_step_ns,omitempty"`
+	LastObservedEventNs int64  `json:"last_observed_event_ns,omitempty"`
 	SessionID           string `json:"session_id,omitempty"`
 	CWD                 string `json:"cwd,omitempty"`
 	Model               string `json:"model,omitempty"`
@@ -68,6 +69,7 @@ type piCursor struct {
 	TokenInputTotal     int64  `json:"token_input_total,omitempty"`
 	TokenOutputTotal    int64  `json:"token_output_total,omitempty"`
 	TokenCacheRead      int64  `json:"token_cache_read,omitempty"`
+	TokenCacheWrite     int64  `json:"token_cache_write,omitempty"`
 	HeartbeatPending    bool   `json:"heartbeat_pending,omitempty"`
 	PendingStatus       string `json:"pending_status,omitempty"`
 	PendingLastTool     string `json:"pending_last_tool,omitempty"`
@@ -159,6 +161,8 @@ func (cs *piCursorStore) Load() error {
 				pc.Size, fErr = jsoncodec.Int64(fv, fdt)
 			case "last_step_ns":
 				pc.LastStepNs, fErr = jsoncodec.Int64(fv, fdt)
+			case "last_observed_event_ns":
+				pc.LastObservedEventNs, fErr = jsoncodec.Int64(fv, fdt)
 			case "session_id":
 				pc.SessionID, fErr = jsoncodec.String(fv, fdt, &scratch)
 			case "cwd":
@@ -181,6 +185,8 @@ func (cs *piCursorStore) Load() error {
 				pc.TokenOutputTotal, fErr = jsoncodec.Int64(fv, fdt)
 			case "token_cache_read":
 				pc.TokenCacheRead, fErr = jsoncodec.Int64(fv, fdt)
+			case "token_cache_write":
+				pc.TokenCacheWrite, fErr = jsoncodec.Int64(fv, fdt)
 			case "heartbeat_pending":
 				pc.HeartbeatPending, fErr = jsoncodec.Bool(fv, fdt)
 			case "pending_status":
@@ -519,6 +525,7 @@ type piPresenceState struct {
 	InputTokens         int64
 	OutputTokens        int64
 	CacheReadTokens     int64
+	CacheWriteTokens    int64
 }
 
 func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCursor) (TailerScanStats, piCursor, bool, error) {
@@ -550,53 +557,60 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		Status:              initStatus,
 	}
 	var (
-		deltaInput        int64
-		deltaOutput       int64
-		deltaCacheRead    int64
-		sawSessionID      bool
-		sawCWD            bool
-		sawDisplayName    bool
-		sawPromptPreview  bool
-		sawActiveRepo     bool
-		sawModel          bool
-		sawProvider       bool
-		resetForRotation  bool
-		pendingUserPrompt = cur.PendingUserPrompt
+		deltaInput         int64
+		deltaOutput        int64
+		deltaCacheRead     int64
+		deltaCacheWrite    int64
+		sawSessionID       bool
+		sawCWD             bool
+		sawDisplayName     bool
+		sawPromptPreview   bool
+		sawActiveRepo      bool
+		sawModel           bool
+		sawProvider        bool
+		recognizedActivity bool
+		resetForRotation   bool
+		pendingUserPrompt  = cur.PendingUserPrompt
 	)
 
 	batch := make([]piOTLPJSONSpan, 0, t.batchSize)
 	prevStepNs := cur.LastStepNs
+	lastObservedEventNs := cur.LastObservedEventNs
 	var scratch []byte
 
 	ackedCur := cur
 	ackedChanged := false
 	pendingAckOffset := false
 	var (
-		ackedDeltaInput        int64
-		ackedDeltaOutput       int64
-		ackedDeltaCacheRead    int64
-		ackedPrevStepNs        int64
-		ackedPres              piPresenceState
-		ackedPendingUserPrompt string
-		ackedRotated           bool
-		ackedSawSessionID      bool
-		ackedSawCWD            bool
-		ackedSawDisplayName    bool
-		ackedSawPrompt         bool
-		ackedSawActiveRepo     bool
-		ackedSawModel          bool
-		ackedSawProvider       bool
+		ackedDeltaInput          int64
+		ackedDeltaOutput         int64
+		ackedDeltaCacheRead      int64
+		ackedDeltaCacheWrite     int64
+		ackedPrevStepNs          int64
+		ackedLastObservedEventNs int64
+		ackedPres                piPresenceState
+		ackedPendingUserPrompt   string
+		ackedRotated             bool
+		ackedSawSessionID        bool
+		ackedSawCWD              bool
+		ackedSawDisplayName      bool
+		ackedSawPrompt           bool
+		ackedSawActiveRepo       bool
+		ackedSawModel            bool
+		ackedSawProvider         bool
 	)
 
 	commitAckedMeta := func(base piCursor, offset int64) piCursor {
 		next := base
 		next.Offset = offset
 		next.LastStepNs = ackedPrevStepNs
+		next.LastObservedEventNs = ackedLastObservedEventNs
 		next.PendingUserPrompt = ackedPendingUserPrompt
 		if ackedRotated {
 			next.TokenInputTotal = ackedDeltaInput
 			next.TokenOutputTotal = ackedDeltaOutput
 			next.TokenCacheRead = ackedDeltaCacheRead
+			next.TokenCacheWrite = ackedDeltaCacheWrite
 			if ackedSawSessionID {
 				next.SessionID = ackedPres.SessionID
 			} else {
@@ -636,6 +650,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 			next.TokenInputTotal = cur.TokenInputTotal + ackedDeltaInput
 			next.TokenOutputTotal = cur.TokenOutputTotal + ackedDeltaOutput
 			next.TokenCacheRead = cur.TokenCacheRead + ackedDeltaCacheRead
+			next.TokenCacheWrite = cur.TokenCacheWrite + ackedDeltaCacheWrite
 			next.SessionID = ackedPres.SessionID
 			next.CWD = ackedPres.CWD
 			next.DisplayName = ackedPres.DisplayName
@@ -647,23 +662,35 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		return next
 	}
 
-	flushBatch := func() error {
-		if len(batch) == 0 {
+	postBatchSlice := func(spans []piOTLPJSONSpan) error {
+		if len(spans) == 0 {
 			return nil
 		}
 		sid := pres.SessionID
 		if sid == "" {
 			sid = fallbackSessionID
 		}
-		if err := t.postOTLPTraces(ctx, sid, piAgentID(sid), pres.ActiveRepo, batch); err != nil {
+		if err := t.postOTLPTraces(ctx, sid, piAgentID(sid), pres.ActiveRepo, spans); err != nil {
 			return err
 		}
-		stats.SpansShipped += len(batch)
+		stats.SpansShipped += len(spans)
+		return nil
+	}
+
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := postBatchSlice(batch); err != nil {
+			return err
+		}
 		batch = batch[:0]
 		ackedDeltaInput = deltaInput
 		ackedDeltaOutput = deltaOutput
 		ackedDeltaCacheRead = deltaCacheRead
+		ackedDeltaCacheWrite = deltaCacheWrite
 		ackedPrevStepNs = prevStepNs
+		ackedLastObservedEventNs = lastObservedEventNs
 		ackedPres = pres
 		ackedPendingUserPrompt = pendingUserPrompt
 		ackedRotated = resetForRotation
@@ -683,6 +710,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		generation = nextGeneration
 		resetForRotation = true
 		prevStepNs = 0
+		lastObservedEventNs = 0
 		pendingUserPrompt = ""
 		pres.SessionID = fallbackSessionID
 		pres.CWD = ""
@@ -712,6 +740,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 
 		switch parsed.Type {
 		case "session":
+			recognizedActivity = true
 			if id := strings.TrimSpace(parsed.ID); id != "" {
 				pres.SessionID = id
 				sawSessionID = true
@@ -727,9 +756,11 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 			if lineTsNs > 0 {
 				prevStepNs = lineTsNs
 			}
+			recordObservedEventNs(&lastObservedEventNs, lineTsNs, parsed.MessageTimestamp, 0)
 			return nil
 
 		case "model_change":
+			recognizedActivity = true
 			if m := strings.TrimSpace(parsed.ModelID); m != "" {
 				pres.Model = m
 				sawModel = true
@@ -741,11 +772,22 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 			if lineTsNs > 0 {
 				prevStepNs = lineTsNs
 			}
+			recordObservedEventNs(&lastObservedEventNs, lineTsNs, parsed.MessageTimestamp, 0)
 			return nil
 
 		case "message":
 			switch strings.ToLower(strings.TrimSpace(parsed.Role)) {
+			case "system":
+				recognizedActivity = true
+				if lineTsNs > 0 {
+					prevStepNs = lineTsNs
+				}
+				recordObservedEventNs(&lastObservedEventNs, lineTsNs, parsed.MessageTimestamp, 0)
+				return nil
+
 			case "user":
+				recognizedActivity = true
+				pres.Status = "working"
 				if text := strings.TrimSpace(parsed.TextContent); text != "" {
 					preview := redactAndClip(text, 160)
 					pres.LatestPromptPreview = preview
@@ -759,18 +801,40 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 				if lineTsNs > 0 {
 					prevStepNs = lineTsNs
 				}
+				recordObservedEventNs(&lastObservedEventNs, lineTsNs, parsed.MessageTimestamp, 0)
 				return nil
 
 			case "toolresult":
+				recognizedActivity = true
 				if parsed.ToolResultName != "" {
 					pres.LastTool = parsed.ToolResultName
 				}
 				if lineTsNs > 0 {
 					prevStepNs = lineTsNs
 				}
+				recordObservedEventNs(&lastObservedEventNs, lineTsNs, parsed.MessageTimestamp, parsed.DurationMs)
 				return nil
 
 			case "assistant":
+				recognizedActivity = true
+				// If prior lines are buffered and adding this turn's spans would exceed batchSize,
+				// flush the prior lines BEFORE mutating state for this line so ackedCur checkpoints
+				// cleanly at lineOffset without double-counting this turn's tokens on retry.
+				estSpans := 1
+				for _, tc := range parsed.ToolCalls {
+					if strings.TrimSpace(tc.Name) != "" {
+						estSpans++
+					}
+				}
+				if len(batch) > 0 && len(batch)+estSpans > t.batchSize {
+					if err := flushBatch(); err != nil {
+						return err
+					}
+					ackedCur = commitAckedMeta(ackedCur, lineOffset)
+					ackedChanged = true
+					pendingAckOffset = false
+				}
+
 				sid := pres.SessionID
 				if sid == "" {
 					sid = fallbackSessionID
@@ -801,10 +865,11 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 				deltaInput += parsed.InputTokens
 				deltaOutput += parsed.OutputTokens
 				deltaCacheRead += parsed.CacheReadTokens
+				deltaCacheWrite += parsed.CacheWriteTokens
 
 				startNs, durMs := computePiSpanTiming(parsed.MessageTimestamp, lineTsNs, parsed.DurationMs, prevStepNs)
 				if startNs <= 0 {
-					startNs = time.Now().UTC().UnixNano()
+					startNs = t.now().UTC().UnixNano()
 				}
 				endNs := startNs + durMs*int64(time.Millisecond)
 				if endNs > prevStepNs {
@@ -815,6 +880,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 				if lineTsNs > prevStepNs {
 					prevStepNs = lineTsNs
 				}
+				recordObservedEventNs(&lastObservedEventNs, lineTsNs, parsed.MessageTimestamp, parsed.DurationMs)
 
 				spans := t.buildSpansFromAssistant(sid, deriveTraceID(sid), generation, lineOffset, startNs, durMs, model, provider, pendingUserPrompt, parsed)
 				pendingUserPrompt = ""
@@ -823,9 +889,34 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 						pres.LastTool = tc.Name
 					}
 				}
-				batch = append(batch, spans...)
-				if len(batch) >= t.batchSize {
-					return flushBatch()
+
+				// Ship spans in chunks strictly bounded by t.batchSize. Never advance the line
+				// checkpoint until the final chunk for this line has succeeded.
+				for len(spans) > 0 {
+					space := t.batchSize - len(batch)
+					if space <= 0 {
+						if err := postBatchSlice(batch); err != nil {
+							return err
+						}
+						batch = batch[:0]
+						space = t.batchSize
+					}
+					take := len(spans)
+					if take > space {
+						take = space
+					}
+					batch = append(batch, spans[:take]...)
+					spans = spans[take:]
+					if len(spans) > 0 {
+						// Mid-line chunk: ship without marking the line acknowledged.
+						if err := postBatchSlice(batch); err != nil {
+							return err
+						}
+						batch = batch[:0]
+					} else if len(batch) >= t.batchSize {
+						// All chunks for this line succeeded and batch is full.
+						return flushBatch()
+					}
 				}
 				return nil
 			}
@@ -863,6 +954,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		pres.InputTokens = deltaInput
 		pres.OutputTokens = deltaOutput
 		pres.CacheReadTokens = deltaCacheRead
+		pres.CacheWriteTokens = deltaCacheWrite
 		if !sawSessionID {
 			pres.SessionID = fallbackSessionID
 		}
@@ -888,6 +980,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		pres.InputTokens = cur.TokenInputTotal + deltaInput
 		pres.OutputTokens = cur.TokenOutputTotal + deltaOutput
 		pres.CacheReadTokens = cur.TokenCacheRead + deltaCacheRead
+		pres.CacheWriteTokens = cur.TokenCacheWrite + deltaCacheWrite
 	}
 
 	stats.LinesRead = scanRes.LinesRead
@@ -895,6 +988,7 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	var newCur piCursor
 	newCur.applyFileCursor(scanRes.Cursor)
 	newCur.LastStepNs = prevStepNs
+	newCur.LastObservedEventNs = lastObservedEventNs
 	newCur.SessionID = pres.SessionID
 	newCur.CWD = pres.CWD
 	newCur.Model = pres.Model
@@ -906,15 +1000,16 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 	newCur.TokenInputTotal = pres.InputTokens
 	newCur.TokenOutputTotal = pres.OutputTokens
 	newCur.TokenCacheRead = pres.CacheReadTokens
+	newCur.TokenCacheWrite = pres.CacheWriteTokens
 	newCur.HeartbeatPending = cur.HeartbeatPending && !scanRes.Rotated
 	if newCur.HeartbeatPending {
 		newCur.PendingStatus = cur.PendingStatus
 		newCur.PendingLastTool = cur.PendingLastTool
 	}
 
-	needHeartbeat := scanRes.LinesRead > 0 || newCur.HeartbeatPending
+	needHeartbeat := recognizedActivity || newCur.HeartbeatPending
 	if needHeartbeat && pres.SessionID != "" {
-		if !t.isRecentActivity(scanRes.Cursor.ModTimeNs, prevStepNs) {
+		if !t.isRecentActivity(scanRes.Cursor.ModTimeNs, lastObservedEventNs) {
 			newCur.HeartbeatPending = false
 			newCur.PendingStatus = ""
 			newCur.PendingLastTool = ""
@@ -942,6 +1037,26 @@ func (t *PiTailer) tailOneFile(ctx context.Context, sessionPath string, cur piCu
 		newCur.PendingStatus != cur.PendingStatus ||
 		newCur.PendingLastTool != cur.PendingLastTool
 	return stats, newCur, changed, nil
+}
+
+func recordObservedEventNs(dst *int64, lineTsNs, msgTs, durationMs int64) {
+	if lineTsNs > *dst {
+		*dst = lineTsNs
+	}
+	if msgTs > 0 {
+		var msgNs int64
+		if msgTs >= 1_000_000_000_000 {
+			msgNs = msgTs * int64(time.Millisecond)
+		} else {
+			msgNs = msgTs * int64(time.Second)
+		}
+		if durationMs > 0 {
+			msgNs += durationMs * int64(time.Millisecond)
+		}
+		if msgNs > *dst {
+			*dst = msgNs
+		}
+	}
 }
 
 func (t *PiTailer) now() time.Time {
@@ -1238,7 +1353,7 @@ func (t *PiTailer) buildSpansFromAssistant(
 			tAttrs = append(tAttrs, piOTLPStrAttr("pi.tool_call_id", tc.ID))
 		}
 		if tc.ArgsJSON != "" {
-			tAttrs = append(tAttrs, piOTLPStrAttr("gen_ai.tool.call.arguments", t.redactPayload(tc.ArgsJSON)))
+			tAttrs = append(tAttrs, piOTLPStrAttr("gen_ai.tool.call.arguments", t.redactToolArgsJSON(tc.ArgsJSON)))
 		}
 		spans = append(spans, piOTLPJSONSpan{
 			TraceID:           traceID,
@@ -1263,6 +1378,99 @@ func (t *PiTailer) redactPayload(s string) string {
 		cleaned = truncateUTF8Bytes(cleaned, t.maxPayloadBytes)
 	}
 	return cleaned
+}
+
+// redactToolArgsJSON decodes JSON tool arguments via buger/jsonparser (internal/jsoncodec),
+// runs memory.RedactSecrets on every decoded string value and object key so escaped quotes
+// inside serialized JSON strings cannot evade secret regexes, re-encodes via jsoncodec, and
+// applies redactPayload as defense-in-depth and payload-size enforcement.
+func (t *PiTailer) redactToolArgsJSON(rawArgs string) string {
+	if rawArgs == "" {
+		return ""
+	}
+	trimmed := bytes.TrimSpace([]byte(rawArgs))
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"') {
+		var scratch []byte
+		if val, ok := redactPiJSONDocument(trimmed, &scratch, 0); ok {
+			if encoded, err := jsoncodec.Marshal(val); err == nil {
+				return t.redactPayload(string(encoded))
+			}
+		}
+	}
+	return t.redactPayload(rawArgs)
+}
+
+const maxPiRedactJSONDepth = 64
+
+func redactPiJSONDocument(data []byte, scratch *[]byte, depth int) (any, bool) {
+	if depth > maxPiRedactJSONDepth {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	switch trimmed[0] {
+	case '{':
+		m := make(map[string]any)
+		err := jsoncodec.DecodeObject(trimmed, func(k, v []byte, dt jsonparser.ValueType) error {
+			redactedKey, _ := memory.RedactSecrets(string(k))
+			rv, ok := redactPiJSONField(v, dt, scratch, depth+1)
+			if !ok {
+				return errors.New("fallback")
+			}
+			m[redactedKey] = rv
+			return nil
+		})
+		if err != nil {
+			return nil, false
+		}
+		return m, true
+	case '[':
+		arr := make([]any, 0)
+		err := jsoncodec.DecodeArray(trimmed, func(elem []byte, edt jsonparser.ValueType) error {
+			rv, ok := redactPiJSONField(elem, edt, scratch, depth+1)
+			if !ok {
+				return errors.New("fallback")
+			}
+			arr = append(arr, rv)
+			return nil
+		})
+		if err != nil {
+			return nil, false
+		}
+		return arr, true
+	case '"':
+		if len(trimmed) < 2 || trimmed[len(trimmed)-1] != '"' {
+			return nil, false
+		}
+		s, err := jsoncodec.String(trimmed[1:len(trimmed)-1], jsonparser.String, scratch)
+		if err != nil {
+			return nil, false
+		}
+		cleaned, _ := memory.RedactSecrets(s)
+		return cleaned, true
+	default:
+		return nil, false
+	}
+}
+
+func redactPiJSONField(val []byte, dt jsonparser.ValueType, scratch *[]byte, depth int) (any, bool) {
+	switch dt {
+	case jsonparser.String:
+		s, err := jsoncodec.String(val, dt, scratch)
+		if err != nil {
+			return nil, false
+		}
+		cleaned, _ := memory.RedactSecrets(s)
+		return cleaned, true
+	case jsonparser.Object, jsonparser.Array:
+		return redactPiJSONDocument(val, scratch, depth)
+	case jsonparser.Number, jsonparser.Boolean, jsonparser.Null:
+		return jsoncodec.RawValue(val, dt), true
+	default:
+		return nil, false
+	}
 }
 
 type piOTLPJSONExportRequest struct {
@@ -1362,8 +1570,28 @@ func (t *PiTailer) postOTLPTraces(ctx context.Context, sessionID, agentID, activ
 	return nil
 }
 
+// piPresenceHeartbeatPayload matches coord.TouchPresenceInput JSON fields.
+type piPresenceHeartbeatPayload struct {
+	AgentID             string `json:"agent_id"`
+	SessionID           string `json:"session_id,omitempty"`
+	Host                string `json:"host,omitempty"`
+	Client              string `json:"client,omitempty"`
+	Model               string `json:"model,omitempty"`
+	Repo                string `json:"repo,omitempty"`
+	Status              string `json:"status,omitempty"`
+	LastTool            string `json:"last_tool,omitempty"`
+	TokenInputTotal     int64  `json:"token_input_total,omitempty"`
+	TokenCacheRead      int64  `json:"token_cache_read,omitempty"`
+	TokenCacheWrite     int64  `json:"token_cache_write,omitempty"`
+	TokenOutputTotal    int64  `json:"token_output_total,omitempty"`
+	DisplayName         string `json:"display_name,omitempty"`
+	LatestPromptPreview string `json:"latest_prompt_preview,omitempty"`
+	ActiveRepo          string `json:"active_repo,omitempty"`
+	ResumeCommand       string `json:"resume_command,omitempty"`
+}
+
 func (t *PiTailer) postPresenceHeartbeat(ctx context.Context, sessionID, agentID string, pres piPresenceState) error {
-	payload := agyPresenceHeartbeatPayload{
+	payload := piPresenceHeartbeatPayload{
 		AgentID:             agentID,
 		SessionID:           sessionID,
 		Host:                t.host,
@@ -1372,8 +1600,9 @@ func (t *PiTailer) postPresenceHeartbeat(ctx context.Context, sessionID, agentID
 		Repo:                pres.ActiveRepo,
 		Status:              pres.Status,
 		LastTool:            pres.LastTool,
-		TokenInputTotal:     pres.InputTokens + pres.CacheReadTokens,
+		TokenInputTotal:     pres.InputTokens + pres.CacheReadTokens + pres.CacheWriteTokens,
 		TokenCacheRead:      pres.CacheReadTokens,
+		TokenCacheWrite:     pres.CacheWriteTokens,
 		TokenOutputTotal:    pres.OutputTokens,
 		DisplayName:         pres.DisplayName,
 		LatestPromptPreview: pres.LatestPromptPreview,
@@ -1456,8 +1685,23 @@ func parsePiSessionLine(raw []byte, scratch *[]byte) (piSessionLine, bool) {
 		return piSessionLine{}, false
 	}
 	switch out.Type {
-	case "session", "model_change", "message":
-		return out, true
+	case "session":
+		if strings.TrimSpace(out.ID) != "" || strings.TrimSpace(out.CWD) != "" {
+			return out, true
+		}
+		return piSessionLine{}, false
+	case "model_change":
+		if strings.TrimSpace(out.ModelID) != "" || strings.TrimSpace(out.Provider) != "" {
+			return out, true
+		}
+		return piSessionLine{}, false
+	case "message":
+		switch strings.ToLower(strings.TrimSpace(out.Role)) {
+		case "user", "assistant", "toolresult", "system":
+			return out, true
+		default:
+			return piSessionLine{}, false
+		}
 	default:
 		return piSessionLine{}, false
 	}
