@@ -507,6 +507,12 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	if mode == "" {
 		mode = cfg.EffectiveMode()
 	}
+	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
+	if st := m.AutoReviewStore(); st != nil && recID != "" {
+		if existing, ok, gErr := st.Get(recID); gErr == nil && ok && m.autoReviewShouldSkipPoll(cand, cfg) {
+			return existing, http.StatusOK, nil
+		}
+	}
 	cand.Mode = mode
 	cand.Force = true
 	statusLabel := "queued"
@@ -526,7 +532,6 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	default:
 		return autoreview.ReviewRecord{}, http.StatusBadRequest, errors.New("invalid pull request candidate (missing valid base/head SHA)")
 	}
-	recID := autoreview.ReviewRecordID(normRepo, prNumber, cand.HeadSHA)
 	return autoreview.ReviewRecord{
 		ID:       recID,
 		Repo:     normRepo,
