@@ -356,7 +356,16 @@ nav.view-switch.app-nav a.app-nav-link[aria-current="page"] {
   color: var(--copy);
   text-decoration: none;
 }
-.btn:disabled { opacity: 0.55; cursor: not-allowed; background: var(--line); }
+.btn:disabled,
+.btn-primary:disabled,
+:root[data-theme="light"] .btn-primary:disabled {
+  background: var(--line);
+  color: var(--secondary);
+  border-color: transparent;
+  box-shadow: none;
+  opacity: 0.65;
+  cursor: not-allowed;
+}
 .btn-sm { height: 30px; padding: 0 10px; font-size: 0.82rem; }
 .btn-primary {
   background: var(--accent);
@@ -684,6 +693,8 @@ table.data-table tbody tr:hover { background: var(--selected); }
   body > header.app-header { position: static; }
   .swatches.kpi-ribbon, .swatches.kpi-ribbon[data-cols="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .app-sync-controls { flex-wrap: wrap; max-width: 100%; }
+  .actions.app-sync-controls .button.sync-toggle { width: auto; padding: 6px 8px; }
+  .actions.app-sync-controls .button.sync-toggle span { display: inline-block; }
   .sync-stamp:not([data-error]) { display: none; }
   .sync-stamp[data-error] { order: 10; flex-basis: 100%; white-space: normal; }
   .app-brand-wrap .studio-title { display: none; }
