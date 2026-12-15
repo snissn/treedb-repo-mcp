@@ -109,6 +109,56 @@ export function interpolateEnvString(
   return resolveEnvTemplate(value, env).resolved;
 }
 
+const CREDENTIAL_HEADER_NAMES = new Set([
+  "authorization",
+  "cookie",
+  "proxy-authorization",
+  "x-api-key",
+  "x-auth-token",
+]);
+
+export function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
+}
+
+export function hasCredentialHeaders(headers?: Record<string, string>): boolean {
+  if (!headers) return false;
+  for (const [k, v] of Object.entries(headers)) {
+    if (typeof v !== "string" || v.trim() === "") continue;
+    if (CREDENTIAL_HEADER_NAMES.has(k.trim().toLowerCase())) return true;
+  }
+  return false;
+}
+
+/**
+ * Rejects sending credentials (auth headers, API keys, or URL userinfo) over
+ * remote plaintext `http:` URLs (CWE-319), while allowing loopback `http:`
+ * (`localhost`, `127.0.0.1`, `::1`), `https:`, and uncredentialed LAN `http:`.
+ */
+export function validateCredentialTransportSecurity(
+  urlStr: string,
+  headers?: Record<string, string>,
+  hasImplicitCredential = false,
+): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr.trim());
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:") return undefined;
+  if (isLoopbackHost(parsed.hostname)) return undefined;
+  const hasUserInfo = Boolean(parsed.username || parsed.password);
+  if (hasUserInfo || hasImplicitCredential || hasCredentialHeaders(headers)) {
+    return (
+      `Refusing to send credentials over plaintext remote HTTP (${parsed.origin}); ` +
+      `use https:// or a loopback URL (localhost/127.0.0.1/::1).`
+    );
+  }
+  return undefined;
+}
+
 /**
  * Derives the TreeDB HTTP server base URL (for `/api/messages/stream` etc.) by
  * stripping any trailing `/mcp` path segment and trailing slash from an HTTP MCP URL.
@@ -175,16 +225,18 @@ export function resolveBinaryPath(
     return lookupInPath(expanded);
   }
 
-  // No explicit command supplied: consult TREEDB_MCP_BIN, then PATH, then ~/.local/bin.
+  // No explicit command supplied: consult TREEDB_MCP_BIN first, falling through
+  // to PATH and ~/.local/bin if TREEDB_MCP_BIN is unset or unusable.
   const envBinRaw = mergedEnv.TREEDB_MCP_BIN?.trim();
   if (envBinRaw) {
     const envBin = expandHomePath(envBinRaw);
     if (envBin.includes("/") || envBin.includes("\\")) {
       const resolved = resolve(baseCwd, envBin);
-      return isExecutable(resolved) ? resolved : undefined;
+      if (isExecutable(resolved)) return resolved;
+    } else {
+      const foundEnvBin = lookupInPath(envBin);
+      if (foundEnvBin) return foundEnvBin;
     }
-    const foundEnvBin = lookupInPath(envBin);
-    if (foundEnvBin) return foundEnvBin;
   }
 
   const foundOnPath = lookupInPath("treedb-repo-mcp");
@@ -516,6 +568,9 @@ export class TreeDBClient {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
       };
+      if (validateCredentialTransportSecurity(this.cfg.httpUrl, headers)) {
+        return;
+      }
       if (this.httpSessionId) headers["Mcp-Session-Id"] = this.httpSessionId;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 5000));
@@ -609,6 +664,10 @@ export class TreeDBClient {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     };
+    const secErr = validateCredentialTransportSecurity(this.cfg.httpUrl, headers);
+    if (secErr) {
+      throw new Error(secErr);
+    }
     if (this.httpSessionId) {
       headers["Mcp-Session-Id"] = this.httpSessionId;
     }

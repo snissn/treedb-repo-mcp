@@ -36,6 +36,7 @@ import {
   SessionTelemetry,
   TreeDBClient,
   UNTRUSTED_MEMORY_NOTICE,
+  validateCredentialTransportSecurity,
 } from "../src/index.js";
 
 interface RecordedCall {
@@ -668,11 +669,13 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
   const savedEnv = {
     TREEDB_PI_AUTO_PIN_REF: process.env.TREEDB_PI_AUTO_PIN_REF,
     TREEDB_PI_AUTO_MEMORY: process.env.TREEDB_PI_AUTO_MEMORY,
+    TREEDB_PI_AUTO_PRESENCE: process.env.TREEDB_PI_AUTO_PRESENCE,
     TREEDB_MCP_REPO: process.env.TREEDB_MCP_REPO,
     TREEDB_AGENT_ID: process.env.TREEDB_AGENT_ID,
   };
   delete process.env.TREEDB_PI_AUTO_PIN_REF;
   delete process.env.TREEDB_PI_AUTO_MEMORY;
+  delete process.env.TREEDB_PI_AUTO_PRESENCE;
   delete process.env.TREEDB_MCP_REPO;
   delete process.env.TREEDB_AGENT_ID;
 
@@ -845,6 +848,23 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(batchGlobalMemQueries[2]!.arguments.repo, "tree-db/treedb-repo-mcp", "batched search_code gets workspace repo");
     assert.equal(batchGlobalMemQueries[2]!.arguments.ref, headSha, "batched search_code gets workspace HEAD ref");
 
+    // batch_query matches server selector precedence: `repo` takes precedence over `repos`!
+    const batchPrecedenceQueries = [
+      { id: "p1", tool: "search_code", arguments: { repo: "snissn/physics", repos: ["tree-db/treedb-repo-mcp"], query: "x" } as Record<string, unknown> },
+      { id: "p2", tool: "search_code", arguments: { query: "y" } as Record<string, unknown> },
+    ];
+    const batchPrecedenceInput: Record<string, unknown> = {
+      repo: "snissn/physics",
+      repos: ["tree-db/treedb-repo-mcp"],
+      queries: batchPrecedenceQueries,
+    };
+    await toolCall(
+      { type: "tool_call", toolCallId: "tc-batch-prec", toolName: "mcp__treedb__batch_query", input: batchPrecedenceInput },
+      ctx,
+    );
+    assert.equal("ref" in batchPrecedenceQueries[0]!.arguments, false, "subquery with repo='other' and repos=['workspace'] must not pin workspace HEAD");
+    assert.equal("ref" in batchPrecedenceQueries[1]!.arguments, false, "inherited batch repo='other' beats repos=['workspace'] and must not pin workspace HEAD");
+
     // batch-level ref="" opts out of auto-pinning all subqueries.
     const batchOptOutQueries = [{ id: "q1", tool: "search_code", arguments: { query: "abc" } as Record<string, unknown> }];
     const batchOptOut: Record<string, unknown> = { ref: "", queries: batchOptOutQueries };
@@ -952,13 +972,22 @@ test("tool_call + tool_result middleware (direct & codemode), memory_pack cache,
     assert.equal(inboxMsgInput.agent_id, expectedAgentId);
     assert.equal(inboxMsgInput.session_id, sessionUuid);
 
-    // agent_message inbox/wait/ack with explicit to_agent_id alias MUST NOT inject agent_id.
-    for (const action of ["inbox", "wait", "ack"] as const) {
+    // agent_message inbox/wait with explicit to_agent_id alias MUST NOT inject agent_id.
+    for (const action of ["inbox", "wait"] as const) {
       const aliasInput: Record<string, unknown> = { action, to_agent_id: "custom-recipient" };
       await toolCall({ type: "tool_call", toolCallId: `tc-msg-${action}-alias`, toolName: "mcp__treedb__agent_message", input: aliasInput }, ctx);
       assert.equal(aliasInput.to_agent_id, "custom-recipient");
       assert.equal("agent_id" in aliasInput, false, `${action} with to_agent_id alias must not inject agent_id`);
     }
+
+    // agent_message ack copies to_agent_id -> agent_id when agent_id is omitted, and defaults to activeAgentId when neither is supplied.
+    const ackAliasInput: Record<string, unknown> = { action: "ack", to_agent_id: "custom-recipient", message_id: "m1" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-msg-ack-alias", toolName: "mcp__treedb__agent_message", input: ackAliasInput }, ctx);
+    assert.equal(ackAliasInput.agent_id, "custom-recipient", "ack must copy to_agent_id to agent_id when agent_id is omitted");
+
+    const ackDefaultInput: Record<string, unknown> = { action: "ack", message_id: "m2" };
+    await toolCall({ type: "tool_call", toolCallId: "tc-msg-ack-default", toolName: "mcp__treedb__agent_message", input: ackDefaultInput }, ctx);
+    assert.equal(ackDefaultInput.agent_id, expectedAgentId, "ack without agent_id or to_agent_id must default to activeAgentId");
 
     const leaseInput: Record<string, unknown> = { action: "acquire", auto_pick: true };
     await toolCall({ type: "tool_call", toolCallId: "tc-cl", toolName: "mcp__treedb__compute_lease", input: leaseInput }, ctx);
@@ -1329,6 +1358,41 @@ test("regression PR#501-2: external mcp.json stdio server fails closed and never
     );
     assert.equal(searchInput3.ref, repoBHead, "matching stdio --repo should safely auto-pin HEAD");
     await harness3.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
+
+    // Case 4: Last --repo/--dir flag wins (matching Go flag.StringVar): --repo repoB --dir repoA -> targets repoA, MUST NOT pin repoB!
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "/nonexistent/treedb-repo-mcp",
+            args: ["mcp", "--repo", repoB, "--dir", repoA],
+          },
+        },
+      }),
+    );
+
+    const harness4 = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => ({
+        repoRoot: repoB,
+        headSha: repoBHead,
+        isDirty: false,
+        repoSlug: "org/repo-b",
+        branch: "main",
+      }),
+    })(harness4.pi);
+
+    await harness4.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctxB);
+    const searchInput4: Record<string, unknown> = { query: "foo" };
+    await harness4.handlers.get("tool_call")![0]!(
+      { type: "tool_call", toolCallId: "tc-4", toolName: "mcp__treedb__search_code", input: searchInput4 },
+      ctxB,
+    );
+    assert.equal("ref" in searchInput4, false, "last --repo/--dir flag must win (--dir repoA overrides --repo repoB)");
+    await harness4.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1515,23 +1579,24 @@ rl.on("line", (line) => {
     })(harness.pi);
 
     await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+    try {
+      // First-turn memory_pack recall MUST populate <treedb_memories> + <treedb_session .../> over default stdio!
+      const beforeStart = harness.handlers.get("before_agent_start")![0]!;
+      const turn1 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+      assert.match(turn1.systemPrompt, /<treedb_session agent_id="pi-stdio-repo-55556666"/);
+      assert.match(turn1.systemPrompt, /<treedb_memories>/);
+      assert.match(turn1.systemPrompt, /\[HANDOFF\] \(h_stdio_1\)/);
+      assert.match(turn1.systemPrompt, /\[GOTCHA\] \(m_stdio_1\)/);
 
-    // First-turn memory_pack recall MUST populate <treedb_memories> + <treedb_session .../> over default stdio!
-    const beforeStart = harness.handlers.get("before_agent_start")![0]!;
-    const turn1 = await beforeStart({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
-    assert.match(turn1.systemPrompt, /<treedb_session agent_id="pi-stdio-repo-55556666"/);
-    assert.match(turn1.systemPrompt, /<treedb_memories>/);
-    assert.match(turn1.systemPrompt, /\[HANDOFF\] \(h_stdio_1\)/);
-    assert.match(turn1.systemPrompt, /\[GOTCHA\] \(m_stdio_1\)/);
-
-    // /treedb-status MUST query live status over the shared stdio client!
-    await harness.commands.get("treedb-status")!.handler("", ctx);
-    assert.ok(
-      notifications.some((n) => n.msg.includes('"transport":"stdio-daemon"') && n.msg.includes('"health":"green"')),
-      "expected /treedb-status to report live stdio status",
-    );
-
-    await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+      // /treedb-status MUST query live status over the shared stdio client!
+      await harness.commands.get("treedb-status")!.handler("", ctx);
+      assert.ok(
+        notifications.some((n) => n.msg.includes('"transport":"stdio-daemon"') && n.msg.includes('"health":"green"')),
+        "expected /treedb-status to report live stdio status",
+      );
+    } finally {
+      await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+    }
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
@@ -1605,12 +1670,15 @@ rl.on("line", (line) => {
     })(harness.pi);
 
     await harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
-    await harness.commands.get("treedb-status")!.handler("", ctx);
-    assert.ok(
-      notifications.some((n) => n.msg.includes('"health":"green"')),
-      "expected relative stdio executable in mcp.json cwd to spawn and answer /treedb-status",
-    );
-    await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+    try {
+      await harness.commands.get("treedb-status")!.handler("", ctx);
+      assert.ok(
+        notifications.some((n) => n.msg.includes('"health":"green"')),
+        "expected relative stdio executable in mcp.json cwd to spawn and answer /treedb-status",
+      );
+    } finally {
+      await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -2002,12 +2070,15 @@ rl.on("line", (line) => {
     })(harness1.pi);
 
     await harness1.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx1);
-    await harness1.commands.get("treedb-status")!.handler("", ctx1);
-    assert.ok(
-      notifications1.some((n) => n.msg.includes('"tag":"from-cfg-env-path"')),
-      "expected basename command from cfg.env.PATH to spawn and answer /treedb-status",
-    );
-    await harness1.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx1);
+    try {
+      await harness1.commands.get("treedb-status")!.handler("", ctx1);
+      assert.ok(
+        notifications1.some((n) => n.msg.includes('"tag":"from-cfg-env-path"')),
+        "expected basename command from cfg.env.PATH to spawn and answer /treedb-status",
+      );
+    } finally {
+      await harness1.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx1);
+    }
 
     // (b) Explicit command: "treedb-repo-mcp" in mcp.json MUST honor PATH and NOT divert to TREEDB_MCP_BIN!
     process.env.TREEDB_MCP_BIN = "/nonexistent/override-bin";
@@ -2016,6 +2087,30 @@ rl.on("line", (line) => {
       pathTreedb,
       "explicit 'treedb-repo-mcp' must resolve via PATH even when TREEDB_MCP_BIN is set to an invalid path",
     );
+
+    // (b2) Auto-discovery with unusable TREEDB_MCP_BIN env var falls through to PATH, while explicit --treedb-bin stays authoritative.
+    assert.equal(
+      resolveBinaryPath(undefined, dir, { TREEDB_MCP_BIN: "/nonexistent/bad-env", PATH: customPathDir }),
+      pathTreedb,
+      "unusable TREEDB_MCP_BIN env var must fall through to PATH during automatic discovery",
+    );
+    const emptyAutoMcp = join(dir, "empty-auto-mcp.json");
+    writeFileSync(emptyAutoMcp, JSON.stringify({ mcpServers: {} }));
+    const autoFallthrough = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: emptyAutoMcp,
+      env: { TREEDB_MCP_BIN: "/nonexistent/bad-env", PATH: customPathDir },
+    });
+    assert.equal(autoFallthrough.transport?.binaryPath, pathTreedb);
+    const explicitFlagStrict = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: emptyAutoMcp,
+      flagBin: "/nonexistent/bad-flag",
+      env: { PATH: customPathDir },
+    });
+    assert.equal(explicitFlagStrict.transport?.binaryPath, "/nonexistent/bad-flag");
 
     writeFileSync(
       userMcpPath,
@@ -2040,12 +2135,15 @@ rl.on("line", (line) => {
     })(harness2.pi);
 
     await harness2.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx2);
-    await harness2.commands.get("treedb-status")!.handler("", ctx2);
-    assert.ok(
-      notifications2.some((n) => n.msg.includes('"tag":"from-explicit-command-path"')),
-      "expected explicit mcp.json 'treedb-repo-mcp' to use PATH binary instead of TREEDB_MCP_BIN",
-    );
-    await harness2.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx2);
+    try {
+      await harness2.commands.get("treedb-status")!.handler("", ctx2);
+      assert.ok(
+        notifications2.some((n) => n.msg.includes('"tag":"from-explicit-command-path"')),
+        "expected explicit mcp.json 'treedb-repo-mcp' to use PATH binary instead of TREEDB_MCP_BIN",
+      );
+    } finally {
+      await harness2.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx2);
+    }
 
     // (c) Relative PATH entry (env: { PATH: "bin" }) resolves against configured child cwd and returns an absolute path!
     const childDir = join(dir, "child-root");
@@ -2081,15 +2179,274 @@ rl.on("line", (line) => {
     })(harness3.pi);
 
     await harness3.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx3);
-    await harness3.commands.get("treedb-status")!.handler("", ctx3);
-    assert.ok(
-      notifications3.some((n) => n.msg.includes('"tag":"from-relative-env-path"')),
-      "expected relative env.PATH ('bin') to resolve against child cwd and answer /treedb-status",
-    );
-    await harness3.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx3);
+    try {
+      await harness3.commands.get("treedb-status")!.handler("", ctx3);
+      assert.ok(
+        notifications3.some((n) => n.msg.includes('"tag":"from-relative-env-path"')),
+        "expected relative env.PATH ('bin') to resolve against child cwd and answer /treedb-status",
+      );
+    } finally {
+      await harness3.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx3);
+    }
   } finally {
     if (savedTreedbBin === undefined) delete process.env.TREEDB_MCP_BIN;
     else process.env.TREEDB_MCP_BIN = savedTreedbBin;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("regression PR#501-coderabbit: CWE-319 plaintext credentials, URL case comparison, invalid project entry, serialized presence, and list_repos generation", async () => {
+  // 1. CWE-319: reject credentials over remote plaintext http:, allow loopback http:, https:, and uncredentialed LAN http:.
+  assert.ok(
+    validateCredentialTransportSecurity("http://192.168.0.185:7337/mcp", { Authorization: "Bearer tok" }),
+    "must reject Authorization header on remote plaintext http:",
+  );
+  assert.ok(
+    validateCredentialTransportSecurity("http://user:pass@192.168.0.185:7337/mcp"),
+    "must reject URL userinfo on remote plaintext http:",
+  );
+  assert.ok(
+    validateCredentialTransportSecurity("http://192.168.0.185:7337/mcp", undefined, true),
+    "must reject implicit TREEDB_API_KEY on remote plaintext http:",
+  );
+  assert.equal(
+    validateCredentialTransportSecurity("http://192.168.0.185:7337/mcp"),
+    undefined,
+    "uncredentialed LAN http: must remain allowed",
+  );
+  assert.equal(
+    validateCredentialTransportSecurity("http://127.0.0.1:7337/mcp", { Authorization: "Bearer tok" }),
+    undefined,
+    "loopback http: with credentials must remain allowed",
+  );
+  assert.equal(
+    validateCredentialTransportSecurity("https://mcp.treedb.ai/mcp", { Authorization: "Bearer tok" }),
+    undefined,
+    "https: with credentials must remain allowed",
+  );
+
+  // TreeDBClient must fail closed before sending credentialed remote plaintext HTTP RPC.
+  const unsafeClient = new TreeDBClient({
+    mode: "http",
+    httpUrl: "http://192.168.0.185:7337/mcp",
+    headers: { Authorization: "Bearer secret" },
+  });
+  await assert.rejects(() => unsafeClient.callTool("status", {}), /plaintext remote HTTP/i);
+  await unsafeClient.close();
+
+  // discoverMcpConfig must fail closed on flag-url + TREEDB_API_KEY over remote plaintext http:.
+  const dir = mkdtempSync(join(tmpdir(), "pi-treedb-cr-"));
+  const userMcpPath = join(dir, "user-mcp.json");
+  const projDir = join(dir, "proj");
+  mkdirSync(join(projDir, ".pi"), { recursive: true });
+  const projMcpPath = join(projDir, ".pi", "mcp.json");
+
+  try {
+    const emptyUser = join(dir, "empty.json");
+    writeFileSync(emptyUser, JSON.stringify({ mcpServers: {} }));
+    const unsafeFlag = discoverMcpConfig({
+      cwd: projDir,
+      isProjectTrusted: false,
+      userMcpJsonPath: emptyUser,
+      flagUrl: "http://192.168.0.185:7337/mcp",
+      env: { TREEDB_API_KEY: "secret" },
+    });
+    assert.equal(unsafeFlag.shouldRegister, false, "must not register credentialed remote plaintext http server");
+    assert.equal(unsafeFlag.httpBaseUrl, undefined);
+    assert.ok(unsafeFlag.unsupportedAuthReason && /plaintext remote HTTP/i.test(unsafeFlag.unsupportedAuthReason));
+
+    // 2. Case-sensitive URL path/query comparison (/Team/mcp vs /team/mcp triggers urlMismatchWarning).
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({ mcpServers: { treedb: { url: "https://example.com/Team/mcp" } } }),
+    );
+    const caseDiff = discoverMcpConfig({
+      cwd: projDir,
+      isProjectTrusted: false,
+      userMcpJsonPath: userMcpPath,
+      flagUrl: "https://example.com/team/mcp",
+      env: {},
+    });
+    assert.ok(caseDiff.urlMismatchWarning, "/Team/mcp vs /team/mcp must be treated as distinct URLs");
+
+    const hostCaseSame = discoverMcpConfig({
+      cwd: projDir,
+      isProjectTrusted: false,
+      userMcpJsonPath: userMcpPath,
+      flagUrl: "HTTPS://EXAMPLE.COM/Team/mcp/",
+      env: {},
+    });
+    assert.equal(hostCaseSame.urlMismatchWarning, undefined, "scheme/host case + trailing slash should match");
+
+    // 3. Invalid project mcp.json entry (command: 42) is ignored so user mcp.json is preserved!
+    writeFileSync(
+      projMcpPath,
+      JSON.stringify({ mcpServers: { treedb: { command: 42 } } }),
+    );
+    const invalidProj = discoverMcpConfig({
+      cwd: projDir,
+      isProjectTrusted: true,
+      userMcpJsonPath: userMcpPath,
+      env: {},
+    });
+    assert.equal(invalidProj.source, "user-mcp.json", "invalid project entry must not override valid user entry");
+    assert.equal(invalidProj.transport?.httpUrl, "https://example.com/Team/mcp");
+    assert.ok(invalidProj.projectRejectionWarning && /command must be a non-empty string/.test(invalidProj.projectRejectionWarning));
+
+    // 4. Serialized presence heartbeats (slow online/working never commits after idle/offline)
+    //    AND mountedReposGeneration drops stale pre-/treedb-refresh list_repos responses!
+    const committedStatuses: string[] = [];
+    let listReposCalls = 0;
+    let releaseFirstListRepos!: () => void;
+    const firstListReposStarted = new Promise<void>((r) => {
+      releaseFirstListRepos = r;
+    });
+    let resolveStaleListRepos!: () => void;
+    const staleListReposGate = new Promise<void>((r) => {
+      resolveStaleListRepos = r;
+    });
+
+    const slowServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number; method: string; params?: any };
+        res.setHeader("Content-Type", "application/json");
+        if (msg.method === "initialize") {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }));
+          return;
+        }
+        if (msg.method === "notifications/initialized") {
+          res.statusCode = 202;
+          res.end("");
+          return;
+        }
+        if (msg.method === "tools/call") {
+          const toolName = String(msg.params?.name ?? "");
+          const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+          if (toolName === "agent_activity" && args.heartbeat === true) {
+            const st = String(args.status);
+            const delay = st === "online" || st === "working" ? 50 : 5;
+            setTimeout(() => {
+              committedStatuses.push(st);
+              res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "{}" }], isError: false } }));
+            }, delay);
+            return;
+          }
+          if (toolName === "list_repos") {
+            listReposCalls += 1;
+            const callNum = listReposCalls;
+            if (callNum === 1) {
+              releaseFirstListRepos();
+              void staleListReposGate.then(() => {
+                res.end(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: {
+                      content: [
+                        {
+                          type: "text",
+                          text: JSON.stringify({
+                            repos: [
+                              { name: "stale/repo", repo_dir: "/workspace/other", github_repo: "stale/repo" },
+                              { name: "other/repo", repo_dir: "/workspace/another", github_repo: "other/repo" },
+                            ],
+                          }),
+                        },
+                      ],
+                      isError: false,
+                    },
+                  }),
+                );
+              });
+              return;
+            }
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        repos: [
+                          { name: "fresh/ws", repo_dir: "/workspace/fresh", github_repo: "fresh/ws" },
+                          { name: "other/repo", repo_dir: "/workspace/another", github_repo: "other/repo" },
+                        ],
+                      }),
+                    },
+                  ],
+                  isError: false,
+                },
+              }),
+            );
+            return;
+          }
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "{}" }], isError: false } }));
+        }
+      });
+    });
+
+    await new Promise<void>((r) => slowServer.listen(0, "127.0.0.1", () => r()));
+    const slowAddr = slowServer.address();
+    assert.ok(slowAddr && typeof slowAddr === "object");
+    const slowClient = new TreeDBClient({ mode: "http", httpUrl: `http://127.0.0.1:${slowAddr.port}/mcp` });
+
+    const savedPresence = process.env.TREEDB_PI_AUTO_PRESENCE;
+    delete process.env.TREEDB_PI_AUTO_PRESENCE;
+    try {
+      const harness = createMockPiHarness();
+      const ctx = makeMockContext({ cwd: "/workspace/fresh" });
+      createPiTreeDBExtension({
+        client: slowClient,
+        enablePush: false,
+        autoMemoryRecall: false,
+        userMcpJsonPath: emptyUser,
+        gitResolver: async () => ({
+          repoRoot: "/workspace/fresh",
+          headSha: "4444444444444444444444444444444444444444",
+          isDirty: false,
+          repoSlug: "fresh/ws",
+          branch: "main",
+        }),
+      })(harness.pi);
+
+      // Start session_start (launches slow list_repos #1); fire /treedb-refresh while #1 is in flight!
+      const startPromise = harness.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+      await firstListReposStarted;
+      await harness.commands.get("treedb-refresh")!.handler("", ctx);
+      resolveStaleListRepos();
+      await startPromise;
+
+      // Stale list_repos #1 response MUST have been dropped by mountedReposGeneration;
+      // tool_call must trigger fresh list_repos #2 and resolve "fresh/ws"!
+      const searchIn: Record<string, unknown> = { query: "abc" };
+      await harness.handlers.get("tool_call")![0]!(
+        { type: "tool_call", toolCallId: "tc-gen", toolName: "mcp__treedb__search_code", input: searchIn },
+        ctx,
+      );
+      assert.equal(listReposCalls, 2, "stale pre-refresh list_repos must be dropped and re-fetched");
+      assert.equal(searchIn.repo, "fresh/ws");
+
+      // Fire working -> idle -> offline; serialized presenceQueue guarantees strict ordering!
+      await harness.handlers.get("before_agent_start")![0]!({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
+      await harness.handlers.get("agent_end")![0]!({ type: "agent_end" }, ctx);
+      await harness.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
+
+      assert.deepEqual(
+        committedStatuses,
+        ["online", "working", "idle", "offline"],
+        "presence heartbeats must commit strictly in lifecycle order",
+      );
+    } finally {
+      if (savedPresence === undefined) delete process.env.TREEDB_PI_AUTO_PRESENCE;
+      else process.env.TREEDB_PI_AUTO_PRESENCE = savedPresence;
+      await slowClient.close();
+      await new Promise<void>((r, rej) => slowServer.close((e) => (e ? rej(e) : r())));
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

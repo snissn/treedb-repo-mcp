@@ -1,3 +1,5 @@
+import { validateCredentialTransportSecurity } from "./client.js";
+
 export interface AgentMessageRecord {
   id: string;
   from_agent_id: string;
@@ -39,11 +41,19 @@ export interface PushBridgeOptions {
   maxSeenIds?: number;
   onMessage: (msg: AgentMessageRecord, formatted: string, deliverAs: PushDeliveryMode) => void;
   onStateChange?: (status: PushBridgeStatus) => void;
+  /**
+   * Optional reconnect catch-up hook called with the last seen event ID before
+   * reopening the SSE stream after a disconnect. Returning missed `AgentMessageRecord[]`
+   * delivers all records with `id > afterId` in order and advances `lastEventId` strictly
+   * after the batch completes (avoiding data loss when >50 messages arrived offline).
+   */
+  onReconnectCatchUp?: (afterId: string) => Promise<AgentMessageRecord[] | string | void>;
 }
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_MAX_SEEN_IDS = 2048;
+const SERVER_SSE_REPLAY_CAP = 50;
 
 const URGENT_SUBJECT_RE =
   /\b(compute[_\s-]?lease|lease\s+(offer|check-?in|expir\w*|affirm\w*|revok\w*)|20m\s+check-?in|accept\s+within\s+60s)\b/i;
@@ -116,6 +126,7 @@ export class TreeDBPushBridge {
   private readonly maxSeenIds: number;
   private readonly onMessage: PushBridgeOptions["onMessage"];
   private readonly onStateChange?: PushBridgeOptions["onStateChange"];
+  private readonly onReconnectCatchUp?: PushBridgeOptions["onReconnectCatchUp"];
 
   private controller?: AbortController;
   private loopPromise?: Promise<void>;
@@ -142,6 +153,7 @@ export class TreeDBPushBridge {
     this.maxSeenIds = Math.max(16, opts.maxSeenIds ?? DEFAULT_MAX_SEEN_IDS);
     this.onMessage = opts.onMessage;
     this.onStateChange = opts.onStateChange;
+    this.onReconnectCatchUp = opts.onReconnectCatchUp;
   }
 
   getStatus(): PushBridgeStatus {
@@ -238,12 +250,68 @@ export class TreeDBPushBridge {
     });
   }
 
+  private deliverRecord(msg: AgentMessageRecord, explicitId?: string): boolean {
+    const effectiveId = (explicitId || msg.id || "").trim();
+    if (effectiveId && !this.rememberSeen(effectiveId)) {
+      return false;
+    }
+
+    // Skip self-echo: sender is us, and it is not explicitly addressed to us.
+    const fromLower = (msg.from_agent_id || "").trim().toLowerCase();
+    const toLower = (msg.to_agent_id || "").trim().toLowerCase();
+    const selfLower = this.agentId.trim().toLowerCase();
+    if (fromLower && fromLower === selfLower && toLower !== selfLower) {
+      return false;
+    }
+
+    this.receivedCount += 1;
+    const deliverAs = classifyPushDelivery(msg);
+    const formatted = formatPushMessage(msg, deliverAs);
+    this.onMessage(msg, formatted, deliverAs);
+    this.onStateChange?.(this.getStatus());
+    return true;
+  }
+
   private async runLoop(signal: AbortSignal): Promise<void> {
     let backoffMs = this.initialBackoffMs;
     let firstAttempt = true;
 
     while (!this.stopped && !signal.aborted) {
+      const isReconnect = !firstAttempt;
       this.setState(firstAttempt ? "connecting" : "reconnecting");
+
+      // On reconnect, drain missed unread messages via catch-up hook (if configured)
+      // and advance lastEventId strictly after full catch-up completes.
+      let catchUpSucceeded = false;
+      if (isReconnect && this.lastEventId && this.onReconnectCatchUp) {
+        const cursorBefore = this.lastEventId;
+        try {
+          const caughtUp = await this.onReconnectCatchUp(cursorBefore);
+          if (this.stopped || signal.aborted) break;
+          if (Array.isArray(caughtUp)) {
+            const missed = caughtUp
+              .filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id > cursorBefore)
+              .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+            let highestId = cursorBefore;
+            for (const msg of missed) {
+              this.deliverRecord(msg, msg.id);
+              if (msg.id > highestId) highestId = msg.id;
+            }
+            this.lastEventId = highestId;
+            catchUpSucceeded = true;
+          } else if (typeof caughtUp === "string" && caughtUp.trim()) {
+            if (caughtUp.trim() > cursorBefore) {
+              this.lastEventId = caughtUp.trim();
+            }
+            catchUpSucceeded = true;
+          } else {
+            catchUpSucceeded = true;
+          }
+        } catch {
+          // Keep cursorBefore intact so missed messages can be retried on next attempt.
+        }
+      }
+
       const url = this.buildStreamUrl();
       this.lastStreamUrl = url;
 
@@ -259,6 +327,14 @@ export class TreeDBPushBridge {
         headers["Last-Event-ID"] = this.lastEventId;
       }
 
+      const secErr = validateCredentialTransportSecurity(url, headers);
+      if (secErr) {
+        this.lastError = secErr;
+        this.stopped = true;
+        this.setState("stopped");
+        return;
+      }
+
       let connectedThisAttempt = false;
       try {
         const resp = await fetch(url, {
@@ -268,6 +344,7 @@ export class TreeDBPushBridge {
         });
 
         if (!resp.ok || !resp.body) {
+          await resp.body?.cancel().catch(() => {});
           throw new Error(`SSE HTTP ${resp.status}`);
         }
 
@@ -276,7 +353,7 @@ export class TreeDBPushBridge {
         this.lastError = undefined;
         this.setState("connected");
 
-        await this.consumeStream(resp.body, signal);
+        await this.consumeStream(resp.body, signal, isReconnect, catchUpSucceeded);
       } catch (err) {
         if (this.stopped || signal.aborted) break;
         this.lastError = err instanceof Error ? err.message : String(err);
@@ -297,6 +374,8 @@ export class TreeDBPushBridge {
   private async consumeStream(
     body: ReadableStream<Uint8Array>,
     signal: AbortSignal,
+    isReconnect: boolean,
+    catchUpSucceeded: boolean,
   ): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
@@ -304,6 +383,9 @@ export class TreeDBPushBridge {
     let eventType = "";
     let eventId = "";
     const dataLines: string[] = [];
+    const preReconnectCursor = this.lastEventId;
+    let reconnectMsgCount = 0;
+    let replayGapDetected = false;
 
     const dispatch = () => {
       if (dataLines.length === 0) {
@@ -343,26 +425,21 @@ export class TreeDBPushBridge {
       if (!msg || typeof msg !== "object") return;
 
       const effectiveId = (id || msg.id || "").trim();
-      if (effectiveId) {
-        this.lastEventId = effectiveId;
-        if (!this.rememberSeen(effectiveId)) {
-          return;
+      if (isReconnect && !catchUpSucceeded && preReconnectCursor) {
+        reconnectMsgCount += 1;
+        // The server's built-in SSE replay caps at 50 newest unread messages. Without a full
+        // inbox catch-up, hitting that cap indicates older missed messages may have been skipped;
+        // hold lastEventId at preReconnectCursor rather than advancing past a potential gap.
+        if (reconnectMsgCount >= SERVER_SSE_REPLAY_CAP) {
+          replayGapDetected = true;
+          this.lastEventId = preReconnectCursor;
         }
       }
-
-      // Skip self-echo: sender is us, and it is not explicitly addressed to us.
-      const fromLower = (msg.from_agent_id || "").trim().toLowerCase();
-      const toLower = (msg.to_agent_id || "").trim().toLowerCase();
-      const selfLower = this.agentId.trim().toLowerCase();
-      if (fromLower && fromLower === selfLower && toLower !== selfLower) {
-        return;
+      if (effectiveId && !replayGapDetected) {
+        this.lastEventId = effectiveId;
       }
 
-      this.receivedCount += 1;
-      const deliverAs = classifyPushDelivery(msg);
-      const formatted = formatPushMessage(msg, deliverAs);
-      this.onMessage(msg, formatted, deliverAs);
-      this.onStateChange?.(this.getStatus());
+      this.deliverRecord(msg, effectiveId);
     };
 
     try {

@@ -41,5 +41,5 @@ When invoking `mcp__treedb__*` tools from Pi's `codemode` sandbox, scripts run i
 ```js
 const r = await tools.mcp__treedb__find_symbol({ names: ["Open", "Close"], defs_only: true });
 const data = JSON.parse(r.content[0].text);
-return data.symbols?.map((s) => `${s.path}:${s.start_line} ${s.qualified_name}`);
+return data.hits?.map((s) => `${s.path}:${s.start_line} ${s.qualified_name}`);
 ```

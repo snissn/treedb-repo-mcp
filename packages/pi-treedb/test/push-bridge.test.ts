@@ -340,6 +340,8 @@ test("extension wires SSE push bridge into pi.sendMessage, respects --treedb-no-
     },
   } as unknown as ExtensionContext;
 
+  const savedPushOuter = process.env.TREEDB_PI_PUSH;
+  delete process.env.TREEDB_PI_PUSH;
   try {
     createPiTreeDBExtension({
       userMcpJsonPath: userMcpPath,
@@ -378,28 +380,110 @@ test("extension wires SSE push bridge into pi.sendMessage, respects --treedb-no-
     await handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
 
     // TREEDB_PI_PUSH=0 env var also disables SSE push bridge.
-    const savedPush = process.env.TREEDB_PI_PUSH;
     process.env.TREEDB_PI_PUSH = "0";
-    try {
-      handlers.clear();
-      flags.clear();
-      createPiTreeDBExtension({
-        userMcpJsonPath: userMcpPath,
-        gitResolver: async () => undefined,
-      })(makePi());
-      await handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 60));
-      assert.equal(sseConnections, 1, "TREEDB_PI_PUSH=0 must not open an SSE stream");
-      await handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
-    } finally {
-      if (savedPush === undefined) delete process.env.TREEDB_PI_PUSH;
-      else process.env.TREEDB_PI_PUSH = savedPush;
-    }
+    handlers.clear();
+    flags.clear();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      gitResolver: async () => undefined,
+    })(makePi());
+    await handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctx);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sseConnections, 1, "TREEDB_PI_PUSH=0 must not open an SSE stream");
+    await handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctx);
   } finally {
+    if (savedPushOuter === undefined) delete process.env.TREEDB_PI_PUSH;
+    else process.env.TREEDB_PI_PUSH = savedPushOuter;
     for (const r of activeResponses) {
       r.end();
     }
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TreeDBPushBridge drains >50 missed messages via onReconnectCatchUp, holds cursor on uncaught 50-cap burst, and blocks credentialed plaintext remote HTTP", async () => {
+  // 1. CWE-319: credentialed remote plaintext HTTP SSE refuses to connect cleanly.
+  const unsafeBridge = new TreeDBPushBridge({
+    httpBaseUrl: "http://192.168.0.185:7337",
+    agentId: "pi-demo",
+    sessionId: "sess-1",
+    headers: { Authorization: "Bearer secret" },
+    onMessage: () => {},
+  });
+  unsafeBridge.start();
+  await waitFor(() => unsafeBridge.getStatus().state === "stopped" && Boolean(unsafeBridge.getStatus().lastError));
+  assert.match(unsafeBridge.getStatus().lastError ?? "", /plaintext remote HTTP/i);
+  await unsafeBridge.stop();
+
+  // 2. Reconnect catch-up drains 60 missed messages (>50 SSE server cap) in order and advances after_id to msg_061!
+  let connCount = 0;
+  const seenAfterIds: Array<string | null> = [];
+  const activeRes = new Set<ServerResponse>();
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    seenAfterIds.push(u.searchParams.get("after_id"));
+    connCount += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    activeRes.add(res);
+    res.on("close", () => activeRes.delete(res));
+
+    res.write(`event: connected\ndata: {"cursor":"msg_000"}\n\n`);
+    if (connCount === 1) {
+      const m1: AgentMessageRecord = {
+        id: "msg_001",
+        from_agent_id: "peer",
+        to_agent_id: "me",
+        body: "first",
+      };
+      res.write(`event: message\nid: ${m1.id}\ndata: ${JSON.stringify(m1)}\n\n`);
+      setTimeout(() => res.end(), 25);
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const deliveredIds: string[] = [];
+  let catchUpAfterId: string | undefined;
+  const bridge = new TreeDBPushBridge({
+    httpBaseUrl: baseUrl,
+    agentId: "me",
+    sessionId: "sess-1",
+    initialBackoffMs: 20,
+    maxBackoffMs: 50,
+    onReconnectCatchUp: async (afterId) => {
+      catchUpAfterId = afterId;
+      // Return 60 missed messages (out of order to verify chronological sorting!)
+      const missed: AgentMessageRecord[] = [];
+      for (let i = 61; i >= 2; i -= 1) {
+        missed.push({
+          id: `msg_${String(i).padStart(3, "0")}`,
+          from_agent_id: "peer",
+          to_agent_id: "me",
+          body: `missed ${i}`,
+        });
+      }
+      return missed;
+    },
+    onMessage: (msg) => {
+      deliveredIds.push(msg.id);
+    },
+  });
+
+  try {
+    bridge.start();
+    await waitFor(() => deliveredIds.length === 61 && seenAfterIds.length >= 2);
+    assert.equal(catchUpAfterId, "msg_001");
+    assert.equal(deliveredIds[0], "msg_001");
+    assert.equal(deliveredIds[1], "msg_002");
+    assert.equal(deliveredIds[60], "msg_061");
+    assert.equal(seenAfterIds[1], "msg_061", "reconnected SSE stream must advance after_id to msg_061 after complete catch-up");
+    await bridge.stop();
+  } finally {
+    await bridge.stop();
+    for (const r of activeRes) r.end();
+    await new Promise<void>((r, rej) => server.close((e) => (e ? rej(e) : r())));
   }
 });

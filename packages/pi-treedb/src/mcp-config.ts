@@ -8,6 +8,7 @@ import {
   expandHomePath,
   resolveBinaryPath,
   resolveEnvTemplate,
+  validateCredentialTransportSecurity,
   type TransportConfig,
 } from "./client.js";
 
@@ -104,6 +105,57 @@ function readMcpJsonEntry(filePath: string, serverName: string): RawMcpServerEnt
   }
 }
 
+function isPlainStringRecord(value: unknown): value is Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.values(value as Record<string, unknown>).every((v) => typeof v === "string");
+}
+
+function validateMcpEntryShape(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return "entry must be a JSON object";
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.command !== undefined && (typeof obj.command !== "string" || obj.command.trim() === "")) {
+    return "command must be a non-empty string";
+  }
+  if (obj.url !== undefined) {
+    if (typeof obj.url !== "string" || obj.url.trim() === "") {
+      return "url must be a non-empty string";
+    }
+    try {
+      const parsed = new URL(obj.url.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "url must use http:// or https://";
+      }
+    } catch {
+      return "url must be a valid URL";
+    }
+  }
+  if (obj.type !== undefined) {
+    if (obj.type !== "stdio" && obj.type !== "http" && obj.type !== "streamable-http") {
+      return `unsupported type ${String(obj.type)}`;
+    }
+  }
+  if (obj.args !== undefined) {
+    if (!Array.isArray(obj.args) || !obj.args.every((a) => typeof a === "string")) {
+      return "args must be an array of strings";
+    }
+  }
+  if (obj.headers !== undefined && !isPlainStringRecord(obj.headers)) {
+    return "headers must be an object of string values";
+  }
+  if (obj.env !== undefined && !isPlainStringRecord(obj.env)) {
+    return "env must be an object of string values";
+  }
+  if (obj.cwd !== undefined && typeof obj.cwd !== "string") {
+    return "cwd must be a string";
+  }
+  if (obj.enabled !== undefined && typeof obj.enabled !== "boolean") {
+    return "enabled must be a boolean";
+  }
+  return undefined;
+}
+
 function mergeMcpEntries(
   userEntry?: RawMcpServerEntry,
   projectEntry?: RawMcpServerEntry,
@@ -144,9 +196,10 @@ function normalizeUrlForCompare(raw: string): string {
   try {
     const parsed = new URL(raw.trim());
     const pathname = parsed.pathname.replace(/\/+$/, "");
-    return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`.toLowerCase();
+    // Lowercase scheme and host only; preserve path and query case.
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
   } catch {
-    return raw.trim().replace(/\/+$/, "").toLowerCase();
+    return raw.trim().replace(/\/+$/, "");
   }
 }
 
@@ -289,6 +342,21 @@ function entryToTransport(
     if (authCheck.apiKeyOverride && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
       headers.Authorization = `Bearer ${authCheck.apiKeyOverride}`;
     }
+    const transportSecErr = validateCredentialTransportSecurity(
+      httpUrl,
+      headers,
+      Boolean(authCheck.apiKeyOverride),
+    );
+    if (transportSecErr) {
+      return {
+        transport: {
+          mode: "http",
+          httpUrl,
+        },
+        httpBaseUrl: undefined,
+        unsupportedAuthReason: `@snissn/pi-treedb: ${transportSecErr}`,
+      };
+    }
     return {
       transport: {
         mode: "http",
@@ -357,20 +425,27 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
     ? readMcpJsonEntry(projectPath, TREEDB_SERVER_NAME)
     : undefined;
 
-  // Match Pi's project-scope security rule: reject project-level MCP entries
-  // containing auth/oauth/authProvider/oauthClient so a project cannot direct
-  // stored credentials or TREEDB_API_KEY to an arbitrary project URL.
+  // Validate project-level MCP entry shape and Pi's project-scope security rule
+  // before letting a project entry override a valid user-level configuration.
   let projectEntry = rawProjectEntry;
   let projectRejectionWarning: string | undefined;
   if (rawProjectEntry) {
-    const rejectedFields = getProjectRejectedAuthFields(rawProjectEntry);
-    if (rejectedFields.length > 0) {
+    const shapeErr = validateMcpEntryShape(rawProjectEntry);
+    if (shapeErr) {
       projectEntry = undefined;
       projectRejectionWarning =
-        `@snissn/pi-treedb: rejected project ${projectPath} "treedb" entry containing disallowed project-scope auth field(s) (${rejectedFields.join(", ")}); ` +
-        (userEntry
-          ? `retaining user-level ${userPath} configuration.`
-          : `ignoring project entry (configure HTTP auth in user-level mcp.json instead).`);
+        `@snissn/pi-treedb: ignored invalid project ${projectPath} "treedb" entry (${shapeErr}); ` +
+        (userEntry ? `retaining user-level ${userPath} configuration.` : `ignoring project entry.`);
+    } else {
+      const rejectedFields = getProjectRejectedAuthFields(rawProjectEntry);
+      if (rejectedFields.length > 0) {
+        projectEntry = undefined;
+        projectRejectionWarning =
+          `@snissn/pi-treedb: rejected project ${projectPath} "treedb" entry containing disallowed project-scope auth field(s) (${rejectedFields.join(", ")}); ` +
+          (userEntry
+            ? `retaining user-level ${userPath} configuration.`
+            : `ignoring project entry (configure HTTP auth in user-level mcp.json instead).`);
+      }
     }
   }
 
@@ -458,6 +533,22 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
 
   if (effectiveUrl) {
     const apiKey = env.TREEDB_API_KEY?.trim();
+    const transportSecErr = validateCredentialTransportSecurity(effectiveUrl, undefined, Boolean(apiKey));
+    if (transportSecErr) {
+      return {
+        source: flagUrl ? "flag-url" : "env-url",
+        configuredInFile: false,
+        shouldRegister: false,
+        enabled: true,
+        transport: {
+          mode: "http",
+          httpUrl: effectiveUrl,
+        },
+        httpBaseUrl: undefined,
+        unsupportedAuthReason: `@snissn/pi-treedb: ${transportSecErr}`,
+        projectRejectionWarning,
+      };
+    }
     const serverConfig: McpServerConfig = {
       url: effectiveUrl,
       ...(apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
@@ -485,11 +576,16 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
     opts.flagConfig?.trim() ||
     env.TREEDB_MCP_CONFIG?.trim() ||
     (existsSync(defaultRegistryPath()) ? defaultRegistryPath() : undefined);
-  const explicitBin = opts.flagBin?.trim() || env.TREEDB_MCP_BIN?.trim();
+  const explicitFlagBin = opts.flagBin?.trim();
   const repoDir = opts.repoRoot || opts.cwd;
 
-  const resolvedBin = resolveBinaryPath(explicitBin, opts.cwd, env);
-  const command = resolvedBin ?? (explicitBin ? expandHomePath(explicitBin) : "treedb-repo-mcp");
+  // Keep explicit --treedb-bin CLI flag authoritative; allow unusable TREEDB_MCP_BIN
+  // env var to fall through to PATH and ~/.local/bin/treedb-repo-mcp during auto-discovery.
+  const resolvedBin = explicitFlagBin
+    ? resolveBinaryPath(explicitFlagBin, opts.cwd, env)
+    : resolveBinaryPath(undefined, opts.cwd, env);
+  const command =
+    resolvedBin ?? (explicitFlagBin ? expandHomePath(explicitFlagBin) : "treedb-repo-mcp");
   const args = configPath
     ? ["mcp", "--config", expandHomePath(configPath)]
     : ["mcp", "--repo", repoDir];
@@ -509,7 +605,7 @@ export function discoverMcpConfig(opts: DiscoverMcpConfigOptions): DiscoveredMcp
     enabled: true,
     transport: {
       mode: "stdio",
-      binaryPath: resolvedBin ?? (explicitBin ? expandHomePath(explicitBin) : undefined),
+      binaryPath: resolvedBin ?? (explicitFlagBin ? expandHomePath(explicitFlagBin) : undefined),
       configPath: configPath ? expandHomePath(configPath) : undefined,
       repoDir,
     },

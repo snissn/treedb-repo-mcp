@@ -137,20 +137,24 @@ function extractStdioRepoDir(cfg: TransportConfig | undefined): string | undefin
   }
   if (!Array.isArray(cfg.extraArgs)) return undefined;
   const baseCwd = cfg.cwd ? expandHomePath(cfg.cwd) : process.cwd();
+  // Scan the full args list so the LAST --repo/--dir flag wins (matching Go flag.StringVar).
+  let lastRepoDir: string | undefined;
   for (let i = 0; i < cfg.extraArgs.length; i += 1) {
     const arg = cfg.extraArgs[i]!;
     if (arg === "--repo" || arg === "-repo" || arg === "--dir" || arg === "-dir") {
       const next = cfg.extraArgs[i + 1];
       if (next && !next.startsWith("-")) {
-        return resolve(baseCwd, expandHomePath(next));
+        lastRepoDir = resolve(baseCwd, expandHomePath(next));
+        i += 1;
       }
+      continue;
     }
     const eqMatch = arg.match(/^--?(?:repo|dir)=(.+)$/);
     if (eqMatch?.[1]) {
-      return resolve(baseCwd, expandHomePath(eqMatch[1]));
+      lastRepoDir = resolve(baseCwd, expandHomePath(eqMatch[1]));
     }
   }
-  return undefined;
+  return lastRepoDir;
 }
 
 function fallbackStdioTargetInfo(
@@ -224,18 +228,19 @@ function isTargetingWorkspaceRepo(
 ): boolean {
   if (!targetInfo.workspaceMatched) return false;
 
+  // Match server selector precedence: evaluate `repo` before `repos`.
+  const explicitRepo = typeof callArgs.repo === "string" ? callArgs.repo.trim() : "";
+  if (explicitRepo !== "") {
+    if (!targetInfo.matchedRepoName) return false;
+    return explicitRepo.toLowerCase() === targetInfo.matchedRepoName.toLowerCase();
+  }
+
   const explicitRepos = Array.isArray(callArgs.repos)
     ? callArgs.repos.map((r) => String(r).trim()).filter(Boolean)
     : [];
   if (explicitRepos.length > 0) {
     if (explicitRepos.length !== 1 || !targetInfo.matchedRepoName) return false;
     return explicitRepos[0]!.toLowerCase() === targetInfo.matchedRepoName.toLowerCase();
-  }
-
-  const explicitRepo = typeof callArgs.repo === "string" ? callArgs.repo.trim() : "";
-  if (explicitRepo !== "") {
-    if (!targetInfo.matchedRepoName) return false;
-    return explicitRepo.toLowerCase() === targetInfo.matchedRepoName.toLowerCase();
   }
 
   // No explicit repo/repos selector: only targets workspace if single-repo mode.
@@ -444,9 +449,18 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     let warnedAuthKey: string | undefined;
     let warnedProjectRejectKey: string | undefined;
 
+    let mountedReposGeneration = 0;
     let mountedReposLoaded = false;
     let mountedRepos: MountedRepoEntry[] = [];
     let mountedReposInFlight: Promise<void> | undefined;
+    let presenceQueue: Promise<void> = Promise.resolve();
+
+    const resetMountedReposCache = (): void => {
+      mountedReposGeneration += 1;
+      mountedReposLoaded = false;
+      mountedRepos = [];
+      mountedReposInFlight = undefined;
+    };
 
     let activeSessionId = `pi-${process.pid}`;
     let activeAgentId = process.env.TREEDB_AGENT_ID?.trim() || `pi-workspace-${process.pid}`;
@@ -604,9 +618,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         }
         managedClient = new TreeDBClient(cfg);
         resolvedConfigKey = key;
-        mountedReposLoaded = false;
-        mountedRepos = [];
-        mountedReposInFlight = undefined;
+        resetMountedReposCache();
       }
       return managedClient;
     };
@@ -623,10 +635,16 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       if (!mountedReposLoaded) {
         if (!mountedReposInFlight) {
           const reqClient = client;
+          const reqGeneration = mountedReposGeneration;
           const req = reqClient
             .callTool("list_repos", {}, signal)
             .then((res) => {
-              if ((opts.client ?? managedClient) !== reqClient) return;
+              if (
+                (opts.client ?? managedClient) !== reqClient ||
+                mountedReposGeneration !== reqGeneration
+              ) {
+                return;
+              }
               if (!res.isError && res.parsed && Array.isArray(res.parsed.repos)) {
                 mountedRepos = res.parsed.repos as MountedRepoEntry[];
                 mountedReposLoaded = true;
@@ -685,34 +703,42 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       return { multiRepo, workspaceMatched: false };
     };
 
-    const emitTurnPresence = async (
+    const emitTurnPresence = (
       client: TreeDBClient | undefined,
       status: "online" | "working" | "idle" | "offline",
       repo?: string,
       branch?: string,
       _modelLabel?: string,
     ): Promise<void> => {
-      if (!client || !isAutoPresence()) return;
-      try {
-        // Omit `summary` from routine presence heartbeats so TouchPresence preserves
-        // any task-specific summary recorded via `register_turn`.
-        await client.callTool(
-          "agent_activity",
-          {
-            agent_id: activeAgentId,
-            session_id: activeSessionId,
-            host: piHost,
-            client: "pi",
-            heartbeat: true,
-            status,
-            ...(repo ? { repo } : {}),
-            ...(branch ? { branch } : {}),
-          },
-          AbortSignal.timeout(1500),
-        );
-      } catch {
-        // Presence updates are best-effort and must never fail an agent turn.
-      }
+      if (!client || !isAutoPresence()) return Promise.resolve();
+      const agentId = activeAgentId;
+      const sessionId = activeSessionId;
+      const run = async (): Promise<void> => {
+        try {
+          // Omit `summary` from routine presence heartbeats so TouchPresence preserves
+          // any task-specific summary recorded via `register_turn`.
+          await client.callTool(
+            "agent_activity",
+            {
+              agent_id: agentId,
+              session_id: sessionId,
+              host: piHost,
+              client: "pi",
+              heartbeat: true,
+              status,
+              ...(repo ? { repo } : {}),
+              ...(branch ? { branch } : {}),
+            },
+            AbortSignal.timeout(1500),
+          );
+        } catch {
+          // Presence updates are best-effort and must never fail an agent turn.
+        }
+      };
+      // Serialize lifecycle heartbeats so an earlier online/working request can never
+      // commit after a later idle/offline heartbeat.
+      presenceQueue = presenceQueue.then(run, run);
+      return presenceQueue;
     };
 
     const formatUiStatusText = (pushStatus?: PushBridgeStatus): string => {
@@ -744,15 +770,41 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       await bridge.stop();
     };
 
-    const startPushBridge = (ctx: ExtensionContext, httpBaseUrl: string, headers?: Record<string, string>): void => {
+    const startPushBridge = (
+      ctx: ExtensionContext,
+      httpBaseUrl: string,
+      headers?: Record<string, string>,
+      catchUpClient?: TreeDBClient,
+    ): void => {
+      const capturedAgentId = activeAgentId;
+      const capturedSessionId = activeSessionId;
       const bridge = new TreeDBPushBridge({
         httpBaseUrl,
-        agentId: activeAgentId,
-        sessionId: activeSessionId,
+        agentId: capturedAgentId,
+        sessionId: capturedSessionId,
         host: piHost,
         headers,
         initialBackoffMs: opts.pushInitialBackoffMs,
         maxBackoffMs: opts.pushMaxBackoffMs,
+        onReconnectCatchUp: catchUpClient
+          ? async () => {
+              const res = await catchUpClient.callTool(
+                "agent_message",
+                {
+                  action: "inbox",
+                  agent_id: capturedAgentId,
+                  session_id: capturedSessionId,
+                  unread_only: true,
+                  limit: 200,
+                },
+                AbortSignal.timeout(5000),
+              );
+              if (res.isError || !res.parsed || !Array.isArray(res.parsed.messages)) {
+                return undefined;
+              }
+              return res.parsed.messages as AgentMessageRecord[];
+            }
+          : undefined,
         onMessage: (msg, formatted, deliverAs) => {
           pi.sendMessage?.(
             {
@@ -792,6 +844,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       if (event.reason && event.reason !== "startup") {
         memoryCache.invalidate();
       }
+      resetMountedReposCache();
       cachedSessionTag = undefined;
       await stopPushBridge();
 
@@ -870,7 +923,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           : opts.client?.getTransportConfig().headers;
 
       if (isPushEnabled() && discovered.enabled !== false && httpBaseUrl) {
-        startPushBridge(ctx, httpBaseUrl, httpHeaders);
+        startPushBridge(ctx, httpBaseUrl, httpHeaders, client);
       }
       updateUiStatus(ctx);
     });
@@ -1020,8 +1073,11 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             }
             const effectiveArgs: Record<string, unknown> = {
               ...(subArgs ?? {}),
-              ...(!hasSubSelector && hasNonEmptyString(input.repo) ? { repo: input.repo } : {}),
-              ...(!hasSubSelector && hasNonEmptyArray(input.repos) ? { repos: input.repos } : {}),
+              ...(!hasSubSelector && hasNonEmptyString(input.repo)
+                ? { repo: input.repo }
+                : !hasSubSelector && hasNonEmptyArray(input.repos)
+                  ? { repos: input.repos }
+                  : {}),
             };
             if (
               isTargetingWorkspaceRepo(effectiveArgs, targetInfo) &&
@@ -1089,6 +1145,16 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             !hasNonEmptyString(input.agent_id)
           ) {
             input.from_agent_id = activeAgentId;
+          }
+        } else if (action === "ack") {
+          if (!hasNonEmptyString(input.agent_id)) {
+            if (hasNonEmptyString(input.to_agent_id)) {
+              input.agent_id = String(input.to_agent_id).trim();
+            } else if (hasNonEmptyString(input.to)) {
+              input.agent_id = String(input.to).trim();
+            } else {
+              input.agent_id = activeAgentId;
+            }
           }
         } else if (
           !hasNonEmptyString(input.agent_id) &&
@@ -1291,17 +1357,27 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
 
     pi.on("session_shutdown", async (_event, ctx) => {
       await stopPushBridge();
+      resetMountedReposCache();
       const uiTarget = ctx ?? lastUiContext;
       if (uiTarget?.hasUI) {
         uiTarget.ui.setStatus?.("treedb", undefined);
       }
-      await emitTurnPresence(
+      const offlineDone = emitTurnPresence(
         lastPresenceClient,
         "offline",
         lastPresenceRepo,
         lastPresenceBranch,
         formatModelLabel(ctx) ?? lastPresenceModel,
       );
+      let drainTimer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        offlineDone,
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(resolve, 2000);
+          drainTimer.unref?.();
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
       if (managedClient && managedClient !== opts.client) {
         await managedClient.close();
         managedClient = undefined;
@@ -1462,9 +1538,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       description: "Refresh cached TreeDB project memories and mounted repository metadata on the next turn",
       handler: async (_args, ctx) => {
         memoryCache.invalidate();
-        mountedReposLoaded = false;
-        mountedRepos = [];
-        mountedReposInFlight = undefined;
+        resetMountedReposCache();
         emitOutput(
           ctx,
           "TreeDB memory & repo cache cleared; active memories will reload via memory_pack on the next turn.",
@@ -1479,10 +1553,13 @@ export default createPiTreeDBExtension();
 export {
   TreeDBClient,
   deriveHttpBaseUrl,
+  hasCredentialHeaders,
   interpolateEnvString,
+  isLoopbackHost,
   resolveBinaryPath,
   resolveEnvTemplate,
   resolveTransportConfig,
+  validateCredentialTransportSecurity,
 } from "./client.js";
 export { parseGitHubSlug, resolveGitContext } from "./git.js";
 export {

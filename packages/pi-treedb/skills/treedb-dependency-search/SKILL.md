@@ -12,7 +12,7 @@ Use `treedb-repo-mcp resolve` whenever you need to inspect the exact implementat
 
 1. **Inspect pinned lockfile dependencies (read-only, zero network):**
    ```sh
-   treedb-repo-mcp resolve --dir . --package <pkg>
+   treedb-repo-mcp resolve --dir . --package <pkg> --no-registry
    ```
    - Supported ecosystems & lockfiles:
      - **Go:** `go.mod` (direct/indirect `require`, `replace`, `+incompatible`, pseudo-versions, submodules)
