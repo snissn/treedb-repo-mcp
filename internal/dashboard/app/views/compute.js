@@ -98,6 +98,7 @@ function createViewState() {
     search: '',
     lastAppliedParamStatus: '',
     highlightReleaseAllStale: false,
+    pendingStaleScroll: false,
     showRegisterHostForm: false,
     showClaimLeaseForm: false,
     pendingConfirm: null, // { kind, key, extra? }
@@ -159,6 +160,7 @@ function applyDeepLinkParams(ctx) {
     st.leaseStatus = paramStatus;
     if (paramStatus === 'stale') {
       st.highlightReleaseAllStale = true;
+      st.pendingStaleScroll = true;
     }
     return true;
   }
@@ -177,6 +179,7 @@ function collectPendingOffers(computeSnap) {
       if (String(l?.state || '').toLowerCase() === 'pending_ack') {
         offers.push({
           isOffer: true,
+          state: 'pending_ack',
           lease_id: l.lease_id,
           waiter_id: l.pending_waiter_id || l.lease_id,
           agent_id: l.holder_agent_id,
@@ -454,8 +457,11 @@ function renderHostCard(ctx, hs) {
   ];
 
   if (isConfirmingRemove) {
+    const removePrompt = activeLeases.length > 0
+      ? `Remove with ${activeLeases.length} active?`
+      : `Remove ${hostID}?`;
     hostActions.push(
-      el('span', { class: 'confirm-label' }, `Remove with ${activeLeases.length} active?`),
+      el('span', { class: 'confirm-label' }, removePrompt),
       el('button', {
         type: 'button',
         class: 'btn btn-sm btn-danger',
@@ -487,20 +493,9 @@ function renderHostCard(ctx, hs) {
         type: 'button',
         class: 'btn btn-sm btn-danger',
         dataset: { action: 'remove-host', hostId: hostID },
-        onClick: async () => {
-          if (activeLeases.length > 0) {
-            st.pendingConfirm = { kind: 'remove-host', key: confirmHostKey };
-            renderAll(ctx);
-            return;
-          }
-          try {
-            await ctx.api.post('/api/compute/hosts/remove', { host_id: hostID });
-            ctx.ui.emitToast?.(`Removed host ${hostID}`, 'ok');
-            await refresh(ctx);
-            ctx.ui.refreshOverview?.();
-          } catch (err) {
-            ctx.ui.emitToast?.(err?.message || `Failed to remove ${hostID}`, 'danger');
-          }
+        onClick: () => {
+          st.pendingConfirm = { kind: 'remove-host', key: confirmHostKey };
+          renderAll(ctx);
         },
       }, 'Remove'),
     );
@@ -686,29 +681,87 @@ function renderWaitlistPanel(ctx, needle) {
   } else {
     const rows = visible.map((item) => {
       const repoTask = [item.repo, item.task_ref].filter(Boolean).join(' · ') || '—';
-      const isOffer = Boolean(item.isOffer);
+      const isOffer = Boolean(item.isOffer || String(item.state || '').toLowerCase() === 'pending_ack');
       const posLabel = isOffer ? 'OFFER' : `#${item.queue_position}`;
       const waitLabel = isOffer
         ? `pending_ack · ${fmtSec(item.ack_in_sec)} left`
         : `waiting ${fmtSec(waitDurationSec(item.created_at))}`;
 
-      const cancelBtn = item.waiter_id
-        ? el('button', {
-            type: 'button',
-            class: 'btn btn-sm btn-ghost',
-            dataset: { action: 'cancel-waiter', waiterId: item.waiter_id },
-            onClick: async () => {
-              try {
-                await ctx.api.post('/api/compute/waitlist/cancel', { waiter_id: item.waiter_id });
-                ctx.ui.emitToast?.(`Cancelled waitlist entry ${item.waiter_id}`, 'ok');
-                await refresh(ctx);
-                ctx.ui.refreshOverview?.();
-              } catch (err) {
-                ctx.ui.emitToast?.(err?.message || 'Failed to cancel waiter', 'danger');
-              }
-            },
-          }, 'Cancel')
-        : null;
+      let actionNode;
+      if (isOffer) {
+        const offerLeaseID = item.lease_id || '';
+        const confirmOfferKey = `release-offer:${offerLeaseID}`;
+        const isConfirmingOffer = Boolean(offerLeaseID)
+          && st.pendingConfirm?.kind === 'release-offer'
+          && st.pendingConfirm?.key === confirmOfferKey;
+
+        if (!offerLeaseID) {
+          actionNode = el('div', { class: 'waitlist-actions' });
+        } else if (isConfirmingOffer) {
+          actionNode = el('div', { class: 'waitlist-actions inline-confirm' },
+            el('span', { class: 'confirm-label' }, `Release offer ${offerLeaseID}?`),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              dataset: { action: 'confirm-release-offer', leaseId: offerLeaseID },
+              onClick: async () => {
+                try {
+                  await ctx.api.post('/api/compute/leases/release', {
+                    lease_id: offerLeaseID,
+                    agent_id: 'owner',
+                    force: true,
+                  });
+                  st.pendingConfirm = null;
+                  ctx.ui.emitToast?.(`Released pending_ack offer ${offerLeaseID}`, 'ok');
+                  await refresh(ctx);
+                  ctx.ui.refreshOverview?.();
+                } catch (err) {
+                  ctx.ui.emitToast?.(err?.message || 'Failed to release offer', 'danger');
+                }
+              },
+            }, 'Confirm'),
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-ghost',
+              onClick: () => {
+                st.pendingConfirm = null;
+                renderAll(ctx);
+              },
+            }, 'Cancel'),
+          );
+        } else {
+          actionNode = el('div', { class: 'waitlist-actions' },
+            el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-ghost',
+              dataset: { action: 'release-offer', leaseId: offerLeaseID },
+              onClick: () => {
+                st.pendingConfirm = { kind: 'release-offer', key: confirmOfferKey };
+                renderAll(ctx);
+              },
+            }, 'Release Offer'),
+          );
+        }
+      } else {
+        const cancelBtn = item.waiter_id
+          ? el('button', {
+              type: 'button',
+              class: 'btn btn-sm btn-ghost',
+              dataset: { action: 'cancel-waiter', waiterId: item.waiter_id },
+              onClick: async () => {
+                try {
+                  await ctx.api.post('/api/compute/waitlist/cancel', { waiter_id: item.waiter_id });
+                  ctx.ui.emitToast?.(`Cancelled waitlist entry ${item.waiter_id}`, 'ok');
+                  await refresh(ctx);
+                  ctx.ui.refreshOverview?.();
+                } catch (err) {
+                  ctx.ui.emitToast?.(err?.message || 'Failed to cancel waiter', 'danger');
+                }
+              },
+            }, 'Cancel')
+          : null;
+        actionNode = el('div', { class: 'waitlist-actions' }, cancelBtn);
+      }
 
       return el('div', {
         class: `waitlist-row${isOffer ? ' waitlist-row-offer' : ''}`,
@@ -724,7 +777,7 @@ function renderWaitlistPanel(ctx, needle) {
         ),
         el('span', { class: 'waitlist-task muted', title: repoTask }, repoTask),
         el('span', { class: `badge tabular ${isOffer ? 'badge-info' : ''}` }, waitLabel),
-        el('div', { class: 'waitlist-actions' }, cancelBtn),
+        actionNode,
       );
     });
     clearAndAppend(st.els.waitlistBody, el('div', { class: 'waitlist-list' }, rows));
@@ -807,18 +860,19 @@ async function runReleaseAllStale(ctx) {
   renderAll(ctx);
 
   try {
-    let staleLeases = [];
-    const loaded = Array.isArray(st.leasesData?.leases) ? st.leasesData.leases : [];
-    const currentStatus = st.leaseStatus || 'open';
-    if (currentStatus === 'stale' || currentStatus === 'open' || currentStatus === 'all') {
-      staleLeases = loaded.filter((l) => String(l.state || '').toLowerCase() === 'stale' || Boolean(l.is_stale));
-    } else {
-      const sp = new URLSearchParams({ status: 'stale', limit: '200' });
-      const effRepo = (st.leaseRepo || ctx.state?.repo || '').trim();
-      if (effRepo) sp.set('repo', effRepo);
-      const res = await ctx.api.get('/api/leases?' + sp.toString());
-      staleLeases = Array.isArray(res?.leases) ? res.leases : [];
-    }
+    const sp = new URLSearchParams({ status: 'stale', limit: '500' });
+    const effRepo = (st.leaseRepo || ctx.state?.repo || '').trim();
+    if (effRepo) sp.set('repo', effRepo);
+    const effHolder = (st.leaseHolder || '').trim();
+    if (effHolder) sp.set('agent_id', effHolder);
+    const res = await ctx.api.get('/api/leases?' + sp.toString());
+    const fetched = Array.isArray(res?.leases) ? res.leases : [];
+    const staleLeases = fetched.filter((l) => {
+      const isStale = String(l.state || '').toLowerCase() === 'stale' || Boolean(l.is_stale);
+      if (!isStale) return false;
+      if (effHolder && String(l.holder_agent_id || '').trim() !== effHolder) return false;
+      return true;
+    });
 
     const total = staleLeases.length;
     let released = 0;
@@ -1392,8 +1446,7 @@ async function refresh(ctx, signal) {
   if (!st.mounted) return;
   st.ctx = ctx;
   st.search = String(ctx?.state?.search || '');
-  const deepLinkedStale = applyDeepLinkParams(ctx) && st.leaseStatus === 'stale';
-  const shouldScrollStale = deepLinkedStale || (ctx?.state?.params?.status === 'stale' && st.highlightReleaseAllStale);
+  applyDeepLinkParams(ctx);
 
   const requests = [
     { id: 'compute', path: '/api/compute' },
@@ -1427,7 +1480,8 @@ async function refresh(ctx, signal) {
 
   renderAll(ctx);
 
-  if (shouldScrollStale && st.els.leasesPanel) {
+  if (st.pendingStaleScroll && st.els.leasesPanel) {
+    st.pendingStaleScroll = false;
     st.els.leasesPanel.scrollIntoView?.({ block: 'start' });
   }
 }

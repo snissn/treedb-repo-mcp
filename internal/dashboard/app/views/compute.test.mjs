@@ -119,6 +119,7 @@ class FakeElement extends FakeNode {
     this.disabled = false;
     this.hidden = false;
     this.scrolledIntoView = false;
+    this.scrollIntoViewCalls = 0;
     this._innerHTMLAssigned = false;
   }
   get id() {
@@ -236,6 +237,7 @@ class FakeElement extends FakeNode {
   }
   scrollIntoView() {
     this.scrolledIntoView = true;
+    this.scrollIntoViewCalls++;
   }
   querySelectorAll(selector) {
     const out = [];
@@ -624,7 +626,7 @@ test('Compute Pool lease release uses force:false for stale and inline confirm -
   computeView.unmount(ctx);
 });
 
-test('Compute Pool host Drain/Activate and Remove (inline confirm when active leases exist)', async () => {
+test('Compute Pool host Drain/Activate and Remove (always requires inline confirm, even with 0 active leases)', async () => {
   const { root, ctx, calls } = createHarness();
   await computeView.mount(ctx);
   await computeView.refresh(ctx);
@@ -652,10 +654,25 @@ test('Compute Pool host Drain/Activate and Remove (inline confirm when active le
   assert.equal(calls.post[1].path, '/api/compute/hosts/remove');
   assert.deepEqual(calls.post[1].body, { host_id: 'host111' });
 
+  // Remove host185 (has 0 active leases -> must STILL confirm inline)
+  const removeIdleBtn = root.querySelector('button[data-action="remove-host"][data-host-id="host185"]');
+  assert.ok(removeIdleBtn);
+  removeIdleBtn.click();
+  await flushMicrotasks();
+  assert.equal(calls.post.length, 2, 'removing host with 0 active leases must still require inline confirmation');
+
+  const confirmRemoveIdle = root.querySelector('button[data-action="confirm-remove-host"][data-host-id="host185"]');
+  assert.ok(confirmRemoveIdle, 'expected inline confirm button for idle host removal');
+  confirmRemoveIdle.click();
+  await flushMicrotasks();
+  assert.equal(calls.post.length, 3);
+  assert.equal(calls.post[2].path, '/api/compute/hosts/remove');
+  assert.deepEqual(calls.post[2].body, { host_id: 'host185' });
+
   computeView.unmount(ctx);
 });
 
-test('FIFO Waitlist renders pending_ack offer and cancels waiter with exact { waiter_id } payload', async () => {
+test('FIFO Waitlist cancels queued waiters via /api/compute/waitlist/cancel and releases pending_ack offers via /api/compute/leases/release', async () => {
   const { root, ctx, calls } = createHarness();
   await computeView.mount(ctx);
   await computeView.refresh(ctx);
@@ -668,6 +685,7 @@ test('FIFO Waitlist renders pending_ack offer and cancels waiter with exact { wa
   assert.match(text, /pending_ack|offer/i);
   assert.match(text, /worker-next/);
 
+  // 1. Queued waiter -> POST /api/compute/waitlist/cancel { waiter_id }
   const cancelBtn = root.querySelector('button[data-action="cancel-waiter"][data-waiter-id="wait-001"]');
   assert.ok(cancelBtn, 'expected waiter cancel button');
   cancelBtn.click();
@@ -676,6 +694,30 @@ test('FIFO Waitlist renders pending_ack offer and cancels waiter with exact { wa
   assert.equal(calls.post.length, 1);
   assert.equal(calls.post[0].path, '/api/compute/waitlist/cancel');
   assert.deepEqual(calls.post[0].body, { waiter_id: 'wait-001' });
+
+  // 2. pending_ack offer -> Release Offer button -> inline confirm -> POST /api/compute/leases/release { lease_id, agent_id: 'owner', force: true }
+  const offerCancelBtn = root.querySelector('button[data-action="cancel-waiter"][data-waiter-id="wait-offer-2"]');
+  assert.equal(offerCancelBtn, null, 'pending_ack offer must not render waitlist cancel button');
+
+  const releaseOfferBtn = root.querySelector('button[data-action="release-offer"][data-lease-id="cl-offer-2"]');
+  assert.ok(releaseOfferBtn, 'expected Release Offer button for pending_ack offer');
+  assert.match(releaseOfferBtn.textContent, /Release Offer/);
+  releaseOfferBtn.click();
+  await flushMicrotasks();
+  assert.equal(calls.post.length, 1, 'Release Offer must prompt inline confirmation before POSTing');
+
+  const confirmOfferBtn = root.querySelector('button[data-action="confirm-release-offer"][data-lease-id="cl-offer-2"]');
+  assert.ok(confirmOfferBtn, 'expected inline confirm button for Release Offer');
+  confirmOfferBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(calls.post.length, 2);
+  assert.equal(calls.post[1].path, '/api/compute/leases/release');
+  assert.deepEqual(calls.post[1].body, {
+    lease_id: 'cl-offer-2',
+    agent_id: 'owner',
+    force: true,
+  });
 
   computeView.unmount(ctx);
 });
@@ -814,11 +856,92 @@ test('Cooperative Leases: Release All Stale iterates via override release_only:t
   const panelText = root.querySelector('#leasesPanel').textContent;
   assert.match(panelText, /Released 1 of 2 stale leases/);
   assert.match(panelText, /disk busy/);
+  assert.ok(
+    calls.get.some((p) => p.includes('/api/leases?') && p.includes('status=stale') && p.includes('limit=500')),
+    `expected GET /api/leases?status=stale&limit=500, got ${JSON.stringify(calls.get)}`,
+  );
 
   computeView.unmount(ctx);
 });
 
-test('Deep-link params.status=stale selects stale filter, highlights Release All Stale, and scrolls to #leasesPanel', async () => {
+test('Cooperative Leases: Release All Stale preserves holder (agent_id) filter and only releases matching holder', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const allLeases = [
+    {
+      resource: 'issue:alice-1',
+      repo: 'tree-db/treedb-repo-mcp',
+      lease_id: 'lease-alice-1',
+      fence_token: 1,
+      holder_agent_id: 'alice',
+      summary: 'Alice stale work',
+      state: 'stale',
+      is_stale: true,
+      ttl_sec: 300,
+      stale_for_sec: 400,
+      heartbeat_count: 1,
+      last_heartbeat_at: nowSec - 700,
+    },
+    {
+      resource: 'issue:bob-1',
+      repo: 'tree-db/treedb-repo-mcp',
+      lease_id: 'lease-bob-1',
+      fence_token: 1,
+      holder_agent_id: 'bob',
+      summary: 'Bob stale work',
+      state: 'stale',
+      is_stale: true,
+      ttl_sec: 300,
+      stale_for_sec: 500,
+      heartbeat_count: 1,
+      last_heartbeat_at: nowSec - 800,
+    },
+  ];
+  const leasesData = {
+    leases: allLeases,
+    summary: { active_count: 0, stale_count: 2, open_count: 2, total_count: 2 },
+  };
+
+  const { root, ctx, calls } = createHarness({
+    leasesData,
+    getImpl: async (path) => {
+      const qs = new URLSearchParams(path.split('?')[1] || '');
+      const agentFilter = qs.get('agent_id') || '';
+      const filtered = agentFilter
+        ? allLeases.filter((l) => l.holder_agent_id === agentFilter)
+        : allLeases;
+      return { leases: structuredClone(filtered) };
+    },
+  });
+
+  await computeView.mount(ctx);
+  await computeView.refresh(ctx);
+
+  // Set holder filter to "alice"
+  const holderInputs = root.querySelectorAll('#leasesPanel input.lease-filter-input');
+  const holderInput = holderInputs.find((inp) => inp.getAttribute('placeholder')?.includes('holder'));
+  assert.ok(holderInput, 'expected holder filter input');
+  holderInput.value = 'alice';
+  holderInput.dispatchEvent({ type: 'change' });
+  await flushMicrotasks();
+
+  const releaseAllBtn = root.querySelector('button[data-action="release-all-stale"]');
+  assert.ok(releaseAllBtn, 'expected Release All Stale button');
+  releaseAllBtn.click();
+  await flushMicrotasks();
+
+  const staleGet = calls.get.find((p) => p.startsWith('/api/leases?') && p.includes('status=stale'));
+  assert.ok(staleGet, 'expected explicit GET /api/leases?status=stale call');
+  assert.ok(staleGet.includes('limit=500'), `expected limit=500 in ${staleGet}`);
+  assert.ok(staleGet.includes('agent_id=alice'), `expected agent_id=alice in ${staleGet}`);
+
+  const overridePosts = calls.post.filter((c) => c.path === '/api/leases/override');
+  assert.equal(overridePosts.length, 1, 'must only release alice stale lease');
+  assert.equal(overridePosts[0].body.resource, 'issue:alice-1');
+
+  computeView.unmount(ctx);
+});
+
+test('Deep-link params.status=stale selects stale filter, highlights Release All Stale, and scrolls to #leasesPanel only once', async () => {
   const { root, ctx, calls } = createHarness({
     state: { params: { status: 'stale' } },
   });
@@ -829,6 +952,7 @@ test('Deep-link params.status=stale selects stale filter, highlights Release All
   assert.ok(calls.batch[0][1].path.includes('status=stale'), `expected status=stale in ${calls.batch[0][1].path}`);
   const leasesPanel = root.querySelector('#leasesPanel');
   assert.equal(leasesPanel.scrolledIntoView, true);
+  assert.equal(leasesPanel.scrollIntoViewCalls, 1);
 
   const stalePill = root.querySelector('button[data-lease-status="stale"]');
   assert.equal(stalePill.getAttribute('aria-pressed'), 'true');
@@ -836,6 +960,12 @@ test('Deep-link params.status=stale selects stale filter, highlights Release All
   const releaseAllBtn = root.querySelector('button[data-action="release-all-stale"]');
   assert.ok(releaseAllBtn);
   assert.equal(releaseAllBtn.getAttribute('data-highlight'), 'true');
+
+  // Subsequent 15s polling refresh must NOT scroll again, while keeping the button highlighted
+  await computeView.refresh(ctx);
+  assert.equal(leasesPanel.scrollIntoViewCalls, 1, 'polling refresh must not repeatedly scrollIntoView');
+  const releaseAllBtnAfter = root.querySelector('button[data-action="release-all-stale"]');
+  assert.equal(releaseAllBtnAfter.getAttribute('data-highlight'), 'true');
 
   computeView.unmount(ctx);
 });
