@@ -428,6 +428,87 @@ func sameMCPHTTPURL(a, b string) bool {
 	return ua.User.String() == ub.User.String() && ua.EscapedPath() == ub.EscapedPath() && ua.RawQuery == ub.RawQuery
 }
 
+func isPiHiddenValue(v any) bool {
+	s, ok := v.(string)
+	return ok && strings.EqualFold(strings.TrimSpace(s), "hidden")
+}
+
+func matchesPiToolPattern(pattern, name string) bool {
+	if pattern == "*" {
+		return true
+	}
+	if !strings.Contains(pattern, "*") {
+		return pattern == name
+	}
+	pi, ni := 0, 0
+	starIdx, matchIdx := -1, 0
+	for ni < len(name) {
+		if pi < len(pattern) && pattern[pi] == name[ni] {
+			pi++
+			ni++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = ni
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ni = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+func mergePiToolExposure(existingRaw, desiredRaw any) map[string]any {
+	out := map[string]any{}
+	var hiddenPatterns []string
+	switch existing := existingRaw.(type) {
+	case map[string]any:
+		for k, v := range existing {
+			out[k] = v
+			if isPiHiddenValue(v) {
+				hiddenPatterns = append(hiddenPatterns, k)
+			}
+		}
+	case map[string]string:
+		for k, v := range existing {
+			out[k] = v
+			if strings.EqualFold(strings.TrimSpace(v), "hidden") {
+				hiddenPatterns = append(hiddenPatterns, k)
+			}
+		}
+	}
+
+	addDesired := func(k string, v any) {
+		if _, exists := out[k]; exists {
+			return
+		}
+		for _, pat := range hiddenPatterns {
+			if matchesPiToolPattern(pat, k) {
+				return
+			}
+		}
+		out[k] = v
+	}
+
+	switch desired := desiredRaw.(type) {
+	case map[string]string:
+		for k, v := range desired {
+			addDesired(k, v)
+		}
+	case map[string]any:
+		for k, v := range desired {
+			addDesired(k, v)
+		}
+	}
+	return out
+}
+
 func mergePiMCPServerEntry(existing, desired map[string]any) map[string]any {
 	merged := make(map[string]any, len(existing)+len(desired))
 	for k, v := range existing {
@@ -462,7 +543,18 @@ func mergePiMCPServerEntry(existing, desired map[string]any) map[string]any {
 		}
 	}
 
+	existingHidden := isPiHiddenValue(existing["exposure"])
 	for k, v := range desired {
+		if k == "exposure" && existingHidden {
+			continue
+		}
+		if k == "toolExposure" {
+			if existingHidden {
+				continue
+			}
+			merged[k] = mergePiToolExposure(existing["toolExposure"], v)
+			continue
+		}
 		merged[k] = v
 	}
 	return merged

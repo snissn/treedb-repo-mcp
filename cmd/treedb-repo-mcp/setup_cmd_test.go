@@ -1345,9 +1345,6 @@ func TestRunSetupPiClient(t *testing.T) {
       },
       "auth": {
         "type": "bearer"
-      },
-      "toolExposure": {
-        "search_code": "codemode"
       }
     }
   }
@@ -1356,7 +1353,7 @@ func TestRunSetupPiClient(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Same HTTP URL rerun must preserve headers, oauth, auth, enabled=false, timeout, customTag AND update toolExposure.
+		// Same HTTP URL rerun must preserve headers, oauth, auth, enabled=false, timeout, customTag AND populate default toolExposure.
 		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
 			t.Fatalf("same-URL rerun failed: %v", err)
 		}
@@ -1492,6 +1489,125 @@ func TestRunSetupPiClient(t *testing.T) {
 			if _, exists := entry4[badKey]; exists {
 				t.Fatalf("expected stdio key %q stripped on stdio->HTTP switch, got %#v", badKey, entry4)
 			}
+		}
+	})
+
+	t.Run("preserve_hidden_tool_and_hidden_server_restrictions", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("PI_CODING_AGENT_DIR", "")
+		t.Setenv("PATH", t.TempDir())
+
+		piDir := filepath.Join(home, ".pi", "agent")
+		if err := os.MkdirAll(piDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mcpPath := filepath.Join(piDir, "mcp.json")
+
+		readTreeDBEntry := func(t *testing.T) map[string]any {
+			t.Helper()
+			raw, err := os.ReadFile(mcpPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", mcpPath, err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatalf("unmarshal %s: %v", mcpPath, err)
+			}
+			return cfg["mcpServers"].(map[string]any)["treedb"].(map[string]any)
+		}
+
+		// 1. Explicit hidden tool + wildcard hidden rule ("memory_*") must be preserved
+		//    and must block auto-exposing matching default tools (memory_pack), while
+		//    still adding non-hidden default hot tools (e.g. search_code).
+		hiddenToolsCfg := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "exposure": "codemode",
+      "toolExposure": {
+        "memory_invalidate": "hidden",
+        "memory_*": "hidden"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(hiddenToolsCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("rerun with hidden tools failed: %v", err)
+		}
+		entry1 := readTreeDBEntry(t)
+		if entry1["exposure"] != "codemode" {
+			t.Fatalf("exposure = %v, want codemode", entry1["exposure"])
+		}
+		te1, ok := entry1["toolExposure"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected toolExposure map, got %T", entry1["toolExposure"])
+		}
+		if te1["memory_invalidate"] != "hidden" || te1["memory_*"] != "hidden" {
+			t.Fatalf("hidden tool restrictions lost: %#v", te1)
+		}
+		if _, leaked := te1["memory_pack"]; leaked {
+			t.Fatalf("wildcard memory_* hidden rule should block adding memory_pack=direct, got %#v", te1)
+		}
+		for _, wantTool := range []string{"batch_query", "find_symbol", "search_code", "code_graph"} {
+			if te1[wantTool] != "direct" {
+				t.Fatalf("expected non-hidden default tool %q=direct, got %#v", wantTool, te1)
+			}
+		}
+
+		// 2. Wildcard "*": "hidden" blocks all default hot tool promotions.
+		wildcardAllHidden := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "toolExposure": {
+        "*": "hidden",
+        "search_code": "direct"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(wildcardAllHidden), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("rerun with wildcard * hidden failed: %v", err)
+		}
+		entry2 := readTreeDBEntry(t)
+		te2 := entry2["toolExposure"].(map[string]any)
+		if len(te2) != 2 || te2["*"] != "hidden" || te2["search_code"] != "direct" {
+			t.Fatalf("expected wildcard * hidden allowlist preserved verbatim, got %#v", te2)
+		}
+
+		// 3. Server configured with exposure="hidden" and explicit allowlist must keep
+		//    exposure="hidden" and NOT auto-expose any other default hot tools.
+		hiddenServerCfg := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "http://192.168.0.185:7337/mcp",
+      "exposure": "hidden",
+      "toolExposure": {
+        "search_code": "direct"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(hiddenServerCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("rerun with hidden server failed: %v", err)
+		}
+		entry3 := readTreeDBEntry(t)
+		if entry3["exposure"] != "hidden" {
+			t.Fatalf("expected exposure=hidden preserved, got %v", entry3["exposure"])
+		}
+		te3, ok := entry3["toolExposure"].(map[string]any)
+		if !ok || len(te3) != 1 || te3["search_code"] != "direct" {
+			t.Fatalf("expected hidden server allowlist preserved without adding defaults, got %#v", entry3["toolExposure"])
 		}
 	})
 }
