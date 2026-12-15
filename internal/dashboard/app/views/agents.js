@@ -156,6 +156,17 @@ export function buildAgentTree(agents) {
     if (placed.has(a)) continue;
     pushRoot(a);
   }
+  // Sort roots by operational urgency: blocked / stale-lease first, then working, waiting, idle.
+  const urgencyRank = (node) => {
+    const a = node.agent || {};
+    const st = String(a.status || '').toLowerCase();
+    const staleLeases = Array.isArray(a.leases) && a.leases.some((l) => l && l.stale);
+    if (st === 'blocked' || staleLeases) return 0;
+    if (st === 'working' || st === 'active') return 1;
+    if (st === 'waiting') return 2;
+    return 3;
+  };
+  roots.sort((x, y) => urgencyRank(x) - urgencyRank(y));
   return roots;
 }
 
@@ -1130,7 +1141,7 @@ function renderCheckpoints(ctx) {
           vs.subsystemFilter = 'all';
           renderView(ctx);
         },
-      }, `All subsystems (${allItems.length})`),
+      }, `All subsystems (${vs.checkpointsTruncated ? '100+' : allItems.length})`),
       subsystems.map(([name, count]) =>
         el('button', {
           type: 'button',
@@ -1213,6 +1224,7 @@ function renderView(ctx) {
   const liveCount = vs.liveLoaded
     ? buildAgentTree(vs.liveAgents).length
     : Number(ctx.state.overview?.agents?.active_total_count ?? ctx.state.overview?.agents?.active_count ?? 0);
+  const liveTabLabel = (vs.liveLoaded || liveCount > 0) ? `Live Fleet (${liveCount})` : 'Live Fleet';
 
   const subtitle = sub === 'checkpoints'
     ? 'Completed agent turns grouped by project, subsystem, and reported measurements.'
@@ -1228,7 +1240,7 @@ function renderView(ctx) {
         onClick: () => {
           if (sub !== 'live') setSubview('live');
         },
-      }, `Live Fleet (${liveCount})`),
+      }, liveTabLabel),
       el('button', {
         type: 'button',
         role: 'tab',
@@ -1270,7 +1282,9 @@ async function refresh(ctx, signal) {
       const url = buildCheckpointsURL(ctx.state.window || '24h', ctx.state.repo || '');
       const data = await ctx.api.get(url, { signal });
       if (myGen !== mountGen || myRefGen !== vs.refreshGen || !vs.mounted || signal?.aborted) return;
-      const turns = Array.isArray(data?.turns) ? data.turns : (Array.isArray(data) ? data : []);
+      const rawTurns = Array.isArray(data?.turns) ? data.turns : (Array.isArray(data) ? data : []);
+      vs.checkpointsTruncated = rawTurns.length > 100;
+      const turns = vs.checkpointsTruncated ? rawTurns.slice(0, 100) : rawTurns;
       vs.checkpointsRaw = turns;
       vs.checkpointsItems = outcomes(turns);
       vs.checkpointsLoaded = true;
