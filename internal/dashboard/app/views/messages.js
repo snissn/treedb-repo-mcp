@@ -400,12 +400,37 @@ async function handleAck(ctx, msg, btn) {
   }
 }
 
+function matchesActiveScopeFilters(msg, ctx) {
+  if (!msg || typeof msg !== 'object') return false;
+  const repo = String(ctx?.state?.repo || '').trim().toLowerCase();
+  if (repo && String(msg.repo || '').trim().toLowerCase() !== repo) return false;
+  const prio = String(filters.priority || 'all').trim().toLowerCase();
+  if (prio && prio !== 'all' && String(msg.priority || 'normal').trim().toLowerCase() !== prio) return false;
+  const agent = String(filters.agent || '').trim().toLowerCase();
+  if (agent) {
+    const from = String(msg.from_agent_id || '').trim().toLowerCase();
+    const to = String(msg.to_agent_id || '').trim().toLowerCase();
+    if (from !== agent && to !== agent) return false;
+  }
+  if (!filters.includeExpired && msg.expires_at && Number(msg.expires_at) > 0 && Number(msg.expires_at) * 1000 < Date.now()) {
+    return false;
+  }
+  return true;
+}
+
 function handleFilterThread(threadId, rootMsg = null) {
   const nextId = String(threadId || '').trim();
   filters.threadId = nextId;
   if (rootMsg && nextId && String(rootMsg.id || '').trim() === nextId) {
     activeThreadRoot = rootMsg;
-  } else if (!nextId || !activeThreadRoot || String(activeThreadRoot.id || '').trim() !== nextId) {
+  } else if (nextId) {
+    const foundRoot = lastMessages.find((m) => String(m?.id || '').trim() === nextId) || null;
+    if (foundRoot) {
+      activeThreadRoot = foundRoot;
+    } else if (!activeThreadRoot || String(activeThreadRoot.id || '').trim() !== nextId) {
+      activeThreadRoot = null;
+    }
+  } else {
     activeThreadRoot = null;
   }
   if (dom?.filterThread) dom.filterThread.value = filters.threadId;
@@ -423,6 +448,7 @@ function renderFeed(ctx) {
     activeThreadRoot &&
     activeThreadId &&
     String(activeThreadRoot.id || '').trim() === activeThreadId &&
+    matchesActiveScopeFilters(activeThreadRoot, ctx) &&
     !lastMessages.some((m) => String(m?.id || '') === activeThreadId)
   ) {
     sourceMessages = [...lastMessages, activeThreadRoot];
