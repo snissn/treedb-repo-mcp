@@ -378,7 +378,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 			if !candidatePassesFilters(cand, cfg, skipBefore) {
 				continue
 			}
-			if m.autoReviewRecordExists(cand) {
+			if m.autoReviewShouldSkipPoll(cand, cfg) {
 				continue
 			}
 			if mgr.Submit(cand) {
@@ -400,7 +400,7 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 				continue
 			}
 			for _, cand := range cands {
-				if m.autoReviewRecordExists(cand) {
+				if m.autoReviewShouldSkipPoll(cand, cfg) {
 					continue
 				}
 				if mgr.Submit(cand) {
@@ -695,7 +695,7 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 	return out, nil
 }
 
-func (m *MultiDaemon) autoReviewRecordExists(cand autoreview.PRCandidate) bool {
+func (m *MultiDaemon) autoReviewShouldSkipPoll(cand autoreview.PRCandidate, cfg config.AutoReviewConfig) bool {
 	st := m.AutoReviewStore()
 	if st == nil {
 		return false
@@ -704,8 +704,39 @@ func (m *MultiDaemon) autoReviewRecordExists(cand autoreview.PRCandidate) bool {
 	if recID == "" {
 		return false
 	}
-	_, ok, err := st.Get(recID)
-	return err == nil && ok
+	rec, ok, err := st.Get(recID)
+	if err != nil || !ok {
+		return false
+	}
+	switch rec.Status {
+	case autoreview.StatusRunning:
+		// Allow stale running claims through so Manager.RunOnce can reclaim
+		// them and reconcile any already-posted GitHub review marker.
+		timeout, tErr := cfg.EffectiveTimeout()
+		if tErr != nil || timeout <= 0 {
+			timeout = config.DefaultAutoReviewTimeout
+		}
+		staleAfter := 2 * timeout
+		if staleAfter < 2*time.Minute {
+			staleAfter = 2 * time.Minute
+		}
+		refUnix := rec.UpdatedAt
+		if refUnix <= 0 {
+			refUnix = rec.CreatedAt
+		}
+		if refUnix <= 0 || time.Since(time.Unix(refUnix, 0).UTC()) > staleAfter {
+			return false
+		}
+		return true
+	case autoreview.StatusFailed:
+		// Allow stale-reclaimed failed records through to worker reconciliation.
+		if rec.StaleReclaimed {
+			return false
+		}
+		return true
+	default:
+		return true
+	}
 }
 
 func (m *MultiDaemon) hydrateGitHubPR(ctx context.Context, normRepo string, prNumber int) (autoreview.PRCandidate, int, error) {
