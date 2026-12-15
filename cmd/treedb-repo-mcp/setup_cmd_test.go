@@ -1399,6 +1399,46 @@ func TestRunSetupPiClient(t *testing.T) {
 			}
 		}
 
+		// 2b. Switching between encoded and literal path separators (e.g. /a%2Fb/mcp vs /a/b/mcp)
+		// must be treated as distinct endpoints and strip all auth keys while preserving enabled=false.
+		initialEncodedPath := `{
+  "mcpServers": {
+    "treedb": {
+      "url": "https://example.org/a%2Fb/mcp",
+      "enabled": false,
+      "customTag": "keep-encoded-check",
+      "headers": {
+        "Authorization": "Bearer encoded-secret"
+      },
+      "oauth": {
+        "clientId": "encoded-client"
+      },
+      "auth": {
+        "type": "bearer"
+      }
+    }
+  }
+}`
+		if err := os.WriteFile(mcpPath, []byte(initialEncodedPath), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runSetup([]string{"--client", "pi", "--url", "https://example.org/a/b/mcp", "--no-directive", "--no-skills"}); err != nil {
+			t.Fatalf("encoded->literal path rerun failed: %v", err)
+		}
+		entry2b := readTreeDBEntry(t)
+		assertPiTreeDBEntryCommon(t, entry2b)
+		if entry2b["url"] != "https://example.org/a/b/mcp" {
+			t.Fatalf("url = %v, want https://example.org/a/b/mcp", entry2b["url"])
+		}
+		if entry2b["enabled"] != false || entry2b["customTag"] != "keep-encoded-check" {
+			t.Fatalf("non-auth settings not preserved on encoded->literal path change: %#v", entry2b)
+		}
+		for _, authKey := range piHTTPAuthKeys {
+			if _, exists := entry2b[authKey]; exists {
+				t.Fatalf("expected auth key %q stripped when path encoding differs, got %#v", authKey, entry2b)
+			}
+		}
+
 		// 3. Switching HTTP (with auth + type=http) -> stdio strips url, auth keys, and type=http, sets command/args, preserves enabled=false & customTag.
 		if err := os.WriteFile(mcpPath, []byte(initialHTTP), 0o600); err != nil {
 			t.Fatal(err)

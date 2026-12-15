@@ -425,7 +425,7 @@ func sameMCPHTTPURL(a, b string) bool {
 	if normHost(schemeA, ua) != normHost(schemeB, ub) {
 		return false
 	}
-	return ua.User.String() == ub.User.String() && ua.Path == ub.Path && ua.RawQuery == ub.RawQuery
+	return ua.User.String() == ub.User.String() && ua.EscapedPath() == ub.EscapedPath() && ua.RawQuery == ub.RawQuery
 }
 
 func mergePiMCPServerEntry(existing, desired map[string]any) map[string]any {
