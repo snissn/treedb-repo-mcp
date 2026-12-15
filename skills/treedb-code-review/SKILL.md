@@ -16,14 +16,15 @@ Use `treedb` MCP (`--profile=review` or `?profile=review`) **first** when review
      ToolSearch(query="select:mcp__treedb__review_context,mcp__treedb__get_file_context,mcp__treedb__code_graph,mcp__treedb__memory_pack")
      ```
 2. **Step 1 — Single-Call Diff-Aware Context (`review_context`):**
-   - Start with **ONE** `review_context(repo="<owner/repo>", base_ref="<base_sha>", ref="<head_sha>")` call.
+   - Start with **ONE** `review_context(repo="<owner/repo>", base_ref="<merge_base_sha>", ref="<head_sha>")` call.
    - Inspect:
      - `changed_files` and `hunks` (exact added/modified line spans).
      - `changed_symbols` — prioritize `signature_changed: true`, `added_callees`, and `removed_callees`.
-     - `impact.untouched_callers` and `impact.untouched_tests` — callers outside the PR diff whose assumptions may be broken.
+     - `impact.untouched_callers` and `impact.untouched_test_files` — callers and tests outside the PR diff whose assumptions may be broken.
      - `memories` — path-linked architectural invariants and `[STALE CODE]` drift alerts.
-3. **Step 2 — Targeted Batched Verification (`get_file_context` / `code_graph`):**
-   - Read only the relevant 40-line spans of high-risk `untouched_callers` and modified definitions in **ONE** batched `get_file_context(repo=..., ref="<head_sha>", paths=[{"path": ..., "start_line": ..., "end_line": ...}, ...])` call.
+   - If `impact.truncated: true` (or the PR changes more symbols than `max_symbols`), follow up with targeted `code_graph` / `find_symbol` calls on omitted symbols so large PRs do not miss downstream callers.
+3. **Step 2 — Complete Changed Hunks & Targeted Caller Verification (`get_file_context` / `code_graph`):**
+   - Because `review_context` returns hunk line coordinates rather than raw source text, read each complete changed hunk plus targeted ~40-line spans around high-risk `untouched_callers` in **ONE** batched `get_file_context(repo=..., ref="<head_sha>", paths=[{"path": ..., "start_line": ..., "end_line": ...}, ...])` call.
    - If HTTP routes or clients changed, run `code_graph(repo=..., mode="contracts", ref="<head_sha>")` to verify provider/consumer parity at the exact PR head commit.
    - Never run redundant sequential `find_symbol` or `search_code` calls when `review_context` already answered the question.
 4. **Step 3 — Drift-Aware Memory Check (`[STALE CODE]`):**

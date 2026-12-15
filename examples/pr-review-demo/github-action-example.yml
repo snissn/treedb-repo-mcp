@@ -16,6 +16,11 @@ jobs:
   pr-review-check:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository (resolve exact PR merge-base)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Run Single-Call review_context against treedb-repo-mcp (--profile=review)
         env:
           # Point at a shared fleet treedb-repo-mcp Streamable HTTP server (e.g. https://.../mcp)
@@ -24,6 +29,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           REPO_NAME: ${{ github.repository }}
         run: |
+          MERGE_BASE="$(git merge-base "$BASE_SHA" "$PR_SHA")"
+          export MERGE_BASE
           python3 - <<'PY'
           import json
           import os
@@ -33,7 +40,7 @@ jobs:
           sep = "&" if "?" in base_url else "?"
           mcp_url = f"{base_url}{sep}profile=review"
           pr_sha = os.environ["PR_SHA"]
-          base_sha = os.environ["BASE_SHA"]
+          base_sha = os.environ["MERGE_BASE"]
           repo_name = os.environ["REPO_NAME"]
 
           body = json.dumps({
