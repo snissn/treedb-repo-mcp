@@ -1080,7 +1080,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			}
 			if rec.Status == "working" && !strings.EqualFold(strings.TrimSpace(input.Status), "offline") {
 				if coordSvc, cErr := s.activeCoord(); cErr == nil && coordSvc != nil {
-					appendWatcherOfflineNudgeIfNeeded(&res, coordSvc, rec.AgentID, rec.SessionID)
+					appendWatcherOfflineNudgeForClientIfNeeded(&res, coordSvc, s.resolveRequestHarness(ctx, rec.AgentID), rec.AgentID, rec.SessionID, "")
 				}
 			}
 			return res
@@ -1130,7 +1130,7 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 			res = jsonToolResult(rec)
 		}
 		if rec.Status == "working" && !strings.EqualFold(strings.TrimSpace(input.Status), "offline") {
-			appendWatcherOfflineNudgeIfNeeded(&res, coordSvc, rec.AgentID, rec.SessionID)
+			appendWatcherOfflineNudgeForClientIfNeeded(&res, coordSvc, s.resolveRequestHarness(ctx, rec.AgentID), rec.AgentID, rec.SessionID, "")
 		}
 		return res
 

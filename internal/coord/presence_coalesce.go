@@ -49,7 +49,7 @@ func isCanonicalSessionID(sid string) bool {
 
 func isHarnessHookClient(client string) bool {
 	switch strings.ToLower(strings.TrimSpace(client)) {
-	case "antigravity", "codex", "claude-code", "agent-hook":
+	case "antigravity", "codex", "claude-code", "pi", "agent-hook":
 		return true
 	default:
 		return false
@@ -77,11 +77,11 @@ func isGeneratedHookAgentID(agentID, sessionID string) bool {
 	}
 	shortSID := sb.String()
 	if shortSID != "" && strings.HasSuffix(aid, "-"+shortSID) {
-		if strings.HasPrefix(aid, "agy-") || strings.HasPrefix(aid, "codex-") || strings.HasPrefix(aid, "claude-") || strings.HasPrefix(aid, "agent-hook-") {
+		if strings.HasPrefix(aid, "agy-") || strings.HasPrefix(aid, "codex-") || strings.HasPrefix(aid, "claude-") || strings.HasPrefix(aid, "pi-") || strings.HasPrefix(aid, "agent-hook-") {
 			return true
 		}
 	}
-	return aid == "antigravity" || aid == "codex" || aid == "claude-code"
+	return aid == "antigravity" || aid == "codex" || aid == "claude-code" || aid == "pi"
 }
 
 func mergeSubagentLinks(dst, src []SubagentLink) []SubagentLink {

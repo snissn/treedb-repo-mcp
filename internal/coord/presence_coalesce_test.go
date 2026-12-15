@@ -310,3 +310,214 @@ func TestSubagentChildrenCompactionAndExactCounts(t *testing.T) {
 		t.Fatalf("active_only (reactivated): expected only active link %s, got %+v", histLinks[0].SessionID, p.SubagentChildren)
 	}
 }
+
+func TestPiPresenceCoalescingAndGeneratedAgentIDs(t *testing.T) {
+	// 1. Unit checks for isHarnessHookClient and isGeneratedHookAgentID.
+	for _, c := range []string{"pi", "Pi", " pi ", "antigravity", "codex", "claude-code", "agent-hook"} {
+		if !isHarnessHookClient(c) {
+			t.Fatalf("isHarnessHookClient(%q) = false, want true", c)
+		}
+	}
+	for _, c := range []string{"", "node", "cursor", "vscode"} {
+		if isHarnessHookClient(c) {
+			t.Fatalf("isHarnessHookClient(%q) = true, want false", c)
+		}
+	}
+
+	const sessA = "90dbc0c1-ad90-4444-8888-111111111111"
+	const sessB = "e5f6a7b8-1234-4567-89ab-222222222222"
+	genCases := []struct {
+		agentID   string
+		sessionID string
+		want      bool
+	}{
+		{agentID: "pi-90dbc0c1", sessionID: sessA, want: true},
+		{agentID: "pi-treedb-90dbc0c1", sessionID: sessA, want: true},
+		{agentID: "PI-TREEDB-90DBC0C1", sessionID: sessA, want: true},
+		{agentID: "pi", sessionID: sessA, want: true},
+		{agentID: "pi", sessionID: "", want: true},
+		// Descriptive pi-* names MUST NOT be misclassified as generated hook IDs.
+		{agentID: "pi-treedb-opt", sessionID: sessA, want: false},
+		{agentID: "pi-server-worker", sessionID: sessA, want: false},
+		// Session suffix must actually match shortSID.
+		{agentID: "pi-90dbc0c1", sessionID: sessB, want: false},
+		{agentID: "pi-90dbc0c1", sessionID: "", want: false},
+		{agentID: "pi-treedb-90dbc0c1", sessionID: sessB, want: false},
+	}
+	for _, tc := range genCases {
+		if got := isGeneratedHookAgentID(tc.agentID, tc.sessionID); got != tc.want {
+			t.Fatalf("isGeneratedHookAgentID(%q, %q) = %v, want %v", tc.agentID, tc.sessionID, got, tc.want)
+		}
+	}
+
+	// 2. End-to-end presence coalescing for pi-<sid8>, pi-<repo>-<sid8>, bare "pi",
+	//    and preservation of descriptive pi-treedb-opt.
+	tmp := t.TempDir()
+	st, err := store.Open(config.Config{
+		DataDir:       filepath.Join(tmp, "coord-pi-db"),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	svc, err := OpenOnManager(st.Manager(), st.SyncDurable, false)
+	if err != nil {
+		t.Fatalf("OpenOnManager: %v", err)
+	}
+	defer svc.Close()
+
+	baseNow := time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	svc.nowFn = func() time.Time { return curNow }
+	ctx := context.Background()
+
+	// Session A: descriptive pi-treedb-opt + generated pi-<sid8> hook row.
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi-treedb-opt",
+		SessionID: sessA,
+		Repo:      "tree-db/treedb-repo-mcp",
+		Branch:    "feat/pi-494-server-compat",
+		TaskRef:   "#494",
+		Status:    "working",
+		Summary:   "Optimizing Pi server compatibility",
+		IncTurns:  true,
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-treedb-opt: %v", err)
+	}
+	curNow = baseNow.Add(10 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:          "pi-90dbc0c1",
+		SessionID:        sessA,
+		Client:           "pi",
+		Model:            "claude-sonnet-4-5",
+		Status:           "idle",
+		TokenInputTotal:  40000,
+		TokenCacheRead:   30000,
+		TokenOutputTotal: 1500,
+		TokenTotal:       41500,
+		LLMCalls:         6,
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-90dbc0c1: %v", err)
+	}
+
+	// Session B: descriptive custom-worker + generated pi-<repo>-<sid8> hook row.
+	curNow = baseNow.Add(15 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "custom-worker",
+		SessionID: sessB,
+		Repo:      "tree-db/treedb-repo-mcp",
+		Status:    "working",
+		Summary:   "Testing repo-prefixed Pi hook coalescing",
+		IncTurns:  true,
+	}); err != nil {
+		t.Fatalf("TouchPresence custom-worker: %v", err)
+	}
+	curNow = baseNow.Add(20 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:    "pi-treedb-e5f6a7b8",
+		SessionID:  sessB,
+		Client:     "pi",
+		Model:      "claude-opus-4-6",
+		Status:     "working",
+		TokenTotal: 12000,
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-treedb-e5f6a7b8: %v", err)
+	}
+
+	// Session C: descriptive pi-treedb-opt-2 + bare "pi" hook row.
+	const sessC = "1234abcd-5678-4999-8aaa-333333333333"
+	curNow = baseNow.Add(25 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi-treedb-opt-2",
+		SessionID: sessC,
+		Status:    "working",
+		IncTurns:  true,
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-treedb-opt-2: %v", err)
+	}
+	curNow = baseNow.Add(30 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi",
+		SessionID: sessC,
+		Client:    "pi",
+		Status:    "working",
+	}); err != nil {
+		t.Fatalf("TouchPresence bare pi: %v", err)
+	}
+
+	// Session D: older friendly ID + newer descriptive pi-treedb-opt -> pi-treedb-opt wins as freshest friendly ID.
+	const sessD = "fedcba98-7654-4321-8bbb-444444444444"
+	curNow = baseNow.Add(35 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "older-worker",
+		SessionID: sessD,
+		Status:    "working",
+		IncTurns:  true,
+	}); err != nil {
+		t.Fatalf("TouchPresence older-worker: %v", err)
+	}
+	curNow = baseNow.Add(40 * time.Second)
+	if _, err := svc.TouchPresence(ctx, TouchPresenceInput{
+		AgentID:   "pi-treedb-opt-fresh",
+		SessionID: sessD,
+		Client:    "pi",
+		Status:    "working",
+		IncTurns:  true,
+	}); err != nil {
+		t.Fatalf("TouchPresence pi-treedb-opt-fresh: %v", err)
+	}
+
+	agents, sum := svc.ListActiveAgents(ctx, ActiveAgentsOptions{Limit: 20})
+	if len(agents) != 4 {
+		t.Fatalf("expected 4 coalesced agents, got %d: %+v", len(agents), agents)
+	}
+	byID := make(map[string]AgentSummary, len(agents))
+	for _, a := range agents {
+		byID[a.AgentID] = a
+	}
+
+	aRow, ok := byID["pi-treedb-opt"]
+	if !ok {
+		t.Fatalf("expected pi-treedb-opt preserved as primary AgentID, got %+v", agents)
+	}
+	if aRow.Client != "pi" || aRow.Status != "idle" || aRow.Model != "claude-sonnet-4-5" || aRow.TokenTotal != 41500 || aRow.Repo != "tree-db/treedb-repo-mcp" {
+		t.Fatalf("unexpected merged Session A row: %+v", aRow)
+	}
+	if len(aRow.AliasIDs) != 1 || aRow.AliasIDs[0] != "pi-90dbc0c1" {
+		t.Fatalf("expected AliasIDs=[pi-90dbc0c1], got %+v", aRow.AliasIDs)
+	}
+
+	bRow, ok := byID["custom-worker"]
+	if !ok {
+		t.Fatalf("expected custom-worker preserved as primary AgentID, got %+v", agents)
+	}
+	if bRow.Client != "pi" || bRow.Model != "claude-opus-4-6" || bRow.TokenTotal != 12000 {
+		t.Fatalf("unexpected merged Session B row: %+v", bRow)
+	}
+	if len(bRow.AliasIDs) != 1 || bRow.AliasIDs[0] != "pi-treedb-e5f6a7b8" {
+		t.Fatalf("expected AliasIDs=[pi-treedb-e5f6a7b8], got %+v", bRow.AliasIDs)
+	}
+
+	cRow, ok := byID["pi-treedb-opt-2"]
+	if !ok {
+		t.Fatalf("expected pi-treedb-opt-2 preserved over bare pi, got %+v", agents)
+	}
+	if cRow.Client != "pi" || len(cRow.AliasIDs) != 1 || cRow.AliasIDs[0] != "pi" {
+		t.Fatalf("unexpected merged Session C row: %+v", cRow)
+	}
+
+	dRow, ok := byID["pi-treedb-opt-fresh"]
+	if !ok {
+		t.Fatalf("expected descriptive pi-treedb-opt-fresh to win over older-worker, got %+v", agents)
+	}
+	if len(dRow.AliasIDs) != 1 || dRow.AliasIDs[0] != "older-worker" {
+		t.Fatalf("expected AliasIDs=[older-worker], got %+v", dRow.AliasIDs)
+	}
+
+	if sum.TokenTotal != 53500 || sum.TotalCount != 4 {
+		t.Fatalf("expected exact coalesced fleet totals (53500 / 4 agents), got %+v", sum)
+	}
+}
