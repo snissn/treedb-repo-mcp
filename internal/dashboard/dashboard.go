@@ -1655,13 +1655,21 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"turns": []any{}})
 			return
 		}
+		queryRepo := repoFilter
+		queryLimit := limit
+		if repoFilter != "" {
+			// Fetch unfiltered candidates first so empty-repo turns attributed via
+			// TaskRef or active presence are included before applying ?repo= filter.
+			queryRepo = ""
+			queryLimit = 500
+		}
 		turns, err := cs.ListTurns(telemetry.TurnFilter{
-			Repo:      repoFilter,
+			Repo:      queryRepo,
 			AgentID:   q.Get("agent_id"),
 			Status:    q.Get("status"),
 			Query:     q.Get("q"),
 			SinceUnix: sinceUnix,
-			Limit:     limit,
+			Limit:     queryLimit,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1671,6 +1679,18 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 			turns = []telemetry.TurnRecord{}
 		}
 		h.fillTelemetryTurnRepos(r.Context(), turns)
+		if repoFilter != "" {
+			filtered := make([]telemetry.TurnRecord, 0, min(len(turns), limit))
+			for _, t := range turns {
+				if strings.EqualFold(h.canonicalRepoFilter(t.Repo), repoFilter) {
+					filtered = append(filtered, t)
+					if len(filtered) >= limit {
+						break
+					}
+				}
+			}
+			turns = filtered
+		}
 		if strings.EqualFold(q.Get("format"), "csv") {
 			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 			w.Header().Set("Content-Disposition", `attachment; filename="treedb-turns.csv"`)
@@ -1690,17 +1710,35 @@ func (h *Handler) handleTurns(w http.ResponseWriter, r *http.Request) {
 		if sinceUnix > 0 {
 			sinceMin = int(now.Sub(time.Unix(sinceUnix, 0)).Minutes())
 		}
+		queryRepo := repoFilter
+		queryLimit := limit
+		if repoFilter != "" {
+			queryRepo = ""
+			queryLimit = 200
+		}
 		_, turns := coordSvc.ListTurnsAndSessions(
-			repoFilter,
+			queryRepo,
 			q.Get("agent_id"),
 			q.Get("status"),
 			sinceMin,
-			limit,
+			queryLimit,
 		)
 		if turns == nil {
 			turns = []coord.TurnRecord{}
 		}
 		h.fillCoordTurnRepos(r.Context(), turns)
+		if repoFilter != "" {
+			filtered := make([]coord.TurnRecord, 0, min(len(turns), limit))
+			for _, t := range turns {
+				if strings.EqualFold(h.canonicalRepoFilter(t.Repo), repoFilter) {
+					filtered = append(filtered, t)
+					if len(filtered) >= limit {
+						break
+					}
+				}
+			}
+			turns = filtered
+		}
 		if strings.EqualFold(q.Get("format"), "csv") {
 			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 			w.Header().Set("Content-Disposition", `attachment; filename="treedb-turns.csv"`)

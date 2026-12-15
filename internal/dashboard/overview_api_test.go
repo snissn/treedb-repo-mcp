@@ -693,6 +693,105 @@ func TestOverviewAPI_CanceledContextSkipsCounts(t *testing.T) {
 	}
 }
 
+func TestOverviewAPI_CanceledFreshDoesNotPoisonCache(t *testing.T) {
+	h, cleanup := newTestBatchHandler(t)
+	defer cleanup()
+
+	svc := h.coordService()
+	ctx := context.Background()
+	_, _ = svc.SendMessage(ctx, coord.SendMessageInput{
+		FromAgentID: "owner", ToAgentID: "w1", Repo: "tree-db/treedb", Priority: "urgent", Body: "hi",
+	})
+	_, _ = svc.AcquireLease(ctx, coord.AcquireLeaseInput{
+		Resource: "r1", Repo: "tree-db/treedb", AgentID: "w1", TTLSec: 600,
+	})
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/overview?repo=tree-db/treedb&window=24h&fresh=1", nil).WithContext(canceledCtx)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if h.overviewCacheLen() != 0 {
+		t.Fatalf("expected canceled fresh=1 request NOT to populate cache, got len=%d", h.overviewCacheLen())
+	}
+
+	// Subsequent healthy request must compute real non-zero counts (not cached zeros).
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/overview?repo=tree-db/treedb&window=24h", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("healthy GET /api/overview status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var payload overviewResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/overview: %v", err)
+	}
+	if payload.Messages.TotalCount != 1 || payload.Leases.ActiveCount != 1 {
+		t.Fatalf("expected non-zero counts after canceled request, got messages=%+v leases=%+v", payload.Messages, payload.Leases)
+	}
+}
+
+func TestHandleTurns_RepoFilterMatchesFallbackAttribution(t *testing.T) {
+	t.Run("multi-repo", func(t *testing.T) {
+		h, md, cleanup := newOverviewTestMultiHandler(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		cs := md.ControlStore()
+		// Turn stored with empty Repo, attributable via TaskRef.
+		_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
+			AgentID: "w1", SessionID: "s1", TaskRef: "tree-db/treedb-repo-mcp#123", Status: "done", Summary: "fallback-match",
+		})
+		// Turn for a different repo.
+		_, _ = cs.RecordTurn(ctx, telemetry.TurnInput{
+			AgentID: "w2", SessionID: "s2", Repo: "tree-db/other", Status: "done", Summary: "other-repo",
+		})
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/turns?repo=snissn/treedb-repo-mcp", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/turns status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Turns []telemetry.TurnRecord `json:"turns"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode /api/turns: %v", err)
+		}
+		if len(payload.Turns) != 1 || payload.Turns[0].Summary != "fallback-match" || payload.Turns[0].Repo != "tree-db/treedb-repo-mcp" {
+			t.Fatalf("expected only fallback-attributed turn for tree-db/treedb-repo-mcp, got %+v", payload.Turns)
+		}
+	})
+
+	t.Run("standalone", func(t *testing.T) {
+		h, cleanup := newTestBatchHandler(t)
+		defer cleanup()
+
+		ctx := context.Background()
+		svc := h.coordService()
+		_, _ = svc.RecordTurn(ctx, coord.TurnInput{
+			AgentID: "w1", SessionID: "s1", TaskRef: "tree-db/treedb-repo-mcp#123", Status: "done", Summary: "sa-fallback-match",
+		})
+		_, _ = svc.RecordTurn(ctx, coord.TurnInput{
+			AgentID: "w2", SessionID: "s2", Repo: "tree-db/other", Status: "done", Summary: "sa-other-repo",
+		})
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/turns?repo=tree-db/treedb-repo-mcp", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("standalone GET /api/turns status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Turns []coord.TurnRecord `json:"turns"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode standalone /api/turns: %v", err)
+		}
+		if len(payload.Turns) != 1 || payload.Turns[0].Summary != "sa-fallback-match" || payload.Turns[0].Repo != "tree-db/treedb-repo-mcp" {
+			t.Fatalf("expected only fallback-attributed standalone turn, got %+v", payload.Turns)
+		}
+	})
+}
+
 func TestHandleTurns_RepoFallbackExcludesInactivePresence(t *testing.T) {
 	h, cleanup := newTestBatchHandler(t)
 	defer cleanup()
