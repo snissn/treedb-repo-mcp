@@ -86,13 +86,23 @@ func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 	hAdmin := dashboard.New(mdAdmin)
 
 	req400 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"invalid","pr":0}`))
+	req400.Header.Set("Content-Type", "application/json")
 	rec400 := httptest.NewRecorder()
 	hAdmin.ServeHTTP(rec400, req400)
 	if rec400.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid payload, got %d: %s", rec400.Code, rec400.Body.String())
 	}
 
+	req415 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":7}`))
+	req415.Header.Set("Content-Type", "text/plain")
+	rec415 := httptest.NewRecorder()
+	hAdmin.ServeHTTP(rec415, req415)
+	if rec415.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on text/plain POST, got %d: %s", rec415.Code, rec415.Body.String())
+	}
+
 	req503 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":7}`))
+	req503.Header.Set("Content-Type", "application/json")
 	rec503 := httptest.NewRecorder()
 	hAdmin.ServeHTTP(rec503, req503)
 	if rec503.Code != http.StatusServiceUnavailable {
@@ -115,6 +125,7 @@ func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 	}
 
 	req404 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":999}`))
+	req404.Header.Set("Content-Type", "application/json")
 	rec404 := httptest.NewRecorder()
 	hAdmin.ServeHTTP(rec404, req404)
 	if rec404.Code != http.StatusNotFound {
@@ -122,6 +133,7 @@ func TestDashboardAutoReviewsAPIAndHTMLSafety(t *testing.T) {
 	}
 
 	req202 := httptest.NewRequest(http.MethodPost, "/api/auto-reviews/run", bytes.NewBufferString(`{"repo":"tree-db/demo","pr":7,"mode":"shadow"}`))
+	req202.Header.Set("Content-Type", "application/json")
 	rec202 := httptest.NewRecorder()
 	hAdmin.ServeHTTP(rec202, req202)
 	if rec202.Code != http.StatusAccepted {

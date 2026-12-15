@@ -166,6 +166,11 @@ func (h *Handler) handleAutoReviewsRun(w http.ResponseWriter, r *http.Request) {
 		writeAutoReviewError(w, http.StatusForbidden, "auto-review manual run requires allow_repo_admin = true in repos.toml")
 		return
 	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "application/json") {
+		writeAutoReviewError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxAutoReviewRunBodyBytes+1))
 	if err != nil {

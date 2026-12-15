@@ -320,7 +320,11 @@ func (m *MultiDaemon) PollAutoReviewOnce(ctx context.Context) int {
 		return 0
 	}
 	cfg := m.AutoReviewConfig()
-	skipBefore := m.effectiveAutoReviewSkipBefore(cfg)
+	skipBefore, err := m.effectiveAutoReviewSkipBefore(cfg)
+	if err != nil {
+		m.logf("[auto-review] warning: activation watermark lookup failed (%v); skipping discovery pass", err)
+		return 0
+	}
 	submitted := 0
 
 	// 1. Mounted allowlisted repos: consume open PRs already indexed in gh_items.
@@ -434,11 +438,15 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	cand.Mode = mode
 	cand.Force = true
 	statusLabel := "queued"
-	switch mgr.TrySubmit(cand) {
+	subRes, retainedMode := mgr.TrySubmit(cand)
+	switch subRes {
 	case autoreview.SubmitQueued:
 		statusLabel = "queued"
 	case autoreview.SubmitDuplicate:
 		statusLabel = "already_queued"
+		if retainedMode != "" {
+			mode = retainedMode
+		}
 	case autoreview.SubmitQueueFull:
 		return autoreview.ReviewRecord{}, http.StatusTooManyRequests, errors.New("auto-review queue is full; retry later")
 	case autoreview.SubmitClosed:
@@ -461,16 +469,17 @@ func (m *MultiDaemon) TriggerAutoReview(ctx context.Context, rawRepo string, prN
 	}, http.StatusAccepted, nil
 }
 
-func (m *MultiDaemon) effectiveAutoReviewSkipBefore(cfg config.AutoReviewConfig) time.Time {
-	if t, ok, err := cfg.EffectiveSkipExistingBefore(); err == nil && ok {
-		return t
+func (m *MultiDaemon) effectiveAutoReviewSkipBefore(cfg config.AutoReviewConfig) (time.Time, error) {
+	if t, ok, err := cfg.EffectiveSkipExistingBefore(); err != nil {
+		return time.Time{}, err
+	} else if ok {
+		return t, nil
 	}
-	if st := m.AutoReviewStore(); st != nil {
-		if t, err := st.EnsureSkipBefore(time.Now().UTC()); err == nil {
-			return t
-		}
+	st := m.AutoReviewStore()
+	if st == nil {
+		return time.Time{}, errors.New("auto-review store unavailable")
 	}
-	return time.Time{}
+	return st.EnsureSkipBefore(time.Now().UTC())
 }
 
 func candidatePassesFilters(cand autoreview.PRCandidate, cfg config.AutoReviewConfig, skipBefore time.Time) bool {
@@ -636,10 +645,30 @@ func (m *MultiDaemon) discoverOrgOpenPRs(ctx context.Context, org string, cfg co
 		if ctx.Err() != nil {
 			break
 		}
+		hKey := fmt.Sprintf("%s#%d", h.repo, h.prNumber)
+		if !h.updatedAt.IsZero() {
+			m.autoReviewMu.Lock()
+			prevUpd, seen := m.autoReviewHydrated[hKey]
+			m.autoReviewMu.Unlock()
+			if seen && !h.updatedAt.After(prevUpd) {
+				continue
+			}
+		}
 		cand, _, err := m.hydrateGitHubPR(ctx, h.repo, h.prNumber)
 		if err != nil {
 			m.logf("[auto-review] hydrate %s#%d warning: %v", h.repo, h.prNumber, err)
 			continue
+		}
+		if !h.updatedAt.IsZero() {
+			m.autoReviewMu.Lock()
+			if m.autoReviewHydrated == nil {
+				m.autoReviewHydrated = make(map[string]time.Time, 64)
+			}
+			if len(m.autoReviewHydrated) >= 2048 {
+				clear(m.autoReviewHydrated)
+			}
+			m.autoReviewHydrated[hKey] = h.updatedAt
+			m.autoReviewMu.Unlock()
 		}
 		if !candidatePassesFilters(cand, cfg, skipBefore) {
 			continue

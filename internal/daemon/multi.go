@@ -539,6 +539,7 @@ type MultiDaemon struct {
 	autoReviewHTTPClient *http.Client
 	autoReviewRunner     autoreview.Runner
 	autoReviewPoster     autoreview.Poster
+	autoReviewHydrated   map[string]time.Time
 }
 
 type multiStatusCacheEntry struct {

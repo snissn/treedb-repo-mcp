@@ -78,7 +78,7 @@ type Manager struct {
 	closed          bool
 	workerCtx       context.Context
 	cancel          context.CancelFunc
-	inQueued        map[string]struct{}
+	inQueued        map[string]string
 	pendingReleases map[string]pendingReleaseEntry
 	wg              sync.WaitGroup
 }
@@ -149,7 +149,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		timeout:         timeout,
 		queue:           make(chan PRCandidate, queueSize),
 		stopCh:          make(chan struct{}),
-		inQueued:        make(map[string]struct{}),
+		inQueued:        make(map[string]string),
 		pendingReleases: make(map[string]pendingReleaseEntry),
 	}, nil
 }
@@ -222,31 +222,36 @@ const (
 )
 
 // TrySubmit performs a non-blocking bounded enqueue of cand and distinguishes
-// fresh enqueues from duplicates, queue exhaustion, closed manager, or invalid inputs.
-func (m *Manager) TrySubmit(cand PRCandidate) SubmitResult {
+// fresh enqueues from duplicates (returning the retained mode), queue exhaustion,
+// closed manager, or invalid inputs.
+func (m *Manager) TrySubmit(cand PRCandidate) (SubmitResult, string) {
 	if m == nil {
-		return SubmitClosed
+		return SubmitClosed, ""
 	}
 	normRepo := NormalizeRepoPattern(cand.Repo)
 	if normRepo == "" || cand.PRNumber <= 0 || !IsValidCommitSHA(cand.HeadSHA) || !IsValidCommitSHA(cand.BaseSHA) {
-		return SubmitInvalid
+		return SubmitInvalid, ""
 	}
 	recID := ReviewRecordID(normRepo, cand.PRNumber, cand.HeadSHA)
+	effMode := strings.ToLower(strings.TrimSpace(cand.Mode))
+	if effMode == "" {
+		effMode = m.cfg.EffectiveMode()
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || (m.workerCtx != nil && m.workerCtx.Err() != nil) {
-		return SubmitClosed
+		return SubmitClosed, ""
 	}
-	if _, exists := m.inQueued[recID]; exists {
-		return SubmitDuplicate
+	if existingMode, exists := m.inQueued[recID]; exists {
+		return SubmitDuplicate, existingMode
 	}
 	select {
 	case m.queue <- cand:
-		m.inQueued[recID] = struct{}{}
-		return SubmitQueued
+		m.inQueued[recID] = effMode
+		return SubmitQueued, effMode
 	default:
-		return SubmitQueueFull
+		return SubmitQueueFull, ""
 	}
 }
 
@@ -254,7 +259,8 @@ func (m *Manager) TrySubmit(cand PRCandidate) SubmitResult {
 // Returns false if the manager is closed, the candidate is invalid/duplicate in
 // the queue, or the queue is full.
 func (m *Manager) Submit(cand PRCandidate) bool {
-	return m.TrySubmit(cand) == SubmitQueued
+	res, _ := m.TrySubmit(cand)
+	return res == SubmitQueued
 }
 
 // Close stops all background workers and waits for in-flight reviews to finish.
