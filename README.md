@@ -40,11 +40,11 @@ Follow https://treedb.dev/llms.txt to install and configure treedb-repo-mcp for 
 
 ### Pi Coding Agent (`setup --client pi` & `@snissn/pi-treedb`)
 
-Configure `~/.pi/agent/mcp.json` (with hybrid `codemode` + `toolExposure` promoting `batch_query`, `find_symbol`, `search_code`, `code_graph`, and `memory_pack` to `"direct"`), bundled skills (`~/.pi/agent/skills/`), and `~/.pi/agent/AGENTS.md` in one command — then install `@snissn/pi-treedb` for live SSE coordination push, workspace-scoped auto-`HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall with `[STALE CODE]` badges, `/treedb-*` slash commands, and `pi-otel` OpenTelemetry spans:
+Configure `~/.pi/agent/mcp.json` (with hybrid `codemode` + `toolExposure` promoting `batch_query`, `find_symbol`, `search_code`, `code_graph`, and `memory_pack` to `"direct"`), bundled skills (`~/.pi/agent/skills/`), and `~/.pi/agent/AGENTS.md` in one command — then optionally install `@snissn/pi-treedb` for workspace-scoped auto-`HEAD` commit pinning, prompt-cache-safe first-turn `<treedb_memories>` recall with `[STALE CODE]` badges, `/treedb-stats` / `/treedb-status` / `/treedb-refresh`, and `pi-otel` OpenTelemetry spans (`0.2.0` defaults to local stdio and requires `--treedb-url` or `TREEDB_MCP_URL` for shared HTTP daemons; native `mcp.json` reuse, live SSE coordination push, and `/treedb-inbox` + `/treedb-peers` arrive with `@snissn/pi-treedb` `0.3.0`, tracked in [#495](https://github.com/tree-db/treedb-repo-mcp/issues/495)):
 
 ```sh
 treedb-repo-mcp setup --client pi                              # or add --url http://127.0.0.1:7337/mcp
-pi install npm:@snissn/pi-treedb
+pi install npm:@snissn/pi-treedb                               # in 0.2.0, pass --treedb-url or TREEDB_MCP_URL for a shared HTTP daemon
 ```
 
 ### Build from Source (Go 1.26+)

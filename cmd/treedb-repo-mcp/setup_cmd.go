@@ -676,15 +676,7 @@ func mergePiMCPServerEntry(existing, desired *orderedJSONObject) *orderedJSONObj
 		for _, k := range piStdioTransportKeys {
 			merged.delete(k)
 		}
-		if typeRaw, ok := merged.get("type"); ok {
-			if t, ok := typeRaw.(string); ok {
-				switch strings.ToLower(strings.TrimSpace(t)) {
-				case "http", "streamable-http", "streamable_http":
-				default:
-					merged.delete("type")
-				}
-			}
-		}
+		merged.delete("type")
 		existingURLRaw, _ := existing.get("url")
 		existingURL, _ := existingURLRaw.(string)
 		if !sameMCPHTTPURL(existingURL, desiredURL) {
@@ -694,16 +686,9 @@ func mergePiMCPServerEntry(existing, desired *orderedJSONObject) *orderedJSONObj
 		}
 	} else {
 		merged.delete("url")
+		merged.delete("type")
 		for _, k := range piHTTPAuthKeys {
 			merged.delete(k)
-		}
-		if typeRaw, ok := merged.get("type"); ok {
-			if t, ok := typeRaw.(string); ok {
-				switch strings.ToLower(strings.TrimSpace(t)) {
-				case "http", "streamable-http", "streamable_http", "sse":
-					merged.delete("type")
-				}
-			}
 		}
 	}
 

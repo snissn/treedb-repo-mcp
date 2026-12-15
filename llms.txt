@@ -34,11 +34,11 @@ curl -fsSL https://treedb.dev/install.sh | sh
 
 Environment overrides: `TREEDB_MCP_VERSION` (default `latest`), `TREEDB_MCP_INSTALL_DIR` (default `~/.local/bin`).
 
-Pi coding agent setup (`~/.pi/agent/mcp.json` with hybrid `codemode` + `toolExposure`, bundled skills, `AGENTS.md`) + native extension (live SSE coordination push, auto-`HEAD` commit pinning, prompt-cache-safe memory recall, `/treedb-*` slash commands, OpenTelemetry spans):
+Pi coding agent setup (`~/.pi/agent/mcp.json` with hybrid `codemode` + `toolExposure`, bundled skills, `AGENTS.md`) + optional native extension (`@snissn/pi-treedb` `0.2.0` adds auto-`HEAD` commit pinning, prompt-cache-safe memory recall, `/treedb-stats`/`/treedb-status`/`/treedb-refresh`, and OpenTelemetry spans, requiring `--treedb-url` or `TREEDB_MCP_URL` for shared HTTP daemons; native `mcp.json` reuse, live SSE coordination push, and `/treedb-inbox`/`/treedb-peers` arrive in `0.3.0`, `#495`):
 
 ```sh
 treedb-repo-mcp setup --client pi       # or add --url http://127.0.0.1:7337/mcp for a shared daemon
-pi install npm:@snissn/pi-treedb
+pi install npm:@snissn/pi-treedb        # in 0.2.0, pass --treedb-url or TREEDB_MCP_URL for a shared HTTP daemon
 ```
 
 From source (Go 1.26+):

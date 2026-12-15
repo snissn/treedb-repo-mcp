@@ -1476,37 +1476,39 @@ func TestRunSetupPiClient(t *testing.T) {
 			}
 		}
 
-		// 2d. Migrating an existing SSE entry (type: "sse") to Streamable HTTP must strip type: "sse"
-		// while preserving same-endpoint auth and user settings.
-		initialSSE := `{
+		// 2d. Migrating an existing entry with stale/non-canonical transport type ("sse", "HTTP", "streamable_http")
+		// to Streamable HTTP must strip "type" so Pi infers Streamable HTTP cleanly while preserving same-endpoint auth and user settings.
+		for _, staleType := range []string{"sse", "HTTP", "streamable_http"} {
+			initialTyped := `{
   "mcpServers": {
     "treedb": {
       "url": "http://192.168.0.185:7337/mcp",
-      "type": "sse",
+      "type": "` + staleType + `",
       "enabled": false,
-      "customTag": "keep-sse-migration",
+      "customTag": "keep-type-migration",
       "headers": {
         "Authorization": "Bearer sse-token"
       }
     }
   }
 }`
-		if err := os.WriteFile(mcpPath, []byte(initialSSE), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
-			t.Fatalf("SSE->HTTP migration failed: %v", err)
-		}
-		entry2d := readTreeDBEntry(t)
-		assertPiTreeDBEntryCommon(t, entry2d)
-		if _, hasType := entry2d["type"]; hasType {
-			t.Fatalf("expected stale type=sse stripped on Streamable HTTP setup, got %#v", entry2d)
-		}
-		if entry2d["enabled"] != false || entry2d["customTag"] != "keep-sse-migration" {
-			t.Fatalf("user settings not preserved on SSE->HTTP migration: %#v", entry2d)
-		}
-		if hdrs, ok := entry2d["headers"].(map[string]any); !ok || hdrs["Authorization"] != "Bearer sse-token" {
-			t.Fatalf("same-URL headers not preserved on SSE->HTTP migration: %#v", entry2d["headers"])
+			if err := os.WriteFile(mcpPath, []byte(initialTyped), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := runSetup([]string{"--client", "pi", "--url", "http://192.168.0.185:7337/mcp", "--no-directive", "--no-skills"}); err != nil {
+				t.Fatalf("type=%s -> HTTP migration failed: %v", staleType, err)
+			}
+			entry2d := readTreeDBEntry(t)
+			assertPiTreeDBEntryCommon(t, entry2d)
+			if _, hasType := entry2d["type"]; hasType {
+				t.Fatalf("expected stale type=%q stripped on Streamable HTTP setup, got %#v", staleType, entry2d)
+			}
+			if entry2d["enabled"] != false || entry2d["customTag"] != "keep-type-migration" {
+				t.Fatalf("user settings not preserved on type=%q migration: %#v", staleType, entry2d)
+			}
+			if hdrs, ok := entry2d["headers"].(map[string]any); !ok || hdrs["Authorization"] != "Bearer sse-token" {
+				t.Fatalf("same-URL headers not preserved on type=%q migration: %#v", staleType, entry2d["headers"])
+			}
 		}
 
 		// 3. Switching HTTP (with auth + type=http) -> stdio strips url, auth keys, and type=http, sets command/args, preserves enabled=false & customTag.
