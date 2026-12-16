@@ -340,6 +340,10 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 			wantEmbedFP = cfg.Embedding.Fingerprint()
 		}
 		wantBotFP := cfg.BotConfigFingerprint()
+	wantEmbedFP := ""
+	if useEmbeddings {
+		wantEmbedFP = cfg.Embedding.Fingerprint()
+	}
 		labels := make([]string, 0, len(it.Labels))
 		for _, l := range it.Labels {
 			if trimmed := strings.ToLower(strings.TrimSpace(l)); trimmed != "" {
@@ -552,6 +556,10 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		}
 	}
 	wantBotFP := cfg.BotConfigFingerprint()
+	wantEmbedFP := ""
+	if useEmbeddings {
+		wantEmbedFP = cfg.Embedding.Fingerprint()
+	}
 	wantChunkFP := cfg.ChunkConfigFingerprint()
 	hasIndexedGH := hasPrev && (prev.IssuesCount > 0 || prev.PRsCount > 0 || prev.CommentsCount > 0)
 	embedChanged := useEmbeddings && hasIndexedGH && (!prev.MatchesEmbedding(cfg.Embedding) || strings.TrimSpace(prev.EmbedFingerprint) == "")
@@ -687,6 +695,7 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 	stats, err := client.FetchUpdatedSince(ctx, wantRepo, sinceIssue, sincePR, func(batch []GitHubItem) error {
 		toCache := make([]GitHubItem, 0, len(batch))
 		toIndex := make([]GitHubItem, 0, len(batch))
+		toUpgradeEmbedFP := make([]GitHubItem, 0)
 		snapshots := lookupGHItemSnapshotsBatch(st, batch)
 		for i, it := range batch {
 			if it.Kind == "pr" {
@@ -704,6 +713,9 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			botNeedsUpdate := oldBotFP != wantBotFP
 			chunkNeedsUpdate := oldChunkFP != wantChunkFP
 			if !snapChanged && !embedNeedsUpdate && !botNeedsUpdate && !chunkNeedsUpdate {
+				if useEmbeddings && oldEmbedFP != wantEmbedFP {
+					toUpgradeEmbedFP = append(toUpgradeEmbedFP, it)
+				}
 				continue
 			}
 			if snapChanged {
@@ -737,6 +749,11 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			oversizedTotal += oversized
 			if err != nil {
 				return err
+			}
+		}
+		if len(toUpgradeEmbedFP) > 0 {
+			if err := upgradeGHItemEmbedFingerprintsBatch(st, toUpgradeEmbedFP, wantEmbedFP); err != nil {
+				return fmt.Errorf("upgrade github item embed fingerprints: %w", err)
 			}
 		}
 		return nil
@@ -944,4 +961,45 @@ func lookupGHItemSnapshotsBatch(st *store.Store, items []GitHubItem) []ghItemSna
 		out[i] = parseGHItemSnapshot(r.Document)
 	}
 	return out
+}
+
+func upgradeGHItemEmbedFingerprintsBatch(st *store.Store, items []GitHubItem, wantEmbedFP string) error {
+	if st == nil || st.GHItems == nil || len(items) == 0 || wantEmbedFP == "" {
+		return nil
+	}
+	ids := make([][]byte, 0, len(items))
+	docs := make([][]byte, 0, len(items))
+	for _, it := range items {
+		key := []byte(fmt.Sprintf("%s:%d#0", it.Kind, it.Number))
+		raw, err := doccodec.GetJSON(st.GHItems, key)
+		if err != nil {
+			return err
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		docMap, err := jsoncodec.DecodeMap(raw)
+		if err != nil {
+			return err
+		}
+		metaMap, ok := docMap["meta"].(map[string]any)
+		if !ok || metaMap == nil {
+			continue
+		}
+		if cur, _ := metaMap["embed_fingerprint"].(string); cur == wantEmbedFP {
+			continue
+		}
+		metaMap["embed_fingerprint"] = wantEmbedFP
+		updated, err := jsoncodec.Marshal(docMap)
+		if err != nil {
+			return err
+		}
+		ids = append(ids, key)
+		docs = append(docs, updated)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := doccodec.UpdateBatchJSON(st.GHItems, ids, docs)
+	return err
 }

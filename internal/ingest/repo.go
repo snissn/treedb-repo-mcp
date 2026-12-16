@@ -2448,6 +2448,12 @@ func syncFileList(
 			stats.FilesUnchanged++
 			if res.metaOnly {
 				unchangedMetaUpgrades = append(unchangedMetaUpgrades, res.meta)
+				if len(unchangedMetaUpgrades) >= opts.BatchChunks {
+					if err := upsertRepoFileMetasBatch(st, existingMeta, unchangedMetaUpgrades); err != nil {
+						return err
+					}
+					unchangedMetaUpgrades = unchangedMetaUpgrades[:0]
+				}
 			}
 			return nil
 		}
