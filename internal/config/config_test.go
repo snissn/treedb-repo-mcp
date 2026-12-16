@@ -659,6 +659,9 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if gemmaQ4.Fingerprint() == gemmaQ8.Fingerprint() {
 		t.Fatalf("expected embeddinggemma-2 (Q4) and embeddinggemma-2-q8 (Q8) with shared explicit Model to produce distinct fingerprints, got %q", gemmaQ4.Fingerprint())
 	}
+	if gemmaQ8.MatchesFingerprint(gemmaQ4.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected embeddinggemma-2-q8 NOT to accept ambiguous legacy v1 fingerprint from embeddinggemma-2 Q4")
+	}
 	// openai_compat parses ExtraOptions["normalize"] via strconv.ParseBool, so
 	// all truthy representations ("1", "t", "T", "true", "TRUE", "True") must
 	// match Normalize: true while falsy values match Normalize: false.

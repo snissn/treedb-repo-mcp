@@ -325,9 +325,16 @@ func (e EmbeddingConfig) LegacyV1Fingerprint(baseURL string) string {
 	return fmt.Sprintf("v1|%s|%s|%d|%s", provider, strings.TrimSpace(e.Model), e.Dimensions, hex.EncodeToString(sum[:8]))
 }
 
-func (e EmbeddingConfig) hasAmbiguousLegacyManagedPooling() bool {
+func (e EmbeddingConfig) hasAmbiguousLegacyManagedPreset() bool {
 	if !strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
 		return false
+	}
+	if strings.TrimSpace(e.ExtraOptions["artifact_file"]) == "" && strings.TrimSpace(e.Preset) != "" {
+		if p, ok := LookupEmbedPreset(e.Preset); ok {
+			if af := strings.TrimSpace(p.ArtifactFile); af != "" && CanonicalModelSlug(af) != e.CanonicalModelSlug() {
+				return true
+			}
+		}
 	}
 	if strings.TrimSpace(e.ExtraOptions["pooling"]) != "" {
 		return false
@@ -368,7 +375,7 @@ func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 	if !strings.HasPrefix(stored, "v1|") || strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
 		return false
 	}
-	if e.hasAmbiguousLegacyManagedPooling() {
+	if e.hasAmbiguousLegacyManagedPreset() {
 		return false
 	}
 	legacyCfg := e
