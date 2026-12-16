@@ -2717,9 +2717,11 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				packAPIBase = strings.TrimSpace(os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"))
 			}
 			pullCtx, pullCancel := context.WithTimeout(ctx, 60*time.Second)
+			embedCfg := resolved.Config.Embedding
 			packRes, packErr := releasepack.FetchIntoDir(pullCtx, releasepack.FetchOptions{
 				Repo:                     ghSlug,
-				ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
+				ExpectedEmbedFingerprint: embedCfg.Fingerprint(),
+				ExpectedEmbedding:        &embedCfg,
 				APIBaseURL:               packAPIBase,
 			}, resolved.Config.DataDir)
 			if packErr == nil {

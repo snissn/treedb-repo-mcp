@@ -570,6 +570,25 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if tunnel.Fingerprint() != otherAdapter.Fingerprint() {
 		t.Fatalf("provider adapter change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), otherAdapter.Fingerprint())
 	}
+	// managed_llama defaults Normalize=true when omitted, while openai_compat
+	// defaults Normalize=false; effectiveNormalize must distinguish them.
+	llamaDefaultNorm := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 1024,
+		Model:      "BAAI/bge-m3",
+	}
+	openaiDefaultNorm := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 1024,
+		BaseURL:    "http://192.168.0.171:8089/v1",
+		Model:      "BAAI/bge-m3",
+	}
+	if llamaDefaultNorm.Fingerprint() == openaiDefaultNorm.Fingerprint() {
+		t.Fatalf("expected managed_llama default normalize=true to differ from openai_compat default normalize=false: %q", llamaDefaultNorm.Fingerprint())
+	}
+	if llamaDefaultNorm.Fingerprint() != tunnel.Fingerprint() {
+		t.Fatalf("expected managed_llama default normalize=true to match openai_compat normalize=true: %q vs %q", llamaDefaultNorm.Fingerprint(), tunnel.Fingerprint())
+	}
 
 	// Legacy v1 neural fingerprints must verify the exact legacy SHA-256 digest
 	// (including semantic options like pooling and query_prefix) across configured

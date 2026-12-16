@@ -180,6 +180,18 @@ func (e EmbeddingConfig) CanonicalModelSlug() string {
 	return CanonicalModelSlug(e.Model)
 }
 
+func (e EmbeddingConfig) effectiveNormalize() bool {
+	if e.Normalize {
+		return true
+	}
+	for k, v := range e.ExtraOptions {
+		if strings.EqualFold(strings.TrimSpace(k), "normalize") {
+			return strings.EqualFold(strings.TrimSpace(v), "true") || strings.TrimSpace(v) == "1"
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama")
+}
+
 // Fingerprint returns a deterministic identifier of all embedding parameters
 // that affect generated vector values or query/corpus vector compatibility
 // (empty when embeddings are disabled).
@@ -202,13 +214,13 @@ func (e EmbeddingConfig) Fingerprint() string {
 	slug := e.CanonicalModelSlug()
 	var b strings.Builder
 	fmt.Fprintf(&b, "model=%s\ndimensions=%d\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
-		slug, e.Dimensions, e.Normalize, e.SendDimensions, e.QueryPrefix)
+		slug, e.Dimensions, e.effectiveNormalize(), e.SendDimensions, e.QueryPrefix)
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens",
-				"base_url", "base_urls", "failover_cooldown":
+				"base_url", "base_urls", "failover_cooldown", "normalize":
 				continue
 			}
 			keys = append(keys, k)
