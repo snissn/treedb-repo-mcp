@@ -810,12 +810,14 @@ func isTransientCompactConflict(err error) bool {
 	}
 	if isRetriableRootPublishErr(err) ||
 		errors.Is(err, collections.ErrConcurrentMutation) ||
-		errors.Is(err, backenddb.ErrCompactStorageAuditStale) {
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "buffered root base mismatch") ||
-		strings.Contains(msg, "concurrent mutation")
+		strings.Contains(msg, "concurrent mutation") ||
+		strings.Contains(msg, "concurrent schema modification detected")
 }
 
 // MaintainTextIndexes runs debt-gated TreeDB text_v2 logical maintenance on

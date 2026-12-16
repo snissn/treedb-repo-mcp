@@ -183,7 +183,10 @@ func buildStatusReportWithStorage(st *store.Store, rt *DaemonRuntimeStatus, cols
 	return rep
 }
 
-const defaultReopenCooldown = 5 * time.Second
+const (
+	defaultReopenCooldown  = 5 * time.Second
+	defaultStorageCacheTTL = 30 * time.Second
+)
 
 type daemonRuntime struct {
 	store  *store.Store
@@ -251,6 +254,8 @@ type Daemon struct {
 	storageMu          sync.Mutex
 	storageCacheValid  bool
 	storageCacheGen    uint64
+	storageCacheAt     time.Time
+	storageCacheTTL    time.Duration
 	storageCacheDisk   int64
 	storageCacheCorpus corpusCounts
 
@@ -883,9 +888,16 @@ func (d *Daemon) cachedStorageMetrics() (int64, corpusCounts) {
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 
+	now := d.now()
+	ttl := d.storageCacheTTL
+	if ttl <= 0 {
+		ttl = defaultStorageCacheTTL
+	}
 	genBefore := d.currentStorageGen()
-	if d.storageCacheValid && d.storageCacheGen == genBefore {
-		return d.storageCacheDisk, d.storageCacheCorpus
+	if d.storageCacheValid && d.storageCacheGen == genBefore && !d.storageCacheAt.IsZero() {
+		if elapsed := now.Sub(d.storageCacheAt); elapsed >= 0 && elapsed < ttl {
+			return d.storageCacheDisk, d.storageCacheCorpus
+		}
 	}
 	diskBytes := st.DiskUsageBytes()
 	corpus := computeCorpusCounts(st)
@@ -893,6 +905,7 @@ func (d *Daemon) cachedStorageMetrics() (int64, corpusCounts) {
 	if genAfter == genBefore {
 		d.storageCacheValid = true
 		d.storageCacheGen = genAfter
+		d.storageCacheAt = now
 		d.storageCacheDisk = diskBytes
 		d.storageCacheCorpus = corpus
 	}

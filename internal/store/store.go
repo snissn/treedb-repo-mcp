@@ -890,12 +890,34 @@ func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *back
 		storage.LeafGenerationGC.GenerationsRetiring == 0 {
 		return nil
 	}
-	gcStats, err := s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
-		ConvergeFallback:           true,
-		DetachSealedCurrentWriters: true,
-	})
-	if err != nil {
-		return fmt.Errorf("settle retiring leaf generations: %w", err)
+	const maxAttempts = 4
+	var (
+		gcStats backenddb.LeafGenerationGCStats
+		err     error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		gcStats, err = s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+			ConvergeFallback:           true,
+			DetachSealedCurrentWriters: true,
+		})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, backenddb.ErrRecoverableRootSetStale) && !isRetryableMaintainError(err) {
+			return fmt.Errorf("settle retiring leaf generations: %w", err)
+		}
+		if attempt+1 == maxAttempts {
+			// Concurrent writers or auto-maintenance kept advancing the
+			// recoverable root set; defer physical leaf-generation GC cleanly
+			// instead of failing Maintain/CompactStorage.
+			return nil
+		}
+		if waitErr := waitRetryBackoff(ctx, attempt); waitErr != nil {
+			return waitErr
+		}
 	}
 	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
 	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
@@ -2040,7 +2062,8 @@ func isRetryableMaintainError(err error) bool {
 	return isRetryableVectorIndexRebuildError(err) ||
 		isRetryableColumnAssetGCError(err) ||
 		isRetryableOrderedRootPublishConflict(err) ||
-		errors.Is(err, backenddb.ErrCompactStorageAuditStale)
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale)
 }
 
 func waitRetryBackoff(ctx context.Context, attempt int) error {

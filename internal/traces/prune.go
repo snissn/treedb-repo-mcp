@@ -274,12 +274,14 @@ func isTransientCompactConflict(err error) bool {
 	}
 	if isRetriableRootPublishErr(err) ||
 		errors.Is(err, collections.ErrConcurrentMutation) ||
-		errors.Is(err, backenddb.ErrCompactStorageAuditStale) {
+		errors.Is(err, backenddb.ErrCompactStorageAuditStale) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "buffered root base mismatch") ||
-		strings.Contains(msg, "concurrent mutation")
+		strings.Contains(msg, "concurrent mutation") ||
+		strings.Contains(msg, "concurrent schema modification detected")
 }
 
 // CompactColumnParts merges small insert-only typed_column_part generations
@@ -571,17 +573,45 @@ func (s *TraceStore) settleRetiringLeafGenerations(ctx context.Context, storage 
 	if s == nil || s.backend == nil || storage == nil {
 		return false, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if storage.RemainingDebt.LeafGCGenerations == 0 &&
 		storage.RemainingDebt.LeafGCBytes == 0 &&
 		storage.LeafGenerationGC.GenerationsRetiring == 0 {
 		return false, nil
 	}
-	gcStats, err := s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
-		ConvergeFallback:           true,
-		DetachSealedCurrentWriters: true,
-	})
-	if err != nil {
-		return false, fmt.Errorf("traces: leaf generation gc: %w", err)
+	const maxAttempts = 4
+	var (
+		gcStats backenddb.LeafGenerationGCStats
+		err     error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		gcStats, err = s.backend.LeafGenerationGC(ctx, backenddb.LeafGenerationGCOptions{
+			ConvergeFallback:           true,
+			DetachSealedCurrentWriters: true,
+		})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, backenddb.ErrRecoverableRootSetStale) && !isTransientCompactConflict(err) {
+			return false, fmt.Errorf("traces: leaf generation gc: %w", err)
+		}
+		if attempt+1 == maxAttempts {
+			// Concurrent writers kept advancing the recoverable root set;
+			// defer retiring leaf-generation reclamation without failing
+			// CompactIfNeeded.
+			return false, nil
+		}
+		backoff := time.Duration(1<<min(attempt, 3)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(backoff):
+		}
 	}
 	storage.LeafGenerationGC.GenerationsRetiring = gcStats.GenerationsRetiring
 	storage.LeafGenerationGC.GenerationsDeleted += gcStats.GenerationsDeleted
