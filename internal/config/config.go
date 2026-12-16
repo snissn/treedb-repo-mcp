@@ -207,12 +207,15 @@ func (e EmbeddingConfig) effectiveSendDimensions() bool {
 
 func (e EmbeddingConfig) effectivePooling() string {
 	raw := strings.ToLower(strings.TrimSpace(e.ExtraOptions["pooling"]))
-	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
-		if raw == "" && strings.TrimSpace(e.Preset) != "" {
-			if p, ok := LookupEmbedPreset(e.Preset); ok {
-				raw = strings.ToLower(strings.TrimSpace(p.Pooling))
-			}
+	if raw == "" && strings.TrimSpace(e.Preset) != "" {
+		if p, ok := LookupEmbedPreset(e.Preset); ok {
+			raw = strings.ToLower(strings.TrimSpace(p.Pooling))
 		}
+	}
+	if raw == "mean" {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
 		if raw == "last" {
 			return "last"
 		}
