@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -188,8 +189,8 @@ func (e EmbeddingConfig) effectiveNormalize() bool {
 		// localembed treats every value except "false" (case-insensitive) as true.
 		return !strings.EqualFold(strings.TrimSpace(e.ExtraOptions["normalize"]), "false")
 	}
-	v := strings.TrimSpace(e.ExtraOptions["normalize"])
-	return strings.EqualFold(v, "true") || v == "1"
+	b, err := strconv.ParseBool(strings.TrimSpace(e.ExtraOptions["normalize"]))
+	return err == nil && b
 }
 
 // Fingerprint returns a deterministic identifier of all embedding parameters

@@ -194,12 +194,13 @@ func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
 	if r.EmbedFingerprint != "" {
 		return e.MatchesFingerprint(r.EmbedFingerprint)
 	}
-	if strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") || strings.EqualFold(strings.TrimSpace(r.EmbedProvider), "hashing") {
-		return strings.EqualFold(strings.TrimSpace(r.EmbedProvider), strings.TrimSpace(e.Provider)) &&
-			r.EmbedDims == e.Dimensions
+	if !strings.EqualFold(strings.TrimSpace(r.EmbedProvider), strings.TrimSpace(e.Provider)) || r.EmbedDims != e.Dimensions {
+		return false
 	}
-	return config.CanonicalModelSlug(r.EmbedModel) == e.CanonicalModelSlug() &&
-		r.EmbedDims == e.Dimensions
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
+		return true
+	}
+	return config.CanonicalModelSlug(r.EmbedModel) == e.CanonicalModelSlug()
 }
 
 type openOptions struct {

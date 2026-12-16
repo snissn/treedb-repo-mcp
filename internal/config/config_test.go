@@ -613,6 +613,33 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if llamaNormZero.Fingerprint() == llamaNormFalse.Fingerprint() {
 		t.Fatalf("expected managed_llama normalize=0 and normalize=false to produce distinct fingerprints, got %q", llamaNormZero.Fingerprint())
 	}
+	// openai_compat parses ExtraOptions["normalize"] via strconv.ParseBool, so
+	// all truthy representations ("1", "t", "T", "true", "TRUE", "True") must
+	// match Normalize: true while falsy values match Normalize: false.
+	for _, raw := range []string{"1", "t", "T", "true", "TRUE", "True"} {
+		cfg := EmbeddingConfig{
+			Provider:     "openai_compat",
+			Dimensions:   1024,
+			BaseURL:      "http://192.168.0.171:8089/v1",
+			Model:        "BAAI/bge-m3",
+			ExtraOptions: map[string]string{"normalize": raw},
+		}
+		if cfg.Fingerprint() != tunnel.Fingerprint() {
+			t.Fatalf("expected openai_compat ExtraOptions[normalize]=%q to match normalized fingerprint %q, got %q", raw, tunnel.Fingerprint(), cfg.Fingerprint())
+		}
+	}
+	for _, raw := range []string{"0", "f", "F", "false", "FALSE", "False"} {
+		cfg := EmbeddingConfig{
+			Provider:     "openai_compat",
+			Dimensions:   1024,
+			BaseURL:      "http://192.168.0.171:8089/v1",
+			Model:        "BAAI/bge-m3",
+			ExtraOptions: map[string]string{"normalize": raw},
+		}
+		if cfg.Fingerprint() != openaiDefaultNorm.Fingerprint() {
+			t.Fatalf("expected openai_compat ExtraOptions[normalize]=%q to match unnormalized fingerprint %q, got %q", raw, openaiDefaultNorm.Fingerprint(), cfg.Fingerprint())
+		}
+	}
 
 	// Legacy v1 neural fingerprints must verify the exact legacy SHA-256 digest
 	// (including semantic options like pooling and query_prefix) across configured
