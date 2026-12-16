@@ -662,6 +662,31 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if gemmaQ8.MatchesFingerprint(gemmaQ4.LegacyV1Fingerprint("")) {
 		t.Fatalf("expected embeddinggemma-2-q8 NOT to accept ambiguous legacy v1 fingerprint from embeddinggemma-2 Q4")
 	}
+	// An unmodified managed preset and a preset-cleared copy with the same
+	// resolved built-in GGUF and default mean pooling must share the same v2
+	// fingerprint.
+	gemmaDefault := EmbeddingConfig{Preset: "embeddinggemma-2", Managed: true}
+	if err := ApplyEmbedPreset(&gemmaDefault, gemmaDefault.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(embeddinggemma-2 default): %v", err)
+	}
+	gemmaDefaultNoPreset := gemmaDefault
+	gemmaDefaultNoPreset.Preset = ""
+	if gemmaDefault.Fingerprint() != gemmaDefaultNoPreset.Fingerprint() {
+		t.Fatalf("expected managed preset and preset-cleared equivalent to match: %q vs %q", gemmaDefault.Fingerprint(), gemmaDefaultNoPreset.Fingerprint())
+	}
+	// Legacy v1 managed_llama fingerprints must fail closed even when transitioning
+	// from an overridden Q4 preset to the default Q8 preset.
+	gemmaQ4AsQ8Model := EmbeddingConfig{Preset: "embeddinggemma-2", Managed: true, Model: "embeddinggemma-2-Q8_0.gguf"}
+	if err := ApplyEmbedPreset(&gemmaQ4AsQ8Model, gemmaQ4AsQ8Model.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(q4 override): %v", err)
+	}
+	gemmaQ8Default := EmbeddingConfig{Preset: "embeddinggemma-2-q8", Managed: true}
+	if err := ApplyEmbedPreset(&gemmaQ8Default, gemmaQ8Default.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(q8 default): %v", err)
+	}
+	if gemmaQ8Default.MatchesFingerprint(gemmaQ4AsQ8Model.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected default embeddinggemma-2-q8 NOT to accept legacy v1 fingerprint from overridden embeddinggemma-2 Q4")
+	}
 	// openai_compat parses ExtraOptions["normalize"] via strconv.ParseBool, so
 	// all truthy representations ("1", "t", "T", "true", "TRUE", "True") must
 	// match Normalize: true while falsy values match Normalize: false.
@@ -769,8 +794,7 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if !directLANExactModel.MatchesFingerprint(legacyTunnelV1) {
 		t.Fatalf("expected directLAN to match legacy loopback tunnel v1 fingerprint %q", legacyTunnelV1)
 	}
-	// Changing semantic ExtraOptions (e.g. pooling mean -> last) MUST invalidate
-	// legacy v1 fingerprints even when model and dimensions are unchanged.
+	// Legacy v1 managed_llama fingerprints fail closed (v1 omitted preset pooling/artifact).
 	llamaMean := EmbeddingConfig{
 		Provider:     "managed_llama",
 		Dimensions:   768,
@@ -785,12 +809,11 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 		Normalize:    true,
 		ExtraOptions: map[string]string{"pooling": "last"},
 	}
-	legacyMeanV1 := llamaMean.LegacyV1Fingerprint("")
-	if !llamaMean.MatchesFingerprint(legacyMeanV1) {
-		t.Fatalf("expected managed_llama mean to match its own legacy v1 fingerprint %q", legacyMeanV1)
+	if llamaMean.Fingerprint() == llamaLast.Fingerprint() {
+		t.Fatalf("expected pooling=mean and pooling=last to produce distinct v2 fingerprints")
 	}
-	if llamaLast.MatchesFingerprint(legacyMeanV1) {
-		t.Fatalf("expected pooling=last NOT to match legacy pooling=mean v1 fingerprint %q", legacyMeanV1)
+	if llamaLast.MatchesFingerprint(llamaMean.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected pooling=last NOT to match legacy pooling=mean v1 fingerprint")
 	}
 	if directLANExactModel.MatchesFingerprint("v1|openai_compat|BAAI/bge-m3|768|abcdef0123456789") {
 		t.Fatalf("expected dims mismatch to fail MatchesFingerprint")

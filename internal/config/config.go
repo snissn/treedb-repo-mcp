@@ -252,21 +252,20 @@ func (e EmbeddingConfig) Fingerprint() string {
 	}
 	if strings.EqualFold(provider, "managed_llama") && strings.TrimSpace(e.ExtraOptions["artifact_file"]) == "" {
 		// Match OptionsMap / localembed precedence (preset ArtifactFile, then Model):
-		// preserve case-sensitive filenames and distinguish presets whose artifact
-		// overrides an explicit Model, while keeping unmodified presets aligned
-		// across managed_llama and openai_compat.
+		// omit artifact_file only when it is an exact case-sensitive built-in preset
+		// artifact matching the canonical model slug (so preset and preset-cleared
+		// copies align with each other and with openai_compat), while preserving
+		// case-sensitive filenames and distinguishing preset artifact overrides.
 		artifact := ""
-		presetModelSlug := ""
 		if strings.TrimSpace(e.Preset) != "" {
 			if p, ok := LookupEmbedPreset(e.Preset); ok {
 				artifact = strings.TrimSpace(p.ArtifactFile)
-				presetModelSlug = CanonicalModelSlug(p.Model)
 			}
 		}
 		if artifact == "" {
 			artifact = strings.TrimSpace(e.Model)
 		}
-		if artifact != "" && (presetModelSlug == "" || presetModelSlug != slug) {
+		if artifact != "" && !(CanonicalModelSlug(artifact) == slug && isBuiltinPresetArtifact(artifact)) {
 			fmt.Fprintf(&b, "artifact_file=%s\n", artifact)
 		}
 	}
@@ -325,29 +324,9 @@ func (e EmbeddingConfig) LegacyV1Fingerprint(baseURL string) string {
 	return fmt.Sprintf("v1|%s|%s|%d|%s", provider, strings.TrimSpace(e.Model), e.Dimensions, hex.EncodeToString(sum[:8]))
 }
 
-func (e EmbeddingConfig) hasAmbiguousLegacyManagedPreset() bool {
-	if !strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
-		return false
-	}
-	if strings.TrimSpace(e.ExtraOptions["artifact_file"]) == "" && strings.TrimSpace(e.Preset) != "" {
-		if p, ok := LookupEmbedPreset(e.Preset); ok {
-			if af := strings.TrimSpace(p.ArtifactFile); af != "" && CanonicalModelSlug(af) != e.CanonicalModelSlug() {
-				return true
-			}
-		}
-	}
-	if strings.TrimSpace(e.ExtraOptions["pooling"]) != "" {
-		return false
-	}
-	if e.effectivePooling() == "last" {
-		return true
-	}
-	slug := e.CanonicalModelSlug()
+func isBuiltinPresetArtifact(artifact string) bool {
 	for _, p := range builtinEmbedPresets {
-		if !strings.EqualFold(strings.TrimSpace(p.Pooling), "last") {
-			continue
-		}
-		if CanonicalModelSlug(p.Model) == slug || CanonicalModelSlug(p.ArtifactFile) == slug {
+		if strings.TrimSpace(p.ArtifactFile) == artifact {
 			return true
 		}
 	}
@@ -356,11 +335,12 @@ func (e EmbeddingConfig) hasAmbiguousLegacyManagedPreset() bool {
 
 // MatchesFingerprint reports whether a stored embedding fingerprint is
 // compatible with e. For v2 and hashing fingerprints it requires exact
-// equality. For legacy v1 neural fingerprints it verifies the exact legacy v1
-// SHA-256 digest (including normalize, send_dimensions, query_prefix, and
-// semantic ExtraOptions such as pooling) against e's configured endpoints and
+// equality. For legacy v1 neural fingerprints on remote providers it verifies
+// the exact legacy v1 SHA-256 digest (including normalize, send_dimensions,
+// query_prefix, and semantic ExtraOptions) against e's configured endpoints and
 // loopback tunnel equivalents (127.0.0.1 / localhost on the same port/path),
-// failing closed whenever any vector-affecting parameter changed.
+// failing closed whenever any vector-affecting parameter changed or for
+// managed_llama where legacy v1 omitted preset-derived pooling/artifact metadata.
 func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 	stored = strings.TrimSpace(stored)
 	if !e.Enabled() {
@@ -372,17 +352,14 @@ func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 	if stored == e.Fingerprint() {
 		return true
 	}
-	if !strings.HasPrefix(stored, "v1|") || strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
-		return false
-	}
-	if e.hasAmbiguousLegacyManagedPreset() {
+	if !strings.HasPrefix(stored, "v1|") ||
+		strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") ||
+		strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
 		return false
 	}
 	legacyCfg := e
-	if !strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
-		if parts := strings.Split(stored, "|"); len(parts) == 5 && CanonicalModelSlug(parts[2]) == e.CanonicalModelSlug() {
-			legacyCfg.Model = parts[2]
-		}
+	if parts := strings.Split(stored, "|"); len(parts) == 5 && CanonicalModelSlug(parts[2]) == e.CanonicalModelSlug() {
+		legacyCfg.Model = parts[2]
 	}
 	seen := make(map[string]struct{}, 8)
 	tryURL := func(raw string) bool {
