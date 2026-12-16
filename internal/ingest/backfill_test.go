@@ -2,6 +2,7 @@ package ingest_test
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -166,10 +167,15 @@ func TestLegacyV1FingerprintMetadataUpgradeZeroReindex(t *testing.T) {
 	newMockEmbedServer := func() *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			embedCalls.Add(1)
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			var req struct {
 				Input []string `json:"input"`
 			}
-			if err := jsoncodec.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := jsoncodec.Unmarshal(body, &req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
