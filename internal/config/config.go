@@ -302,6 +302,28 @@ func (e EmbeddingConfig) LegacyV1Fingerprint(baseURL string) string {
 	return fmt.Sprintf("v1|%s|%s|%d|%s", provider, strings.TrimSpace(e.Model), e.Dimensions, hex.EncodeToString(sum[:8]))
 }
 
+func (e EmbeddingConfig) hasAmbiguousLegacyManagedPooling() bool {
+	if !strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		return false
+	}
+	if strings.TrimSpace(e.ExtraOptions["pooling"]) != "" {
+		return false
+	}
+	if e.effectivePooling() == "last" {
+		return true
+	}
+	slug := e.CanonicalModelSlug()
+	for _, p := range builtinEmbedPresets {
+		if !strings.EqualFold(strings.TrimSpace(p.Pooling), "last") {
+			continue
+		}
+		if CanonicalModelSlug(p.Model) == slug || CanonicalModelSlug(p.ArtifactFile) == slug {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchesFingerprint reports whether a stored embedding fingerprint is
 // compatible with e. For v2 and hashing fingerprints it requires exact
 // equality. For legacy v1 neural fingerprints it verifies the exact legacy v1
@@ -321,6 +343,9 @@ func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 		return true
 	}
 	if !strings.HasPrefix(stored, "v1|") || strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
+		return false
+	}
+	if e.hasAmbiguousLegacyManagedPooling() {
 		return false
 	}
 	legacyCfg := e
