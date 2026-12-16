@@ -193,6 +193,34 @@ func (e EmbeddingConfig) effectiveNormalize() bool {
 	return err == nil && b
 }
 
+func (e EmbeddingConfig) effectiveSendDimensions() bool {
+	if e.SendDimensions {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		// localembed/provider.go enables send_dimensions only for "true" (case-insensitive).
+		return strings.EqualFold(strings.TrimSpace(e.ExtraOptions["send_dimensions"]), "true")
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(e.ExtraOptions["send_dimensions"]))
+	return err == nil && b
+}
+
+func (e EmbeddingConfig) effectivePooling() string {
+	raw := strings.ToLower(strings.TrimSpace(e.ExtraOptions["pooling"]))
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		if raw == "" && strings.TrimSpace(e.Preset) != "" {
+			if p, ok := LookupEmbedPreset(e.Preset); ok {
+				raw = strings.ToLower(strings.TrimSpace(p.Pooling))
+			}
+		}
+		if raw == "last" {
+			return "last"
+		}
+		return ""
+	}
+	return raw
+}
+
 // Fingerprint returns a deterministic identifier of all embedding parameters
 // that affect generated vector values or query/corpus vector compatibility
 // (empty when embeddings are disabled).
@@ -215,13 +243,16 @@ func (e EmbeddingConfig) Fingerprint() string {
 	slug := e.CanonicalModelSlug()
 	var b strings.Builder
 	fmt.Fprintf(&b, "model=%s\ndimensions=%d\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
-		slug, e.Dimensions, e.effectiveNormalize(), e.SendDimensions, e.QueryPrefix)
+		slug, e.Dimensions, e.effectiveNormalize(), e.effectiveSendDimensions(), e.QueryPrefix)
+	if pooling := e.effectivePooling(); pooling != "" {
+		fmt.Fprintf(&b, "pooling=%s\n", pooling)
+	}
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "api_key_env", "batch_size", "timeout", "timeout_ms", "max_retries", "encoding_format", "vector_mode", "max_context_tokens",
-				"base_url", "base_urls", "failover_cooldown", "normalize":
+				"base_url", "base_urls", "failover_cooldown", "normalize", "send_dimensions", "pooling":
 				continue
 			}
 			keys = append(keys, k)
@@ -292,13 +323,17 @@ func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 	if !strings.HasPrefix(stored, "v1|") || strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
 		return false
 	}
+	legacyCfg := e
+	if parts := strings.Split(stored, "|"); len(parts) == 5 && CanonicalModelSlug(parts[2]) == e.CanonicalModelSlug() {
+		legacyCfg.Model = parts[2]
+	}
 	seen := make(map[string]struct{}, 8)
 	tryURL := func(raw string) bool {
 		if _, dup := seen[raw]; dup {
 			return false
 		}
 		seen[raw] = struct{}{}
-		return stored == e.LegacyV1Fingerprint(raw)
+		return stored == legacyCfg.LegacyV1Fingerprint(raw)
 	}
 	if tryURL("") {
 		return true

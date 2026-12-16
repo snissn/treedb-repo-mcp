@@ -14,6 +14,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/snapshot"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -256,14 +257,14 @@ func TestPullFromGitHubRelease(t *testing.T) {
 	}
 	legacyV1Manifest := m
 	legacyV1Manifest.EmbedFingerprint = embCfg.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")
-	legacyManifestRaw, err := json.Marshal(legacyV1Manifest)
+	legacyManifestRaw, err := jsoncodec.Marshal(legacyV1Manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/snissn/demo/releases/tags/" + snapshot.DefaultReleaseTag:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = jsoncodec.NewEncoder(w).Encode(map[string]any{
 				"tag_name": snapshot.DefaultReleaseTag,
 				"assets": []map[string]any{
 					{"name": snapshot.ManifestFileName, "browser_download_url": "http://" + r.Host + "/dl/manifest.json"},

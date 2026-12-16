@@ -649,15 +649,56 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 		}
 	}
 
+	// Cross-provider send_dimensions="1": openai_compat parses "1" as true via
+	// strconv.ParseBool while managed_llama only enables "true".
+	openaiSendDim1 := EmbeddingConfig{
+		Provider:     "openai_compat",
+		Dimensions:   1024,
+		BaseURL:      "http://192.168.0.171:8089/v1",
+		Model:        "BAAI/bge-m3",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"send_dimensions": "1"},
+	}
+	llamaSendDim1 := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   1024,
+		Model:        "BAAI/bge-m3",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"send_dimensions": "1"},
+	}
+	if openaiSendDim1.Fingerprint() == llamaSendDim1.Fingerprint() {
+		t.Fatalf("expected openai_compat and managed_llama with send_dimensions=1 to have distinct fingerprints, got %q", openaiSendDim1.Fingerprint())
+	}
+
+	// Preset-derived pooling (qwen3 -> last) must differ from manual managed_llama
+	// default pooling (mean) even when model/dims/normalize/query_prefix match.
+	qwenPresetCfg := EmbeddingConfig{Preset: "qwen3-embedding-0.6b"}
+	if err := ApplyEmbedPreset(&qwenPresetCfg, qwenPresetCfg.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(qwen3): %v", err)
+	}
+	qwenManualMean := EmbeddingConfig{
+		Provider:    qwenPresetCfg.Provider,
+		Model:       qwenPresetCfg.Model,
+		Dimensions:  qwenPresetCfg.Dimensions,
+		Normalize:   qwenPresetCfg.Normalize,
+		QueryPrefix: qwenPresetCfg.QueryPrefix,
+	}
+	if qwenPresetCfg.Fingerprint() == qwenManualMean.Fingerprint() {
+		t.Fatalf("expected preset-derived last pooling to differ from default mean pooling, got identical %q", qwenPresetCfg.Fingerprint())
+	}
+
 	// Legacy v1 neural fingerprints must verify the exact legacy SHA-256 digest
 	// (including semantic options like pooling and query_prefix) across configured
-	// endpoints and loopback tunnel equivalents, failing closed on any semantic drift.
+	// endpoints and loopback tunnel equivalents, even when model casing changed.
 	legacyTunnelV1 := tunnel.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")
 	if !strings.HasPrefix(legacyTunnelV1, "v1|openai_compat|BAAI/bge-m3|1024|") {
 		t.Fatalf("unexpected legacy v1 fingerprint: %q", legacyTunnelV1)
 	}
-	// Exact model casing preserved in directLANForLegacy matches the tunnel v1 digest
-	// via the loopback equivalent of http://192.168.0.171:8089/v1.
+	// directLAN uses lowercase "baai/bge-m3" and must still match the stored
+	// "BAAI/bge-m3" legacy v1 digest via the loopback equivalent of :8089.
+	if !directLAN.MatchesFingerprint(legacyTunnelV1) {
+		t.Fatalf("expected directLAN (lowercase model) to match legacy loopback tunnel v1 fingerprint %q", legacyTunnelV1)
+	}
 	directLANExactModel := directLAN
 	directLANExactModel.Model = "BAAI/bge-m3"
 	if !directLANExactModel.MatchesFingerprint(legacyTunnelV1) {

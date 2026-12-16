@@ -1331,6 +1331,11 @@ func syncFileList(
 		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality) {
 			if docCitationsMatch {
+				if hasEmbedder && !isSkippedQuality && prev.EmbedFingerprint != wantEmbedFP {
+					updatedMeta := prev
+					updatedMeta.EmbedFingerprint = wantEmbedFP
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: updatedMeta}
+				}
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
 			citationsBackfillOnly = true
@@ -1652,6 +1657,11 @@ func syncFileList(
 		if hadPrev && prev.SHA256 == shaHex && extractorMatches && extractCfgMatches && embedMatches && chunkMatches &&
 			(prev.ChunkCount > 0 || isSkippedQuality) {
 			if docCitationsMatch {
+				if hasEmbedder && !isSkippedQuality && prev.EmbedFingerprint != wantEmbedFP {
+					updatedMeta := prev
+					updatedMeta.EmbedFingerprint = wantEmbedFP
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: updatedMeta}
+				}
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
 			citationsBackfillOnly = true
@@ -1971,6 +1981,11 @@ func syncFileList(
 		okfMatches := prev.OKFVersion == wantOKFVer && okfBundleContextMatches(prev.OKFBundleContext, wantOKFBundleCtx, hasFullRepoFiles)
 		if hadPrev && prev.SHA256 == shaHex && prev.ChunkCount > 0 && embedMatches && chunkMatches && richDocCleared && okfMatches {
 			if symbolsMatch && edgesMatch && contractsMatch && docCitationsMatch {
+				if hasEmbedder && prev.EmbedFingerprint != wantEmbedFP {
+					updatedMeta := prev
+					updatedMeta.EmbedFingerprint = wantEmbedFP
+					return processedRepoFile{norm: norm, unchanged: true, metaOnly: true, meta: updatedMeta}
+				}
 				return processedRepoFile{norm: norm, unchanged: true}
 			}
 			// Automatic one-time symbol/edge/contract/doc-citation backfill for outdated stores:
@@ -1995,6 +2010,9 @@ func syncFileList(
 			var fileDocEdges []pendingDocEdge
 			var textOutline *pendingOutline
 			updatedMeta := prev
+			if hasEmbedder && updatedMeta.EmbedFingerprint != wantEmbedFP {
+				updatedMeta.EmbedFingerprint = wantEmbedFP
+			}
 			if wantSym {
 				updatedMeta.SymbolsVersion = symbols.SymbolsVersion
 				updatedMeta.SymbolCount = len(fileSymbols)
@@ -2427,7 +2445,9 @@ func syncFileList(
 		}
 		if res.unchanged {
 			stats.FilesUnchanged++
-			return nil
+			if !res.metaOnly {
+				return nil
+			}
 		}
 		if res.skipped {
 			stats.FilesSkipped++
