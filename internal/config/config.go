@@ -354,7 +354,7 @@ func isBuiltinPresetArtifact(artifact string) bool {
 }
 
 func (e EmbeddingConfig) hasAmbiguousLegacyFingerprint() bool {
-	if strings.ContainsAny(e.QueryPrefix, "\r\n") {
+	if strings.Contains(e.QueryPrefix, "\nopt:") {
 		return true
 	}
 	for k, v := range e.ExtraOptions {

@@ -857,6 +857,19 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if multilineLegacyMoved.MatchesFingerprint(multilineLegacyOrig.LegacyV1Fingerprint(multilineLegacyOrig.BaseURL)) {
 		t.Fatal("expected moved config with ExtraOptions[normalize]=true NOT to match colliding multiline legacy v1 fingerprint")
 	}
+	// An unambiguous multiline QueryPrefix (no "\nopt:" line) must still match
+	// its own legacy v1 fingerprint during migration.
+	safeMultiline := EmbeddingConfig{
+		Provider:    "openai_compat",
+		Dimensions:  1024,
+		BaseURL:     "http://192.168.0.171:8089/v1",
+		Model:       "BAAI/bge-m3",
+		Normalize:   true,
+		QueryPrefix: "Retrieve relevant code\nQuery: ",
+	}
+	if !safeMultiline.MatchesFingerprint(safeMultiline.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")) {
+		t.Fatal("expected unambiguous multiline QueryPrefix to match its legacy v1 fingerprint")
+	}
 	// Legacy v1 did not hash preset-derived pooling, so ambiguous managed_llama
 	// configs for last-pooling models must fail closed on legacy v1 fingerprints.
 	qwenLegacyV1 := qwenPresetCfg.LegacyV1Fingerprint("")
