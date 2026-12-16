@@ -2,13 +2,18 @@ package ingest_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/doccodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/ingest"
+	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -143,5 +148,158 @@ func TestLexicalFirstThenBackfillEmbeddings(t *testing.T) {
 		if len(resp.Hits) == 0 {
 			t.Fatalf("Stage 2 SearchCode(mode=%q) returned 0 hits", mode)
 		}
+	}
+}
+
+func TestLegacyV1FingerprintMetadataUpgradeZeroReindex(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\n\nfunc LegacyV1Upgrade() int { return 7 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var embedCalls atomic.Int32
+	newMockEmbedServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			embedCalls.Add(1)
+			var req struct {
+				Input []string `json:"input"`
+			}
+			if err := jsoncodec.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			data := make([]map[string]any, len(req.Input))
+			for i := range req.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float32{0.5, 0.5, 0.5, 0.5}}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = jsoncodec.NewEncoder(w).Encode(map[string]any{"data": data})
+		}))
+	}
+
+	srv1 := newMockEmbedServer()
+	defer srv1.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "db")
+	cfg.DisableGitHub = true
+	cfg.Embedding = config.EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 4,
+		BaseURL:    srv1.URL + "/v1",
+		Model:      "BAAI/bge-m3",
+		Normalize:  true,
+	}
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		_ = st.Close()
+		t.Fatalf("initial SyncRepo: %v", err)
+	}
+	if embedCalls.Load() == 0 {
+		_ = st.Close()
+		t.Fatal("expected initial SyncRepo to invoke mock embedder")
+	}
+
+	// Simulate an existing corpus persisted under the legacy v1 fingerprint.
+	legacyV1 := cfg.Embedding.LegacyV1Fingerprint(cfg.Embedding.BaseURL)
+	rec, ok, err := st.GetSyncState("repo")
+	if err != nil || !ok {
+		_ = st.Close()
+		t.Fatalf("GetSyncState: ok=%v err=%v", ok, err)
+	}
+	rec.EmbedFingerprint = legacyV1
+	if err := st.PutSyncState("repo", rec); err != nil {
+		_ = st.Close()
+		t.Fatalf("PutSyncState(legacy v1): %v", err)
+	}
+	rawMeta, err := doccodec.GetJSON(st.RepoFilesMeta, []byte("main.go"))
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("GetJSON(main.go): %v", err)
+	}
+	var fm ingest.RepoFileMeta
+	if err := jsoncodec.Unmarshal(rawMeta, &fm); err != nil {
+		_ = st.Close()
+		t.Fatalf("Unmarshal(RepoFileMeta): %v", err)
+	}
+	fm.EmbedFingerprint = legacyV1
+	downgradedRaw, err := jsoncodec.Marshal(fm)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("Marshal(downgraded RepoFileMeta): %v", err)
+	}
+	if _, _, err := doccodec.UpdateJSON(st.RepoFilesMeta, []byte("main.go"), downgradedRaw); err != nil {
+		_ = st.Close()
+		t.Fatalf("UpdateJSON(downgraded RepoFileMeta): %v", err)
+	}
+
+	// Re-sync on the compatible endpoint: must upgrade metadata to v2 with
+	// FilesIndexed == 0, ChunksWritten == 0, and zero embedder HTTP calls.
+	embedCalls.Store(0)
+	stUpgrade, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("upgrade SyncRepo: %v", err)
+	}
+	if stUpgrade.FilesIndexed != 0 || stUpgrade.ChunksWritten != 0 || stUpgrade.FilesUnchanged != 1 {
+		_ = st.Close()
+		t.Fatalf("expected 0 indexed / 0 chunks / 1 unchanged on compatible v1->v2 upgrade, got %+v", stUpgrade)
+	}
+	if embedCalls.Load() != 0 {
+		_ = st.Close()
+		t.Fatalf("expected 0 embedder calls on compatible v1->v2 upgrade, got %d", embedCalls.Load())
+	}
+	rawMetaAfter, err := doccodec.GetJSON(st.RepoFilesMeta, []byte("main.go"))
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("GetJSON(main.go after upgrade): %v", err)
+	}
+	var fmAfter ingest.RepoFileMeta
+	if err := jsoncodec.Unmarshal(rawMetaAfter, &fmAfter); err != nil {
+		_ = st.Close()
+		t.Fatalf("Unmarshal(fmAfter): %v", err)
+	}
+	if fmAfter.EmbedFingerprint != cfg.Embedding.Fingerprint() {
+		_ = st.Close()
+		t.Fatalf("expected repo_files_meta upgraded to v2 %q, got %q", cfg.Embedding.Fingerprint(), fmAfter.EmbedFingerprint)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close after upgrade: %v", err)
+	}
+
+	// Switching to a completely different endpoint (new port) must now also keep
+	// 0 indexed files and 0 embedder calls because metadata was upgraded to v2.
+	srv2 := newMockEmbedServer()
+	defer srv2.Close()
+	cfg2 := cfg
+	cfg2.Embedding.BaseURL = srv2.URL + "/v1"
+	st2, err := store.Open(cfg2, false)
+	if err != nil {
+		t.Fatalf("store.Open(cfg2): %v", err)
+	}
+	defer st2.Close()
+
+	embedCalls.Store(0)
+	stMoved, err := ingest.SyncRepo(ctx, st2, ingest.RepoSyncOptions{})
+	if err != nil {
+		t.Fatalf("SyncRepo after second endpoint move: %v", err)
+	}
+	if stMoved.FilesIndexed != 0 || stMoved.ChunksWritten != 0 || stMoved.FilesUnchanged != 1 {
+		t.Fatalf("expected 0 indexed / 0 chunks / 1 unchanged after second endpoint move, got %+v", stMoved)
+	}
+	if embedCalls.Load() != 0 {
+		t.Fatalf("expected 0 embedder calls after second endpoint move, got %d", embedCalls.Load())
 	}
 }

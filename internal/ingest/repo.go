@@ -2439,15 +2439,17 @@ func syncFileList(
 	}
 
 	incompleteNativeBackfill := false
+	var unchangedMetaUpgrades []RepoFileMeta
 	consumeFile := func(res processedRepoFile) error {
 		if res.err != nil {
 			return res.err
 		}
 		if res.unchanged {
 			stats.FilesUnchanged++
-			if !res.metaOnly {
-				return nil
+			if res.metaOnly {
+				unchangedMetaUpgrades = append(unchangedMetaUpgrades, res.meta)
 			}
+			return nil
 		}
 		if res.skipped {
 			stats.FilesSkipped++
@@ -2582,6 +2584,11 @@ func syncFileList(
 	}
 	if appliedBatches != submittedBatches {
 		return fmt.Errorf("repo ingest pipeline incomplete: applied %d of %d batches", appliedBatches, submittedBatches)
+	}
+	if len(unchangedMetaUpgrades) > 0 {
+		if err := upsertRepoFileMetasBatch(st, existingMeta, unchangedMetaUpgrades); err != nil {
+			return err
+		}
 	}
 	if len(staleToDelete) > 0 {
 		del, err := deleteRepoFiles(st, staleToDelete, existingMeta)
