@@ -805,6 +805,42 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if qwenOpenAINoPreset.MatchesFingerprint(qwenOpenAILegacyV1) {
 		t.Fatalf("expected preset-cleared remote qwen3 NOT to accept ambiguous legacy v1 fingerprint %q", qwenOpenAILegacyV1)
 	}
+	// Remote openai_compat preset with an explicit custom model alias does not
+	// send preset pooling over HTTP, so clearing Preset keeps the same v2 fingerprint.
+	qwenRemoteAlias := EmbeddingConfig{Preset: "qwen3-embedding-0.6b", Model: "shared-alias"}
+	if err := ApplyEmbedPreset(&qwenRemoteAlias, qwenRemoteAlias.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(qwen3 remote alias): %v", err)
+	}
+	qwenRemoteAliasNoPreset := qwenRemoteAlias
+	qwenRemoteAliasNoPreset.Preset = ""
+	if qwenRemoteAlias.Fingerprint() != qwenRemoteAliasNoPreset.Fingerprint() {
+		t.Fatalf("expected remote custom-alias preset and preset-cleared copy to share v2 fingerprint: %q vs %q", qwenRemoteAlias.Fingerprint(), qwenRemoteAliasNoPreset.Fingerprint())
+	}
+	// Legacy v1 must fail closed when multiline QueryPrefix could collide with
+	// newline-delimited ExtraOptions in the historical digest.
+	multilineLegacyOrig := EmbeddingConfig{
+		Provider:    "openai_compat",
+		Dimensions:  768,
+		BaseURL:     "http://127.0.0.1:8089/v1",
+		Model:       "nomic-embed",
+		Normalize:   false,
+		QueryPrefix: "query:\nopt:normalize=true",
+	}
+	multilineLegacyMoved := EmbeddingConfig{
+		Provider:     "openai_compat",
+		Dimensions:   768,
+		BaseURL:      "http://192.168.0.171:8089/v1",
+		Model:        "nomic-embed",
+		Normalize:    false,
+		QueryPrefix:  "query:",
+		ExtraOptions: map[string]string{"normalize": "true"},
+	}
+	if multilineLegacyOrig.MatchesFingerprint(multilineLegacyOrig.LegacyV1Fingerprint(multilineLegacyOrig.BaseURL)) {
+		t.Fatal("expected multiline QueryPrefix to fail closed on legacy v1 matching")
+	}
+	if multilineLegacyMoved.MatchesFingerprint(multilineLegacyOrig.LegacyV1Fingerprint(multilineLegacyOrig.BaseURL)) {
+		t.Fatal("expected moved config with ExtraOptions[normalize]=true NOT to match colliding multiline legacy v1 fingerprint")
+	}
 	// Legacy v1 did not hash preset-derived pooling, so ambiguous managed_llama
 	// configs for last-pooling models must fail closed on legacy v1 fingerprints.
 	qwenLegacyV1 := qwenPresetCfg.LegacyV1Fingerprint("")

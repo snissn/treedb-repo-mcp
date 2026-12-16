@@ -207,15 +207,18 @@ func (e EmbeddingConfig) effectiveSendDimensions() bool {
 
 func (e EmbeddingConfig) effectivePooling() string {
 	raw := strings.ToLower(strings.TrimSpace(e.ExtraOptions["pooling"]))
+	isManaged := strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama")
 	if raw == "" && strings.TrimSpace(e.Preset) != "" {
 		if p, ok := LookupEmbedPreset(e.Preset); ok {
-			raw = strings.ToLower(strings.TrimSpace(p.Pooling))
+			if isManaged || CanonicalModelSlug(p.Model) == e.CanonicalModelSlug() {
+				raw = strings.ToLower(strings.TrimSpace(p.Pooling))
+			}
 		}
 	}
 	if raw == "mean" {
 		return ""
 	}
-	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+	if isManaged {
 		if raw == "last" {
 			return "last"
 		}
@@ -343,7 +346,24 @@ func isBuiltinPresetArtifact(artifact string) bool {
 	return false
 }
 
-func (e EmbeddingConfig) hasAmbiguousLegacyPresetPooling() bool {
+func (e EmbeddingConfig) hasAmbiguousLegacyFingerprint() bool {
+	if strings.ContainsAny(e.QueryPrefix, "\r\n") {
+		return true
+	}
+	for k, v := range e.ExtraOptions {
+		if strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens":
+			continue
+		default:
+			// Legacy v1 serialized query_prefix and opt:k=v with raw newlines,
+			// so semantic ExtraOptions cannot be unambiguously distinguished from
+			// a multiline query_prefix in a legacy digest.
+			return true
+		}
+	}
 	if strings.TrimSpace(e.ExtraOptions["pooling"]) != "" {
 		return false
 	}
@@ -385,7 +405,7 @@ func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 	if !strings.HasPrefix(stored, "v1|") ||
 		strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") ||
 		strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") ||
-		e.hasAmbiguousLegacyPresetPooling() {
+		e.hasAmbiguousLegacyFingerprint() {
 		return false
 	}
 	legacyCfg := e
