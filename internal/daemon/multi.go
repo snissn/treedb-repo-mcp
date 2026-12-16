@@ -1676,11 +1676,18 @@ func dbHasFreshWatchdogObservation(db telemetry.DBStorageHygiene) bool {
 	if telemetry.StorageHygieneStreakKey(db) == "" {
 		return false
 	}
-	return telemetry.HasCompactPlanError(db) ||
+	if telemetry.HasCompactPlanError(db) ||
 		db.HasCompactPlan ||
 		db.HasLeafVlogCount ||
-		!telemetry.HasDirScanError(db) ||
-		len(db.Warnings) > 0
+		!telemetry.HasDirScanError(db) {
+		return true
+	}
+	for _, w := range db.Warnings {
+		if w.Kind != "stale_compaction_plan_streak" && !isProcessResourceWarning(w) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemetry.DBStorageHygiene) []telemetry.StorageWarning {
@@ -1706,7 +1713,7 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 		}
 	}
 
-	preserveOrphans := telemetry.HasOrphanScanError(db)
+	preserveOrphans := telemetry.HasOrphanScanError(db) || telemetry.HasDirScanError(db)
 	preserveSealedLeaf := !db.HasLeafVlogCount && !hasFreshSealedLeaf
 	preserveCompactDebt := !db.HasCompactPlan && !hasFreshCompactDebt
 	preserveColumnSegments := telemetry.HasDirScanError(db) && !hasFreshColumnSegments
