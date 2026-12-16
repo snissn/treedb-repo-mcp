@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
@@ -27,9 +28,12 @@ import { FirstTurnMemoryCache, formatMemoryBlock, formatMemoryPackBlock } from "
 import {
   classifyPushDelivery,
   formatPushMessage,
+  MAX_SSE_FRAME_BYTES,
+  MAX_SSE_LINE_BYTES,
   TreeDBPushBridge,
   type AgentMessageRecord,
   type PushBridgeStatus,
+  type PushIncompleteRecoveryInfo,
 } from "./push-bridge.js";
 import {
   estimateTokens,
@@ -117,17 +121,73 @@ function canonicalizePath(p: string | undefined): string {
   }
 }
 
+const STDIO_BOOL_FLAGS = new Set([
+  "no-github",
+  "no-watch",
+  "embed-managed",
+  "index-pdfs",
+  "index-rich-docs",
+  "no-daemon",
+  "read-only",
+  "verbose",
+  "debug",
+  "help",
+  "h",
+]);
+
+function scanStdioMcpFlags(
+  extraArgs: readonly string[],
+  baseCwd: string,
+): { hasConfig: boolean; lastRepoDir?: string } {
+  let hasConfig = false;
+  let lastRepoDir: string | undefined;
+  const startIdx = extraArgs[0] === "mcp" ? 1 : 0;
+  for (let i = startIdx; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i]!;
+    // Match Go flag.FlagSet semantics: stop parsing at `--` or the first non-flag positional.
+    if (arg === "--" || !arg.startsWith("-") || arg === "-") {
+      break;
+    }
+    const stripped = arg.startsWith("--") ? arg.slice(2) : arg.slice(1);
+    const eqIdx = stripped.indexOf("=");
+    if (eqIdx !== -1) {
+      const name = stripped.slice(0, eqIdx);
+      const val = stripped.slice(eqIdx + 1);
+      if (name === "config") {
+        hasConfig = true;
+      } else if ((name === "repo" || name === "dir") && val) {
+        lastRepoDir = resolve(baseCwd, expandHomePath(val));
+      }
+      continue;
+    }
+    const name = stripped;
+    if (name === "config") {
+      hasConfig = true;
+      if (i + 1 < extraArgs.length) i += 1;
+      continue;
+    }
+    if (name === "repo" || name === "dir") {
+      const next = extraArgs[i + 1];
+      if (next !== undefined) {
+        lastRepoDir = resolve(baseCwd, expandHomePath(next));
+        i += 1;
+      }
+      continue;
+    }
+    // Consume the value of any other value-taking flag so it isn't misread as a positional.
+    if (!STDIO_BOOL_FLAGS.has(name) && i + 1 < extraArgs.length) {
+      i += 1;
+    }
+  }
+  return { hasConfig, lastRepoDir };
+}
+
 function isStdioMultiRepoConfig(cfg: TransportConfig | undefined): boolean {
   if (!cfg) return false;
   if (cfg.configPath) return true;
   if (!Array.isArray(cfg.extraArgs)) return false;
-  return cfg.extraArgs.some(
-    (a) =>
-      a === "--config" ||
-      a === "-config" ||
-      a.startsWith("--config=") ||
-      a.startsWith("-config="),
-  );
+  const baseCwd = cfg.cwd ? expandHomePath(cfg.cwd) : process.cwd();
+  return scanStdioMcpFlags(cfg.extraArgs, baseCwd).hasConfig;
 }
 
 function extractStdioRepoDir(cfg: TransportConfig | undefined): string | undefined {
@@ -137,24 +197,7 @@ function extractStdioRepoDir(cfg: TransportConfig | undefined): string | undefin
   }
   if (!Array.isArray(cfg.extraArgs)) return undefined;
   const baseCwd = cfg.cwd ? expandHomePath(cfg.cwd) : process.cwd();
-  // Scan the full args list so the LAST --repo/--dir flag wins (matching Go flag.StringVar).
-  let lastRepoDir: string | undefined;
-  for (let i = 0; i < cfg.extraArgs.length; i += 1) {
-    const arg = cfg.extraArgs[i]!;
-    if (arg === "--repo" || arg === "-repo" || arg === "--dir" || arg === "-dir") {
-      const next = cfg.extraArgs[i + 1];
-      if (next && !next.startsWith("-")) {
-        lastRepoDir = resolve(baseCwd, expandHomePath(next));
-        i += 1;
-      }
-      continue;
-    }
-    const eqMatch = arg.match(/^--?(?:repo|dir)=(.+)$/);
-    if (eqMatch?.[1]) {
-      lastRepoDir = resolve(baseCwd, expandHomePath(eqMatch[1]));
-    }
-  }
-  return lastRepoDir;
+  return scanStdioMcpFlags(cfg.extraArgs, baseCwd).lastRepoDir;
 }
 
 function fallbackStdioTargetInfo(
@@ -279,11 +322,13 @@ export function deriveDefaultAgentId(
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 24) || "ws";
-  const sid8 =
-    sessionId
-      .replace(/[^a-zA-Z0-9]/g, "")
-      .slice(0, 8)
-      .toLowerCase() || String(process.pid);
+  // Derive the 8-char suffix via SHA-256 of the full session ID rather than taking its
+  // leading prefix so concurrent UUIDv7 sessions (which share a 65.5s timestamp prefix)
+  // always receive distinct deterministic agent IDs.
+  const trimmedSession = sessionId.trim();
+  const sid8 = trimmedSession
+    ? createHash("sha256").update(trimmedSession).digest("hex").slice(0, 8)
+    : String(process.pid);
   return `pi-${cleanRepo}-${sid8}`;
 }
 
@@ -448,6 +493,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     let warnedMismatchKey: string | undefined;
     let warnedAuthKey: string | undefined;
     let warnedProjectRejectKey: string | undefined;
+    let warnedIncompleteRecoveryCursor: string | undefined;
 
     let mountedReposGeneration = 0;
     let mountedReposLoaded = false;
@@ -472,6 +518,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     let lastPresenceClient: TreeDBClient | undefined;
     let lastPresenceRepo: string | undefined;
     let lastPresenceBranch: string | undefined;
+    let lastPresenceWorkspaceMatches = false;
     let lastPresenceModel: string | undefined;
     let lastUiContext: ExtensionContext | undefined;
 
@@ -554,9 +601,6 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const modelLabel = formatModelLabel(ctx);
       if (modelLabel) {
         lastPresenceModel = modelLabel;
-      }
-      if (git?.branch) {
-        lastPresenceBranch = git.branch;
       }
     };
 
@@ -839,6 +883,14 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
             );
           }
         },
+        onIncompleteRecovery: (info: PushIncompleteRecoveryInfo) => {
+          if (warnedIncompleteRecoveryCursor === info.afterId) return;
+          warnedIncompleteRecoveryCursor = info.afterId;
+          const target = lastUiContext ?? ctx;
+          if (target?.hasUI) {
+            target.ui.notify(info.reason, "warning");
+          }
+        },
         onStateChange: (status) => {
           updateUiStatus(lastUiContext ?? ctx, status);
         },
@@ -910,16 +962,29 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const client = getBackgroundClient(ctx, git);
       const envRepo = process.env.TREEDB_MCP_REPO?.trim();
       let targetRepo = envRepo || git?.repoSlug;
+      let workspaceMatchesPresence = false;
       if (client) {
         const targetInfo = await resolveWorkspaceTarget(client, git, AbortSignal.timeout(1500));
-        targetRepo = envRepo || targetInfo.matchedRepoName || targetRepo;
+        const selectedRepo = envRepo || targetInfo.matchedRepoName;
+        targetRepo = selectedRepo || targetRepo;
+        workspaceMatchesPresence =
+          targetInfo.workspaceMatched &&
+          (!selectedRepo ||
+            (Boolean(targetInfo.matchedRepoName) &&
+              selectedRepo.toLowerCase() === targetInfo.matchedRepoName!.toLowerCase()));
+      } else {
+        workspaceMatchesPresence =
+          Boolean(git?.repoRoot) &&
+          (!envRepo ||
+            (Boolean(git?.repoSlug) && envRepo.toLowerCase() === git!.repoSlug!.toLowerCase()));
       }
       lastPresenceClient = client;
       lastPresenceRepo = targetRepo;
-      lastPresenceBranch = git?.branch;
+      lastPresenceWorkspaceMatches = workspaceMatchesPresence;
+      lastPresenceBranch = workspaceMatchesPresence ? git?.branch : undefined;
       lastPresenceModel = formatModelLabel(ctx);
 
-      void emitTurnPresence(client, "online", targetRepo, git?.branch, lastPresenceModel);
+      void emitTurnPresence(client, "online", targetRepo, lastPresenceBranch, lastPresenceModel);
 
       // Start zero-token live SSE push bridge when HTTP base URL is available and auth is supported.
       const httpBaseUrl = discovered.unsupportedAuthReason
@@ -1274,8 +1339,15 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const modelLabel = formatModelLabel(ctx) ?? lastPresenceModel;
       if (modelLabel) lastPresenceModel = modelLabel;
 
-      // Fast-path: reuse cached session identity tag & memory block with zero git/MCP overhead.
+      // Fast-path: keep the cached session identity tag & memory block byte-identical for
+      // prompt-cache stability while refreshing live git branch metadata for presence updates.
       if (memoryCache.isLoaded()) {
+        if (lastPresenceWorkspaceMatches && lastPresenceClient && isAutoPresence()) {
+          const liveGit = await gitResolver(ctx.cwd);
+          if (liveGit) {
+            lastPresenceBranch = liveGit.branch;
+          }
+        }
         void emitTurnPresence(
           lastPresenceClient,
           "working",
@@ -1318,10 +1390,16 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       const envRepo = process.env.TREEDB_MCP_REPO?.trim();
       const targetRepoName = envRepo || targetInfo.matchedRepoName;
       const presenceRepo = targetRepoName || git?.repoSlug;
+      const workspaceMatchesTarget =
+        targetInfo.workspaceMatched &&
+        (!targetRepoName ||
+          (Boolean(targetInfo.matchedRepoName) &&
+            targetRepoName.toLowerCase() === targetInfo.matchedRepoName!.toLowerCase()));
       lastPresenceClient = client;
       lastPresenceRepo = presenceRepo;
-      lastPresenceBranch = git?.branch;
-      void emitTurnPresence(client, "working", presenceRepo, git?.branch, lastPresenceModel);
+      lastPresenceWorkspaceMatches = workspaceMatchesTarget;
+      lastPresenceBranch = workspaceMatchesTarget ? git?.branch : undefined;
+      void emitTurnPresence(client, "working", presenceRepo, lastPresenceBranch, lastPresenceModel);
 
       if (!isAutoMemoryRecall()) {
         memoryCache.markEmpty();
@@ -1335,11 +1413,6 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         return appendSystemContext(event.systemPrompt, cachedSessionTag);
       }
 
-      const workspaceMatchesTarget =
-        targetInfo.workspaceMatched &&
-        (!targetRepoName ||
-          (Boolean(targetInfo.matchedRepoName) &&
-            targetRepoName.toLowerCase() === targetInfo.matchedRepoName!.toLowerCase()));
       const allowPinRef = isAutoPinRef() && workspaceMatchesTarget;
 
       const block = await memoryCache.getOrLoad({
@@ -1356,6 +1429,12 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
     });
 
     pi.on("agent_end", async (_event, ctx) => {
+      if (lastPresenceWorkspaceMatches && lastPresenceClient && isAutoPresence()) {
+        const liveGit = await gitResolver(ctx.cwd);
+        if (liveGit) {
+          lastPresenceBranch = liveGit.branch;
+        }
+      }
       const modelLabel = formatModelLabel(ctx) ?? lastPresenceModel;
       await emitTurnPresence(
         lastPresenceClient,
@@ -1378,22 +1457,39 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
       if (uiTarget?.hasUI) {
         uiTarget.ui.setStatus?.("treedb", undefined);
       }
-      const offlineDone = emitTurnPresence(
-        lastPresenceClient,
-        "offline",
-        lastPresenceRepo,
-        lastPresenceBranch,
-        formatModelLabel(ctx) ?? lastPresenceModel,
-      );
-      let drainTimer: NodeJS.Timeout | undefined;
-      await Promise.race([
-        offlineDone,
-        new Promise<void>((resolve) => {
-          drainTimer = setTimeout(resolve, 2000);
-          drainTimer.unref?.();
-        }),
-      ]);
-      if (drainTimer) clearTimeout(drainTimer);
+      // Wait at most 500ms for prior in-flight presence heartbeats, then ALWAYS attempt
+      // the offline heartbeat in its own bounded 1500ms window so a slow earlier request
+      // never prevents shutdown from reporting offline.
+      if (lastPresenceClient && isAutoPresence()) {
+        let priorTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          presenceQueue,
+          new Promise<void>((resolve) => {
+            priorTimer = setTimeout(resolve, 500);
+            priorTimer.unref?.();
+          }),
+        ]);
+        if (priorTimer) clearTimeout(priorTimer);
+
+        try {
+          await lastPresenceClient.callTool(
+            "agent_activity",
+            {
+              agent_id: activeAgentId,
+              session_id: activeSessionId,
+              host: piHost,
+              client: "pi",
+              heartbeat: true,
+              status: "offline",
+              ...(lastPresenceRepo ? { repo: lastPresenceRepo } : {}),
+              ...(lastPresenceBranch ? { branch: lastPresenceBranch } : {}),
+            },
+            AbortSignal.timeout(1500),
+          );
+        } catch {
+          // Best-effort offline notification.
+        }
+      }
       if (managedClient && managedClient !== opts.client) {
         await managedClient.close();
         managedClient = undefined;
@@ -1445,6 +1541,9 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         }
         if (discovered.unsupportedAuthReason) {
           headerLines.push(`  Note: ${discovered.unsupportedAuthReason}`);
+        }
+        if (pushSt?.incompleteRecoveryWarning) {
+          headerLines.push(`  Push recovery warning: ${pushSt.incompleteRecoveryWarning}`);
         }
 
         const client = getBackgroundClient(ctx, git);
@@ -1597,6 +1696,8 @@ export {
 export {
   classifyPushDelivery,
   formatPushMessage,
+  MAX_SSE_FRAME_BYTES,
+  MAX_SSE_LINE_BYTES,
   TreeDBPushBridge,
   type AgentMessageRecord,
   type PushBridgeOptions,
@@ -1604,6 +1705,7 @@ export {
   type PushBridgeStatus,
   type PushCatchUpResult,
   type PushDeliveryMode,
+  type PushIncompleteRecoveryInfo,
 } from "./push-bridge.js";
 export {
   estimateTokens,

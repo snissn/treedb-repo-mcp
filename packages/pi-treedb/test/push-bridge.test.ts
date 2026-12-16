@@ -9,8 +9,11 @@ import {
   classifyPushDelivery,
   createPiTreeDBExtension,
   formatPushMessage,
+  MAX_SSE_FRAME_BYTES,
+  MAX_SSE_LINE_BYTES,
   TreeDBPushBridge,
   type AgentMessageRecord,
+  type PushIncompleteRecoveryInfo,
 } from "../src/index.js";
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -268,7 +271,11 @@ test("extension wires SSE push bridge into pi.sendMessage, respects --treedb-no-
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: number; method: string };
+      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        id?: number;
+        method: string;
+        params?: { name?: string };
+      };
       res.setHeader("Content-Type", "application/json");
       if (msg.method === "initialize") {
         res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }));
@@ -279,11 +286,13 @@ test("extension wires SSE push bridge into pi.sendMessage, respects --treedb-no-
         res.end("");
         return;
       }
+      const toolName = msg.params?.name ?? "";
+      const payload = toolName === "agent_message" ? { messages: [] } : { repos: [] };
       res.end(
         JSON.stringify({
           jsonrpc: "2.0",
           id: msg.id,
-          result: { content: [{ type: "text", text: JSON.stringify({ repos: [] }) }], isError: false },
+          result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false },
         }),
       );
     });
@@ -496,7 +505,7 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
       setTimeout(() => res.end(), 20);
     } else if (connCount === 2 || connCount === 3) {
       // Connections 2 (failed catch-up) and 3 (truncated 100-msg catch-up) drop shortly after catch-up completes.
-      setTimeout(() => res.end(), 60);
+      setTimeout(() => res.end(), 25);
     }
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -505,25 +514,47 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   const deliveredIds: string[] = [];
-  let catchUpCalls = 0;
+  const incompleteEvents: PushIncompleteRecoveryInfo[] = [];
+  let reconnectCatchUpCalls = 0;
+  let initialHandoffCalls = 0;
   let abortObserved = false;
   const bridge = new TreeDBPushBridge({
     httpBaseUrl: baseUrl,
     agentId: "me",
     sessionId: "sess-1",
-    initialBackoffMs: 20,
-    maxBackoffMs: 50,
-    onReconnectCatchUp: async (afterId, signal) => {
-      catchUpCalls += 1;
+    initialBackoffMs: 40,
+    maxBackoffMs: 80,
+    onIncompleteRecovery: (info) => {
+      incompleteEvents.push(info);
+    },
+    onReconnectCatchUp: async (afterId, _signal) => {
+      if (connCount === 1) {
+        initialHandoffCalls += 1;
+        assert.equal(afterId, "msg_000", "initial post-connected catch-up must use baseline cursor");
+        // Return a historical unread message (<= msg_000) which MUST stay suppressed!
+        return {
+          ok: true,
+          truncated: false,
+          messages: [
+            {
+              id: "msg_000",
+              from_agent_id: "peer",
+              to_agent_id: "me",
+              body: "historical unread before connect",
+            },
+          ],
+        };
+      }
+      reconnectCatchUpCalls += 1;
       assert.equal(afterId, "msg_001", "pre-gap cursor must stay at msg_001 until catch-up succeeds untruncated");
-      if (catchUpCalls === 1) {
+      if (reconnectCatchUpCalls === 1) {
         // Attempt 1 (conn 2): simulated failed inbox call -> ok: false, truncated: true!
         return { ok: false, messages: [], truncated: true };
       }
-      if (catchUpCalls === 2) {
-        // Attempt 2 (conn 3): simulated 100-message server-cap truncation -> truncated: true!
+      if (reconnectCatchUpCalls === 2) {
+        // Attempt 2 (conn 3): simulated 100-message newest-first server-cap truncation -> truncated: true!
         const batch: AgentMessageRecord[] = [];
-        for (let i = 2; i <= 101; i += 1) {
+        for (let i = 101; i >= 2; i -= 1) {
           batch.push({
             id: `msg_${String(i).padStart(3, "0")}`,
             from_agent_id: "peer",
@@ -563,14 +594,20 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
   try {
     bridge.start();
     await waitFor(() => deliveredIds.includes("msg_103") && connCount >= 4);
+    assert.equal(initialHandoffCalls, 1, "initial connected baseline must run one post-connected handoff catch-up");
+    assert.ok(!deliveredIds.includes("msg_000"), "historical unread <= initial cursor must stay suppressed");
     assert.ok(!deliveredIds.includes("msg_eof_partial"), "incomplete SSE event at EOF must be discarded");
     // Conn 2 (after conn 1), Conn 3 (after failed catch-up), Conn 4 (after truncated catch-up) MUST all pass after_id=msg_001!
     assert.equal(seenAfterIds[1], "msg_001");
     assert.equal(seenAfterIds[2], "msg_001", "failed catch-up must NOT advance lastEventId");
     assert.equal(seenAfterIds[3], "msg_001", "truncated 100-msg catch-up must NOT advance lastEventId");
+    assert.ok(incompleteEvents.length >= 1, "truncated 100-msg catch-up must invoke onIncompleteRecovery");
+    assert.equal(incompleteEvents[0]!.afterId, "msg_001");
+    assert.equal(incompleteEvents[0]!.truncated, true);
     assert.ok(deliveredIds.includes("msg_102"));
     assert.ok(deliveredIds.includes("msg_103"), "live message arriving during post-subscribe catch-up must not be lost");
     assert.equal(bridge.getStatus().lastEventId, "msg_103", "cursor must advance cleanly once catch-up succeeds untruncated");
+    assert.equal(bridge.getStatus().incompleteRecoveryWarning, undefined, "warning clears once untruncated recovery completes");
     await bridge.stop();
   } finally {
     await bridge.stop();
@@ -697,7 +734,17 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
   });
   try {
     abortBridge.start();
-    await catchUpStartedPromise;
+    let abortWaitTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        catchUpStartedPromise,
+        new Promise<never>((_, reject) => {
+          abortWaitTimer = setTimeout(() => reject(new Error("timed out waiting for catch-up start")), 3000);
+        }),
+      ]);
+    } finally {
+      if (abortWaitTimer) clearTimeout(abortWaitTimer);
+    }
     await abortBridge.stop();
     assert.equal(abortObserved, true, "stop() must abort in-flight onReconnectCatchUp via AbortSignal");
   } finally {
@@ -705,5 +752,195 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
     await abortBridge.stop();
     for (const r of abortActive) r.end();
     await new Promise<void>((r, rej) => abortServer.close((e) => (e ? rej(e) : r())));
+  }
+});
+
+test("TreeDBPushBridge enforces SSE line/frame memory bounds, survives throwing onStateChange, stops mid-chunk, recovers on initial handoff, and retries failed catch-up while SSE stays open", async () => {
+  // 1. In-stream catch-up retry while SSE stays open + initial handoff message recovery + throwing onStateChange!
+  let openConns = 0;
+  const openRes = new Set<ServerResponse>();
+  const openServer = createServer((_req, res) => {
+    openConns += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    openRes.add(res);
+    res.on("close", () => openRes.delete(res));
+    res.write(`event: connected\ndata: {"cursor":"msg_010"}\n\n`);
+    if (openConns === 1) {
+      // Drop after delivering live msg_012 to force reconnect #2 (which stays open!).
+      res.write(
+        `event: message\nid: msg_012\ndata: ${JSON.stringify({ id: "msg_012", from_agent_id: "peer", to_agent_id: "me", body: "live before drop" })}\n\n`,
+      );
+      setTimeout(() => res.end(), 40);
+    }
+    // Connection #2 stays open indefinitely — catch-up MUST retry and succeed WITHOUT disconnecting!
+  });
+  await new Promise<void>((r) => openServer.listen(0, "127.0.0.1", () => r()));
+  const openAddr = openServer.address();
+  assert.ok(openAddr && typeof openAddr === "object");
+
+  const deliveredOpen: string[] = [];
+  let reconnectAttempts = 0;
+  const openBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${openAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-in-stream-retry",
+    initialBackoffMs: 25,
+    maxBackoffMs: 60,
+    onStateChange: () => {
+      throw new Error("boom in UI observer");
+    },
+    onReconnectCatchUp: async (afterId) => {
+      if (openConns === 1) {
+        // Initial handoff recovers msg_011 (> baseline msg_010) while suppressing historical msg_009!
+        return {
+          ok: true,
+          truncated: false,
+          messages: [
+            { id: "msg_009", from_agent_id: "peer", to_agent_id: "me", body: "old unread" },
+            { id: "msg_011", from_agent_id: "peer", to_agent_id: "me", body: "handoff window msg" },
+          ],
+        };
+      }
+      reconnectAttempts += 1;
+      assert.equal(afterId, "msg_012");
+      if (reconnectAttempts === 1) {
+        // First try on open conn #2 fails transiently!
+        return { ok: false, messages: [], truncated: true };
+      }
+      // Second try (scheduled in-stream without SSE disconnect!) succeeds!
+      return {
+        ok: true,
+        truncated: false,
+        messages: [
+          { id: "msg_013", from_agent_id: "peer", to_agent_id: "me", body: "recovered while open" },
+        ],
+      };
+    },
+    onMessage: (msg) => {
+      deliveredOpen.push(msg.id);
+    },
+  });
+
+  try {
+    openBridge.start();
+    await waitFor(() => deliveredOpen.includes("msg_013"));
+    assert.equal(openConns, 2, "in-stream retry must recover without waiting for SSE disconnect");
+    assert.ok(!deliveredOpen.includes("msg_009"), "historical <= initial cursor must stay suppressed");
+    assert.ok(deliveredOpen.includes("msg_011"), "message arriving during initial handoff must be recovered");
+    assert.ok(deliveredOpen.includes("msg_012"));
+    assert.ok(deliveredOpen.includes("msg_013"));
+    assert.equal(openBridge.getStatus().lastEventId, "msg_013");
+  } finally {
+    await openBridge.stop();
+    for (const r of openRes) r.end();
+    await new Promise<void>((r, rej) => openServer.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 2. Bounded SSE line (>MAX_SSE_LINE_BYTES) and frame (>MAX_SSE_FRAME_BYTES) memory limits without leaking raw payload!
+  const secretNeedle = "SUPER_SECRET_RAW_PAYLOAD_TOKEN";
+  let boundMode: "line" | "frame" = "line";
+  const boundRes = new Set<ServerResponse>();
+  const boundServer = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    boundRes.add(res);
+    res.on("close", () => boundRes.delete(res));
+    if (boundMode === "line") {
+      // Single unterminated line > 128 KiB containing secretNeedle.
+      res.write(`data: ${secretNeedle}${"x".repeat(MAX_SSE_LINE_BYTES + 1024)}`);
+    } else {
+      // Multiple valid-length data lines totaling > 1 MiB for one frame.
+      const chunkLine = `data: ${secretNeedle}${"y".repeat(60 * 1024)}\n`;
+      const count = Math.ceil((MAX_SSE_FRAME_BYTES + 64 * 1024) / (60 * 1024));
+      for (let i = 0; i < count; i += 1) {
+        res.write(chunkLine);
+      }
+      res.write("\n");
+    }
+  });
+  await new Promise<void>((r) => boundServer.listen(0, "127.0.0.1", () => r()));
+  const boundAddr = boundServer.address();
+  assert.ok(boundAddr && typeof boundAddr === "object");
+
+  try {
+    const lineBridge = new TreeDBPushBridge({
+      httpBaseUrl: `http://127.0.0.1:${boundAddr.port}`,
+      agentId: "me",
+      sessionId: "sess-line-bound",
+      initialBackoffMs: 500,
+      maxBackoffMs: 500,
+      onMessage: () => {},
+    });
+    try {
+      lineBridge.start();
+      await waitFor(() => Boolean(lineBridge.getStatus().lastError));
+      const err = lineBridge.getStatus().lastError ?? "";
+      assert.match(err, /SSE line exceeded maximum length/i);
+      assert.ok(!err.includes(secretNeedle), "bounded line error must NOT include raw payload bytes");
+    } finally {
+      await lineBridge.stop();
+    }
+
+    boundMode = "frame";
+    const frameBridge = new TreeDBPushBridge({
+      httpBaseUrl: `http://127.0.0.1:${boundAddr.port}`,
+      agentId: "me",
+      sessionId: "sess-frame-bound",
+      initialBackoffMs: 500,
+      maxBackoffMs: 500,
+      onMessage: () => {},
+    });
+    try {
+      frameBridge.start();
+      await waitFor(() => Boolean(frameBridge.getStatus().lastError));
+      const err = frameBridge.getStatus().lastError ?? "";
+      assert.match(err, /SSE frame exceeded maximum size/i);
+      assert.ok(!err.includes(secretNeedle), "bounded frame error must NOT include raw payload bytes");
+    } finally {
+      await frameBridge.stop();
+    }
+  } finally {
+    for (const r of boundRes) r.end();
+    await new Promise<void>((r, rej) => boundServer.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 3. stop() inside onMessage immediately halts dispatch of remaining buffered events in the same chunk!
+  const multiActive = new Set<ServerResponse>();
+  const multiServer = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    multiActive.add(res);
+    res.on("close", () => multiActive.delete(res));
+    const batch = [1, 2, 3]
+      .map(
+        (n) =>
+          `event: message\nid: m_${n}\ndata: ${JSON.stringify({ id: `m_${n}`, from_agent_id: "peer", to_agent_id: "me", body: `msg ${n}` })}\n\n`,
+      )
+      .join("");
+    res.write(batch);
+  });
+  await new Promise<void>((r) => multiServer.listen(0, "127.0.0.1", () => r()));
+  const multiAddr = multiServer.address();
+  assert.ok(multiAddr && typeof multiAddr === "object");
+
+  const multiDelivered: string[] = [];
+  let multiBridge!: TreeDBPushBridge;
+  multiBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${multiAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-stop-mid-chunk",
+    onMessage: (msg) => {
+      multiDelivered.push(msg.id);
+      if (msg.id === "m_1") {
+        void multiBridge.stop();
+      }
+    },
+  });
+  try {
+    multiBridge.start();
+    await waitFor(() => multiBridge.getStatus().state === "stopped");
+    assert.deepEqual(multiDelivered, ["m_1"], "stop() must immediately halt remaining buffered events in the same chunk");
+  } finally {
+    await multiBridge.stop();
+    for (const r of multiActive) r.end();
+    await new Promise<void>((r, rej) => multiServer.close((e) => (e ? rej(e) : r())));
   }
 });

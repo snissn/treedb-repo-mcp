@@ -111,6 +111,28 @@ function isPlainStringRecord(value: unknown): value is Record<string, string> {
 }
 
 const PROJECT_OVERRIDE_KEYS = new Set(["enabled", "exposure", "toolExposure"]);
+const VALID_EXPOSURES = new Set(["direct", "codemode", "deferred", "hidden"]);
+
+function isValidExposure(value: unknown): boolean {
+  return typeof value === "string" && VALID_EXPOSURES.has(value);
+}
+
+function validateExposureFields(obj: Record<string, unknown>): string | undefined {
+  if (obj.exposure !== undefined && !isValidExposure(obj.exposure)) {
+    return 'exposure must be one of "direct", "codemode", "deferred", "hidden"';
+  }
+  if (obj.toolExposure !== undefined) {
+    if (!obj.toolExposure || typeof obj.toolExposure !== "object" || Array.isArray(obj.toolExposure)) {
+      return "toolExposure must be an object mapping tool names to exposures";
+    }
+    for (const [tool, val] of Object.entries(obj.toolExposure as Record<string, unknown>)) {
+      if (!isValidExposure(val)) {
+        return `toolExposure "${tool}" must be one of "direct", "codemode", "deferred", "hidden"`;
+      }
+    }
+  }
+  return undefined;
+}
 
 function validateMcpEntryShape(raw: unknown, allowOverrideOnly = false): string | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -119,6 +141,13 @@ function validateMcpEntryShape(raw: unknown, allowOverrideOnly = false): string 
   const obj = raw as Record<string, unknown>;
   if (obj.enabled !== undefined && typeof obj.enabled !== "boolean") {
     return "enabled must be a boolean";
+  }
+  if (obj.timeout !== undefined && (typeof obj.timeout !== "number" || !Number.isFinite(obj.timeout) || obj.timeout <= 0)) {
+    return "timeout must be a positive finite number";
+  }
+  const exposureErr = validateExposureFields(obj);
+  if (exposureErr) {
+    return exposureErr;
   }
   if (obj.type !== undefined) {
     if (obj.type !== "stdio" && obj.type !== "http" && obj.type !== "streamable-http") {
@@ -168,6 +197,12 @@ function validateMcpEntryShape(raw: unknown, allowOverrideOnly = false): string 
     if (obj.headers !== undefined && !isPlainStringRecord(obj.headers)) {
       return "headers must be an object of string values";
     }
+    if (
+      obj.oauth !== undefined &&
+      (typeof obj.oauth !== "object" || obj.oauth === null || Array.isArray(obj.oauth))
+    ) {
+      return "oauth must be a JSON object";
+    }
     return undefined;
   }
 
@@ -183,8 +218,8 @@ function validateMcpEntryShape(raw: unknown, allowOverrideOnly = false): string 
     if (obj.env !== undefined && !isPlainStringRecord(obj.env)) {
       return "env must be an object of string values";
     }
-    if (obj.cwd !== undefined && typeof obj.cwd !== "string") {
-      return "cwd must be a string";
+    if (obj.cwd !== undefined && (typeof obj.cwd !== "string" || obj.cwd.trim() === "")) {
+      return "cwd must be a non-empty string";
     }
     return undefined;
   }
@@ -307,7 +342,14 @@ function detectUnsupportedHttpAuth(
 
   const managedAuthFields: string[] = [];
   for (const field of ["auth", "oauth", "authProvider", "oauthClient"] as const) {
-    if (isNonEmptyAuthField(entry[field])) {
+    // Any explicitly configured valid `oauth` object — including empty `oauth: {}` —
+    // activates Pi-managed OAuth (DCR/CIMD) and must disable unauthenticated background HTTP/SSE.
+    const isConfiguredOAuth =
+      field === "oauth" &&
+      typeof entry.oauth === "object" &&
+      entry.oauth !== null &&
+      !Array.isArray(entry.oauth);
+    if (isConfiguredOAuth || isNonEmptyAuthField(entry[field])) {
       managedAuthFields.push(field);
     }
   }

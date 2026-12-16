@@ -259,8 +259,10 @@ export class FirstTurnMemoryCache {
     const maxItems = params.maxItems ?? DEFAULT_MAX_ITEMS;
 
     // 1. Prefer memory_pack (includes active branch handoff + top memories + drift checks).
+    // Separate server selection budget (minimum 800 tokens) from local render maxChars so small
+    // maxMemoryChars configs still retrieve eligible memories before deterministic truncation.
     const packArgs: Record<string, unknown> = {
-      max_tokens: Math.max(200, Math.floor(maxChars / 4)),
+      max_tokens: Math.max(800, Math.floor(maxChars / 4)),
       include_handoff: true,
     };
     if (params.repoName) {

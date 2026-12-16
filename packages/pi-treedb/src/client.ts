@@ -229,8 +229,16 @@ export function resolveBinaryPath(
   const pathSep = process.platform === "win32" ? ";" : ":";
 
   const lookupInPath = (basenameCmd: string): string | undefined => {
+    if (!pathEnv) return undefined;
     for (const dir of pathEnv.split(pathSep)) {
-      if (!dir) continue;
+      if (dir === "") {
+        // On POSIX, empty PATH components (e.g. ":/usr/bin" or "a::b") resolve to cwd,
+        // matching execvp / Node spawn semantics.
+        if (process.platform === "win32") continue;
+        const candidate = join(resolve(baseCwd, "."), basenameCmd);
+        if (isExecutable(candidate)) return candidate;
+        continue;
+      }
       const resolvedDir = resolve(baseCwd, expandHomePath(dir));
       const candidate = join(resolvedDir, basenameCmd);
       if (isExecutable(candidate)) return candidate;

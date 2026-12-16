@@ -29,12 +29,20 @@ export interface PushBridgeStatus {
   reconnectCount: number;
   lastEventId?: string;
   lastError?: string;
+  incompleteRecoveryWarning?: string;
 }
 
 export interface PushCatchUpResult {
   ok: boolean;
   messages: AgentMessageRecord[];
   truncated: boolean;
+}
+
+export interface PushIncompleteRecoveryInfo {
+  afterId: string;
+  returnedCount: number;
+  truncated: boolean;
+  reason: string;
 }
 
 export interface PushBridgeOptions {
@@ -53,25 +61,30 @@ export interface PushBridgeOptions {
   ) => void | Promise<void>;
   onStateChange?: (status: PushBridgeStatus) => void;
   /**
-   * Optional post-subscribe reconnect catch-up hook invoked AFTER the reconnected SSE
-   * stream is open (`resp.ok`) so live events arriving during catch-up are captured by
-   * the active subscription with zero window gap.
+   * Optional post-subscribe catch-up hook invoked AFTER the SSE stream is open (`resp.ok`)
+   * on reconnect (and once after the initial `connected` baseline cursor) so live events
+   * arriving during subscription handoff or reconnect are captured with zero window gap.
    *
    * Must return `{ ok, messages, truncated }`:
-   * - `ok: false` or `truncated: true` delivers any returned records while holding
-   *   `lastEventId` at the pre-gap cursor so no missed messages are permanently skipped.
+   * - `ok: false` triggers abortable in-stream exponential-backoff retry while holding
+   *   `lastEventId` at the pre-gap cursor.
+   * - `truncated: true` delivers returned records, holds `lastEventId`, and invokes
+   *   `onIncompleteRecovery` so callers know manual inbox inspection is needed.
    * - `ok: true && !truncated` advances `lastEventId` strictly after all records are delivered.
    */
   onReconnectCatchUp?: (
     afterId: string,
     signal: AbortSignal,
   ) => Promise<PushCatchUpResult>;
+  onIncompleteRecovery?: (info: PushIncompleteRecoveryInfo) => void;
 }
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_MAX_SEEN_IDS = 2048;
 const SERVER_SSE_REPLAY_CAP = 50;
+export const MAX_SSE_LINE_BYTES = 128 * 1024;
+export const MAX_SSE_FRAME_BYTES = 1024 * 1024;
 
 const URGENT_SUBJECT_RE =
   /\b(compute[_\s-]?lease|lease\s+(offer|check-?in|expir\w*|affirm\w*|revok\w*)|20m\s+check-?in|accept\s+within\s+60s)\b/i;
@@ -145,6 +158,7 @@ export class TreeDBPushBridge {
   private readonly onMessage: PushBridgeOptions["onMessage"];
   private readonly onStateChange?: PushBridgeOptions["onStateChange"];
   private readonly onReconnectCatchUp?: PushBridgeOptions["onReconnectCatchUp"];
+  private readonly onIncompleteRecovery?: PushBridgeOptions["onIncompleteRecovery"];
 
   private controller?: AbortController;
   private loopPromise?: Promise<void>;
@@ -157,6 +171,7 @@ export class TreeDBPushBridge {
   private reconnectCount = 0;
   private lastEventId?: string;
   private lastError?: string;
+  private incompleteRecoveryWarning?: string;
   private lastStreamUrl?: string;
   private readonly seenIds = new Set<string>();
 
@@ -172,6 +187,7 @@ export class TreeDBPushBridge {
     this.onMessage = opts.onMessage;
     this.onStateChange = opts.onStateChange;
     this.onReconnectCatchUp = opts.onReconnectCatchUp;
+    this.onIncompleteRecovery = opts.onIncompleteRecovery;
   }
 
   getStatus(): PushBridgeStatus {
@@ -182,6 +198,7 @@ export class TreeDBPushBridge {
       reconnectCount: this.reconnectCount,
       lastEventId: this.lastEventId,
       lastError: this.lastError,
+      incompleteRecoveryWarning: this.incompleteRecoveryWarning,
     };
   }
 
@@ -215,9 +232,27 @@ export class TreeDBPushBridge {
     this.setState("stopped");
   }
 
+  private notifyStateChange(): void {
+    try {
+      this.onStateChange?.(this.getStatus());
+    } catch {
+      // Observer exceptions must never terminate the SSE bridge loop.
+    }
+  }
+
+  private notifyIncompleteRecovery(info: PushIncompleteRecoveryInfo): void {
+    this.incompleteRecoveryWarning = info.reason;
+    try {
+      this.onIncompleteRecovery?.(info);
+    } catch {
+      // Observer exceptions must never terminate the SSE bridge loop.
+    }
+    this.notifyStateChange();
+  }
+
   private setState(next: PushBridgeState): void {
     this.state = next;
-    this.onStateChange?.(this.getStatus());
+    this.notifyStateChange();
   }
 
   private rememberSeen(id: string): boolean {
@@ -311,7 +346,7 @@ export class TreeDBPushBridge {
       }
     }
     this.receivedCount += 1;
-    this.onStateChange?.(this.getStatus());
+    this.notifyStateChange();
     return true;
   }
 
@@ -402,17 +437,121 @@ export class TreeDBPushBridge {
     let eventType = "";
     let eventId = "";
     const dataLines: string[] = [];
+    let pendingFrameBytes = 0;
 
     let cursorHeldAtGap = false;
     let catchUpHandled = false;
+    let initialHandoffAttempted = false;
     let connectedCursor: string | undefined;
+    let highestLiveDeliveredId: string | undefined;
     let inInitialReplay = isReconnect && Boolean(preReconnectCursor);
     let replayMsgCount = 0;
+
+    let streamClosed = false;
+    let catchUpRetryTimer: NodeJS.Timeout | undefined;
+    let catchUpRetryBackoffMs = this.initialBackoffMs;
+    let catchUpInFlight: Promise<void> | undefined;
+
+    const clearCatchUpRetry = (): void => {
+      if (catchUpRetryTimer) {
+        clearTimeout(catchUpRetryTimer);
+        catchUpRetryTimer = undefined;
+      }
+    };
+    const onAbortCleanup = (): void => {
+      clearCatchUpRetry();
+    };
+    signal.addEventListener("abort", onAbortCleanup, { once: true });
+
+    const scheduleCatchUpRetry = (cursorToRecover: string): void => {
+      if (streamClosed || this.stopped || signal.aborted || !this.onReconnectCatchUp) return;
+      clearCatchUpRetry();
+      const delay = catchUpRetryBackoffMs;
+      catchUpRetryBackoffMs = Math.min(this.maxBackoffMs, catchUpRetryBackoffMs * 2);
+      catchUpRetryTimer = setTimeout(() => {
+        catchUpRetryTimer = undefined;
+        if (streamClosed || this.stopped || signal.aborted || !cursorHeldAtGap) return;
+        const p = runCatchUp(cursorToRecover).finally(() => {
+          if (catchUpInFlight === p) catchUpInFlight = undefined;
+        });
+        catchUpInFlight = p;
+      }, delay);
+      catchUpRetryTimer.unref?.();
+    };
+
+    const runCatchUp = async (cursorToRecover: string): Promise<void> => {
+      if (!this.onReconnectCatchUp || streamClosed || this.stopped || signal.aborted) return;
+      let catchUp: PushCatchUpResult;
+      try {
+        catchUp = await this.onReconnectCatchUp(cursorToRecover, signal);
+      } catch {
+        catchUp = { ok: false, messages: [], truncated: true };
+      }
+      if (streamClosed || this.stopped || signal.aborted) return;
+
+      const returnedCount = Array.isArray(catchUp.messages) ? catchUp.messages.length : 0;
+      const missed = Array.isArray(catchUp.messages)
+        ? catchUp.messages
+            .filter(
+              (m): m is AgentMessageRecord =>
+                Boolean(m && typeof m === "object" && typeof m.id === "string" && m.id > cursorToRecover),
+            )
+            .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        : [];
+
+      let highestId = cursorToRecover;
+      let allDelivered = true;
+      for (const msg of missed) {
+        if (streamClosed || this.stopped || signal.aborted) return;
+        try {
+          await this.deliverRecord(msg, msg.id, false);
+          if (msg.id > highestId) highestId = msg.id;
+        } catch (err) {
+          this.lastError = err instanceof Error ? err.message : String(err);
+          allDelivered = false;
+          break;
+        }
+      }
+
+      if (catchUp.ok && !catchUp.truncated && allDelivered) {
+        cursorHeldAtGap = false;
+        this.incompleteRecoveryWarning = undefined;
+        catchUpRetryBackoffMs = this.initialBackoffMs;
+        let nextCursor = highestId;
+        if (highestLiveDeliveredId && highestLiveDeliveredId > nextCursor) {
+          nextCursor = highestLiveDeliveredId;
+        }
+        if (!this.lastEventId || nextCursor > this.lastEventId) {
+          this.lastEventId = nextCursor;
+        }
+        this.notifyStateChange();
+      } else if (catchUp.ok && catchUp.truncated) {
+        // Server's newest-first 100-message inbox cap was reached without cursor pagination:
+        // deliver returned messages, hold lastEventId at cursorToRecover, and surface warning.
+        cursorHeldAtGap = true;
+        this.lastEventId = cursorToRecover;
+        this.notifyIncompleteRecovery({
+          afterId: cursorToRecover,
+          returnedCount,
+          truncated: true,
+          reason:
+            `TreeDB push recovery hit the server's ${returnedCount}-message inbox cap after ${cursorToRecover}; ` +
+            `older unread messages may remain unrecovered — run /treedb-inbox or mcp__treedb__agent_message(action="inbox") to inspect.`,
+        });
+      } else {
+        // Transient catch-up failure or handler error while SSE stream stays open:
+        // hold lastEventId and schedule an abortable retry without waiting for SSE disconnect.
+        cursorHeldAtGap = true;
+        this.lastEventId = cursorToRecover;
+        scheduleCatchUpRetry(cursorToRecover);
+      }
+    };
 
     const dispatch = async (): Promise<void> => {
       if (dataLines.length === 0) {
         eventType = "";
         eventId = "";
+        pendingFrameBytes = 0;
         return;
       }
       const dataStr = dataLines.join("\n").trim();
@@ -421,6 +560,7 @@ export class TreeDBPushBridge {
       eventType = "";
       eventId = "";
       dataLines.length = 0;
+      pendingFrameBytes = 0;
 
       if (!dataStr) return;
 
@@ -431,6 +571,14 @@ export class TreeDBPushBridge {
             connectedCursor = meta.cursor.trim();
             if (!this.lastEventId) {
               this.lastEventId = connectedCursor;
+            }
+            // On the initial connection's `connected` frame, run one post-connected catch-up
+            // strictly after the baseline cursor so messages sent during subscription handoff
+            // are recovered while historical unread mail stays suppressed.
+            if (!isReconnect && !preReconnectCursor && !initialHandoffAttempted && this.onReconnectCatchUp) {
+              initialHandoffAttempted = true;
+              catchUpHandled = true;
+              await runCatchUp(connectedCursor);
             }
           }
         } catch {
@@ -479,6 +627,9 @@ export class TreeDBPushBridge {
       }
 
       await this.deliverRecord(msg, effectiveId, !cursorHeldAtGap);
+      if (effectiveId && (!highestLiveDeliveredId || effectiveId > highestLiveDeliveredId)) {
+        highestLiveDeliveredId = effectiveId;
+      }
     };
 
     try {
@@ -487,47 +638,8 @@ export class TreeDBPushBridge {
       // and is deduplicated via `seenIds` — zero reconnect window gap).
       if (isReconnect && preReconnectCursor && this.onReconnectCatchUp) {
         catchUpHandled = true;
-        let catchUp: PushCatchUpResult;
-        try {
-          catchUp = await this.onReconnectCatchUp(preReconnectCursor, signal);
-        } catch {
-          catchUp = { ok: false, messages: [], truncated: true };
-        }
+        await runCatchUp(preReconnectCursor);
         if (this.stopped || signal.aborted) return;
-
-        const missed = Array.isArray(catchUp.messages)
-          ? catchUp.messages
-              .filter(
-                (m): m is AgentMessageRecord =>
-                  Boolean(m && typeof m === "object" && typeof m.id === "string" && m.id > preReconnectCursor),
-              )
-              .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-          : [];
-
-        let highestId = preReconnectCursor;
-        let allDelivered = true;
-        for (const msg of missed) {
-          if (this.stopped || signal.aborted) return;
-          try {
-            await this.deliverRecord(msg, msg.id, false);
-            if (msg.id > highestId) highestId = msg.id;
-          } catch (err) {
-            this.lastError = err instanceof Error ? err.message : String(err);
-            allDelivered = false;
-            break;
-          }
-        }
-
-        if (catchUp.ok && !catchUp.truncated && allDelivered) {
-          if (highestId > preReconnectCursor) {
-            this.lastEventId = highestId;
-          }
-        } else {
-          // Catch-up failed, was truncated at the server inbox cap, or a handler threw:
-          // hold lastEventId at preReconnectCursor so no missed message is ever skipped.
-          cursorHeldAtGap = true;
-          this.lastEventId = preReconnectCursor;
-        }
       }
 
       while (!this.stopped && !signal.aborted) {
@@ -536,13 +648,22 @@ export class TreeDBPushBridge {
         buffer += decoder.decode(value, { stream: true });
 
         let nlIdx = buffer.indexOf("\n");
+        if (nlIdx === -1 && Buffer.byteLength(buffer, "utf8") > MAX_SSE_LINE_BYTES) {
+          throw new Error(`SSE line exceeded maximum length (${MAX_SSE_LINE_BYTES} bytes)`);
+        }
+
         while (nlIdx !== -1) {
+          if (this.stopped || signal.aborted) break;
           const rawLine = buffer.slice(0, nlIdx);
           buffer = buffer.slice(nlIdx + 1);
+          if (Buffer.byteLength(rawLine, "utf8") > MAX_SSE_LINE_BYTES) {
+            throw new Error(`SSE line exceeded maximum length (${MAX_SSE_LINE_BYTES} bytes)`);
+          }
           const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 
           if (line === "") {
             await dispatch();
+            if (this.stopped || signal.aborted) break;
           } else if (line.startsWith(":")) {
             // Keepalive comment indicates the server has entered its live event loop.
             inInitialReplay = false;
@@ -551,15 +672,31 @@ export class TreeDBPushBridge {
           } else if (line.startsWith("id:")) {
             eventId = line.slice(3).trim();
           } else if (line.startsWith("data:")) {
-            dataLines.push(line.slice(5).replace(/^ /, ""));
+            const piece = line.slice(5).replace(/^ /, "");
+            pendingFrameBytes += Buffer.byteLength(piece, "utf8") + (dataLines.length > 0 ? 1 : 0);
+            if (pendingFrameBytes > MAX_SSE_FRAME_BYTES) {
+              throw new Error(`SSE frame exceeded maximum size (${MAX_SSE_FRAME_BYTES} bytes)`);
+            }
+            dataLines.push(piece);
           }
 
           nlIdx = buffer.indexOf("\n");
+        }
+
+        if (!this.stopped && !signal.aborted && Buffer.byteLength(buffer, "utf8") > MAX_SSE_LINE_BYTES) {
+          throw new Error(`SSE line exceeded maximum length (${MAX_SSE_LINE_BYTES} bytes)`);
         }
       }
       // Per W3C EventSource / SSE spec, discard any incomplete trailing event buffer
       // at EOF that was not terminated by a blank line.
     } finally {
+      streamClosed = true;
+      clearCatchUpRetry();
+      signal.removeEventListener("abort", onAbortCleanup);
+      if (catchUpInFlight) {
+        await catchUpInFlight.catch(() => {});
+        catchUpInFlight = undefined;
+      }
       try {
         await reader.cancel();
       } catch {
