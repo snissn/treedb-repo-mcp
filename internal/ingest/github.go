@@ -822,7 +822,6 @@ func (c *GitHubClient) fetchUpdatedSinceWithHints(
 
 	skipIssues := false
 	skipPRs := false
-	fetchPRSince := sincePR
 	if !sinceIssue.IsZero() || !sincePR.IsZero() {
 		probe, err := c.probeWatermarks(ctx, owner, name, &stats)
 		if err != nil {
@@ -836,13 +835,11 @@ func (c *GitHubClient) fetchUpdatedSinceWithHints(
 				// Too many PRs share the top 1s overlap window to verify all
 				// of them from the 5-node probe: fall back to overlapping fetchPRs.
 				skipPRs = false
-				fetchPRSince = hints.rawSincePR
 			} else if probe.LatestPRFingerprint != "" && probe.LatestPRFingerprint != hints.expectedPRFP {
 				// PR metadata (e.g. headRefOid or isDraft) changed without
 				// bumping updatedAt (or fingerprint was not seeded yet): fall
-				// back to the un-advanced watermark so fetchPRs re-indexes.
+				// back to overlapping fetchPRs so metadata drift is re-indexed.
 				skipPRs = false
-				fetchPRSince = hints.rawSincePR
 			}
 		}
 		if skipPRs && probe.LatestPRFingerprint != "" {
@@ -851,12 +848,20 @@ func (c *GitHubClient) fetchUpdatedSinceWithHints(
 	}
 
 	if !skipIssues {
-		if err := c.fetchIssues(withGitHubSyncTier(ctx, sinceIssue.IsZero()), owner, name, sinceIssue, onBatch, &stats); err != nil {
+		fetchIssueSince := hints.rawSinceIssue
+		if fetchIssueSince.IsZero() {
+			fetchIssueSince = sinceIssue
+		}
+		if err := c.fetchIssues(withGitHubSyncTier(ctx, fetchIssueSince.IsZero()), owner, name, fetchIssueSince, onBatch, &stats); err != nil {
 			return stats, err
 		}
 		stats.IssuesPageFetched = true
 	}
 	if !skipPRs {
+		fetchPRSince := hints.rawSincePR
+		if fetchPRSince.IsZero() {
+			fetchPRSince = sincePR
+		}
 		if err := c.fetchPRs(withGitHubSyncTier(ctx, fetchPRSince.IsZero()), owner, name, fetchPRSince, onBatch, &stats); err != nil {
 			return stats, err
 		}

@@ -850,3 +850,88 @@ func TestSyncGitHubWithOptions_TwoPRsSameTimestampSecondPRMetadataDriftDetected(
 		t.Fatalf("sync 4 stats=%+v, want req=1 prs=0", stats4)
 	}
 }
+
+func TestSyncGitHubWithOptions_NewerPRUpdatePreservesOverlapForMetadataDriftAtPreviousWatermark(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	cfg.GitHubRepo = "acme/overlap-coincide"
+	cfg.DisableGitHub = false
+	cfg.DisableWatch = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t1 := time.Date(2026, 12, 10, 15, 30, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Second)
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+
+	var phase atomic.Int32 // 1 = initial (only PR A at t1), 2 = PR B arrives at t2 AND PR A headRefOid drifts at unchanged t1
+	phase.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		p := phase.Load()
+		t1Str := t1.Format(time.RFC3339)
+		t2Str := t2.Format(time.RFC3339)
+		switch classifyGQLQuery(req.Query) {
+		case "probe":
+			if p == 1 {
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4990},"repository":{"issues":{"nodes":[]},"pullRequests":{"nodes":[{"updatedAt":%q,"id":"PR_A","state":"OPEN","isDraft":false,"headRefOid":"aaaa1111","baseRefOid":"base0","headRefName":"feat/a","baseRefName":"main"}]}}}}`, t1Str)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4990},"repository":{"issues":{"nodes":[]},"pullRequests":{"nodes":[{"updatedAt":%q,"id":"PR_B","state":"OPEN","isDraft":false,"headRefOid":"bbbb1111","baseRefOid":"base0","headRefName":"feat/b","baseRefName":"main"},{"updatedAt":%q,"id":"PR_A","state":"OPEN","isDraft":false,"headRefOid":"aaaa2222","baseRefOid":"base0","headRefName":"feat/a","baseRefName":"main"}]}}}}`, t2Str, t1Str)
+		case "issues":
+			_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4989},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+		case "prs":
+			if p == 1 {
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":2,"remaining":4987},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"PR_A","number":10,"title":"PR A","body":"a","state":"OPEN","isDraft":false,"headRefOid":"aaaa1111","baseRefOid":"base0","headRefName":"feat/a","baseRefName":"main","url":"https://example/pull/10","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"alice"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"files":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`, t1Str, t1Str)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":2,"remaining":4987},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"PR_B","number":11,"title":"PR B","body":"b","state":"OPEN","isDraft":false,"headRefOid":"bbbb1111","baseRefOid":"base0","headRefName":"feat/b","baseRefName":"main","url":"https://example/pull/11","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"bob"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"files":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}},{"id":"PR_A","number":10,"title":"PR A","body":"a","state":"OPEN","isDraft":false,"headRefOid":"aaaa2222","baseRefOid":"base0","headRefName":"feat/a","baseRefName":"main","url":"https://example/pull/10","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"alice"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"files":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`, t2Str, t2Str, t1Str, t1Str)
+		}
+	}))
+	defer srv.Close()
+
+	client := &GitHubClient{
+		Endpoint:   srv.URL,
+		Token:      "tok",
+		HTTPClient: srv.Client(),
+		nowFn:      func() time.Time { return now },
+	}
+
+	// 1. Initial sync indexes PR A at settled watermark t1.
+	stats1, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil || stats1.PRsFetched != 1 {
+		t.Fatalf("sync 1 err=%v stats=%+v, want prs=1", err, stats1)
+	}
+
+	// 2. Simultaneously: PR B arrives at t2 (newer -> skipPRs=false) AND PR A's
+	//    headRefOid drifts at unchanged t1. fetchPRs MUST use rawSincePR (t1) so
+	//    both PR B and PR A are re-indexed.
+	phase.Store(2)
+	stats2, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if stats2.PRsFetched != 2 {
+		t.Fatalf("sync 2 PRsFetched=%d, want 2 (both newer PR B and metadata-drifted PR A at previous watermark t1)", stats2.PRsFetched)
+	}
+	rec, ok, err := st.GetSyncState("github")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState: ok=%v err=%v", ok, err)
+	}
+	if !rec.LastPRAt.Equal(t2) {
+		t.Fatalf("LastPRAt=%v, want %v", rec.LastPRAt, t2)
+	}
+}
