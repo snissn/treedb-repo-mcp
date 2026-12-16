@@ -1329,4 +1329,83 @@ test("TreeDBPushBridge & extension edge cases: messages:null, cursor-relative tr
     await new Promise<void>((r, rej) => extServer.close((e) => (e ? rej(e) : r())));
     rmSync(extDir, { recursive: true, force: true });
   }
+
+  // 5. Cancellation check when queued delivery starts:
+  //    Delivery A is paused inside async onMessage, inbox retry queues message B behind A,
+  //    stop() runs before A finishes -> when A resolves, queued B MUST NOT invoke onMessage!
+  let qStreamRes: ServerResponse | undefined;
+  const qActive = new Set<ServerResponse>();
+  const qServer = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    qActive.add(res);
+    qStreamRes = res;
+    res.on("close", () => qActive.delete(res));
+    res.write(`event: connected\ndata: {"cursor":"msg_000"}\n\n`);
+  });
+  await new Promise<void>((r) => qServer.listen(0, "127.0.0.1", () => r()));
+  const qAddr = qServer.address();
+  assert.ok(qAddr && typeof qAddr === "object");
+
+  let msgAEntered!: () => void;
+  const msgAEnteredP = new Promise<void>((r) => {
+    msgAEntered = r;
+  });
+  let releaseMsgA!: () => void;
+  const msgAGate = new Promise<void>((r) => {
+    releaseMsgA = r;
+  });
+  let msgBQueued!: () => void;
+  const msgBQueuedP = new Promise<void>((r) => {
+    msgBQueued = r;
+  });
+
+  const qDelivered: string[] = [];
+  let qCatchUpCalls = 0;
+  const qBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${qAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-queued-cancel",
+    initialBackoffMs: 20,
+    maxBackoffMs: 40,
+    onReconnectCatchUp: async () => {
+      qCatchUpCalls += 1;
+      if (qCatchUpCalls === 1) {
+        // Trigger an in-stream retry and emit SSE msg_A simultaneously.
+        qStreamRes?.write(
+          `event: message\nid: msg_A\ndata: ${JSON.stringify({ id: "msg_A", from_agent_id: "peer", to_agent_id: "me", body: "A" })}\n\n`,
+        );
+        return { ok: false, messages: [], truncated: true };
+      }
+      // Retry runs while msg_A is paused in onMessage, queueing msg_B behind msg_A!
+      await msgAEnteredP;
+      setTimeout(() => msgBQueued(), 10);
+      return {
+        ok: true,
+        truncated: false,
+        messages: [{ id: "msg_B", from_agent_id: "peer", to_agent_id: "me", body: "B" }],
+      };
+    },
+    onMessage: async (msg) => {
+      qDelivered.push(msg.id);
+      if (msg.id === "msg_A") {
+        msgAEntered();
+        await msgAGate;
+      }
+    },
+  });
+  try {
+    qBridge.start();
+    await msgAEnteredP;
+    await msgBQueuedP;
+    // Call stop() while msg_A is still active and msg_B is queued behind it; then release msg_A.
+    const stopP = qBridge.stop();
+    releaseMsgA();
+    await stopP;
+    assert.deepEqual(qDelivered, ["msg_A"], "queued delivery B must be skipped after stop() instead of invoking onMessage");
+  } finally {
+    releaseMsgA?.();
+    await qBridge.stop();
+    for (const r of qActive) r.end();
+    await new Promise<void>((r, rej) => qServer.close((e) => (e ? rej(e) : r())));
+  }
 });

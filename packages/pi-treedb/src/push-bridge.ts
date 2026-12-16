@@ -321,11 +321,15 @@ export class TreeDBPushBridge {
     msg: AgentMessageRecord,
     explicitId: string | undefined,
     allowAdvanceCursor: boolean,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     // Serialize deliveries per bridge so an async onMessage running from SSE dispatch
     // and an overlapping inbox catch-up retry can never invoke onMessage concurrently
     // for the same message ID.
     return this.enqueueDelivery(async () => {
+      if (this.stopped || signal?.aborted) {
+        return false;
+      }
       const effectiveId = (explicitId || msg.id || "").trim();
       if (effectiveId && this.seenIds.has(effectiveId)) {
         if (allowAdvanceCursor && (!this.lastEventId || effectiveId > this.lastEventId)) {
@@ -526,7 +530,8 @@ export class TreeDBPushBridge {
       for (const msg of missed) {
         if (streamClosed || this.stopped || streamAbort.signal.aborted) return;
         try {
-          await this.deliverRecord(msg, msg.id, false);
+          await this.deliverRecord(msg, msg.id, false, streamAbort.signal);
+          if (streamClosed || this.stopped || streamAbort.signal.aborted) return;
           if (msg.id > highestId) highestId = msg.id;
         } catch (err) {
           this.lastError = err instanceof Error ? err.message : String(err);
@@ -666,8 +671,13 @@ export class TreeDBPushBridge {
         }
       }
 
-      await this.deliverRecord(msg, effectiveId, !cursorHeldAtGap);
-      if (effectiveId && (!highestLiveDeliveredId || effectiveId > highestLiveDeliveredId)) {
+      await this.deliverRecord(msg, effectiveId, !cursorHeldAtGap, streamAbort.signal);
+      if (
+        !this.stopped &&
+        !streamAbort.signal.aborted &&
+        effectiveId &&
+        (!highestLiveDeliveredId || effectiveId > highestLiveDeliveredId)
+      ) {
         highestLiveDeliveredId = effectiveId;
       }
     };
