@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -401,7 +400,7 @@ func ValidateGenerationDir(genDir, expectedArchiveSHA string) (Manifest, error) 
 				return Manifest{}, fmt.Errorf("releasepack: installed file %q has invalid size %d", mf.Path, stat.Size())
 			}
 			raw, readErr := os.ReadFile(fp)
-			if readErr != nil || !json.Valid(raw) {
+			if readErr != nil || !jsoncodec.Valid(raw) {
 				return Manifest{}, fmt.Errorf("releasepack: installed file %q is not valid JSON", mf.Path)
 			}
 		} else if stat.Size() != mf.Bytes {
