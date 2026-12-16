@@ -1642,6 +1642,10 @@ func sanitizeWatchdogWarningForHealth(w telemetry.StorageWarning) telemetry.Stor
 		out.Message = fmt.Sprintf("%s: reclaimable column asset segments (%d segments)", w.Target, w.Count)
 	case "column_reachability_incomplete":
 		out.Message = fmt.Sprintf("%s: column asset reachability incomplete (%d)", w.Target, w.Count)
+	case "typed_storage_part_fragmentation":
+		out.Message = fmt.Sprintf("%s: typed-storage part fragmentation (%d live parts)", w.Target, w.Count)
+	case "column_asset_rewrite_reclaimable":
+		out.Message = fmt.Sprintf("%s: typed-storage rewrite-reclaimable segments (%d segments)", w.Target, w.Count)
 	default:
 		out.Message = fmt.Sprintf("%s: %s (%s)", w.Target, w.Kind, w.Severity)
 	}
@@ -1690,34 +1694,49 @@ func dbHasFreshWatchdogObservation(db telemetry.DBStorageHygiene) bool {
 	return false
 }
 
+func hasColumnAssetGCError(db telemetry.DBStorageHygiene) bool {
+	for _, errMsg := range db.Errors {
+		if strings.HasPrefix(errMsg, "column_asset_gc:") {
+			return true
+		}
+	}
+	return false
+}
+
 func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemetry.DBStorageHygiene) []telemetry.StorageWarning {
 	fresh := make([]telemetry.StorageWarning, 0, len(db.Warnings))
-	seenOrphans := make(map[string]struct{})
+	seenByKey := make(map[string]struct{}, len(db.Warnings))
 	hasFreshSealedLeaf := false
 	hasFreshCompactDebt := false
 	hasFreshColumnSegments := false
+	hasFreshColumnGCReclaimable := false
+	hasFreshColumnReachability := false
 	for _, w := range db.Warnings {
 		if isProcessResourceWarning(w) {
 			continue
 		}
 		fresh = append(fresh, w)
+		seenByKey[w.Target+"\x00"+w.Kind+"\x00"+w.Path] = struct{}{}
 		switch w.Kind {
-		case "orphaned_dir":
-			seenOrphans[w.Target+"\x00"+w.Path] = struct{}{}
 		case "sealed_leaf_generations":
 			hasFreshSealedLeaf = true
 		case "compact_storage_debt":
 			hasFreshCompactDebt = true
 		case "column_asset_segments":
 			hasFreshColumnSegments = true
+		case "column_asset_gc_reclaimable":
+			hasFreshColumnGCReclaimable = true
+		case "column_reachability_incomplete":
+			hasFreshColumnReachability = true
 		}
 	}
 
 	preserveOrphans := telemetry.HasOrphanScanError(db) || telemetry.HasDirScanError(db)
 	preserveSealedLeaf := !db.HasLeafVlogCount && !hasFreshSealedLeaf
-	preserveCompactDebt := !db.HasCompactPlan && !hasFreshCompactDebt
+	preserveCompactPlan := !db.HasCompactPlan
 	preserveColumnSegments := telemetry.HasDirScanError(db) && !hasFreshColumnSegments
-	if !preserveOrphans && !preserveSealedLeaf && !preserveCompactDebt && !preserveColumnSegments {
+	preserveColumnGC := telemetry.HasDirScanError(db) || hasColumnAssetGCError(db)
+	if !preserveOrphans && !preserveSealedLeaf && !preserveCompactPlan && !preserveColumnSegments && !preserveColumnGC {
 		return fresh
 	}
 
@@ -1726,12 +1745,12 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 		if isProcessResourceWarning(prevW) {
 			continue
 		}
+		k := prevW.Target + "\x00" + prevW.Kind + "\x00" + prevW.Path
 		switch prevW.Kind {
 		case "orphaned_dir":
 			if preserveOrphans {
-				k := prevW.Target + "\x00" + prevW.Path
-				if _, dup := seenOrphans[k]; !dup {
-					seenOrphans[k] = struct{}{}
+				if _, dup := seenByKey[k]; !dup {
+					seenByKey[k] = struct{}{}
 					merged = append(merged, prevW)
 				}
 			}
@@ -1740,11 +1759,26 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 				merged = append(merged, prevW)
 			}
 		case "compact_storage_debt":
-			if preserveCompactDebt {
+			if preserveCompactPlan && !hasFreshCompactDebt {
 				merged = append(merged, prevW)
+			}
+		case "typed_storage_part_fragmentation", "column_asset_rewrite_reclaimable":
+			if preserveCompactPlan {
+				if _, dup := seenByKey[k]; !dup {
+					seenByKey[k] = struct{}{}
+					merged = append(merged, prevW)
+				}
 			}
 		case "column_asset_segments":
 			if preserveColumnSegments {
+				merged = append(merged, prevW)
+			}
+		case "column_asset_gc_reclaimable":
+			if preserveColumnGC && !hasFreshColumnGCReclaimable {
+				merged = append(merged, prevW)
+			}
+		case "column_reachability_incomplete":
+			if preserveColumnGC && !hasFreshColumnReachability {
 				merged = append(merged, prevW)
 			}
 		}

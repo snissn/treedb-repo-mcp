@@ -665,9 +665,10 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		t.Fatalf("expected deduplicated orphan_dir count=2 across repeated orphan_scan timeouts, got %d (%+v)", orphanCount, hDedup.StorageWatchdogWarnings)
 	}
 
-	// Seed critical sealed_leaf_generations + compact_storage_debt for traces-db,
-	// then skip leaf scan and compaction plan (HasLeafVlogCount=false, HasCompactPlan=false):
-	// both alerts must remain visible until fresh observations confirm recovery.
+	// Seed critical sealed_leaf_generations + compact_storage_debt + typed-storage
+	// debt warnings for traces-db, then skip leaf scan and compaction plan
+	// (HasLeafVlogCount=false, HasCompactPlan=false): all plan-derived and leaf
+	// alerts must remain visible until fresh observations confirm recovery.
 	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
 		Target:             "traces-db",
 		DatabaseID:         "aux:traces-db",
@@ -691,6 +692,21 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 				Bytes:    60 << 30,
 				Ratio:    3.5,
 			},
+			{
+				Target:   "traces-db",
+				Kind:     "typed_storage_part_fragmentation",
+				Severity: "warning",
+				Path:     filepath.Join(tmp, "traces-db", "column_assets", "spans"),
+				Count:    12,
+			},
+			{
+				Target:   "traces-db",
+				Kind:     "column_asset_rewrite_reclaimable",
+				Severity: "warning",
+				Path:     filepath.Join(tmp, "traces-db", "column_assets", "spans"),
+				Count:    5,
+				Bytes:    128 << 20,
+			},
 		},
 	}}, false)
 	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
@@ -703,18 +719,36 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		Errors:           []string{"compact_storage_plan: context deadline exceeded"},
 	}}, false)
 	hPreserved := fetchHealth()
-	var sawPreservedLeaf, sawPreservedDebt bool
+	var sawPreservedLeaf, sawPreservedDebt, sawPreservedPartFrag, sawPreservedRewrite bool
 	for _, w := range hPreserved.StorageWatchdogWarnings {
-		if w.Target == "traces-db" && w.Kind == "sealed_leaf_generations" && w.Severity == "critical" && w.Count == 85 {
-			sawPreservedLeaf = true
+		if w.Target != "traces-db" {
+			continue
 		}
-		if w.Target == "traces-db" && w.Kind == "compact_storage_debt" && w.Bytes == 60<<30 {
-			sawPreservedDebt = true
+		if w.Path != "" || strings.Contains(w.Message, tmp) {
+			t.Fatalf("/health leaked raw path in preserved warning: %+v", w)
+		}
+		switch w.Kind {
+		case "sealed_leaf_generations":
+			if w.Severity == "critical" && w.Count == 85 {
+				sawPreservedLeaf = true
+			}
+		case "compact_storage_debt":
+			if w.Bytes == 60<<30 {
+				sawPreservedDebt = true
+			}
+		case "typed_storage_part_fragmentation":
+			if w.Count == 12 {
+				sawPreservedPartFrag = true
+			}
+		case "column_asset_rewrite_reclaimable":
+			if w.Count == 5 && w.Bytes == 128<<20 {
+				sawPreservedRewrite = true
+			}
 		}
 	}
-	if !sawPreservedLeaf || !sawPreservedDebt {
-		t.Fatalf("expected sealed_leaf_generations (%v) and compact_storage_debt (%v) preserved when skipped, got %+v",
-			sawPreservedLeaf, sawPreservedDebt, hPreserved.StorageWatchdogWarnings)
+	if !sawPreservedLeaf || !sawPreservedDebt || !sawPreservedPartFrag || !sawPreservedRewrite {
+		t.Fatalf("expected preserved warnings when skipped (leaf=%v debt=%v partFrag=%v rewrite=%v), got %+v",
+			sawPreservedLeaf, sawPreservedDebt, sawPreservedPartFrag, sawPreservedRewrite, hPreserved.StorageWatchdogWarnings)
 	}
 
 	// 3c. Publish independently completed leaf census even when dir_scan timed out
