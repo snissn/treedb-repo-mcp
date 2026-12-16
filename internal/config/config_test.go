@@ -589,6 +589,30 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if llamaDefaultNorm.Fingerprint() != tunnel.Fingerprint() {
 		t.Fatalf("expected managed_llama default normalize=true to match openai_compat normalize=true: %q vs %q", llamaDefaultNorm.Fingerprint(), tunnel.Fingerprint())
 	}
+	// managed_llama treats every ExtraOptions["normalize"] value except "false"
+	// as true (localembed/provider.go), so "0" must still fingerprint as
+	// normalized while "false" fingerprints as unnormalized.
+	llamaNormZero := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   1024,
+		Model:        "BAAI/bge-m3",
+		ExtraOptions: map[string]string{"normalize": "0"},
+	}
+	llamaNormFalse := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   1024,
+		Model:        "BAAI/bge-m3",
+		ExtraOptions: map[string]string{"normalize": "false"},
+	}
+	if llamaNormZero.Fingerprint() != llamaDefaultNorm.Fingerprint() {
+		t.Fatalf("expected managed_llama ExtraOptions[normalize]=0 to match normalized fingerprint %q, got %q", llamaDefaultNorm.Fingerprint(), llamaNormZero.Fingerprint())
+	}
+	if llamaNormFalse.Fingerprint() != openaiDefaultNorm.Fingerprint() {
+		t.Fatalf("expected managed_llama ExtraOptions[normalize]=false to match unnormalized fingerprint %q, got %q", openaiDefaultNorm.Fingerprint(), llamaNormFalse.Fingerprint())
+	}
+	if llamaNormZero.Fingerprint() == llamaNormFalse.Fingerprint() {
+		t.Fatalf("expected managed_llama normalize=0 and normalize=false to produce distinct fingerprints, got %q", llamaNormZero.Fingerprint())
+	}
 
 	// Legacy v1 neural fingerprints must verify the exact legacy SHA-256 digest
 	// (including semantic options like pooling and query_prefix) across configured

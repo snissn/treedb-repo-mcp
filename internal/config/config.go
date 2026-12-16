@@ -184,12 +184,12 @@ func (e EmbeddingConfig) effectiveNormalize() bool {
 	if e.Normalize {
 		return true
 	}
-	for k, v := range e.ExtraOptions {
-		if strings.EqualFold(strings.TrimSpace(k), "normalize") {
-			return strings.EqualFold(strings.TrimSpace(v), "true") || strings.TrimSpace(v) == "1"
-		}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		// localembed treats every value except "false" (case-insensitive) as true.
+		return !strings.EqualFold(strings.TrimSpace(e.ExtraOptions["normalize"]), "false")
 	}
-	return strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama")
+	v := strings.TrimSpace(e.ExtraOptions["normalize"])
+	return strings.EqualFold(v, "true") || v == "1"
 }
 
 // Fingerprint returns a deterministic identifier of all embedding parameters
