@@ -111,7 +111,7 @@ function isPlainStringRecord(value: unknown): value is Record<string, string> {
 }
 
 const PROJECT_OVERRIDE_KEYS = new Set(["enabled", "exposure", "toolExposure"]);
-const VALID_EXPOSURES = new Set(["direct", "codemode", "deferred", "hidden"]);
+const VALID_EXPOSURES = new Set(["direct", "codemode", "codemode-deferred", "deferred", "hidden"]);
 
 function isValidExposure(value: unknown): boolean {
   return typeof value === "string" && VALID_EXPOSURES.has(value);
@@ -119,7 +119,7 @@ function isValidExposure(value: unknown): boolean {
 
 function validateExposureFields(obj: Record<string, unknown>): string | undefined {
   if (obj.exposure !== undefined && !isValidExposure(obj.exposure)) {
-    return 'exposure must be one of "direct", "codemode", "deferred", "hidden"';
+    return 'exposure must be one of "direct", "codemode", "codemode-deferred", "deferred", "hidden"';
   }
   if (obj.toolExposure !== undefined) {
     if (!obj.toolExposure || typeof obj.toolExposure !== "object" || Array.isArray(obj.toolExposure)) {
@@ -127,7 +127,7 @@ function validateExposureFields(obj: Record<string, unknown>): string | undefine
     }
     for (const [tool, val] of Object.entries(obj.toolExposure as Record<string, unknown>)) {
       if (!isValidExposure(val)) {
-        return `toolExposure "${tool}" must be one of "direct", "codemode", "deferred", "hidden"`;
+        return `toolExposure "${tool}" must be one of "direct", "codemode", "codemode-deferred", "deferred", "hidden"`;
       }
     }
   }
@@ -332,16 +332,26 @@ function detectUnsupportedHttpAuth(
   allowApiKeyFallback: boolean,
 ): { reason?: string; apiKeyOverride?: string } {
   const commandHeaders: string[] = [];
+  let hasStaticAuthHeader = false;
   if (entry.headers && typeof entry.headers === "object") {
     for (const [k, v] of Object.entries(entry.headers)) {
-      if (typeof v === "string" && v.trim().startsWith("!")) {
+      if (typeof v !== "string") continue;
+      const trimmed = v.trim();
+      if (trimmed.startsWith("!")) {
         commandHeaders.push(k);
+      } else if (k.trim().toLowerCase() === "authorization" && trimmed.length > 0) {
+        hasStaticAuthHeader = true;
       }
     }
   }
 
   const managedAuthFields: string[] = [];
   for (const field of ["auth", "oauth", "authProvider", "oauthClient"] as const) {
+    // Match Pi 1.10.0: when an HTTP entry provides a static Authorization header alongside
+    // oauth, Pi sends the static Authorization header without activating OAuth.
+    if (field === "oauth" && hasStaticAuthHeader) {
+      continue;
+    }
     // Any explicitly configured valid `oauth` object — including empty `oauth: {}` —
     // activates Pi-managed OAuth (DCR/CIMD) and must disable unauthenticated background HTTP/SSE.
     const isConfiguredOAuth =

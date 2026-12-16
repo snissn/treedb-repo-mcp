@@ -173,6 +173,8 @@ export class TreeDBPushBridge {
   private lastError?: string;
   private incompleteRecoveryWarning?: string;
   private lastStreamUrl?: string;
+  private hasEstablishedBaseline = false;
+  private deliveryQueue: Promise<void> = Promise.resolve();
   private readonly seenIds = new Set<string>();
 
   constructor(opts: PushBridgeOptions) {
@@ -306,48 +308,62 @@ export class TreeDBPushBridge {
     });
   }
 
-  private async deliverRecord(
+  private enqueueDelivery<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.deliveryQueue.then(fn, fn);
+    this.deliveryQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private deliverRecord(
     msg: AgentMessageRecord,
     explicitId: string | undefined,
     allowAdvanceCursor: boolean,
   ): Promise<boolean> {
-    const effectiveId = (explicitId || msg.id || "").trim();
-    if (effectiveId && this.seenIds.has(effectiveId)) {
-      if (allowAdvanceCursor && (!this.lastEventId || effectiveId > this.lastEventId)) {
-        this.lastEventId = effectiveId;
+    // Serialize deliveries per bridge so an async onMessage running from SSE dispatch
+    // and an overlapping inbox catch-up retry can never invoke onMessage concurrently
+    // for the same message ID.
+    return this.enqueueDelivery(async () => {
+      const effectiveId = (explicitId || msg.id || "").trim();
+      if (effectiveId && this.seenIds.has(effectiveId)) {
+        if (allowAdvanceCursor && (!this.lastEventId || effectiveId > this.lastEventId)) {
+          this.lastEventId = effectiveId;
+        }
+        return false;
       }
-      return false;
-    }
 
-    // Skip self-echo: sender is us, and it is not explicitly addressed to us.
-    const fromLower = (msg.from_agent_id || "").trim().toLowerCase();
-    const toLower = (msg.to_agent_id || "").trim().toLowerCase();
-    const selfLower = this.agentId.trim().toLowerCase();
-    if (fromLower && fromLower === selfLower && toLower !== selfLower) {
+      // Skip self-echo: sender is us, and it is not explicitly addressed to us.
+      const fromLower = (msg.from_agent_id || "").trim().toLowerCase();
+      const toLower = (msg.to_agent_id || "").trim().toLowerCase();
+      const selfLower = this.agentId.trim().toLowerCase();
+      if (fromLower && fromLower === selfLower && toLower !== selfLower) {
+        if (effectiveId) {
+          this.rememberSeen(effectiveId);
+          if (allowAdvanceCursor && (!this.lastEventId || effectiveId > this.lastEventId)) {
+            this.lastEventId = effectiveId;
+          }
+        }
+        return false;
+      }
+
+      const deliverAs = classifyPushDelivery(msg);
+      const formatted = formatPushMessage(msg, deliverAs);
+      // Commit seenIds and advance lastEventId strictly AFTER onMessage succeeds so
+      // a failed delivery is never marked seen or skipped on reconnect.
+      await this.onMessage(msg, formatted, deliverAs);
+
       if (effectiveId) {
         this.rememberSeen(effectiveId);
         if (allowAdvanceCursor && (!this.lastEventId || effectiveId > this.lastEventId)) {
           this.lastEventId = effectiveId;
         }
       }
-      return false;
-    }
-
-    const deliverAs = classifyPushDelivery(msg);
-    const formatted = formatPushMessage(msg, deliverAs);
-    // Commit seenIds and advance lastEventId strictly AFTER onMessage succeeds so
-    // a failed delivery is never marked seen or skipped on reconnect.
-    await this.onMessage(msg, formatted, deliverAs);
-
-    if (effectiveId) {
-      this.rememberSeen(effectiveId);
-      if (allowAdvanceCursor && (!this.lastEventId || effectiveId > this.lastEventId)) {
-        this.lastEventId = effectiveId;
-      }
-    }
-    this.receivedCount += 1;
-    this.notifyStateChange();
-    return true;
+      this.receivedCount += 1;
+      this.notifyStateChange();
+      return true;
+    });
   }
 
   private async runLoop(signal: AbortSignal): Promise<void> {
@@ -355,8 +371,8 @@ export class TreeDBPushBridge {
     let firstAttempt = true;
 
     while (!this.stopped && !signal.aborted) {
-      const isReconnect = !firstAttempt;
-      const preReconnectCursor = this.lastEventId;
+      const isReconnect = this.hasEstablishedBaseline && Boolean(this.lastEventId);
+      const preReconnectCursor = isReconnect ? this.lastEventId : undefined;
       this.setState(firstAttempt ? "connecting" : "reconnecting");
 
       const url = this.buildStreamUrl();
@@ -451,6 +467,7 @@ export class TreeDBPushBridge {
     let catchUpRetryTimer: NodeJS.Timeout | undefined;
     let catchUpRetryBackoffMs = this.initialBackoffMs;
     let catchUpInFlight: Promise<void> | undefined;
+    const streamAbort = new AbortController();
 
     const clearCatchUpRetry = (): void => {
       if (catchUpRetryTimer) {
@@ -460,17 +477,22 @@ export class TreeDBPushBridge {
     };
     const onAbortCleanup = (): void => {
       clearCatchUpRetry();
+      streamAbort.abort();
     };
-    signal.addEventListener("abort", onAbortCleanup, { once: true });
+    if (signal.aborted) {
+      streamAbort.abort();
+    } else {
+      signal.addEventListener("abort", onAbortCleanup, { once: true });
+    }
 
     const scheduleCatchUpRetry = (cursorToRecover: string): void => {
-      if (streamClosed || this.stopped || signal.aborted || !this.onReconnectCatchUp) return;
+      if (streamClosed || this.stopped || streamAbort.signal.aborted || !this.onReconnectCatchUp) return;
       clearCatchUpRetry();
       const delay = catchUpRetryBackoffMs;
       catchUpRetryBackoffMs = Math.min(this.maxBackoffMs, catchUpRetryBackoffMs * 2);
       catchUpRetryTimer = setTimeout(() => {
         catchUpRetryTimer = undefined;
-        if (streamClosed || this.stopped || signal.aborted || !cursorHeldAtGap) return;
+        if (streamClosed || this.stopped || streamAbort.signal.aborted || !cursorHeldAtGap) return;
         const p = runCatchUp(cursorToRecover).finally(() => {
           if (catchUpInFlight === p) catchUpInFlight = undefined;
         });
@@ -480,14 +502,14 @@ export class TreeDBPushBridge {
     };
 
     const runCatchUp = async (cursorToRecover: string): Promise<void> => {
-      if (!this.onReconnectCatchUp || streamClosed || this.stopped || signal.aborted) return;
+      if (!this.onReconnectCatchUp || streamClosed || this.stopped || streamAbort.signal.aborted) return;
       let catchUp: PushCatchUpResult;
       try {
-        catchUp = await this.onReconnectCatchUp(cursorToRecover, signal);
+        catchUp = await this.onReconnectCatchUp(cursorToRecover, streamAbort.signal);
       } catch {
         catchUp = { ok: false, messages: [], truncated: true };
       }
-      if (streamClosed || this.stopped || signal.aborted) return;
+      if (streamClosed || this.stopped || streamAbort.signal.aborted) return;
 
       const returnedCount = Array.isArray(catchUp.messages) ? catchUp.messages.length : 0;
       const missed = Array.isArray(catchUp.messages)
@@ -502,7 +524,7 @@ export class TreeDBPushBridge {
       let highestId = cursorToRecover;
       let allDelivered = true;
       for (const msg of missed) {
-        if (streamClosed || this.stopped || signal.aborted) return;
+        if (streamClosed || this.stopped || streamAbort.signal.aborted) return;
         try {
           await this.deliverRecord(msg, msg.id, false);
           if (msg.id > highestId) highestId = msg.id;
@@ -525,7 +547,7 @@ export class TreeDBPushBridge {
           this.lastEventId = nextCursor;
         }
         this.notifyStateChange();
-      } else if (catchUp.ok && catchUp.truncated) {
+      } else if (catchUp.ok && catchUp.truncated && allDelivered) {
         // Server's newest-first 100-message inbox cap was reached without cursor pagination:
         // deliver returned messages, hold lastEventId at cursorToRecover, and surface warning.
         cursorHeldAtGap = true;
@@ -539,10 +561,21 @@ export class TreeDBPushBridge {
             `older unread messages may remain unrecovered — run /treedb-inbox or mcp__treedb__agent_message(action="inbox") to inspect.`,
         });
       } else {
-        // Transient catch-up failure or handler error while SSE stream stays open:
-        // hold lastEventId and schedule an abortable retry without waiting for SSE disconnect.
+        // Transient catch-up failure or onMessage delivery error (even on a truncated batch):
+        // hold lastEventId, emit incomplete-recovery notice if truncated, and schedule an
+        // abortable in-stream retry without waiting for SSE disconnect.
         cursorHeldAtGap = true;
         this.lastEventId = cursorToRecover;
+        if (catchUp.ok && catchUp.truncated) {
+          this.notifyIncompleteRecovery({
+            afterId: cursorToRecover,
+            returnedCount,
+            truncated: true,
+            reason:
+              `TreeDB push recovery hit the server's ${returnedCount}-message inbox cap after ${cursorToRecover}; ` +
+              `older unread messages may remain unrecovered — run /treedb-inbox or mcp__treedb__agent_message(action="inbox") to inspect.`,
+          });
+        }
         scheduleCatchUpRetry(cursorToRecover);
       }
     };
@@ -572,14 +605,20 @@ export class TreeDBPushBridge {
             if (!this.lastEventId) {
               this.lastEventId = connectedCursor;
             }
-            // On the initial connection's `connected` frame, run one post-connected catch-up
-            // strictly after the baseline cursor so messages sent during subscription handoff
-            // are recovered while historical unread mail stays suppressed.
-            if (!isReconnect && !preReconnectCursor && !initialHandoffAttempted && this.onReconnectCatchUp) {
+            // On the first established baseline `connected` frame (even if an earlier
+            // connect attempt failed before reaching `connected`), run one post-connected
+            // catch-up strictly after the baseline cursor so initial handoff messages are
+            // recovered while historical unread mail stays suppressed.
+            if (!this.hasEstablishedBaseline && !initialHandoffAttempted) {
+              this.hasEstablishedBaseline = true;
               initialHandoffAttempted = true;
-              catchUpHandled = true;
-              await runCatchUp(connectedCursor);
+              if (this.onReconnectCatchUp) {
+                catchUpHandled = true;
+                await runCatchUp(connectedCursor);
+              }
             }
+          } else {
+            this.hasEstablishedBaseline = true;
           }
         } catch {
           // ignore malformed connected metadata
@@ -597,6 +636,7 @@ export class TreeDBPushBridge {
       }
       if (!msg || typeof msg !== "object") return;
 
+      this.hasEstablishedBaseline = true;
       const effectiveId = (id || msg.id || "").trim();
 
       // When no external catch-up hook handled reconnect recovery, track ONLY initial
@@ -692,6 +732,9 @@ export class TreeDBPushBridge {
     } finally {
       streamClosed = true;
       clearCatchUpRetry();
+      // Abort any pending in-stream catch-up retry immediately when this SSE stream
+      // ends (EOF or disconnect) BEFORE awaiting cleanup.
+      streamAbort.abort();
       signal.removeEventListener("abort", onAbortCleanup);
       if (catchUpInFlight) {
         await catchUpInFlight.catch(() => {});

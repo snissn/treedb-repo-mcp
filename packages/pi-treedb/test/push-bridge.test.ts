@@ -515,7 +515,6 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
 
   const deliveredIds: string[] = [];
   const incompleteEvents: PushIncompleteRecoveryInfo[] = [];
-  let reconnectCatchUpCalls = 0;
   let initialHandoffCalls = 0;
   let abortObserved = false;
   const bridge = new TreeDBPushBridge({
@@ -528,7 +527,10 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
       incompleteEvents.push(info);
     },
     onReconnectCatchUp: async (afterId, _signal) => {
-      if (connCount === 1) {
+      // Key responses to active connection number rather than global call count so
+      // in-stream retry timing can never consume the next connection's fixture.
+      const conn = connCount;
+      if (conn === 1) {
         initialHandoffCalls += 1;
         assert.equal(afterId, "msg_000", "initial post-connected catch-up must use baseline cursor");
         // Return a historical unread message (<= msg_000) which MUST stay suppressed!
@@ -545,14 +547,13 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
           ],
         };
       }
-      reconnectCatchUpCalls += 1;
       assert.equal(afterId, "msg_001", "pre-gap cursor must stay at msg_001 until catch-up succeeds untruncated");
-      if (reconnectCatchUpCalls === 1) {
-        // Attempt 1 (conn 2): simulated failed inbox call -> ok: false, truncated: true!
+      if (conn === 2) {
+        // Conn 2: simulated failed inbox call -> ok: false, truncated: true!
         return { ok: false, messages: [], truncated: true };
       }
-      if (reconnectCatchUpCalls === 2) {
-        // Attempt 2 (conn 3): simulated 100-message newest-first server-cap truncation -> truncated: true!
+      if (conn === 3) {
+        // Conn 3: simulated 100-message newest-first server-cap truncation -> truncated: true!
         const batch: AgentMessageRecord[] = [];
         for (let i = 101; i >= 2; i -= 1) {
           batch.push({
@@ -564,8 +565,8 @@ test("TreeDBPushBridge post-subscribe catch-up, failed/truncated cursor hold, on
         }
         return { ok: true, messages: batch, truncated: true };
       }
-      // Attempt 3 (conn 4): post-subscribe catch-up while a LIVE message arrives during catch-up!
-      assert.equal(connCount, 4, "onReconnectCatchUp must run AFTER SSE connection #4 is established");
+      // Conn 4+: post-subscribe catch-up while a LIVE message arrives during catch-up!
+      assert.equal(conn, 4, "onReconnectCatchUp must run AFTER SSE connection #4 is established");
       const midReconnectLive: AgentMessageRecord = {
         id: "msg_103",
         from_agent_id: "peer",
@@ -942,5 +943,390 @@ test("TreeDBPushBridge enforces SSE line/frame memory bounds, survives throwing 
     await multiBridge.stop();
     for (const r of multiActive) r.end();
     await new Promise<void>((r, rej) => multiServer.close((e) => (e ? rej(e) : r())));
+  }
+});
+
+test("TreeDBPushBridge & extension edge cases: messages:null, cursor-relative truncation, serialized overlap delivery, truncated onMessage retry, baseline after 503, and EOF aborting pending retry", async () => {
+  // 1. Attempt 1 fails with HTTP 503 before connecting -> attempt 2 STILL runs initial baseline handoff catch-up!
+  let failFirstConns = 0;
+  const failFirstRes = new Set<ServerResponse>();
+  const failFirstServer = createServer((_req, res) => {
+    failFirstConns += 1;
+    if (failFirstConns === 1) {
+      res.writeHead(503);
+      res.end("temporarily unavailable");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    failFirstRes.add(res);
+    res.on("close", () => failFirstRes.delete(res));
+    res.write(`event: connected\ndata: {"cursor":"msg_050"}\n\n`);
+  });
+  await new Promise<void>((r) => failFirstServer.listen(0, "127.0.0.1", () => r()));
+  const ffAddr = failFirstServer.address();
+  assert.ok(ffAddr && typeof ffAddr === "object");
+
+  const ffDelivered: string[] = [];
+  let ffCatchUpAfter: string | undefined;
+  const ffBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${ffAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-ff",
+    initialBackoffMs: 15,
+    maxBackoffMs: 30,
+    onReconnectCatchUp: async (afterId) => {
+      ffCatchUpAfter = afterId;
+      return {
+        ok: true,
+        truncated: false,
+        messages: [
+          { id: "msg_049", from_agent_id: "peer", to_agent_id: "me", body: "old" },
+          { id: "msg_051", from_agent_id: "peer", to_agent_id: "me", body: "recovered on attempt 2 baseline" },
+        ],
+      };
+    },
+    onMessage: (msg) => {
+      ffDelivered.push(msg.id);
+    },
+  });
+  try {
+    ffBridge.start();
+    await waitFor(() => ffDelivered.includes("msg_051"));
+    assert.equal(failFirstConns, 2);
+    assert.equal(ffCatchUpAfter, "msg_050");
+    assert.deepEqual(ffDelivered, ["msg_051"]);
+  } finally {
+    await ffBridge.stop();
+    for (const r of failFirstRes) r.end();
+    await new Promise<void>((r, rej) => failFirstServer.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 2. Serialized delivery: concurrent async onMessage from SSE + overlapping inbox retry for same ID runs ONCE!
+  //    AND throwing onMessage on a truncated batch STILL schedules in-stream retry and delivers cleanly!
+  //    AND EOF aborts a pending in-stream retry immediately!
+  let serConns = 0;
+  let serRes2: ServerResponse | undefined;
+  const serActive = new Set<ServerResponse>();
+  const serServer = createServer((_req, res) => {
+    serConns += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    serActive.add(res);
+    res.on("close", () => serActive.delete(res));
+    res.write(`event: connected\ndata: {"cursor":"msg_000"}\n\n`);
+    if (serConns === 1) {
+      res.write(
+        `event: message\nid: msg_001\ndata: ${JSON.stringify({ id: "msg_001", from_agent_id: "peer", to_agent_id: "me", body: "m1" })}\n\n`,
+      );
+      setTimeout(() => res.end(), 20);
+    } else if (serConns === 2) {
+      serRes2 = res;
+    }
+  });
+  await new Promise<void>((r) => serServer.listen(0, "127.0.0.1", () => r()));
+  const serAddr = serServer.address();
+  assert.ok(serAddr && typeof serAddr === "object");
+
+  let activeDeliveries = 0;
+  let maxConcurrentDeliveries = 0;
+  const deliveryCounts = new Map<string, number>();
+  let failMsg3Once = true;
+  let serCatchUpAttempt = 0;
+  let eofAbortObserved = false;
+  let eofRetryStarted!: () => void;
+  const eofRetryStartedP = new Promise<void>((r) => {
+    eofRetryStarted = r;
+  });
+
+  const serBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${serAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-ser",
+    initialBackoffMs: 25,
+    maxBackoffMs: 50,
+    onReconnectCatchUp: async (afterId, signal) => {
+      if (serConns === 1) return { ok: true, truncated: false, messages: [] };
+      serCatchUpAttempt += 1;
+      if (serCatchUpAttempt === 1) {
+        // Return truncated batch containing msg_002 and msg_003 (msg_003 throws once -> MUST schedule retry even though truncated!).
+        // Also emit msg_002 simultaneously on SSE to test serialized overlap dedup!
+        serRes2?.write(
+          `event: message\nid: msg_002\ndata: ${JSON.stringify({ id: "msg_002", from_agent_id: "peer", to_agent_id: "me", body: "overlap" })}\n\n`,
+        );
+        return {
+          ok: true,
+          truncated: true,
+          messages: [
+            { id: "msg_002", from_agent_id: "peer", to_agent_id: "me", body: "overlap" },
+            { id: "msg_003", from_agent_id: "peer", to_agent_id: "me", body: "throw once on truncated" },
+          ],
+        };
+      }
+      if (serCatchUpAttempt === 2) {
+        // Retry succeeds on msg_003, returns ok:false next? No — return ok:false after delivering? Better: deliver msg_003 with ok:false via 2 steps,
+        // or return msg_003 with ok:true truncated:false! Wait: let's return ok:false on attempt 3 after delivering msg_003 on attempt 2.
+        // Return msg_003 here (succeeds) and trigger EOF abort test in attempt 3 via another bridge below!
+        assert.equal(afterId, "msg_001");
+        return {
+          ok: true,
+          truncated: false,
+          messages: [{ id: "msg_003", from_agent_id: "peer", to_agent_id: "me", body: "throw once on truncated" }],
+        };
+      }
+      return { ok: true, truncated: false, messages: [] };
+    },
+    onMessage: async (msg) => {
+      activeDeliveries += 1;
+      if (activeDeliveries > maxConcurrentDeliveries) maxConcurrentDeliveries = activeDeliveries;
+      await new Promise((r) => setTimeout(r, 15));
+      activeDeliveries -= 1;
+      if (msg.id === "msg_003" && failMsg3Once) {
+        failMsg3Once = false;
+        throw new Error("transient failure on truncated batch");
+      }
+      deliveryCounts.set(msg.id, (deliveryCounts.get(msg.id) ?? 0) + 1);
+    },
+  });
+  try {
+    serBridge.start();
+    await waitFor(() => (deliveryCounts.get("msg_003") ?? 0) === 1);
+    assert.equal(maxConcurrentDeliveries, 1, "deliveries across SSE and catch-up must be strictly serialized");
+    assert.equal(deliveryCounts.get("msg_002"), 1, "overlapping SSE + catch-up for msg_002 must invoke onMessage strictly once");
+    assert.equal(deliveryCounts.get("msg_003"), 1, "failed onMessage on truncated batch must be retried in-stream");
+  } finally {
+    await serBridge.stop();
+    for (const r of serActive) r.end();
+    await new Promise<void>((r, rej) => serServer.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 3. EOF aborts a pending in-stream inbox retry immediately via streamAbort!
+  let eofConns = 0;
+  let eofStreamRes: ServerResponse | undefined;
+  const eofActive = new Set<ServerResponse>();
+  const eofServer = createServer((_req, res) => {
+    eofConns += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+    eofActive.add(res);
+    res.on("close", () => eofActive.delete(res));
+    res.write(`event: connected\ndata: {"cursor":"msg_001"}\n\n`);
+    if (eofConns === 1) {
+      eofStreamRes = res;
+    }
+  });
+  await new Promise<void>((r) => eofServer.listen(0, "127.0.0.1", () => r()));
+  const eofAddr = eofServer.address();
+  assert.ok(eofAddr && typeof eofAddr === "object");
+
+  let eofAttempt = 0;
+  const eofBridge = new TreeDBPushBridge({
+    httpBaseUrl: `http://127.0.0.1:${eofAddr.port}`,
+    agentId: "me",
+    sessionId: "sess-eof-abort",
+    initialBackoffMs: 20,
+    maxBackoffMs: 40,
+    onReconnectCatchUp: async (_afterId, signal) => {
+      eofAttempt += 1;
+      if (eofAttempt === 1) {
+        // Trigger an in-stream retry while conn 1 stays open.
+        return { ok: false, messages: [], truncated: true };
+      }
+      if (eofAttempt === 2) {
+        // Pending in-stream retry: wait on signal until SSE EOF aborts streamAbort!
+        eofRetryStarted();
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              eofAbortObserved = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return { ok: false, messages: [], truncated: true };
+      }
+      return { ok: true, messages: [], truncated: false };
+    },
+    onMessage: () => {},
+  });
+  try {
+    eofBridge.start();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        eofRetryStartedP,
+        new Promise<never>((_, rej) => {
+          timer = setTimeout(() => rej(new Error("timed out waiting for in-stream retry")), 3000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    // End SSE stream (EOF) while in-stream retry #2 is still in flight -> MUST abort streamAbort immediately!
+    eofStreamRes?.end();
+    await waitFor(() => eofAbortObserved);
+    assert.equal(eofAbortObserved, true, "SSE stream EOF must abort pending in-stream catch-up retry immediately");
+  } finally {
+    await eofBridge.stop();
+    for (const r of eofActive) r.end();
+    await new Promise<void>((r, rej) => eofServer.close((e) => (e ? rej(e) : r())));
+  }
+
+  // 4. End-to-end extension inbox catch-up:
+  //    (a) Go nil slice `{ messages: null }` -> valid empty inbox (`ok: true, truncated: false`), NO warning!
+  //    (b) 100 historical messages all <= afterId -> `truncated: false`, NO warning!
+  //    (c) 100 messages all > afterId -> `truncated: true`, emits warning notification & surfaces in /treedb-status!
+  let inboxMode: "null" | "historical-100" | "newer-100" = "null";
+  let extSseConn = 0;
+  let extSseRes: ServerResponse | undefined;
+  const extActive = new Set<ServerResponse>();
+  let inboxCallCount = 0;
+
+  const extServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (u.pathname === "/api/messages/stream") {
+      extSseConn += 1;
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      extActive.add(res);
+      extSseRes = res;
+      res.on("close", () => extActive.delete(res));
+      res.write(`event: connected\ndata: {"cursor":"msg_100"}\n\n`);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        id?: number;
+        method: string;
+        params?: { name?: string };
+      };
+      res.setHeader("Content-Type", "application/json");
+      if (rpc.method === "initialize") {
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }));
+        return;
+      }
+      if (rpc.method === "notifications/initialized") {
+        res.statusCode = 202;
+        res.end("");
+        return;
+      }
+      const toolName = rpc.params?.name ?? "";
+      let payload: unknown = { repos: [] };
+      if (toolName === "agent_message") {
+        inboxCallCount += 1;
+        if (inboxMode === "null") {
+          payload = { messages: null };
+        } else if (inboxMode === "historical-100") {
+          const msgs: AgentMessageRecord[] = [];
+          for (let i = 100; i >= 1; i -= 1) {
+            msgs.push({ id: `msg_${String(i).padStart(3, "0")}`, from_agent_id: "peer", to_agent_id: "me", body: `hist ${i}` });
+          }
+          payload = { messages: msgs };
+        } else {
+          const msgs: AgentMessageRecord[] = [];
+          for (let i = 200; i >= 101; i -= 1) {
+            msgs.push({ id: `msg_${String(i).padStart(3, "0")}`, from_agent_id: "peer", to_agent_id: "me", body: `new ${i}` });
+          }
+          payload = { messages: msgs };
+        }
+      } else if (toolName === "status") {
+        payload = { ok: true };
+      }
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: false },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((r) => extServer.listen(0, "127.0.0.1", () => r()));
+  const extAddr = extServer.address();
+  assert.ok(extAddr && typeof extAddr === "object");
+
+  const extDir = mkdtempSync(join(tmpdir(), "pi-treedb-inbox-null-"));
+  const extMcpPath = join(extDir, "mcp.json");
+  writeFileSync(extMcpPath, JSON.stringify({ mcpServers: { treedb: { url: `http://127.0.0.1:${extAddr.port}/mcp` } } }));
+
+  const handlers = new Map<string, Array<(e: any, ctx: any) => any>>();
+  const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
+  const notifications: Array<{ msg: string; level: string }> = [];
+  const extPi = {
+    registerFlag() {},
+    getFlag: () => undefined,
+    registerCommand(name: string, def: any) {
+      commands.set(name, def);
+    },
+    registerMcpServer() {},
+    unregisterMcpServer() {},
+    getMcpServers: () => [],
+    sendMessage() {},
+    on(event: string, fn: (e: any, ctx: any) => any) {
+      const arr = handlers.get(event) ?? [];
+      arr.push(fn);
+      handlers.set(event, arr);
+      return () => {};
+    },
+  } as unknown as ExtensionAPI;
+
+  const extCtx = {
+    cwd: extDir,
+    hasUI: true,
+    isProjectTrusted: () => false,
+    sessionManager: { getSessionId: () => "deadbeef-0000-0000-0000-000000000099" },
+    ui: {
+      notify(msg: string, level = "info") {
+        notifications.push({ msg, level });
+      },
+      setStatus() {},
+    },
+  } as unknown as ExtensionContext;
+
+  const savedPush = process.env.TREEDB_PI_PUSH;
+  const savedPres = process.env.TREEDB_PI_AUTO_PRESENCE;
+  delete process.env.TREEDB_PI_PUSH;
+  process.env.TREEDB_PI_AUTO_PRESENCE = "0";
+  try {
+    createPiTreeDBExtension({
+      userMcpJsonPath: extMcpPath,
+      pushInitialBackoffMs: 20,
+      pushMaxBackoffMs: 40,
+      gitResolver: async () => undefined,
+    })(extPi);
+
+    // (a) Initial connect with `{ messages: null }`: valid empty inbox, NO warning!
+    await handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, extCtx);
+    await waitFor(() => inboxCallCount >= 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(inboxCallCount, 1, "`{ messages: null }` must succeed without triggering retries");
+    assert.ok(!notifications.some((n) => /inbox cap/i.test(n.msg)));
+
+    // (b) Reconnect with 100 historical messages all <= msg_100 -> truncated: false, NO warning!
+    inboxMode = "historical-100";
+    extSseRes?.end();
+    await waitFor(() => extSseConn >= 2 && inboxCallCount >= 2);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(!notifications.some((n) => /inbox cap/i.test(n.msg)), "100 historical messages <= afterId must NOT be treated as truncated");
+
+    // (c) Reconnect with 100 messages all > msg_100 -> truncated: true, emits warning & surfaces in /treedb-status!
+    inboxMode = "newer-100";
+    extSseRes?.end();
+    await waitFor(() => notifications.some((n) => n.level === "warning" && /100-message inbox cap/i.test(n.msg)));
+    await commands.get("treedb-status")!.handler("", extCtx);
+    assert.ok(
+      notifications.some((n) => /Push recovery warning:.*100-message inbox cap/i.test(n.msg)),
+      "/treedb-status must surface incomplete recovery warning",
+    );
+
+    await handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, extCtx);
+  } finally {
+    if (savedPush === undefined) delete process.env.TREEDB_PI_PUSH;
+    else process.env.TREEDB_PI_PUSH = savedPush;
+    if (savedPres === undefined) delete process.env.TREEDB_PI_AUTO_PRESENCE;
+    else process.env.TREEDB_PI_AUTO_PRESENCE = savedPres;
+    for (const r of extActive) r.end();
+    await new Promise<void>((r, rej) => extServer.close((e) => (e ? rej(e) : r())));
+    rmSync(extDir, { recursive: true, force: true });
   }
 });

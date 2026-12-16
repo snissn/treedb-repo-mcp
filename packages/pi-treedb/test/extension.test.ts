@@ -1502,6 +1502,39 @@ test("regression PR#501-2: external mcp.json stdio server fails closed and never
     );
     assert.equal("ref" in searchInput7, false, "flags after first non-flag positional must be ignored");
     await harness7.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
+
+    // `mcp --readonly --repo repoB` -> Go boolean flag `--readonly` MUST NOT consume `--repo`!
+    writeFileSync(
+      userMcpPath,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            command: "/nonexistent/treedb-repo-mcp",
+            args: ["mcp", "--readonly", "--repo", repoB],
+          },
+        },
+      }),
+    );
+    const harness8 = createMockPiHarness();
+    createPiTreeDBExtension({
+      userMcpJsonPath: userMcpPath,
+      enablePush: false,
+      gitResolver: async () => ({
+        repoRoot: repoB,
+        headSha: repoBHead,
+        isDirty: false,
+        repoSlug: "org/repo-b",
+        branch: "main",
+      }),
+    })(harness8.pi);
+    await harness8.handlers.get("session_start")![0]!({ type: "session_start", reason: "startup" }, ctxB);
+    const searchInput8: Record<string, unknown> = { query: "foo" };
+    await harness8.handlers.get("tool_call")![0]!(
+      { type: "tool_call", toolCallId: "tc-8", toolName: "mcp__treedb__search_code", input: searchInput8 },
+      ctxB,
+    );
+    assert.equal(searchInput8.ref, repoBHead, "boolean flag --readonly must not consume --repo");
+    await harness8.handlers.get("session_shutdown")![0]!({ type: "session_shutdown" }, ctxB);
   } finally {
     if (savedAutoPinRef === undefined) delete process.env.TREEDB_PI_AUTO_PIN_REF;
     else process.env.TREEDB_PI_AUTO_PIN_REF = savedAutoPinRef;
@@ -2924,6 +2957,53 @@ test("security & config parity: custom remote HTTP headers (CWE-319), credential
     });
     assert.match(rEmptyOAuth.unsupportedAuthReason ?? "", /oauth/i);
     assert.equal(rEmptyOAuth.httpBaseUrl, undefined, "empty oauth: {} must disable unauthenticated background HTTP/SSE");
+
+    // Static Authorization header takes precedence over oauth: {} (matching Pi 1.10.0).
+    const staticAuthWithOAuthMcp = join(dir, "static-auth-oauth.json");
+    writeFileSync(
+      staticAuthWithOAuthMcp,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: "https://oauth-static.example.com/mcp",
+            headers: { Authorization: "Bearer static-tok" },
+            oauth: {},
+          },
+        },
+      }),
+    );
+    const rStaticOAuth = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: staticAuthWithOAuthMcp,
+      env: {},
+    });
+    assert.equal(rStaticOAuth.unsupportedAuthReason, undefined, "static Authorization header must take precedence over oauth: {}");
+    assert.equal(rStaticOAuth.httpBaseUrl, "https://oauth-static.example.com");
+    assert.equal(rStaticOAuth.transport?.headers?.Authorization, "Bearer static-tok");
+
+    // Accept Pi 1.10.0 legacy exposure alias "codemode-deferred" in both exposure and toolExposure.
+    const aliasMcp = join(dir, "alias-exposure.json");
+    writeFileSync(
+      aliasMcp,
+      JSON.stringify({
+        mcpServers: {
+          treedb: {
+            url: "https://alias.example.com/mcp",
+            exposure: "codemode-deferred",
+            toolExposure: { search_code: "codemode-deferred", find_symbol: "direct" },
+          },
+        },
+      }),
+    );
+    const rAlias = discoverMcpConfig({
+      cwd: dir,
+      isProjectTrusted: false,
+      userMcpJsonPath: aliasMcp,
+      env: {},
+    });
+    assert.equal(rAlias.source, "user-mcp.json");
+    assert.equal(rAlias.transport?.httpUrl, "https://alias.example.com/mcp");
 
     // POSIX empty PATH component resolves to baseCwd (e.g. ":/nonexistent" and "/nonexistent::/missing").
     if (process.platform !== "win32") {

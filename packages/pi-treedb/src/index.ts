@@ -122,17 +122,33 @@ function canonicalizePath(p: string | undefined): string {
 }
 
 const STDIO_BOOL_FLAGS = new Set([
+  "readonly",
+  "read-only",
+  "no-autostart",
+  "code-only",
   "no-github",
   "no-watch",
-  "embed-managed",
+  "watch",
+  "no-daemon",
+  "encrypt-at-rest",
+  "traces-engine-rls",
   "index-pdfs",
   "index-rich-docs",
-  "no-daemon",
-  "read-only",
+  "embed-managed",
+  "embed-normalize",
+  "embed-send-dims",
+  "enable-es-compat",
+  "enable-es-write",
+  "otlp-http",
+  "skip-initial-sync",
+  "http-best-effort",
+  "disable-traces-db",
   "verbose",
   "debug",
+  "quiet",
   "help",
   "h",
+  "version",
 ]);
 
 function scanStdioMcpFlags(
@@ -831,7 +847,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
         initialBackoffMs: opts.pushInitialBackoffMs,
         maxBackoffMs: opts.pushMaxBackoffMs,
         onReconnectCatchUp: catchUpClient
-          ? async (_afterId, signal) => {
+          ? async (afterId, signal) => {
               const SERVER_INBOX_LIMIT = 100;
               const combinedSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
               try {
@@ -846,14 +862,35 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
                   },
                   combinedSignal,
                 );
-                if (res.isError || !res.parsed || !Array.isArray(res.parsed.messages)) {
+                const rawMessages = res.parsed?.messages;
+                if (
+                  res.isError ||
+                  !res.parsed ||
+                  (rawMessages !== null && rawMessages !== undefined && !Array.isArray(rawMessages))
+                ) {
                   return { ok: false, messages: [], truncated: true };
                 }
-                const messages = res.parsed.messages as AgentMessageRecord[];
+                const messages = Array.isArray(rawMessages)
+                  ? (rawMessages as AgentMessageRecord[])
+                  : [];
+                let truncated = false;
+                if (messages.length >= SERVER_INBOX_LIMIT) {
+                  let minReturnedId: string | undefined;
+                  for (const m of messages) {
+                    const id = typeof m?.id === "string" ? m.id.trim() : "";
+                    if (!id) continue;
+                    if (minReturnedId === undefined || id < minReturnedId) {
+                      minReturnedId = id;
+                    }
+                  }
+                  const trimmedAfter = afterId.trim();
+                  truncated =
+                    !trimmedAfter || minReturnedId === undefined || minReturnedId > trimmedAfter;
+                }
                 return {
                   ok: true,
                   messages,
-                  truncated: messages.length >= SERVER_INBOX_LIMIT,
+                  truncated,
                 };
               } catch {
                 return { ok: false, messages: [], truncated: true };
