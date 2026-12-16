@@ -1482,6 +1482,9 @@ func syncFileList(
 				return processedRepoFile{norm: norm, err: uoErr}
 			}
 			updatedMeta := prev
+			if hasEmbedder && !isSkippedQuality && updatedMeta.EmbedFingerprint != wantEmbedFP {
+				updatedMeta.EmbedFingerprint = wantEmbedFP
+			}
 			updatedMeta.DocCitationsVersion = DocCitationsVersion
 			updatedMeta.DocEdgeCount = len(docEdges)
 			return processedRepoFile{
@@ -1788,6 +1791,9 @@ func syncFileList(
 				return processedRepoFile{norm: norm, err: uoErr}
 			}
 			updatedMeta := prev
+			if hasEmbedder && !isSkippedQuality && updatedMeta.EmbedFingerprint != wantEmbedFP {
+				updatedMeta.EmbedFingerprint = wantEmbedFP
+			}
 			updatedMeta.DocCitationsVersion = DocCitationsVersion
 			updatedMeta.DocEdgeCount = len(docEdges)
 			return processedRepoFile{

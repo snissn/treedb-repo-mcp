@@ -333,6 +333,26 @@ func isBuiltinPresetArtifact(artifact string) bool {
 	return false
 }
 
+func (e EmbeddingConfig) hasAmbiguousLegacyPresetPooling() bool {
+	if strings.TrimSpace(e.ExtraOptions["pooling"]) != "" {
+		return false
+	}
+	if e.effectivePooling() != "" {
+		return true
+	}
+	slug := e.CanonicalModelSlug()
+	for _, p := range builtinEmbedPresets {
+		pooling := strings.ToLower(strings.TrimSpace(p.Pooling))
+		if pooling == "" || pooling == "mean" {
+			continue
+		}
+		if CanonicalModelSlug(p.Model) == slug || CanonicalModelSlug(p.ArtifactFile) == slug {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchesFingerprint reports whether a stored embedding fingerprint is
 // compatible with e. For v2 and hashing fingerprints it requires exact
 // equality. For legacy v1 neural fingerprints on remote providers it verifies
@@ -354,7 +374,8 @@ func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 	}
 	if !strings.HasPrefix(stored, "v1|") ||
 		strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") ||
-		strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") ||
+		e.hasAmbiguousLegacyPresetPooling() {
 		return false
 	}
 	legacyCfg := e

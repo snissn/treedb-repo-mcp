@@ -767,6 +767,17 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if qwenOpenAIPreset.Fingerprint() == qwenManualMean.Fingerprint() {
 		t.Fatalf("expected qwen3 openai_compat preset (last) to differ from manual default mean pooling, got %q", qwenOpenAIPreset.Fingerprint())
 	}
+	// Remote openai_compat Qwen3 preset vs preset-cleared copy must also fail
+	// closed on legacy v1 fingerprints because v1 omitted preset-derived pooling.
+	qwenOpenAINoPreset := qwenOpenAIPreset
+	qwenOpenAINoPreset.Preset = ""
+	qwenOpenAILegacyV1 := qwenOpenAIPreset.LegacyV1Fingerprint(qwenOpenAIPreset.BaseURL)
+	if qwenOpenAIPreset.MatchesFingerprint(qwenOpenAILegacyV1) {
+		t.Fatalf("expected remote qwen3 preset NOT to accept ambiguous legacy v1 fingerprint %q", qwenOpenAILegacyV1)
+	}
+	if qwenOpenAINoPreset.MatchesFingerprint(qwenOpenAILegacyV1) {
+		t.Fatalf("expected preset-cleared remote qwen3 NOT to accept ambiguous legacy v1 fingerprint %q", qwenOpenAILegacyV1)
+	}
 	// Legacy v1 did not hash preset-derived pooling, so ambiguous managed_llama
 	// configs for last-pooling models must fail closed on legacy v1 fingerprints.
 	qwenLegacyV1 := qwenPresetCfg.LegacyV1Fingerprint("")
