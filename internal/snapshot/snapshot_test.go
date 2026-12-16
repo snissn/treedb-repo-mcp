@@ -254,7 +254,7 @@ func TestPullFromGitHubRelease(t *testing.T) {
 		Model:      "BAAI/bge-m3",
 		Normalize:  true,
 	}
-	legacyV1Manifest := manifest
+	legacyV1Manifest := m
 	legacyV1Manifest.EmbedFingerprint = embCfg.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")
 	legacyManifestRaw, err := json.Marshal(legacyV1Manifest)
 	if err != nil {
