@@ -2728,12 +2728,13 @@ func (m *MultiDaemon) RegisterRepo(ctx context.Context, req RegisterRepoRequest)
 				hydratedFromSnapshot = true
 				m.logf("[%s] hydrated physical TreeDB release pack (sha=%s, %d bytes)", name, packRes.IndexedSHA, packRes.ArchiveBytes)
 			} else if errors.Is(packErr, releasepack.ErrPackNotFound) {
+				pullEmb := resolved.Config.Embedding
 				pullRes, pullErr := snapshot.PullFromGitHubRelease(pullCtx, snapshot.PullOptions{
-					GitHubRepo:               ghSlug,
-					DestDataDir:              resolved.Config.DataDir,
-					StoreConfig:              resolved.Config,
-					ExpectedEmbedFingerprint: resolved.Config.Embedding.Fingerprint(),
-					APIBaseURL:               os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"),
+					GitHubRepo:        ghSlug,
+					DestDataDir:       resolved.Config.DataDir,
+					StoreConfig:       resolved.Config,
+					ExpectedEmbedding: &pullEmb,
+					APIBaseURL:        os.Getenv("TREEDB_MCP_SNAPSHOT_API_BASE"),
 				})
 				if pullErr == nil {
 					hydratedFromSnapshot = true

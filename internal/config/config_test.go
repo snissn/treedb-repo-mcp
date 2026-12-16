@@ -570,6 +570,14 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if tunnel.Fingerprint() != otherAdapter.Fingerprint() {
 		t.Fatalf("provider adapter change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), otherAdapter.Fingerprint())
 	}
+	withHTTPTransportOpts := directLAN
+	withHTTPTransportOpts.ExtraOptions = map[string]string{
+		"timeout_ms":  "45000",
+		"max_retries": "5",
+	}
+	if withHTTPTransportOpts.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("timeout_ms/max_retries must not change v2 Fingerprint: %q vs %q", withHTTPTransportOpts.Fingerprint(), directLAN.Fingerprint())
+	}
 	// managed_llama defaults Normalize=true when omitted, while openai_compat
 	// defaults Normalize=false; effectiveNormalize must distinguish them.
 	llamaDefaultNorm := EmbeddingConfig{

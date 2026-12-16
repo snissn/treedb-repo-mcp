@@ -220,7 +220,7 @@ func (e EmbeddingConfig) Fingerprint() string {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens",
+			case "api_key_env", "batch_size", "timeout", "timeout_ms", "max_retries", "encoding_format", "vector_mode", "max_context_tokens",
 				"base_url", "base_urls", "failover_cooldown", "normalize":
 				continue
 			}
