@@ -1668,12 +1668,16 @@ func (m *MultiDaemon) BeginWatchdogScan() uint64 {
 	return m.watchdogScanSeq.Add(1)
 }
 
+func isProcessResourceWarning(w telemetry.StorageWarning) bool {
+	return w.Kind == "vma_map_pressure" || w.Kind == "open_fd_pressure"
+}
+
 func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemetry.DBStorageHygiene) []telemetry.StorageWarning {
 	fresh := make([]telemetry.StorageWarning, 0, len(db.Warnings))
 	seenOrphans := make(map[string]struct{})
 	hasFreshSealedLeaf := false
 	for _, w := range db.Warnings {
-		if w.Target == "process" {
+		if isProcessResourceWarning(w) {
 			continue
 		}
 		fresh = append(fresh, w)
@@ -1693,7 +1697,7 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 
 	merged := make([]telemetry.StorageWarning, 0, len(fresh)+len(prevWarnings))
 	for _, prevW := range prevWarnings {
-		if prevW.Target == "process" {
+		if isProcessResourceWarning(prevW) {
 			continue
 		}
 		if preserveOrphans && prevW.Kind == "orphaned_dir" {
@@ -1853,9 +1857,7 @@ func (m *MultiDaemon) EnrichStorageHygieneReport(rep *telemetry.StorageHygieneRe
 			}
 		}
 		m.watchdogMu.RUnlock()
-		if len(streaksCopy) > 0 {
-			telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
-		}
+		telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
 	}
 	telemetry.ApplyProcessResourceHealth(rep, procHealth, rep.GeneratedAt)
 }
