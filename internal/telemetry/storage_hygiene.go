@@ -1017,6 +1017,9 @@ func AggregateStorageHygiene(dbs ...DBStorageHygiene) *StorageHygieneReport {
 		if db.Target == "" && db.DBDir == "" {
 			continue
 		}
+		if len(db.Warnings) > 0 {
+			db.Warnings = append([]StorageWarning(nil), db.Warnings...)
+		}
 		rep.Databases = append(rep.Databases, db)
 	}
 	sort.Slice(rep.Databases, func(i, j int) bool {
@@ -1136,7 +1139,7 @@ func ApplyProcessResourceHealth(report *StorageHygieneReport, health ProcessReso
 	hCopy := health
 	report.ProcessHealth = &hCopy
 
-	filtered := report.Warnings[:0]
+	filtered := make([]StorageWarning, 0, len(report.Warnings))
 	for _, w := range report.Warnings {
 		if w.Target == "process" && (w.Kind == "vma_map_pressure" || w.Kind == "open_fd_pressure") {
 			continue
@@ -1295,7 +1298,7 @@ func ApplyConsecutivePlanErrorWarnings(report *StorageHygieneReport, streaks map
 		obs = time.Now().UTC().Format(time.RFC3339)
 	}
 
-	filtered := report.Warnings[:0]
+	filtered := make([]StorageWarning, 0, len(report.Warnings))
 	for _, w := range report.Warnings {
 		if w.Kind == "stale_compaction_plan_streak" {
 			continue
@@ -1306,7 +1309,7 @@ func ApplyConsecutivePlanErrorWarnings(report *StorageHygieneReport, streaks map
 
 	for i := range report.Databases {
 		db := &report.Databases[i]
-		dbFiltered := db.Warnings[:0]
+		dbFiltered := make([]StorageWarning, 0, len(db.Warnings))
 		for _, w := range db.Warnings {
 			if w.Kind == "stale_compaction_plan_streak" {
 				continue

@@ -703,4 +703,14 @@ func TestWatchdog_DatabaseIdentityPreventsTargetNameCollision(t *testing.T) {
 		t.Fatalf("expected clean repo:traces-db not to inherit aux:traces-db warning, got streak=%d warnings=%+v",
 			repoDB.ConsecutivePlanErrors, repoDB.Warnings)
 	}
+
+	// Verify enriching a reused DB slice (as on dashboard partial timeout) does
+	// NOT mutate the previously published report's Warnings backing array.
+	origLen := len(auxDB.Warnings)
+	origCount := auxDB.Warnings[0].Count
+	reused := AggregateStorageHygiene(*auxDB)
+	ApplyConsecutivePlanErrorWarnings(reused, map[string]int{"aux:traces-db": StorageWarnConsecutivePlanErrors * 2}, "2026-12-16T03:40:00Z")
+	if len(auxDB.Warnings) != origLen || auxDB.Warnings[0].Count != origCount {
+		t.Fatalf("ApplyConsecutivePlanErrorWarnings mutated original cached DB warning slice in place: got %+v", auxDB.Warnings)
+	}
 }
