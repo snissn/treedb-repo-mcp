@@ -556,7 +556,7 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 		Normalize:  true,
 	}
 	otherAdapter := EmbeddingConfig{
-		Provider:   "managed_llama",
+		Provider:   "ollama",
 		Dimensions: 1024,
 		Model:      " BAAI/bge-m3 ",
 		Normalize:  true,
@@ -591,11 +591,17 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 		BaseURL:    "http://192.168.0.171:8089/v1",
 		Model:      "BAAI/bge-m3",
 	}
+	llamaExplicitNorm := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 1024,
+		Model:      "BAAI/bge-m3",
+		Normalize:  true,
+	}
 	if llamaDefaultNorm.Fingerprint() == openaiDefaultNorm.Fingerprint() {
 		t.Fatalf("expected managed_llama default normalize=true to differ from openai_compat default normalize=false: %q", llamaDefaultNorm.Fingerprint())
 	}
-	if llamaDefaultNorm.Fingerprint() != tunnel.Fingerprint() {
-		t.Fatalf("expected managed_llama default normalize=true to match openai_compat normalize=true: %q vs %q", llamaDefaultNorm.Fingerprint(), tunnel.Fingerprint())
+	if llamaDefaultNorm.Fingerprint() != llamaExplicitNorm.Fingerprint() {
+		t.Fatalf("expected managed_llama default normalize=true to match explicit Normalize=true: %q vs %q", llamaDefaultNorm.Fingerprint(), llamaExplicitNorm.Fingerprint())
 	}
 	// managed_llama treats every ExtraOptions["normalize"] value except "false"
 	// as true (localembed/provider.go), so "0" must still fingerprint as
@@ -615,11 +621,29 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if llamaNormZero.Fingerprint() != llamaDefaultNorm.Fingerprint() {
 		t.Fatalf("expected managed_llama ExtraOptions[normalize]=0 to match normalized fingerprint %q, got %q", llamaDefaultNorm.Fingerprint(), llamaNormZero.Fingerprint())
 	}
-	if llamaNormFalse.Fingerprint() != openaiDefaultNorm.Fingerprint() {
-		t.Fatalf("expected managed_llama ExtraOptions[normalize]=false to match unnormalized fingerprint %q, got %q", openaiDefaultNorm.Fingerprint(), llamaNormFalse.Fingerprint())
-	}
 	if llamaNormZero.Fingerprint() == llamaNormFalse.Fingerprint() {
 		t.Fatalf("expected managed_llama normalize=0 and normalize=false to produce distinct fingerprints, got %q", llamaNormZero.Fingerprint())
+	}
+	// managed_llama resolves Model as a case-sensitive artifact filename when
+	// artifact_file is unset, so distinct casings must produce distinct v2
+	// fingerprints and fail closed on legacy v1 matching.
+	llamaUpperArtifact := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 768,
+		Model:      "Model.gguf",
+		Normalize:  true,
+	}
+	llamaLowerArtifact := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 768,
+		Model:      "model.gguf",
+		Normalize:  true,
+	}
+	if llamaUpperArtifact.Fingerprint() == llamaLowerArtifact.Fingerprint() {
+		t.Fatalf("expected case-sensitive managed_llama artifact filenames to produce distinct fingerprints, got %q", llamaUpperArtifact.Fingerprint())
+	}
+	if llamaLowerArtifact.MatchesFingerprint(llamaUpperArtifact.LegacyV1Fingerprint("")) {
+		t.Fatalf("expected case-sensitive managed_llama model.gguf NOT to match legacy Model.gguf v1 fingerprint")
 	}
 	// openai_compat parses ExtraOptions["normalize"] via strconv.ParseBool, so
 	// all truthy representations ("1", "t", "T", "true", "TRUE", "True") must

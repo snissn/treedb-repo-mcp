@@ -250,6 +250,11 @@ func (e EmbeddingConfig) Fingerprint() string {
 	if pooling := e.effectivePooling(); pooling != "" {
 		fmt.Fprintf(&b, "pooling=%s\n", pooling)
 	}
+	if strings.EqualFold(provider, "managed_llama") && strings.TrimSpace(e.Preset) == "" && strings.TrimSpace(e.ExtraOptions["artifact_file"]) == "" {
+		// localembed resolves Model as a case-sensitive artifact filename when
+		// neither a preset nor ExtraOptions["artifact_file"] specifies one.
+		fmt.Fprintf(&b, "artifact_file=%s\n", strings.TrimSpace(e.Model))
+	}
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
@@ -352,8 +357,10 @@ func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
 		return false
 	}
 	legacyCfg := e
-	if parts := strings.Split(stored, "|"); len(parts) == 5 && CanonicalModelSlug(parts[2]) == e.CanonicalModelSlug() {
-		legacyCfg.Model = parts[2]
+	if !strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		if parts := strings.Split(stored, "|"); len(parts) == 5 && CanonicalModelSlug(parts[2]) == e.CanonicalModelSlug() {
+			legacyCfg.Model = parts[2]
+		}
 	}
 	seen := make(map[string]struct{}, 8)
 	tryURL := func(raw string) bool {
