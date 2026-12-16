@@ -176,9 +176,16 @@ func CanonicalModelSlug(model string) string {
 	return strings.ToLower(strings.TrimSpace(model))
 }
 
+func (e EmbeddingConfig) effectiveModel() string {
+	if m := strings.TrimSpace(e.Model); m != "" {
+		return m
+	}
+	return strings.TrimSpace(e.ExtraOptions["model"])
+}
+
 // CanonicalModelSlug returns the normalized model slug for e.
 func (e EmbeddingConfig) CanonicalModelSlug() string {
-	return CanonicalModelSlug(e.Model)
+	return CanonicalModelSlug(e.effectiveModel())
 }
 
 func (e EmbeddingConfig) effectiveNormalize() bool {
@@ -272,7 +279,7 @@ func (e EmbeddingConfig) Fingerprint() string {
 			}
 		}
 		if artifact == "" {
-			artifact = strings.TrimSpace(e.Model)
+			artifact = e.effectiveModel()
 		}
 		if artifact != "" && !(CanonicalModelSlug(artifact) == slug && isBuiltinPresetArtifact(artifact)) {
 			writeField("artifact_file", artifact)
@@ -283,7 +290,7 @@ func (e EmbeddingConfig) Fingerprint() string {
 		for k := range e.ExtraOptions {
 			switch strings.ToLower(strings.TrimSpace(k)) {
 			case "api_key_env", "batch_size", "timeout", "timeout_ms", "max_retries", "encoding_format", "vector_mode", "max_context_tokens",
-				"base_url", "base_urls", "failover_cooldown", "normalize", "send_dimensions", "pooling":
+				"base_url", "base_urls", "failover_cooldown", "model", "normalize", "send_dimensions", "pooling":
 				continue
 			case "artifact_file":
 				if isManagedLlama {

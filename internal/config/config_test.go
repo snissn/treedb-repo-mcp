@@ -570,6 +570,22 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if tunnel.Fingerprint() != otherAdapter.Fingerprint() {
 		t.Fatalf("provider adapter change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), otherAdapter.Fingerprint())
 	}
+	// ExtraOptions["model"] fallback and Model override must match OptionsMap precedence.
+	viaExtraModel := EmbeddingConfig{
+		Provider:     "openai_compat",
+		Dimensions:   1024,
+		BaseURL:      "http://192.168.0.171:8089/v1",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"model": "BAAI/bge-m3"},
+	}
+	if viaExtraModel.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("expected ExtraOptions[model] to match Model v2 fingerprint: %q vs %q", viaExtraModel.Fingerprint(), directLAN.Fingerprint())
+	}
+	withOverriddenExtraModel := directLAN
+	withOverriddenExtraModel.ExtraOptions = map[string]string{"model": "other/ignored-model"}
+	if withOverriddenExtraModel.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("expected Model to override ExtraOptions[model] in v2 fingerprint: %q vs %q", withOverriddenExtraModel.Fingerprint(), directLAN.Fingerprint())
+	}
 	withHTTPTransportOpts := directLAN
 	withHTTPTransportOpts.ExtraOptions = map[string]string{
 		"timeout_ms":  "45000",
