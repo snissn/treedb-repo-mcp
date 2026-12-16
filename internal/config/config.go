@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -221,52 +222,95 @@ func (e EmbeddingConfig) Fingerprint() string {
 	return fmt.Sprintf("v2|%s|%d|%s", slug, e.Dimensions, hex.EncodeToString(sum[:8]))
 }
 
-// MatchesFingerprint reports whether a stored embedding fingerprint is
-// compatible with e. It requires exact equality for v2 and hashing
-// fingerprints, and accepts legacy v1 neural fingerprints that share the same
-// canonical model slug and dimensions so existing corpora upgrade cleanly
-// without forced re-embedding.
-func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
+// LegacyV1Fingerprint computes the historical v1 fingerprint for e at a
+// specific baseURL, preserving exact cryptographic verification of all
+// vector-affecting parameters (normalize, send_dimensions, query_prefix, and
+// semantic ExtraOptions such as pooling) when migrating legacy v1 corpora.
+func (e EmbeddingConfig) LegacyV1Fingerprint(baseURL string) string {
 	if !e.Enabled() {
-		return strings.TrimSpace(stored) == ""
+		return ""
 	}
-	return EmbeddingFingerprintsMatch(stored, e.Fingerprint())
+	provider := strings.TrimSpace(e.Provider)
+	if provider == "hashing" {
+		return e.Fingerprint()
+	}
+	if provider == "managed_llama" {
+		baseURL = ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "provider=%s\ndimensions=%d\nmodel=%s\nbase_url=%s\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
+		provider, e.Dimensions, strings.TrimSpace(e.Model), strings.TrimSpace(baseURL), e.Normalize, e.SendDimensions, e.QueryPrefix)
+	if len(e.ExtraOptions) > 0 {
+		keys := make([]string, 0, len(e.ExtraOptions))
+		for k := range e.ExtraOptions {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens":
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "opt:%s=%s\n", k, e.ExtraOptions[k])
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return fmt.Sprintf("v1|%s|%s|%d|%s", provider, strings.TrimSpace(e.Model), e.Dimensions, hex.EncodeToString(sum[:8]))
 }
 
-// EmbeddingFingerprintsMatch reports whether two embedding fingerprints denote
-// compatible vector spaces. Two v2 (or hashing) fingerprints must match
-// exactly; a legacy v1 neural fingerprint ("v1|<provider>|<model>|<dims>|<hex>")
-// matches a v2 fingerprint ("v2|<slug>|<dims>|<hex>") when their canonical
-// model slug and dimensions match.
-func EmbeddingFingerprintsMatch(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return a == b
+// MatchesFingerprint reports whether a stored embedding fingerprint is
+// compatible with e. For v2 and hashing fingerprints it requires exact
+// equality. For legacy v1 neural fingerprints it verifies the exact legacy v1
+// SHA-256 digest (including normalize, send_dimensions, query_prefix, and
+// semantic ExtraOptions such as pooling) against e's configured endpoints and
+// loopback tunnel equivalents (127.0.0.1 / localhost on the same port/path),
+// failing closed whenever any vector-affecting parameter changed.
+func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
+	stored = strings.TrimSpace(stored)
+	if !e.Enabled() {
+		return stored == ""
 	}
-	if a == b {
+	if stored == "" {
+		return false
+	}
+	if stored == e.Fingerprint() {
 		return true
 	}
-	if v1MatchesV2Fingerprint(a, b) || v1MatchesV2Fingerprint(b, a) {
+	if !strings.HasPrefix(stored, "v1|") || strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
+		return false
+	}
+	seen := make(map[string]struct{}, 8)
+	tryURL := func(raw string) bool {
+		if _, dup := seen[raw]; dup {
+			return false
+		}
+		seen[raw] = struct{}{}
+		return stored == e.LegacyV1Fingerprint(raw)
+	}
+	if tryURL("") {
 		return true
+	}
+	for _, raw := range e.EffectiveBaseURLs() {
+		if tryURL(raw) {
+			return true
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		port := u.Port()
+		if port == "" {
+			continue
+		}
+		for _, loopHost := range []string{"127.0.0.1:" + port, "localhost:" + port} {
+			cand := *u
+			cand.Host = loopHost
+			if tryURL(cand.String()) {
+				return true
+			}
+		}
 	}
 	return false
-}
-
-func v1MatchesV2Fingerprint(v1FP, v2FP string) bool {
-	if !strings.HasPrefix(v1FP, "v1|") || !strings.HasPrefix(v2FP, "v2|") {
-		return false
-	}
-	p1 := strings.Split(v1FP, "|")
-	p2 := strings.Split(v2FP, "|")
-	if len(p1) != 5 || len(p2) != 4 {
-		return false
-	}
-	if strings.EqualFold(strings.TrimSpace(p1[1]), "hashing") {
-		return false
-	}
-	return CanonicalModelSlug(p1[2]) == CanonicalModelSlug(p2[1]) &&
-		strings.TrimSpace(p1[3]) == strings.TrimSpace(p2[2])
 }
 
 // OptionsMap returns the option map passed to TreeDB embedding.Config.

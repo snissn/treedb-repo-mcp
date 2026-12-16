@@ -797,7 +797,7 @@ func PullFromGitHubRelease(ctx context.Context, opts PullOptions) (PullResult, e
 		return PullResult{}, fmt.Errorf("snapshot: parse manifest: %w", err)
 	}
 	if wantFP := strings.TrimSpace(opts.ExpectedEmbedFingerprint); wantFP != "" && !opts.AllowFingerprintMismatch {
-		if !config.EmbeddingFingerprintsMatch(m.EmbedFingerprint, wantFP) {
+		if strings.TrimSpace(m.EmbedFingerprint) != wantFP {
 			return PullResult{}, fmt.Errorf("%w: snapshot has %q, expected %q", ErrFingerprintMismatch, m.EmbedFingerprint, wantFP)
 		}
 	}

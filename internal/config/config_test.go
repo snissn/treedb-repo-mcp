@@ -571,29 +571,59 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 		t.Fatalf("provider adapter change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), otherAdapter.Fingerprint())
 	}
 
-	// Legacy v1 neural fingerprints with matching canonical model slug and dims
-	// must be accepted by MatchesFingerprint / EmbeddingFingerprintsMatch without
-	// forcing re-embedding, while mismatched models/dims/hashing/v2-params fail.
-	legacyV1 := "v1|openai_compat|BAAI/bge-m3|1024|abcdef0123456789"
-	if !directLAN.MatchesFingerprint(legacyV1) {
-		t.Fatalf("expected directLAN to match legacy v1 fingerprint %q", legacyV1)
+	// Legacy v1 neural fingerprints must verify the exact legacy SHA-256 digest
+	// (including semantic options like pooling and query_prefix) across configured
+	// endpoints and loopback tunnel equivalents, failing closed on any semantic drift.
+	legacyTunnelV1 := tunnel.LegacyV1Fingerprint("http://127.0.0.1:8089/v1")
+	if !strings.HasPrefix(legacyTunnelV1, "v1|openai_compat|BAAI/bge-m3|1024|") {
+		t.Fatalf("unexpected legacy v1 fingerprint: %q", legacyTunnelV1)
 	}
-	if !EmbeddingFingerprintsMatch(legacyV1, directLAN.Fingerprint()) || !EmbeddingFingerprintsMatch(directLAN.Fingerprint(), legacyV1) {
-		t.Fatalf("expected symmetric v1<->v2 match for %q and %q", legacyV1, directLAN.Fingerprint())
+	// Exact model casing preserved in directLANForLegacy matches the tunnel v1 digest
+	// via the loopback equivalent of http://192.168.0.171:8089/v1.
+	directLANExactModel := directLAN
+	directLANExactModel.Model = "BAAI/bge-m3"
+	if !directLANExactModel.MatchesFingerprint(legacyTunnelV1) {
+		t.Fatalf("expected directLAN to match legacy loopback tunnel v1 fingerprint %q", legacyTunnelV1)
 	}
-	if directLAN.MatchesFingerprint("v1|openai_compat|BAAI/bge-m3|768|abcdef0123456789") {
+	// Changing semantic ExtraOptions (e.g. pooling mean -> last) MUST invalidate
+	// legacy v1 fingerprints even when model and dimensions are unchanged.
+	llamaMean := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   768,
+		Model:        "embeddinggemma-300m-q8_0",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"pooling": "mean"},
+	}
+	llamaLast := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   768,
+		Model:        "embeddinggemma-300m-q8_0",
+		Normalize:    true,
+		ExtraOptions: map[string]string{"pooling": "last"},
+	}
+	legacyMeanV1 := llamaMean.LegacyV1Fingerprint("")
+	if !llamaMean.MatchesFingerprint(legacyMeanV1) {
+		t.Fatalf("expected managed_llama mean to match its own legacy v1 fingerprint %q", legacyMeanV1)
+	}
+	if llamaLast.MatchesFingerprint(legacyMeanV1) {
+		t.Fatalf("expected pooling=last NOT to match legacy pooling=mean v1 fingerprint %q", legacyMeanV1)
+	}
+	if directLANExactModel.MatchesFingerprint("v1|openai_compat|BAAI/bge-m3|768|abcdef0123456789") {
 		t.Fatalf("expected dims mismatch to fail MatchesFingerprint")
 	}
-	if directLAN.MatchesFingerprint("v1|openai_compat|other/model|1024|abcdef0123456789") {
+	if directLANExactModel.MatchesFingerprint("v1|openai_compat|other/model|1024|abcdef0123456789") {
 		t.Fatalf("expected model mismatch to fail MatchesFingerprint")
 	}
-	if directLAN.MatchesFingerprint("v1|hashing|1024") {
+	if directLANExactModel.MatchesFingerprint("v1|hashing|1024") {
 		t.Fatalf("expected hashing fingerprint not to match neural model")
 	}
-	withPrefix := directLAN
+	withPrefix := directLANExactModel
 	withPrefix.QueryPrefix = "query: "
-	if directLAN.MatchesFingerprint(withPrefix.Fingerprint()) {
+	if directLANExactModel.MatchesFingerprint(withPrefix.Fingerprint()) {
 		t.Fatalf("expected v2 query_prefix mismatch to fail MatchesFingerprint")
+	}
+	if withPrefix.MatchesFingerprint(legacyTunnelV1) {
+		t.Fatalf("expected query_prefix change NOT to match legacy v1 fingerprint %q", legacyTunnelV1)
 	}
 
 	// OptionsMap falls back to EffectiveBaseURLs()[0] when BaseURL is empty.
