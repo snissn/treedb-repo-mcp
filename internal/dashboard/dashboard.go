@@ -54,8 +54,9 @@ const (
 )
 
 type hygieneScanTask struct {
-	target string
-	run    func(context.Context) telemetry.DBStorageHygiene
+	target     string
+	databaseID string
+	run        func(context.Context) telemetry.DBStorageHygiene
 }
 
 type storageHygieneCacheEntry struct {
@@ -335,7 +336,8 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		if cs := h.md.ControlStore(); cs != nil {
 			c := cs
 			tasks = append(tasks, hygieneScanTask{
-				target: "control-db",
+				target:     "control-db",
+				databaseID: "aux:control-db",
 				run: func(tctx context.Context) telemetry.DBStorageHygiene {
 					db := c.InspectStorageHygiene(tctx)
 					db.DatabaseID = "aux:control-db"
@@ -346,7 +348,8 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		if ts := h.md.TraceStore(); ts != nil {
 			t := ts
 			tasks = append(tasks, hygieneScanTask{
-				target: "traces-db",
+				target:     "traces-db",
+				databaseID: "aux:traces-db",
 				run: func(tctx context.Context) telemetry.DBStorageHygiene {
 					db := telemetry.InspectStorageHygieneSnapshot(tctx, "traces-db", t.InspectStorageHygiene(tctx))
 					db.DatabaseID = "aux:traces-db"
@@ -357,7 +360,8 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		if gs := h.md.GlobalStore(); gs != nil {
 			g := gs
 			tasks = append(tasks, hygieneScanTask{
-				target: "global-memory",
+				target:     "global-memory",
+				databaseID: "aux:global-memory",
 				run: func(tctx context.Context) telemetry.DBStorageHygiene {
 					db := telemetry.InspectStoreStorageHygiene(tctx, "global-memory", g)
 					db.DatabaseID = "aux:global-memory"
@@ -370,13 +374,15 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 				continue
 			}
 			repoName := mr.Name
+			repoID := "repo:" + repoName
 			if st := mr.ActiveStore(); st != nil {
 				s := st
 				tasks = append(tasks, hygieneScanTask{
-					target: repoName,
+					target:     repoName,
+					databaseID: repoID,
 					run: func(tctx context.Context) telemetry.DBStorageHygiene {
 						db := telemetry.InspectStoreStorageHygiene(tctx, repoName, s)
-						db.DatabaseID = "repo:" + repoName
+						db.DatabaseID = repoID
 						return db
 					},
 				})
@@ -386,10 +392,11 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 					dataDir := cfg.DataDir
 					dbDir := cfg.DBDir()
 					tasks = append(tasks, hygieneScanTask{
-						target: repoName,
+						target:     repoName,
+						databaseID: repoID,
 						run: func(tctx context.Context) telemetry.DBStorageHygiene {
 							db := telemetry.InspectDirStorageHygieneContext(tctx, repoName, dataDir, dbDir)
-							db.DatabaseID = "repo:" + repoName
+							db.DatabaseID = repoID
 							return db
 						},
 					})
@@ -471,9 +478,13 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		// timed-out placeholder) so one blocked/syncing repo never blanks the
 		// entire fleet report to 0 MB.
 		if completedCount > 0 {
+			prevByKey := make(map[string]telemetry.DBStorageHygiene)
 			prevByTarget := make(map[string]telemetry.DBStorageHygiene)
 			if prev != nil && prev.report != nil {
 				for _, db := range prev.report.Databases {
+					if key := telemetry.StorageHygieneStreakKey(db); key != "" {
+						prevByKey[key] = db
+					}
 					if db.Target != "" {
 						prevByTarget[db.Target] = db
 					}
@@ -485,7 +496,12 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 					merged = append(merged, snapshotDBs[i])
 					continue
 				}
-				if old, ok := prevByTarget[task.target]; ok {
+				if task.databaseID != "" {
+					if old, ok := prevByKey[task.databaseID]; ok {
+						merged = append(merged, old)
+						continue
+					}
+				} else if old, ok := prevByTarget[task.target]; ok {
 					merged = append(merged, old)
 					continue
 				}
@@ -494,8 +510,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 					continue
 				}
 				merged = append(merged, telemetry.DBStorageHygiene{
-					Target: task.target,
-					Errors: []string{scanCtx.Err().Error()},
+					Target:     task.target,
+					DatabaseID: task.databaseID,
+					Errors:     []string{scanCtx.Err().Error()},
 				})
 			}
 			partial := telemetry.AggregateStorageHygiene(merged...)
@@ -510,14 +527,18 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		}
 
 		// Back off retries after a timed-out scan and preserve any previous
-		// good snapshot so subsequent HTTP requests do not stampede 15s scans.
+		// good snapshot measurements on a fresh clone with refreshed watchdog
+		// telemetry so concurrent readers never race and recovered streaks clear.
 		var fallback *telemetry.StorageHygieneReport
 		if prev != nil && prev.report != nil {
-			fallback = prev.report
+			fallback = telemetry.AggregateStorageHygiene(prev.report.Databases...)
+			if prev.report.GeneratedAt != "" {
+				fallback.GeneratedAt = prev.report.GeneratedAt
+			}
 		} else {
 			fallback = telemetry.AggregateStorageHygiene()
-			h.attachWatchdogTelemetry(fallback)
 		}
+		h.attachWatchdogTelemetry(fallback)
 		if h.hygieneGen.Load() == scanGen {
 			h.hygieneCache.Store(&storageHygieneCacheEntry{
 				report:    fallback,

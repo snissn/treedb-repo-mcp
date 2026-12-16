@@ -657,6 +657,29 @@ func TestStorageHygiene_BlankDBDirUsesCountedLeafPathAndReportsUnreadableLeafDir
 			t.Fatalf("expected leaf_vlog_scan error and warning for unreadable leaf_vlog, errors=%+v warnings=%+v", unreadableRep.Errors, unreadableRep.Warnings)
 		}
 	}
+
+	// 3. Regular file named leaf_vlog reports leaf_vlog_scan error (HasLeafVlogCount=false).
+	badTypeRoot := filepath.Join(tmp, "bad-leaf-type")
+	if err := os.MkdirAll(badTypeRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badLeafFile := filepath.Join(badTypeRoot, "leaf_vlog")
+	if err := os.WriteFile(badLeafFile, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badTypeRep := InspectDirStorageHygiene("org/bad-leaf", badTypeRoot, badTypeRoot)
+	if badTypeRep.HasLeafVlogCount {
+		t.Fatalf("expected HasLeafVlogCount=false when leaf_vlog is a regular file")
+	}
+	var sawTypeErr bool
+	for _, e := range badTypeRep.Errors {
+		if strings.HasPrefix(e, "leaf_vlog_scan:") {
+			sawTypeErr = true
+		}
+	}
+	if !sawTypeErr {
+		t.Fatalf("expected leaf_vlog_scan error when leaf_vlog is a regular file, got errors=%+v", badTypeRep.Errors)
+	}
 }
 
 func TestWatchdog_DatabaseIdentityPreventsTargetNameCollision(t *testing.T) {

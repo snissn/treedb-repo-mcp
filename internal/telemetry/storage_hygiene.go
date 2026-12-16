@@ -538,6 +538,10 @@ func resolveLeafVlogDir(dbDir string) (string, bool, error) {
 			if info.IsDir() {
 				return cand, true, nil
 			}
+			if firstStatErr == nil {
+				firstStatErr = fmt.Errorf("%s is not a directory", cand)
+				firstErrPath = cand
+			}
 			continue
 		}
 		if !errors.Is(err, os.ErrNotExist) && firstStatErr == nil {
