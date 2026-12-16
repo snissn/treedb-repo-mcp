@@ -645,6 +645,33 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if llamaLowerArtifact.MatchesFingerprint(llamaUpperArtifact.LegacyV1Fingerprint("")) {
 		t.Fatalf("expected case-sensitive managed_llama model.gguf NOT to match legacy Model.gguf v1 fingerprint")
 	}
+	// Explicit ExtraOptions["artifact_file"] matching implicit Model must produce
+	// the exact same v2 fingerprint for managed_llama.
+	llamaExplicitArtifact := llamaUpperArtifact
+	llamaExplicitArtifact.ExtraOptions = map[string]string{"artifact_file": "Model.gguf"}
+	if llamaUpperArtifact.Fingerprint() != llamaExplicitArtifact.Fingerprint() {
+		t.Fatalf("expected implicit and explicit managed_llama artifact_file to match: %q vs %q", llamaUpperArtifact.Fingerprint(), llamaExplicitArtifact.Fingerprint())
+	}
+	// Length-prefixed v2 digest encoding prevents multiline QueryPrefix from
+	// colliding with pooling fields.
+	multilinePrefixMean := EmbeddingConfig{
+		Provider:    "managed_llama",
+		Dimensions:  768,
+		Model:       "Model.gguf",
+		Normalize:   true,
+		QueryPrefix: "query:\npooling=last",
+	}
+	shortPrefixLast := EmbeddingConfig{
+		Provider:     "managed_llama",
+		Dimensions:   768,
+		Model:        "Model.gguf",
+		Normalize:    true,
+		QueryPrefix:  "query:",
+		ExtraOptions: map[string]string{"pooling": "last"},
+	}
+	if multilinePrefixMean.Fingerprint() == shortPrefixLast.Fingerprint() {
+		t.Fatalf("expected multiline QueryPrefix with mean pooling NOT to collide with last pooling: %q", multilinePrefixMean.Fingerprint())
+	}
 	// Two managed presets that resolve to different GGUF artifacts (Q4 vs Q8)
 	// must produce distinct fingerprints even when the caller supplies the same
 	// explicit Model override.

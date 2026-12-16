@@ -245,19 +245,25 @@ func (e EmbeddingConfig) Fingerprint() string {
 	}
 	slug := e.CanonicalModelSlug()
 	var b strings.Builder
-	fmt.Fprintf(&b, "model=%s\ndimensions=%d\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
-		slug, e.Dimensions, e.effectiveNormalize(), e.effectiveSendDimensions(), e.QueryPrefix)
-	if pooling := e.effectivePooling(); pooling != "" {
-		fmt.Fprintf(&b, "pooling=%s\n", pooling)
+	writeField := func(k, v string) {
+		fmt.Fprintf(&b, "%d:%s=%d:%s\n", len(k), k, len(v), v)
 	}
-	if strings.EqualFold(provider, "managed_llama") && strings.TrimSpace(e.ExtraOptions["artifact_file"]) == "" {
-		// Match OptionsMap / localembed precedence (preset ArtifactFile, then Model):
-		// omit artifact_file only when it is an exact case-sensitive built-in preset
-		// artifact matching the canonical model slug (so preset and preset-cleared
-		// copies align with each other and with openai_compat), while preserving
-		// case-sensitive filenames and distinguishing preset artifact overrides.
-		artifact := ""
-		if strings.TrimSpace(e.Preset) != "" {
+	writeField("model", slug)
+	writeField("dimensions", strconv.Itoa(e.Dimensions))
+	writeField("normalize", strconv.FormatBool(e.effectiveNormalize()))
+	writeField("send_dimensions", strconv.FormatBool(e.effectiveSendDimensions()))
+	writeField("query_prefix", e.QueryPrefix)
+	if pooling := e.effectivePooling(); pooling != "" {
+		writeField("pooling", pooling)
+	}
+	isManagedLlama := strings.EqualFold(provider, "managed_llama")
+	if isManagedLlama {
+		// Match OptionsMap / localembed precedence (explicit ExtraOptions["artifact_file"],
+		// then preset ArtifactFile, then Model): omit artifact_file only when it is an
+		// exact case-sensitive built-in preset artifact matching the canonical model slug,
+		// while canonicalizing explicit and implicit artifact_file identically.
+		artifact := strings.TrimSpace(e.ExtraOptions["artifact_file"])
+		if artifact == "" && strings.TrimSpace(e.Preset) != "" {
 			if p, ok := LookupEmbedPreset(e.Preset); ok {
 				artifact = strings.TrimSpace(p.ArtifactFile)
 			}
@@ -266,7 +272,7 @@ func (e EmbeddingConfig) Fingerprint() string {
 			artifact = strings.TrimSpace(e.Model)
 		}
 		if artifact != "" && !(CanonicalModelSlug(artifact) == slug && isBuiltinPresetArtifact(artifact)) {
-			fmt.Fprintf(&b, "artifact_file=%s\n", artifact)
+			writeField("artifact_file", artifact)
 		}
 	}
 	if len(e.ExtraOptions) > 0 {
@@ -276,12 +282,16 @@ func (e EmbeddingConfig) Fingerprint() string {
 			case "api_key_env", "batch_size", "timeout", "timeout_ms", "max_retries", "encoding_format", "vector_mode", "max_context_tokens",
 				"base_url", "base_urls", "failover_cooldown", "normalize", "send_dimensions", "pooling":
 				continue
+			case "artifact_file":
+				if isManagedLlama {
+					continue
+				}
 			}
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			fmt.Fprintf(&b, "opt:%s=%s\n", k, e.ExtraOptions[k])
+			writeField("opt:"+k, e.ExtraOptions[k])
 		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))
