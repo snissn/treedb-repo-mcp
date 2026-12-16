@@ -675,10 +675,6 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		}
 	}
 
-	wantEmbedFP := ""
-	if useEmbeddings {
-		wantEmbedFP = cfg.Embedding.Fingerprint()
-	}
 	seenIssues := make(map[int]struct{})
 	seenPRs := make(map[int]struct{})
 	totalFetchedComments := 0
@@ -704,7 +700,7 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			snap := snapshots[i]
 			oldSnap, oldEmbedFP, oldBotFP, oldChunkFP, exists := snap.snapSHA, snap.embedFP, snap.botFP, snap.chunkFP, snap.exists
 			snapChanged := !exists || oldSnap == "" || oldSnap != snapSHA
-			embedNeedsUpdate := useEmbeddings && (oldEmbedFP == "" || oldEmbedFP != wantEmbedFP)
+			embedNeedsUpdate := useEmbeddings && (oldEmbedFP == "" || !cfg.Embedding.MatchesFingerprint(oldEmbedFP))
 			botNeedsUpdate := oldBotFP != wantBotFP
 			chunkNeedsUpdate := oldChunkFP != wantChunkFP
 			if !snapChanged && !embedNeedsUpdate && !botNeedsUpdate && !chunkNeedsUpdate {

@@ -168,9 +168,25 @@ func (e EmbeddingConfig) Validate() error {
 	return nil
 }
 
+// CanonicalModelSlug normalizes an embedding model identifier into a stable
+// lowercase slug for vector-space compatibility checks.
+func CanonicalModelSlug(model string) string {
+	return strings.ToLower(strings.TrimSpace(model))
+}
+
+// CanonicalModelSlug returns the normalized model slug for e.
+func (e EmbeddingConfig) CanonicalModelSlug() string {
+	return CanonicalModelSlug(e.Model)
+}
+
 // Fingerprint returns a deterministic identifier of all embedding parameters
 // that affect generated vector values or query/corpus vector compatibility
 // (empty when embeddings are disabled).
+//
+// For neural embedding models, the fingerprint is transport-independent
+// ("v2|<canonical_model_slug>|<dims>|<hash>"): changing endpoints (base_url,
+// base_urls, failover_cooldown) or API adapters (provider) for the same
+// canonical model does not invalidate existing vector embeddings.
 func (e EmbeddingConfig) Fingerprint() string {
 	if !e.Enabled() {
 		return ""
@@ -182,23 +198,16 @@ func (e EmbeddingConfig) Fingerprint() string {
 		}
 		return fmt.Sprintf("v1|hashing|%d", e.Dimensions)
 	}
+	slug := e.CanonicalModelSlug()
 	var b strings.Builder
-	baseURLForHash := ""
-	if urls := e.EffectiveBaseURLs(); len(urls) > 0 {
-		baseURLForHash = urls[0]
-	}
-	if provider == "managed_llama" {
-		// Managed local llama-server binds an ephemeral loopback port per wake;
-		// keep Fingerprint stable across daemon restarts and idle auto-sleep.
-		baseURLForHash = ""
-	}
-	fmt.Fprintf(&b, "provider=%s\ndimensions=%d\nmodel=%s\nbase_url=%s\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
-		provider, e.Dimensions, strings.TrimSpace(e.Model), baseURLForHash, e.Normalize, e.SendDimensions, e.QueryPrefix)
+	fmt.Fprintf(&b, "model=%s\ndimensions=%d\nnormalize=%t\nsend_dimensions=%t\nquery_prefix=%s\n",
+		slug, e.Dimensions, e.Normalize, e.SendDimensions, e.QueryPrefix)
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))
 		for k := range e.ExtraOptions {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens":
+			case "api_key_env", "batch_size", "timeout", "encoding_format", "vector_mode", "max_context_tokens",
+				"base_url", "base_urls", "failover_cooldown":
 				continue
 			}
 			keys = append(keys, k)
@@ -209,7 +218,55 @@ func (e EmbeddingConfig) Fingerprint() string {
 		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))
-	return fmt.Sprintf("v1|%s|%s|%d|%s", provider, strings.TrimSpace(e.Model), e.Dimensions, hex.EncodeToString(sum[:8]))
+	return fmt.Sprintf("v2|%s|%d|%s", slug, e.Dimensions, hex.EncodeToString(sum[:8]))
+}
+
+// MatchesFingerprint reports whether a stored embedding fingerprint is
+// compatible with e. It requires exact equality for v2 and hashing
+// fingerprints, and accepts legacy v1 neural fingerprints that share the same
+// canonical model slug and dimensions so existing corpora upgrade cleanly
+// without forced re-embedding.
+func (e EmbeddingConfig) MatchesFingerprint(stored string) bool {
+	if !e.Enabled() {
+		return strings.TrimSpace(stored) == ""
+	}
+	return EmbeddingFingerprintsMatch(stored, e.Fingerprint())
+}
+
+// EmbeddingFingerprintsMatch reports whether two embedding fingerprints denote
+// compatible vector spaces. Two v2 (or hashing) fingerprints must match
+// exactly; a legacy v1 neural fingerprint ("v1|<provider>|<model>|<dims>|<hex>")
+// matches a v2 fingerprint ("v2|<slug>|<dims>|<hex>") when their canonical
+// model slug and dimensions match.
+func EmbeddingFingerprintsMatch(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return a == b
+	}
+	if a == b {
+		return true
+	}
+	if v1MatchesV2Fingerprint(a, b) || v1MatchesV2Fingerprint(b, a) {
+		return true
+	}
+	return false
+}
+
+func v1MatchesV2Fingerprint(v1FP, v2FP string) bool {
+	if !strings.HasPrefix(v1FP, "v1|") || !strings.HasPrefix(v2FP, "v2|") {
+		return false
+	}
+	p1 := strings.Split(v1FP, "|")
+	p2 := strings.Split(v2FP, "|")
+	if len(p1) != 5 || len(p2) != 4 {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(p1[1]), "hashing") {
+		return false
+	}
+	return CanonicalModelSlug(p1[2]) == CanonicalModelSlug(p2[1]) &&
+		strings.TrimSpace(p1[3]) == strings.TrimSpace(p2[2])
 }
 
 // OptionsMap returns the option map passed to TreeDB embedding.Config.

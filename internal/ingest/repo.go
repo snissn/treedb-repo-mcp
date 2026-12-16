@@ -1322,7 +1322,7 @@ func syncFileList(
 			(prev.ExtractionQuality == "scanned_no_text" ||
 				prev.ExtractionQuality == "truncated_no_text" ||
 				prev.ExtractionQuality == "corrupt_pdf")
-		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
 		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
@@ -1643,7 +1643,7 @@ func syncFileList(
 				prev.ExtractionQuality == "richdoc_encrypted" ||
 				prev.ExtractionQuality == "richdoc_empty" ||
 				prev.ExtractionQuality == "richdoc_limit_exceeded")
-		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		embedMatches := isSkippedQuality || !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		extractorMatches := prev.ExtractorVersion != "" && prev.ExtractorVersion == wantExtractorVersion
 		extractCfgMatches := prev.ExtractConfigFingerprint == wantExtractCfg
@@ -1944,7 +1944,7 @@ func syncFileList(
 		sum := sha256.Sum256(raw)
 		shaHex := hex.EncodeToString(sum[:])
 		prev, hadPrev := prevMetaSnap[norm]
-		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && prev.EmbedFingerprint == wantEmbedFP)
+		embedMatches := !hasEmbedder || (prev.EmbedFingerprint != "" && cfg.Embedding.MatchesFingerprint(prev.EmbedFingerprint))
 		chunkMatches := prev.ChunkConfig == "" || prev.ChunkConfig == wantChunkCfg
 		richDocCleared := prev.ExtractorVersion == "" && prev.ExtractConfigFingerprint == ""
 		symbolsMatch := !hasSymbols || prev.SymbolsVersion == symbols.SymbolsVersion

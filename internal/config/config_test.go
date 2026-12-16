@@ -539,6 +539,63 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 		t.Fatalf("Fingerprint drifted between base_url and base_url+base_urls: %q vs %q", single.Fingerprint(), mixed.Fingerprint())
 	}
 
+	// Transport/endpoint changes (tunnel vs direct LAN IP vs local fallback),
+	// provider adapter changes, and model casing must NOT invalidate embeddings.
+	tunnel := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 1024,
+		BaseURL:    "http://127.0.0.1:8089/v1",
+		Model:      "BAAI/bge-m3",
+		Normalize:  true,
+	}
+	directLAN := EmbeddingConfig{
+		Provider:   "openai_compat",
+		Dimensions: 1024,
+		BaseURLs:   []string{"http://192.168.0.171:8089/v1", "http://127.0.0.1:8090/v1"},
+		Model:      "baai/bge-m3",
+		Normalize:  true,
+	}
+	otherAdapter := EmbeddingConfig{
+		Provider:   "managed_llama",
+		Dimensions: 1024,
+		Model:      " BAAI/bge-m3 ",
+		Normalize:  true,
+	}
+	if !strings.HasPrefix(tunnel.Fingerprint(), "v2|baai/bge-m3|1024|") {
+		t.Fatalf("unexpected v2 fingerprint format: %q", tunnel.Fingerprint())
+	}
+	if tunnel.Fingerprint() != directLAN.Fingerprint() {
+		t.Fatalf("endpoint/case change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), directLAN.Fingerprint())
+	}
+	if tunnel.Fingerprint() != otherAdapter.Fingerprint() {
+		t.Fatalf("provider adapter change drifted Fingerprint: %q vs %q", tunnel.Fingerprint(), otherAdapter.Fingerprint())
+	}
+
+	// Legacy v1 neural fingerprints with matching canonical model slug and dims
+	// must be accepted by MatchesFingerprint / EmbeddingFingerprintsMatch without
+	// forcing re-embedding, while mismatched models/dims/hashing/v2-params fail.
+	legacyV1 := "v1|openai_compat|BAAI/bge-m3|1024|abcdef0123456789"
+	if !directLAN.MatchesFingerprint(legacyV1) {
+		t.Fatalf("expected directLAN to match legacy v1 fingerprint %q", legacyV1)
+	}
+	if !EmbeddingFingerprintsMatch(legacyV1, directLAN.Fingerprint()) || !EmbeddingFingerprintsMatch(directLAN.Fingerprint(), legacyV1) {
+		t.Fatalf("expected symmetric v1<->v2 match for %q and %q", legacyV1, directLAN.Fingerprint())
+	}
+	if directLAN.MatchesFingerprint("v1|openai_compat|BAAI/bge-m3|768|abcdef0123456789") {
+		t.Fatalf("expected dims mismatch to fail MatchesFingerprint")
+	}
+	if directLAN.MatchesFingerprint("v1|openai_compat|other/model|1024|abcdef0123456789") {
+		t.Fatalf("expected model mismatch to fail MatchesFingerprint")
+	}
+	if directLAN.MatchesFingerprint("v1|hashing|1024") {
+		t.Fatalf("expected hashing fingerprint not to match neural model")
+	}
+	withPrefix := directLAN
+	withPrefix.QueryPrefix = "query: "
+	if directLAN.MatchesFingerprint(withPrefix.Fingerprint()) {
+		t.Fatalf("expected v2 query_prefix mismatch to fail MatchesFingerprint")
+	}
+
 	// OptionsMap falls back to EffectiveBaseURLs()[0] when BaseURL is empty.
 	opts := multiOnly.OptionsMap()
 	if opts["base_url"] != "http://192.168.0.171:8089/v1" {

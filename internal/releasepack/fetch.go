@@ -18,6 +18,7 @@ import (
 
 	"github.com/buger/jsonparser"
 
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -1036,7 +1037,7 @@ func checkEmbedFingerprint(m Manifest, expectedFP string, allowMismatch bool) er
 		return nil
 	}
 	got := strings.TrimSpace(m.EmbedFingerprint)
-	if got != want {
+	if !config.EmbeddingFingerprintsMatch(got, want) {
 		return fmt.Errorf("%w: pack has %q, expected %q", ErrFingerprintMismatch, got, want)
 	}
 	return nil
