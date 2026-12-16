@@ -1672,10 +1672,23 @@ func isProcessResourceWarning(w telemetry.StorageWarning) bool {
 	return w.Kind == "vma_map_pressure" || w.Kind == "open_fd_pressure"
 }
 
+func dbHasFreshWatchdogObservation(db telemetry.DBStorageHygiene) bool {
+	if telemetry.StorageHygieneStreakKey(db) == "" {
+		return false
+	}
+	return telemetry.HasCompactPlanError(db) ||
+		db.HasCompactPlan ||
+		db.HasLeafVlogCount ||
+		!telemetry.HasDirScanError(db) ||
+		len(db.Warnings) > 0
+}
+
 func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemetry.DBStorageHygiene) []telemetry.StorageWarning {
 	fresh := make([]telemetry.StorageWarning, 0, len(db.Warnings))
 	seenOrphans := make(map[string]struct{})
 	hasFreshSealedLeaf := false
+	hasFreshCompactDebt := false
+	hasFreshColumnSegments := false
 	for _, w := range db.Warnings {
 		if isProcessResourceWarning(w) {
 			continue
@@ -1686,12 +1699,18 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 			seenOrphans[w.Target+"\x00"+w.Path] = struct{}{}
 		case "sealed_leaf_generations":
 			hasFreshSealedLeaf = true
+		case "compact_storage_debt":
+			hasFreshCompactDebt = true
+		case "column_asset_segments":
+			hasFreshColumnSegments = true
 		}
 	}
 
 	preserveOrphans := telemetry.HasOrphanScanError(db)
 	preserveSealedLeaf := !db.HasLeafVlogCount && !hasFreshSealedLeaf
-	if !preserveOrphans && !preserveSealedLeaf {
+	preserveCompactDebt := !db.HasCompactPlan && !hasFreshCompactDebt
+	preserveColumnSegments := telemetry.HasDirScanError(db) && !hasFreshColumnSegments
+	if !preserveOrphans && !preserveSealedLeaf && !preserveCompactDebt && !preserveColumnSegments {
 		return fresh
 	}
 
@@ -1700,16 +1719,27 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 		if isProcessResourceWarning(prevW) {
 			continue
 		}
-		if preserveOrphans && prevW.Kind == "orphaned_dir" {
-			k := prevW.Target + "\x00" + prevW.Path
-			if _, dup := seenOrphans[k]; !dup {
-				seenOrphans[k] = struct{}{}
+		switch prevW.Kind {
+		case "orphaned_dir":
+			if preserveOrphans {
+				k := prevW.Target + "\x00" + prevW.Path
+				if _, dup := seenOrphans[k]; !dup {
+					seenOrphans[k] = struct{}{}
+					merged = append(merged, prevW)
+				}
+			}
+		case "sealed_leaf_generations":
+			if preserveSealedLeaf {
 				merged = append(merged, prevW)
 			}
-			continue
-		}
-		if preserveSealedLeaf && prevW.Kind == "sealed_leaf_generations" {
-			merged = append(merged, prevW)
+		case "compact_storage_debt":
+			if preserveCompactDebt {
+				merged = append(merged, prevW)
+			}
+		case "column_asset_segments":
+			if preserveColumnSegments {
+				merged = append(merged, prevW)
+			}
 		}
 	}
 	merged = append(merged, fresh...)
@@ -1723,7 +1753,7 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 	if !complete {
 		hasFreshObservation := false
 		for _, db := range rep.Databases {
-			if telemetry.StorageHygieneStreakKey(db) != "" && (telemetry.HasCompactPlanError(db) || !telemetry.HasDirScanError(db)) {
+			if dbHasFreshWatchdogObservation(db) {
 				hasFreshObservation = true
 				break
 			}
@@ -1789,7 +1819,7 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 			if key == "" {
 				continue
 			}
-			if !telemetry.HasCompactPlanError(db) && telemetry.HasDirScanError(db) {
+			if !dbHasFreshWatchdogObservation(db) {
 				continue
 			}
 			nextWarnings := mergeDBWatchdogWarnings(m.lastWatchdogWarningsByDB[key], db)
