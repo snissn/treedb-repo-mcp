@@ -250,10 +250,25 @@ func (e EmbeddingConfig) Fingerprint() string {
 	if pooling := e.effectivePooling(); pooling != "" {
 		fmt.Fprintf(&b, "pooling=%s\n", pooling)
 	}
-	if strings.EqualFold(provider, "managed_llama") && strings.TrimSpace(e.Preset) == "" && strings.TrimSpace(e.ExtraOptions["artifact_file"]) == "" {
-		// localembed resolves Model as a case-sensitive artifact filename when
-		// neither a preset nor ExtraOptions["artifact_file"] specifies one.
-		fmt.Fprintf(&b, "artifact_file=%s\n", strings.TrimSpace(e.Model))
+	if strings.EqualFold(provider, "managed_llama") && strings.TrimSpace(e.ExtraOptions["artifact_file"]) == "" {
+		// Match OptionsMap / localembed precedence (preset ArtifactFile, then Model):
+		// preserve case-sensitive filenames and distinguish presets whose artifact
+		// overrides an explicit Model, while keeping unmodified presets aligned
+		// across managed_llama and openai_compat.
+		artifact := ""
+		presetModelSlug := ""
+		if strings.TrimSpace(e.Preset) != "" {
+			if p, ok := LookupEmbedPreset(e.Preset); ok {
+				artifact = strings.TrimSpace(p.ArtifactFile)
+				presetModelSlug = CanonicalModelSlug(p.Model)
+			}
+		}
+		if artifact == "" {
+			artifact = strings.TrimSpace(e.Model)
+		}
+		if artifact != "" && (presetModelSlug == "" || presetModelSlug != slug) {
+			fmt.Fprintf(&b, "artifact_file=%s\n", artifact)
+		}
 	}
 	if len(e.ExtraOptions) > 0 {
 		keys := make([]string, 0, len(e.ExtraOptions))

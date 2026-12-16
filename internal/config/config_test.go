@@ -645,6 +645,20 @@ func TestEmbeddingConfigBaseURLsFailoverCooldownAndFingerprintStability(t *testi
 	if llamaLowerArtifact.MatchesFingerprint(llamaUpperArtifact.LegacyV1Fingerprint("")) {
 		t.Fatalf("expected case-sensitive managed_llama model.gguf NOT to match legacy Model.gguf v1 fingerprint")
 	}
+	// Two managed presets that resolve to different GGUF artifacts (Q4 vs Q8)
+	// must produce distinct fingerprints even when the caller supplies the same
+	// explicit Model override.
+	gemmaQ4 := EmbeddingConfig{Preset: "embeddinggemma-2", Managed: true, Model: "shared-gemma-alias"}
+	if err := ApplyEmbedPreset(&gemmaQ4, gemmaQ4.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(embeddinggemma-2): %v", err)
+	}
+	gemmaQ8 := EmbeddingConfig{Preset: "embeddinggemma-2-q8", Managed: true, Model: "shared-gemma-alias"}
+	if err := ApplyEmbedPreset(&gemmaQ8, gemmaQ8.Preset); err != nil {
+		t.Fatalf("ApplyEmbedPreset(embeddinggemma-2-q8): %v", err)
+	}
+	if gemmaQ4.Fingerprint() == gemmaQ8.Fingerprint() {
+		t.Fatalf("expected embeddinggemma-2 (Q4) and embeddinggemma-2-q8 (Q8) with shared explicit Model to produce distinct fingerprints, got %q", gemmaQ4.Fingerprint())
+	}
 	// openai_compat parses ExtraOptions["normalize"] via strconv.ParseBool, so
 	// all truthy representations ("1", "t", "T", "true", "TRUE", "True") must
 	// match Normalize: true while falsy values match Normalize: false.

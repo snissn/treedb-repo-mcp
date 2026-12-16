@@ -200,6 +200,9 @@ func (r SyncStateRecord) MatchesEmbedding(e config.EmbeddingConfig) bool {
 	if strings.EqualFold(strings.TrimSpace(e.Provider), "hashing") {
 		return true
 	}
+	if strings.EqualFold(strings.TrimSpace(e.Provider), "managed_llama") {
+		return strings.TrimSpace(r.EmbedModel) == strings.TrimSpace(e.Model)
+	}
 	return config.CanonicalModelSlug(r.EmbedModel) == e.CanonicalModelSlug()
 }
 

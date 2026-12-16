@@ -2127,4 +2127,22 @@ func TestSyncStateRecordMatchesEmbeddingLegacyFingerprintlessProviderCheck(t *te
 	if legacyOpenAI.MatchesEmbedding(diffProvider) {
 		t.Fatal("expected fingerprintless legacy openai_compat record NOT to match managed_llama with differing default normalization")
 	}
+	legacyManagedUpper := store.SyncStateRecord{
+		EmbedProvider: "managed_llama",
+		EmbedModel:    "Model.gguf",
+		EmbedDims:     768,
+	}
+	managedLower := config.EmbeddingConfig{
+		Provider:   "managed_llama",
+		Model:      "model.gguf",
+		Dimensions: 768,
+	}
+	if legacyManagedUpper.MatchesEmbedding(managedLower) {
+		t.Fatal("expected fingerprintless managed_llama Model.gguf NOT to match model.gguf")
+	}
+	managedUpper := managedLower
+	managedUpper.Model = "Model.gguf"
+	if !legacyManagedUpper.MatchesEmbedding(managedUpper) {
+		t.Fatal("expected fingerprintless managed_llama Model.gguf to match exact Model.gguf")
+	}
 }
