@@ -406,7 +406,10 @@ func (s *TraceStore) MaintainTextIndexes(ctx context.Context) (collections.TextI
 
 // CompactIfNeeded inspects traces-db compaction debt and runs full TreeDB
 // storage compaction (including ValueLogGC / ValueLogRewrite / IndexVacuum /
-// LeafGenerationGC) when policy debt is non-empty.
+// LeafGenerationGC) when policy debt is non-empty. It relies on TreeDB's
+// online COW/MVCC compaction concurrency and never holds writeMu or syncMu
+// across CompactStoragePlan or CompactStorage so live span ingestion stays
+// unblocked.
 func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) {
 	var stats CompactStats
 	if s == nil {
@@ -420,6 +423,9 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 	}
 	start := time.Now()
 
+	// Lock order: compactMu -> mu.RLock -> (brief syncMu inside syncDurable).
+	// Never acquires writeMu so concurrent WriteSpans / Prune calls are never
+	// stalled behind storage compaction.
 	s.compactMu.Lock()
 	defer s.compactMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -460,7 +466,6 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 			return stats, err
 		}
 
-		s.writeMu.Lock()
 		syncErr := s.syncDurable()
 		var plan collections.CompactStorageStats
 		var planErr error
@@ -470,7 +475,6 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 			planErr = syncErr
 		}
 		if planErr != nil {
-			s.writeMu.Unlock()
 			if !isTransientCompactConflict(planErr) {
 				return stats, fmt.Errorf("traces: compact storage plan: %w", planErr)
 			}
@@ -493,33 +497,28 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 		ignoreLeafPack := s.leafPackUnsupported.Load()
 		stats.LeafPackUnsupported = ignoreLeafPack
 		if !hasActionableCompactDebt(plan.Storage.RemainingDebt, ignoreLeafPack) && !hasTypedStorageCompactDebt(plan.TypedStorage) {
-			s.writeMu.Unlock()
 			stats.DurationMs = time.Since(start).Milliseconds()
 			return stats, nil
 		}
 		if err := ctx.Err(); err != nil {
-			s.writeMu.Unlock()
 			return stats, err
 		}
 
-		s.syncMu.Lock()
 		compactRes, compactErr := s.manager.CompactStorage(ctx, opts)
 		recheckPlan := false
 		leafGCErr = nil
 		if compactErr == nil && ctx.Err() == nil {
-			recheckPlan, leafGCErr = s.settleRetiringLeafGenerationsLocked(ctx, &compactRes.Storage)
+			recheckPlan, leafGCErr = s.settleRetiringLeafGenerations(ctx, &compactRes.Storage)
 			if reopened, rErr := s.manager.OpenCollection(ColSpans); rErr == nil && reopened != nil {
 				s.applyEngineRLSPolicy(reopened)
 				s.setSpansCollection(reopened)
 			}
 		}
-		s.syncMu.Unlock()
 		if recheckPlan && ctx.Err() == nil {
 			if postPlan, postErr := s.manager.CompactStoragePlan(ctx, opts); postErr == nil {
 				compactRes.Storage.RemainingDebt = postPlan.Storage.RemainingDebt
 			}
 		}
-		s.writeMu.Unlock()
 
 		if compactErr != nil {
 			if !isTransientCompactConflict(compactErr) {
@@ -568,7 +567,7 @@ func (s *TraceStore) CompactIfNeeded(ctx context.Context) (CompactStats, error) 
 	return stats, leafGCErr
 }
 
-func (s *TraceStore) settleRetiringLeafGenerationsLocked(ctx context.Context, storage *backenddb.CompactStorageStats) (bool, error) {
+func (s *TraceStore) settleRetiringLeafGenerations(ctx context.Context, storage *backenddb.CompactStorageStats) (bool, error) {
 	if s == nil || s.backend == nil || storage == nil {
 		return false, nil
 	}
