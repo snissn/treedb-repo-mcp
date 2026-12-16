@@ -278,12 +278,14 @@ func SyncRepoPaths(ctx context.Context, st *store.Store, relPaths []string, opts
 		opts.SkipEmbeddings = true
 	}
 	useEmbeddings := st.HasEmbedder() && !opts.SkipEmbeddings
-	// If the embedding model/config changed since the last repo sync, perform a
-	// full reconciliation so unchanged files are re-embedded rather than mixing
-	// incompatible vectors in the same index.
+	// If the embedding model/config changed (or needs a one-time compatible
+	// legacy v1->v2 fingerprint metadata upgrade) since the last repo sync,
+	// perform a full reconciliation before publishing the v2 watermark.
 	if useEmbeddings {
+		wantFP := cfg.Embedding.Fingerprint()
 		if prevState, hasState, err := st.GetSyncState("repo"); err == nil && hasState &&
-			(prevState.FilesIndexed > 0 || prevState.ChunksIndexed > 0) && !prevState.MatchesEmbedding(cfg.Embedding) {
+			(prevState.FilesIndexed > 0 || prevState.ChunksIndexed > 0) &&
+			(!prevState.MatchesEmbedding(cfg.Embedding) || (prevState.EmbedFingerprint != "" && prevState.EmbedFingerprint != wantFP)) {
 			return SyncRepo(ctx, st, opts)
 		}
 	}
