@@ -354,6 +354,7 @@ type DBStorageHygiene struct {
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan,omitempty"`
+	HasColumnAssetGC             bool                                               `json:"has_column_asset_gc,omitempty"`
 	HasLeafVlogCount             bool                                               `json:"has_leaf_vlog_count,omitempty"`
 	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
 	CompactBloatRatio            float64                                            `json:"compact_bloat_ratio,omitempty"`
@@ -924,6 +925,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		UnknownColumnSegments:        snap.UnknownColumnSegments,
 		IncompleteColumnReachability: snap.IncompleteColumnReachability,
 		HasCompactPlan:               snap.HasCompactPlan && snap.CompactPlanError == "",
+		HasColumnAssetGC:             snap.ScanError == "" && snap.ColumnAssetGCError == "" && (snap.HasCompactPlan || snap.CompactPlanError != ""),
 		HasLeafVlogCount:             hasLeafVlogCnt,
 		CompactReclaimableBytes:      snap.CompactReclaimableBytes,
 		LeafPackUnsupported:          snap.LeafPackUnsupported,

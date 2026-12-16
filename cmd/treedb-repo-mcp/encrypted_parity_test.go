@@ -778,6 +778,70 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		t.Fatalf("expected fresh leaf census alert published despite dir_scan error, got %+v", hDirScanLeaf.StorageWatchdogWarnings)
 	}
 
+	// 3d. Preserve live-store column GC warnings and single-cycle compact_plan_error
+	//     across a filesystem-only / skipped scan (HasColumnAssetGC=false, HasCompactPlan=false),
+	//     and clear them once a fresh completed scan confirms recovery.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:           "org/gc-and-plan",
+		DatabaseID:       "repo:org/gc-and-plan",
+		DBDir:            filepath.Join(tmp, "gc-and-plan"),
+		TotalBytes:       256 << 20,
+		HasCompactPlan:   false,
+		HasColumnAssetGC: true,
+		HasLeafVlogCount: true,
+		Errors:           []string{"compact_storage_plan: context deadline exceeded"},
+		Warnings: []telemetry.StorageWarning{
+			{Target: "org/gc-and-plan", Kind: "column_reachability_incomplete", Severity: "critical", Count: 2},
+			{Target: "org/gc-and-plan", Kind: "column_asset_gc_reclaimable", Severity: "warning", Count: 4, Bytes: 96 << 20},
+			{Target: "org/gc-and-plan", Kind: "compact_plan_error", Severity: "warning", Bytes: 256 << 20},
+		},
+	}}, false)
+	// Subsequent filesystem-only scan (ActiveStore nil -> HasColumnAssetGC=false, HasCompactPlan=false).
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:           "org/gc-and-plan",
+		DatabaseID:       "repo:org/gc-and-plan",
+		DBDir:            filepath.Join(tmp, "gc-and-plan"),
+		TotalBytes:       256 << 20,
+		HasCompactPlan:   false,
+		HasColumnAssetGC: false,
+		HasLeafVlogCount: true,
+	}}, false)
+	hSkippedGC := fetchHealth()
+	var sawGCReach, sawGCReclaim, sawPlanErr bool
+	for _, w := range hSkippedGC.StorageWatchdogWarnings {
+		if w.Target != "org/gc-and-plan" {
+			continue
+		}
+		switch w.Kind {
+		case "column_reachability_incomplete":
+			sawGCReach = true
+		case "column_asset_gc_reclaimable":
+			sawGCReclaim = true
+		case "compact_plan_error":
+			sawPlanErr = true
+		}
+	}
+	if !sawGCReach || !sawGCReclaim || !sawPlanErr {
+		t.Fatalf("expected column GC and compact_plan_error preserved across skipped scan (reach=%v reclaim=%v planErr=%v), got %+v",
+			sawGCReach, sawGCReclaim, sawPlanErr, hSkippedGC.StorageWatchdogWarnings)
+	}
+	// Clean completed scan confirms recovery and clears all three warnings.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:           "org/gc-and-plan",
+		DatabaseID:       "repo:org/gc-and-plan",
+		DBDir:            filepath.Join(tmp, "gc-and-plan"),
+		TotalBytes:       256 << 20,
+		HasCompactPlan:   true,
+		HasColumnAssetGC: true,
+		HasLeafVlogCount: true,
+	}}, false)
+	hRecoveredGC := fetchHealth()
+	for _, w := range hRecoveredGC.StorageWatchdogWarnings {
+		if w.Target == "org/gc-and-plan" {
+			t.Fatalf("expected org/gc-and-plan warnings cleared after clean completed scan, got %+v", w)
+		}
+	}
+
 	// 4. Stale overlapping scan sequence (seqA < seqB) must NOT overwrite newer
 	//    clean scan results published under seqB.
 	seqA := md.BeginWatchdogScan()
@@ -788,6 +852,7 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		DBDir:            filepath.Join(tmp, "traces-db"),
 		TotalBytes:       tracesBytes,
 		HasCompactPlan:   true,
+		HasColumnAssetGC: true,
 		HasLeafVlogCount: true,
 	}}, true, seqB)
 	hClean := fetchHealth()

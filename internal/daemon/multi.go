@@ -1708,6 +1708,7 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 	seenByKey := make(map[string]struct{}, len(db.Warnings))
 	hasFreshSealedLeaf := false
 	hasFreshCompactDebt := false
+	hasFreshCompactPlanError := false
 	hasFreshColumnSegments := false
 	hasFreshColumnGCReclaimable := false
 	hasFreshColumnReachability := false
@@ -1722,6 +1723,8 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 			hasFreshSealedLeaf = true
 		case "compact_storage_debt":
 			hasFreshCompactDebt = true
+		case "compact_plan_error":
+			hasFreshCompactPlanError = true
 		case "column_asset_segments":
 			hasFreshColumnSegments = true
 		case "column_asset_gc_reclaimable":
@@ -1734,8 +1737,9 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 	preserveOrphans := telemetry.HasOrphanScanError(db) || telemetry.HasDirScanError(db)
 	preserveSealedLeaf := !db.HasLeafVlogCount && !hasFreshSealedLeaf
 	preserveCompactPlan := !db.HasCompactPlan
+	preserveCompactPlanError := preserveCompactPlan && !telemetry.HasCompactPlanError(db) && !hasFreshCompactPlanError
 	preserveColumnSegments := telemetry.HasDirScanError(db) && !hasFreshColumnSegments
-	preserveColumnGC := telemetry.HasDirScanError(db) || hasColumnAssetGCError(db)
+	preserveColumnGC := !db.HasColumnAssetGC || telemetry.HasDirScanError(db) || hasColumnAssetGCError(db)
 	if !preserveOrphans && !preserveSealedLeaf && !preserveCompactPlan && !preserveColumnSegments && !preserveColumnGC {
 		return fresh
 	}
@@ -1760,6 +1764,10 @@ func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemet
 			}
 		case "compact_storage_debt":
 			if preserveCompactPlan && !hasFreshCompactDebt {
+				merged = append(merged, prevW)
+			}
+		case "compact_plan_error":
+			if preserveCompactPlanError {
 				merged = append(merged, prevW)
 			}
 		case "typed_storage_part_fragmentation", "column_asset_rewrite_reclaimable":
