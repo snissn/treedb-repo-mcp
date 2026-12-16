@@ -354,6 +354,7 @@ type DBStorageHygiene struct {
 	UnknownColumnSegments        int                                                `json:"unknown_column_segments,omitempty"`
 	IncompleteColumnReachability int                                                `json:"incomplete_column_reachability,omitempty"`
 	HasCompactPlan               bool                                               `json:"has_compact_plan,omitempty"`
+	HasLeafVlogCount             bool                                               `json:"has_leaf_vlog_count,omitempty"`
 	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
 	CompactBloatRatio            float64                                            `json:"compact_bloat_ratio,omitempty"`
 	LeafPackUnsupported          bool                                               `json:"leaf_pack_unsupported,omitempty"`
@@ -811,6 +812,7 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 		ValueLogBytes:           usage.ValueLogBytes,
 		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
+		HasLeafVlogCount:        leafErr == nil,
 		SealedLeafLogFiles:      sealedLeafLogs,
 		OrphanedDirs:            orphans,
 		sealedLeafLogDir:        sealedLeafDir,
@@ -892,6 +894,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		sealedLeafLogs int
 		sealedLeafDir  string
 		leafErr        error
+		hasLeafVlogCnt bool
 	)
 	if ctx.Err() == nil {
 		leafBase := strings.TrimSpace(snap.DBDir)
@@ -899,6 +902,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 			leafBase = strings.TrimSpace(snap.DataDir)
 		}
 		sealedLeafLogs, sealedLeafDir, leafErr = countSealedLeafLogFiles(leafBase)
+		hasLeafVlogCnt = leafErr == nil
 	}
 
 	out := DBStorageHygiene{
@@ -916,6 +920,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		UnknownColumnSegments:        snap.UnknownColumnSegments,
 		IncompleteColumnReachability: snap.IncompleteColumnReachability,
 		HasCompactPlan:               snap.HasCompactPlan && snap.CompactPlanError == "",
+		HasLeafVlogCount:             hasLeafVlogCnt,
 		CompactReclaimableBytes:      snap.CompactReclaimableBytes,
 		LeafPackUnsupported:          snap.LeafPackUnsupported,
 		SealedLeafLogFiles:           sealedLeafLogs,
@@ -985,6 +990,7 @@ func InspectDirStorageHygieneContext(ctx context.Context, target, rootDir, dbDir
 		ValueLogBytes:           usage.ValueLogBytes,
 		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
+		HasLeafVlogCount:        leafErr == nil,
 		SealedLeafLogFiles:      sealedLeafLogs,
 		OrphanedDirs:            orphans,
 		sealedLeafLogDir:        sealedLeafDir,

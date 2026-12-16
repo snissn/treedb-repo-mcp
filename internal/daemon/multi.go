@@ -1668,6 +1668,50 @@ func (m *MultiDaemon) BeginWatchdogScan() uint64 {
 	return m.watchdogScanSeq.Add(1)
 }
 
+func mergeDBWatchdogWarnings(prevWarnings []telemetry.StorageWarning, db telemetry.DBStorageHygiene) []telemetry.StorageWarning {
+	fresh := make([]telemetry.StorageWarning, 0, len(db.Warnings))
+	seenOrphans := make(map[string]struct{})
+	hasFreshSealedLeaf := false
+	for _, w := range db.Warnings {
+		if w.Target == "process" {
+			continue
+		}
+		fresh = append(fresh, w)
+		switch w.Kind {
+		case "orphaned_dir":
+			seenOrphans[w.Target+"\x00"+w.Path] = struct{}{}
+		case "sealed_leaf_generations":
+			hasFreshSealedLeaf = true
+		}
+	}
+
+	preserveOrphans := telemetry.HasOrphanScanError(db)
+	preserveSealedLeaf := !db.HasLeafVlogCount && !hasFreshSealedLeaf
+	if !preserveOrphans && !preserveSealedLeaf {
+		return fresh
+	}
+
+	merged := make([]telemetry.StorageWarning, 0, len(fresh)+len(prevWarnings))
+	for _, prevW := range prevWarnings {
+		if prevW.Target == "process" {
+			continue
+		}
+		if preserveOrphans && prevW.Kind == "orphaned_dir" {
+			k := prevW.Target + "\x00" + prevW.Path
+			if _, dup := seenOrphans[k]; !dup {
+				seenOrphans[k] = struct{}{}
+				merged = append(merged, prevW)
+			}
+			continue
+		}
+		if preserveSealedLeaf && prevW.Kind == "sealed_leaf_generations" {
+			merged = append(merged, prevW)
+		}
+	}
+	merged = append(merged, fresh...)
+	return merged
+}
+
 func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneReport, complete bool, seq uint64) {
 	if m == nil || rep == nil {
 		return
@@ -1726,12 +1770,7 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 			if key == "" {
 				continue
 			}
-			var dbWarnings []telemetry.StorageWarning
-			for _, w := range db.Warnings {
-				if w.Target != "process" {
-					dbWarnings = append(dbWarnings, w)
-				}
-			}
+			dbWarnings := mergeDBWatchdogWarnings(m.lastWatchdogWarningsByDB[key], db)
 			if len(dbWarnings) > 0 {
 				nextByDB[key] = dbWarnings
 			}
@@ -1749,19 +1788,7 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 			if !telemetry.HasCompactPlanError(db) && telemetry.HasDirScanError(db) {
 				continue
 			}
-			var nextWarnings []telemetry.StorageWarning
-			if telemetry.HasOrphanScanError(db) {
-				for _, prevW := range m.lastWatchdogWarningsByDB[key] {
-					if prevW.Kind == "orphaned_dir" {
-						nextWarnings = append(nextWarnings, prevW)
-					}
-				}
-			}
-			for _, w := range db.Warnings {
-				if w.Target != "process" {
-					nextWarnings = append(nextWarnings, w)
-				}
-			}
+			nextWarnings := mergeDBWatchdogWarnings(m.lastWatchdogWarningsByDB[key], db)
 			if len(nextWarnings) > 0 {
 				m.lastWatchdogWarningsByDB[key] = nextWarnings
 			} else {

@@ -628,16 +628,90 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		t.Fatalf("canceled fleet scan clobbered streaks: %+v", hAfterCancel.StorageWatchdog.StalePlanStreaks)
 	}
 
+	// 3b. Deduplicate orphan_dir warnings across repeated partial orphan_scan
+	//     timeouts and preserve sealed_leaf_generations when HasLeafVlogCount=false.
+	orphanPathB := filepath.Join(tmp, "unobserved-other.bak")
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:           "org/unobserved",
+		DatabaseID:       "repo:org/unobserved",
+		DBDir:            filepath.Join(tmp, "unobserved"),
+		TotalBytes:       100 << 20,
+		HasLeafVlogCount: true,
+		Warnings: []telemetry.StorageWarning{
+			{Target: "org/unobserved", Kind: "orphaned_dir", Severity: "warning", Path: secretBackupPath, Bytes: 4096},
+			{Target: "org/unobserved", Kind: "orphaned_dir", Severity: "warning", Path: orphanPathB, Bytes: 2048},
+		},
+	}}, false)
+	for i := 0; i < 2; i++ {
+		md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+			Target:     "org/unobserved",
+			DatabaseID: "repo:org/unobserved",
+			DBDir:      filepath.Join(tmp, "unobserved"),
+			TotalBytes: 100 << 20,
+			Errors:     []string{"orphan_scan: context deadline exceeded"},
+			Warnings: []telemetry.StorageWarning{
+				{Target: "org/unobserved", Kind: "orphaned_dir", Severity: "warning", Path: secretBackupPath, Bytes: 4096},
+			},
+		}}, false)
+	}
+	hDedup := fetchHealth()
+	orphanCount := 0
+	for _, w := range hDedup.StorageWatchdogWarnings {
+		if w.Target == "org/unobserved" && w.Kind == "orphaned_dir" {
+			orphanCount++
+		}
+	}
+	if orphanCount != 2 {
+		t.Fatalf("expected deduplicated orphan_dir count=2 across repeated orphan_scan timeouts, got %d (%+v)", orphanCount, hDedup.StorageWatchdogWarnings)
+	}
+
+	// Seed critical sealed_leaf_generations for traces-db, then skip leaf scan
+	// (HasLeafVlogCount=false): alert must remain visible until a fresh count confirms recovery.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:             "traces-db",
+		DatabaseID:         "aux:traces-db",
+		DBDir:              filepath.Join(tmp, "traces-db"),
+		TotalBytes:         tracesBytes,
+		HasLeafVlogCount:   true,
+		SealedLeafLogFiles: 85,
+		Warnings: []telemetry.StorageWarning{{
+			Target:   "traces-db",
+			Kind:     "sealed_leaf_generations",
+			Severity: "critical",
+			Count:    85,
+			Bytes:    90 << 30,
+		}},
+	}}, false)
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:           "traces-db",
+		DatabaseID:       "aux:traces-db",
+		DBDir:            filepath.Join(tmp, "traces-db"),
+		TotalBytes:       tracesBytes,
+		HasLeafVlogCount: false,
+		Errors:           []string{"compact_storage_plan: context deadline exceeded"},
+	}}, false)
+	hPreservedLeaf := fetchHealth()
+	var sawPreservedLeaf bool
+	for _, w := range hPreservedLeaf.StorageWatchdogWarnings {
+		if w.Target == "traces-db" && w.Kind == "sealed_leaf_generations" && w.Severity == "critical" && w.Count == 85 {
+			sawPreservedLeaf = true
+		}
+	}
+	if !sawPreservedLeaf {
+		t.Fatalf("expected sealed_leaf_generations alert preserved when HasLeafVlogCount=false, got %+v", hPreservedLeaf.StorageWatchdogWarnings)
+	}
+
 	// 4. Stale overlapping scan sequence (seqA < seqB) must NOT overwrite newer
 	//    clean scan results published under seqB.
 	seqA := md.BeginWatchdogScan()
 	seqB := md.BeginWatchdogScan()
 	md.RecordWatchdogObservationsWithSeq([]telemetry.DBStorageHygiene{{
-		Target:         "traces-db",
-		DatabaseID:     "aux:traces-db",
-		DBDir:          filepath.Join(tmp, "traces-db"),
-		TotalBytes:     tracesBytes,
-		HasCompactPlan: true,
+		Target:           "traces-db",
+		DatabaseID:       "aux:traces-db",
+		DBDir:            filepath.Join(tmp, "traces-db"),
+		TotalBytes:       tracesBytes,
+		HasCompactPlan:   true,
+		HasLeafVlogCount: true,
 	}}, true, seqB)
 	hClean := fetchHealth()
 	if len(hClean.StorageWatchdog.StalePlanStreaks) != 0 || hClean.StorageWatchdog.WarningCount != 0 {
