@@ -340,10 +340,6 @@ func indexGitHubItemsDetailed(ctx context.Context, st *store.Store, items []GitH
 			wantEmbedFP = cfg.Embedding.Fingerprint()
 		}
 		wantBotFP := cfg.BotConfigFingerprint()
-	wantEmbedFP := ""
-	if useEmbeddings {
-		wantEmbedFP = cfg.Embedding.Fingerprint()
-	}
 		labels := make([]string, 0, len(it.Labels))
 		for _, l := range it.Labels {
 			if trimmed := strings.ToLower(strings.TrimSpace(l)); trimmed != "" {
