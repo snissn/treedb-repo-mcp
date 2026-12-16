@@ -414,6 +414,19 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 	return lastErr
 }
 
+const watermarkProbeQuery = `
+query($owner: String!, $name: String!) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) {
+    issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { updatedAt }
+    }
+    pullRequests(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { updatedAt }
+    }
+  }
+}`
+
 const issuesPageQuery = `
 query($owner: String!, $name: String!, $cursor: String) {
   rateLimit { cost remaining }
@@ -710,6 +723,37 @@ type gqlCommentNode struct {
 	Author    *gqlAuthor `json:"author"`
 }
 
+func (c *GitHubClient) probeWatermarks(ctx context.Context, owner, name string, stats *GitHubSyncStats) (gqlWatermarkProbeResp, error) {
+	var resp gqlWatermarkProbeResp
+	if err := c.doGraphQL(withGitHubSyncTier(ctx, false), watermarkProbeQuery, map[string]any{
+		"owner": owner,
+		"name":  name,
+	}, func(data []byte) error {
+		return decodeGQLWatermarkProbe(data, &resp)
+	}, stats); err != nil {
+		return resp, fmt.Errorf("probe watermarks: %w", err)
+	}
+	stats.GraphQLCostTotal += resp.RateLimit.Cost
+	stats.RateRemaining = resp.RateLimit.Remaining
+	if resp.RateLimit.Cost > 0 || resp.RateLimit.Remaining > 0 {
+		c.observeRateRemaining(resp.RateLimit.Remaining)
+	}
+	return resp, nil
+}
+
+func shouldSkipFetchAfterProbe(since time.Time, hasNodes bool, nodesCount int, hasLatest bool, latestAt time.Time) bool {
+	if !hasNodes {
+		return false
+	}
+	if nodesCount == 0 {
+		return true
+	}
+	if since.IsZero() || !hasLatest {
+		return false
+	}
+	return latestAt.Before(since.Add(-time.Second))
+}
+
 // FetchUpdatedSince fetches all issues and PRs updated after sinceIssue / sincePR
 // (zero times fetch complete history). Results are delivered to onBatch as pages arrive.
 func (c *GitHubClient) FetchUpdatedSince(
@@ -725,11 +769,26 @@ func (c *GitHubClient) FetchUpdatedSince(
 		return stats, fmt.Errorf("invalid github repo %q (want owner/name)", repoSlug)
 	}
 
-	if err := c.fetchIssues(withGitHubSyncTier(ctx, sinceIssue.IsZero()), owner, name, sinceIssue, onBatch, &stats); err != nil {
-		return stats, err
+	skipIssues := false
+	skipPRs := false
+	if !sinceIssue.IsZero() || !sincePR.IsZero() {
+		probe, err := c.probeWatermarks(ctx, owner, name, &stats)
+		if err != nil {
+			return stats, err
+		}
+		skipIssues = shouldSkipFetchAfterProbe(sinceIssue, probe.HasIssues, probe.IssuesNodes, probe.HasLatestIssue, probe.LatestIssueAt)
+		skipPRs = shouldSkipFetchAfterProbe(sincePR, probe.HasPRs, probe.PRsNodes, probe.HasLatestPR, probe.LatestPRAt)
 	}
-	if err := c.fetchPRs(withGitHubSyncTier(ctx, sincePR.IsZero()), owner, name, sincePR, onBatch, &stats); err != nil {
-		return stats, err
+
+	if !skipIssues {
+		if err := c.fetchIssues(withGitHubSyncTier(ctx, sinceIssue.IsZero()), owner, name, sinceIssue, onBatch, &stats); err != nil {
+			return stats, err
+		}
+	}
+	if !skipPRs {
+		if err := c.fetchPRs(withGitHubSyncTier(ctx, sincePR.IsZero()), owner, name, sincePR, onBatch, &stats); err != nil {
+			return stats, err
+		}
 	}
 	return stats, nil
 }

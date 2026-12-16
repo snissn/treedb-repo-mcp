@@ -658,8 +658,8 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		}
 	}
 
-	sinceIssue := prev.LastIssueAt
-	sincePR := prev.LastPRAt
+	sinceIssue := effectiveIncrementalSince(prev.LastIssueAt, prev.SyncedAt)
+	sincePR := effectiveIncrementalSince(prev.LastPRAt, prev.SyncedAt)
 	oversizedTotal := 0
 	if fullReindexNeeded {
 		cached, cacheErr := LoadGitHubCache(cfg.GitHubCacheDir())
@@ -812,6 +812,22 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 		return stats, fmt.Errorf("save github sync state: %w", err)
 	}
 	return stats, nil
+}
+
+const githubWatermarkSettleMargin = 30 * time.Second
+
+func effectiveIncrementalSince(lastItemAt, lastSyncedAt time.Time) time.Time {
+	if lastItemAt.IsZero() {
+		return time.Time{}
+	}
+	if !lastSyncedAt.IsZero() && lastSyncedAt.Sub(lastItemAt) >= githubWatermarkSettleMargin {
+		// Once a sync has observed lastItemAt well after that 1-second timestamp
+		// closed, advance by +2s so FetchUpdatedSince's -1s tolerance yields an
+		// exact cutoff of lastItemAt + 1s (skipping unchanged repos via the
+		// 1-point probe while catching any update at the next GitHub timestamp).
+		return lastItemAt.Add(2 * time.Second)
+	}
+	return lastItemAt
 }
 
 func matchesGitHubRepoAlias(prevRepo string, aliases []string) bool {

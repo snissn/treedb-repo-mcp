@@ -341,6 +341,100 @@ func decodeGQLStringFieldConn(data []byte, fieldName string, out *gqlStringField
 	})
 }
 
+type gqlWatermarkProbeResp struct {
+	RateLimit      gqlRateLimit
+	HasIssues      bool
+	IssuesNodes    int
+	HasLatestIssue bool
+	LatestIssueAt  time.Time
+	HasPRs         bool
+	PRsNodes       int
+	HasLatestPR    bool
+	LatestPRAt     time.Time
+}
+
+func decodeGQLWatermarkConn(val []byte) (hasNodes bool, nodesCount int, hasLatest bool, latestAt time.Time, err error) {
+	err = jsoncodec.DecodeObject(val, func(k, v []byte, dt jsonparser.ValueType) error {
+		if string(k) != "nodes" {
+			return nil
+		}
+		if dt == jsonparser.Null {
+			return nil
+		}
+		if dt != jsonparser.Array {
+			return fmt.Errorf("expected watermark nodes array, got %s", dt)
+		}
+		hasNodes = true
+		return jsoncodec.DecodeArray(v, func(elem []byte, elemType jsonparser.ValueType) error {
+			if elemType == jsonparser.Null {
+				return nil
+			}
+			if elemType != jsonparser.Object {
+				return fmt.Errorf("expected watermark node object, got %s", elemType)
+			}
+			nodesCount++
+			return jsoncodec.DecodeObject(elem, func(nk, nv []byte, ndt jsonparser.ValueType) error {
+				if string(nk) != "updatedAt" {
+					return nil
+				}
+				ts, tErr := jsoncodec.DecodeTime(nv, ndt)
+				if tErr != nil {
+					return tErr
+				}
+				if !ts.IsZero() && (!hasLatest || ts.After(latestAt)) {
+					hasLatest = true
+					latestAt = ts
+				}
+				return nil
+			})
+		})
+	})
+	return hasNodes, nodesCount, hasLatest, latestAt, err
+}
+
+func decodeGQLWatermarkProbe(data []byte, out *gqlWatermarkProbeResp) error {
+	*out = gqlWatermarkProbeResp{}
+	return jsoncodec.DecodeObject(data, func(key, val []byte, dt jsonparser.ValueType) error {
+		switch string(key) {
+		case "rateLimit":
+			if dt == jsonparser.Object {
+				return decodeGQLRateLimit(val, &out.RateLimit)
+			}
+		case "repository":
+			if dt != jsonparser.Object {
+				return nil
+			}
+			return jsoncodec.DecodeObject(val, func(rk, rv []byte, rdt jsonparser.ValueType) error {
+				if rdt != jsonparser.Object {
+					return nil
+				}
+				switch string(rk) {
+				case "issues":
+					hasNodes, n, has, ts, err := decodeGQLWatermarkConn(rv)
+					if err != nil {
+						return err
+					}
+					out.HasIssues = hasNodes
+					out.IssuesNodes = n
+					out.HasLatestIssue = has
+					out.LatestIssueAt = ts
+				case "pullRequests":
+					hasNodes, n, has, ts, err := decodeGQLWatermarkConn(rv)
+					if err != nil {
+						return err
+					}
+					out.HasPRs = hasNodes
+					out.PRsNodes = n
+					out.HasLatestPR = has
+					out.LatestPRAt = ts
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+}
+
 type gqlIssueNode struct {
 	ID        string
 	Number    int

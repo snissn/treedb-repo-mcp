@@ -1,0 +1,537 @@
+package ingest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+func classifyGQLQuery(q string) string {
+	switch {
+	case strings.Contains(q, "issues(first: 1,") && strings.Contains(q, "pullRequests(first: 1,"):
+		return "probe"
+	case strings.Contains(q, "issues(first: 50,"):
+		return "issues"
+	case strings.Contains(q, "pullRequests(first: 30,"):
+		return "prs"
+	default:
+		return "other"
+	}
+}
+
+func TestGitHubClientFetchUpdatedSince_WatermarkProbeSkipsWhenUnchanged(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var probeHits, issuesHits, prsHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch classifyGQLQuery(req.Query) {
+		case "probe":
+			probeHits.Add(1)
+			_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4950},"repository":{"issues":{"nodes":[{"updatedAt":%q}]},"pullRequests":{"nodes":[{"updatedAt":%q}]}}}}`,
+				t0.Add(-10*time.Second).Format(time.RFC3339),
+				t0.Add(-15*time.Second).Format(time.RFC3339),
+			)
+		case "issues":
+			issuesHits.Add(1)
+			http.Error(w, "unexpected issuesPageQuery", http.StatusInternalServerError)
+		case "prs":
+			prsHits.Add(1)
+			http.Error(w, "unexpected prsPageQuery", http.StatusInternalServerError)
+		default:
+			http.Error(w, "unexpected query: "+req.Query, http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	client := &GitHubClient{
+		Endpoint:   srv.URL,
+		Token:      "test-token",
+		HTTPClient: srv.Client(),
+	}
+	var batchCalls atomic.Int32
+	stats, err := client.FetchUpdatedSince(context.Background(), "tree-db/treedb-repo-mcp", t0, t0, func(items []GitHubItem) error {
+		batchCalls.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("FetchUpdatedSince: %v", err)
+	}
+	if probeHits.Load() != 1 || issuesHits.Load() != 0 || prsHits.Load() != 0 {
+		t.Fatalf("hits probe=%d issues=%d prs=%d, want 1/0/0", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+	}
+	if batchCalls.Load() != 0 {
+		t.Fatalf("batchCalls=%d, want 0", batchCalls.Load())
+	}
+	if stats.GraphQLRequests != 1 || stats.GraphQLCostTotal != 1 || stats.RateRemaining != 4950 {
+		t.Fatalf("stats=%+v, want req=1 cost=1 rem=4950", stats)
+	}
+	client.rateMu.Lock()
+	observed, rem := client.rateObserved, client.rateRemaining
+	client.rateMu.Unlock()
+	if !observed || rem != 4950 {
+		t.Fatalf("observed=%v rem=%d, want true/4950", observed, rem)
+	}
+}
+
+func TestGitHubClientFetchUpdatedSince_WatermarkProbeSelectiveFetch(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("issues_only_updated", func(t *testing.T) {
+		var probeHits, issuesHits, prsHits atomic.Int32
+		newer := t0.Add(30 * time.Second)
+		older := t0.Add(-30 * time.Second)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch classifyGQLQuery(req.Query) {
+			case "probe":
+				probeHits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4900},"repository":{"issues":{"nodes":[{"updatedAt":%q}]},"pullRequests":{"nodes":[{"updatedAt":%q}]}}}}`,
+					newer.Format(time.RFC3339), older.Format(time.RFC3339))
+			case "issues":
+				issuesHits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4899},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"I_9","number":9,"title":"Updated issue","body":"body","state":"OPEN","url":"https://example/issues/9","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"alice"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`,
+					newer.Format(time.RFC3339), newer.Format(time.RFC3339))
+			case "prs":
+				prsHits.Add(1)
+				http.Error(w, "unexpected prsPageQuery", http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{Endpoint: srv.URL, Token: "tok", HTTPClient: srv.Client()}
+		var got []GitHubItem
+		stats, err := client.FetchUpdatedSince(context.Background(), "acme/repo", t0, t0, func(items []GitHubItem) error {
+			got = append(got, items...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("FetchUpdatedSince: %v", err)
+		}
+		if probeHits.Load() != 1 || issuesHits.Load() != 1 || prsHits.Load() != 0 {
+			t.Fatalf("hits probe=%d issues=%d prs=%d, want 1/1/0", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+		}
+		if len(got) != 1 || got[0].Kind != "issue" || got[0].Number != 9 {
+			t.Fatalf("got items=%+v, want single issue #9", got)
+		}
+		if stats.GraphQLRequests != 2 || stats.GraphQLCostTotal != 2 || stats.RateRemaining != 4899 || !stats.LatestIssueAt.Equal(newer) {
+			t.Fatalf("unexpected stats: %+v", stats)
+		}
+	})
+
+	t.Run("prs_only_updated", func(t *testing.T) {
+		var probeHits, issuesHits, prsHits atomic.Int32
+		newer := t0.Add(45 * time.Second)
+		older := t0.Add(-45 * time.Second)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch classifyGQLQuery(req.Query) {
+			case "probe":
+				probeHits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4800},"repository":{"issues":{"nodes":[{"updatedAt":%q}]},"pullRequests":{"nodes":[{"updatedAt":%q}]}}}}`,
+					older.Format(time.RFC3339), newer.Format(time.RFC3339))
+			case "issues":
+				issuesHits.Add(1)
+				http.Error(w, "unexpected issuesPageQuery", http.StatusInternalServerError)
+			case "prs":
+				prsHits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":2,"remaining":4798},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"PR_42","number":42,"title":"Updated PR","body":"body","state":"OPEN","url":"https://example/pull/42","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"bob"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"files":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`,
+					newer.Format(time.RFC3339), newer.Format(time.RFC3339))
+			}
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{Endpoint: srv.URL, Token: "tok", HTTPClient: srv.Client()}
+		var got []GitHubItem
+		stats, err := client.FetchUpdatedSince(context.Background(), "acme/repo", t0, t0, func(items []GitHubItem) error {
+			got = append(got, items...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("FetchUpdatedSince: %v", err)
+		}
+		if probeHits.Load() != 1 || issuesHits.Load() != 0 || prsHits.Load() != 1 {
+			t.Fatalf("hits probe=%d issues=%d prs=%d, want 1/0/1", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+		}
+		if len(got) != 1 || got[0].Kind != "pr" || got[0].Number != 42 {
+			t.Fatalf("got items=%+v, want single PR #42", got)
+		}
+		if stats.GraphQLRequests != 2 || stats.GraphQLCostTotal != 3 || stats.RateRemaining != 4798 || !stats.LatestPRAt.Equal(newer) {
+			t.Fatalf("unexpected stats: %+v", stats)
+		}
+	})
+}
+
+func TestGitHubClientFetchUpdatedSince_WatermarkProbeBoundaryTolerance(t *testing.T) {
+	since := time.Date(2026, 12, 16, 12, 0, 10, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		updatedAt time.Time
+		wantFetch bool
+	}{
+		{
+			name:      "within_minus_1s_tolerance_fetches",
+			updatedAt: since.Add(-500 * time.Millisecond),
+			wantFetch: true,
+		},
+		{
+			name:      "exact_minus_1s_boundary_fetches",
+			updatedAt: since.Add(-time.Second),
+			wantFetch: true,
+		},
+		{
+			name:      "strictly_before_minus_1s_skips",
+			updatedAt: since.Add(-time.Second - time.Millisecond),
+			wantFetch: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var probeHits, issuesHits, prsHits atomic.Int32
+			tsStr := tc.updatedAt.Format(time.RFC3339Nano)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req graphQLRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				w.Header().Set("Content-Type", "application/json")
+				switch classifyGQLQuery(req.Query) {
+				case "probe":
+					probeHits.Add(1)
+					_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4900},"repository":{"issues":{"nodes":[{"updatedAt":%q}]},"pullRequests":{"nodes":[{"updatedAt":%q}]}}}}`, tsStr, tsStr)
+				case "issues":
+					issuesHits.Add(1)
+					_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4899},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"I_1","number":1,"title":"Boundary","body":"","state":"OPEN","url":"https://example/issues/1","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"alice"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`, tsStr, tsStr)
+				case "prs":
+					prsHits.Add(1)
+					_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4898},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"PR_1","number":1,"title":"Boundary PR","body":"","state":"OPEN","url":"https://example/pull/1","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"alice"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"files":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`, tsStr, tsStr)
+				}
+			}))
+			defer srv.Close()
+
+			client := &GitHubClient{Endpoint: srv.URL, Token: "tok", HTTPClient: srv.Client()}
+			var fetched int
+			_, err := client.FetchUpdatedSince(context.Background(), "acme/repo", since, since, func(items []GitHubItem) error {
+				fetched += len(items)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("FetchUpdatedSince: %v", err)
+			}
+			wantPages := int32(0)
+			wantFetched := 0
+			if tc.wantFetch {
+				wantPages = 1
+				wantFetched = 2
+			}
+			if probeHits.Load() != 1 || issuesHits.Load() != wantPages || prsHits.Load() != wantPages || fetched != wantFetched {
+				t.Fatalf("probe=%d issues=%d prs=%d fetched=%d, want 1/%d/%d/%d",
+					probeHits.Load(), issuesHits.Load(), prsHits.Load(), fetched, wantPages, wantPages, wantFetched)
+			}
+		})
+	}
+}
+
+func TestGitHubClientFetchUpdatedSince_WatermarkProbeEmptyAndMixedAndCold(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("empty_repo_skips_both_pages", func(t *testing.T) {
+		var probeHits, issuesHits, prsHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch classifyGQLQuery(req.Query) {
+			case "probe":
+				probeHits.Add(1)
+				_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4999},"repository":{"issues":{"nodes":[]},"pullRequests":{"nodes":[]}}}}`)
+			case "issues":
+				issuesHits.Add(1)
+			case "prs":
+				prsHits.Add(1)
+			}
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{Endpoint: srv.URL, Token: "tok", HTTPClient: srv.Client()}
+		stats, err := client.FetchUpdatedSince(context.Background(), "acme/empty", t0, t0, nil)
+		if err != nil {
+			t.Fatalf("FetchUpdatedSince: %v", err)
+		}
+		if probeHits.Load() != 1 || issuesHits.Load() != 0 || prsHits.Load() != 0 || stats.GraphQLRequests != 1 {
+			t.Fatalf("probe=%d issues=%d prs=%d stats=%+v, want 1/0/0/req=1", probeHits.Load(), issuesHits.Load(), prsHits.Load(), stats)
+		}
+	})
+
+	t.Run("mixed_warm_issues_cold_prs", func(t *testing.T) {
+		var probeHits, issuesHits, prsHits atomic.Int32
+		older := t0.Add(-10 * time.Second)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch classifyGQLQuery(req.Query) {
+			case "probe":
+				probeHits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4990},"repository":{"issues":{"nodes":[{"updatedAt":%q}]},"pullRequests":{"nodes":[{"updatedAt":%q}]}}}}`,
+					older.Format(time.RFC3339), older.Format(time.RFC3339))
+			case "issues":
+				issuesHits.Add(1)
+				http.Error(w, "unexpected issuesPageQuery", http.StatusInternalServerError)
+			case "prs":
+				prsHits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4989},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+			}
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{Endpoint: srv.URL, Token: "tok", HTTPClient: srv.Client()}
+		// sinceIssue is warm (unchanged), sincePR is cold (zero): must skip issues and backfill PRs.
+		if _, err := client.FetchUpdatedSince(context.Background(), "acme/mixed", t0, time.Time{}, nil); err != nil {
+			t.Fatalf("FetchUpdatedSince: %v", err)
+		}
+		if probeHits.Load() != 1 || issuesHits.Load() != 0 || prsHits.Load() != 1 {
+			t.Fatalf("probe=%d issues=%d prs=%d, want 1/0/1", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+		}
+	})
+
+	t.Run("mixed_cold_empty_issues_warm_prs_skips_backfill", func(t *testing.T) {
+		var probeHits, issuesHits, prsHits atomic.Int32
+		older := t0.Add(-10 * time.Second)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch classifyGQLQuery(req.Query) {
+			case "probe":
+				probeHits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":1200},"repository":{"issues":{"nodes":[]},"pullRequests":{"nodes":[{"updatedAt":%q}]}}}}`,
+					older.Format(time.RFC3339))
+			case "issues":
+				issuesHits.Add(1)
+			case "prs":
+				prsHits.Add(1)
+			}
+		}))
+		defer srv.Close()
+
+		// Even at remaining=1200 (below 1500 backfill reserve, above 500 incremental reserve),
+		// a repo with 0 issues and warm unchanged PRs succeeds in 1 probe without hitting backfill reserve.
+		client := &GitHubClient{
+			Endpoint:               srv.URL,
+			Token:                  "tok",
+			HTTPClient:             srv.Client(),
+			BackfillRateReserve:    1500,
+			IncrementalRateReserve: 500,
+			rateObserved:           true,
+			rateRemaining:          1200,
+			rateResetAt:            time.Now().Add(30 * time.Minute),
+		}
+		if _, err := client.FetchUpdatedSince(context.Background(), "acme/prs-only", time.Time{}, t0, nil); err != nil {
+			t.Fatalf("FetchUpdatedSince: %v", err)
+		}
+		if probeHits.Load() != 1 || issuesHits.Load() != 0 || prsHits.Load() != 0 {
+			t.Fatalf("probe=%d issues=%d prs=%d, want 1/0/0", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+		}
+	})
+
+	t.Run("cold_backfill_skips_probe_and_honors_backfill_reserve", func(t *testing.T) {
+		var probeHits, issuesHits, prsHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			switch classifyGQLQuery(req.Query) {
+			case "probe":
+				probeHits.Add(1)
+				http.Error(w, "unexpected probe on cold backfill", http.StatusInternalServerError)
+			case "issues":
+				issuesHits.Add(1)
+				_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4999},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+			case "prs":
+				prsHits.Add(1)
+				_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4998},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+			}
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{Endpoint: srv.URL, Token: "tok", HTTPClient: srv.Client()}
+		if _, err := client.FetchUpdatedSince(context.Background(), "acme/cold", time.Time{}, time.Time{}, nil); err != nil {
+			t.Fatalf("cold FetchUpdatedSince: %v", err)
+		}
+		if probeHits.Load() != 0 || issuesHits.Load() != 1 || prsHits.Load() != 1 {
+			t.Fatalf("cold hits probe=%d issues=%d prs=%d, want 0/1/1", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+		}
+
+		// With remaining <= 1500, cold backfill must fail fast with 0 additional HTTP hits.
+		client.rateMu.Lock()
+		client.rateObserved = true
+		client.rateRemaining = 1200
+		client.rateResetAt = time.Now().Add(20 * time.Minute)
+		client.rateMu.Unlock()
+		_, err := client.FetchUpdatedSince(context.Background(), "acme/cold", time.Time{}, time.Time{}, nil)
+		if !errors.Is(err, ErrGitHubRateLimitReserve) {
+			t.Fatalf("cold backfill under reserve err=%v, want ErrGitHubRateLimitReserve", err)
+		}
+		if probeHits.Load() != 0 || issuesHits.Load() != 1 || prsHits.Load() != 1 {
+			t.Fatalf("cold reserve violated: probe=%d issues=%d prs=%d", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+		}
+	})
+}
+
+func TestGitHubClientFetchUpdatedSince_WatermarkProbeHonorsIncrementalRateReserve(t *testing.T) {
+	var hits atomic.Int32
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	resetAt := now.Add(25 * time.Minute)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Remaining", "400")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+		_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":400},"repository":{"issues":{"nodes":[]},"pullRequests":{"nodes":[]}}}}`)
+	}))
+	defer srv.Close()
+
+	client := &GitHubClient{
+		Endpoint:               srv.URL,
+		Token:                  "tok",
+		HTTPClient:             srv.Client(),
+		BackfillRateReserve:    1500,
+		IncrementalRateReserve: 500,
+		nowFn:                  func() time.Time { return now },
+	}
+	// First probe succeeds and observes remaining=400 (below incremental reserve 500).
+	if _, err := client.FetchUpdatedSince(context.Background(), "acme/repo", now, now, nil); err != nil {
+		t.Fatalf("first probe failed: %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits=%d, want 1", hits.Load())
+	}
+
+	// Second incremental poll must defer BEFORE issuing the probe itself (0 HTTP hits).
+	_, err := client.FetchUpdatedSince(context.Background(), "acme/repo", now, now, nil)
+	if !errors.Is(err, ErrGitHubRateLimitReserve) {
+		t.Fatalf("second probe err=%v, want ErrGitHubRateLimitReserve", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("probe violated incremental reserve: hits=%d, want 1", hits.Load())
+	}
+}
+
+func TestSyncGitHubWithOptions_SettledWatermarkUsesProbeFastPathAndCatchesNextSecond(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	cfg.GitHubRepo = "acme/probe-e2e"
+	cfg.DisableGitHub = false
+	cfg.DisableWatch = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	if err := st.PutSyncState("github", store.SyncStateRecord{
+		GitHubRepo:             "acme/probe-e2e",
+		IssuesCount:            1,
+		PRsCount:               1,
+		LastIssueAt:            t0,
+		LastPRAt:               t0,
+		SyncedAt:               t0.Add(time.Minute), // >= 30s settle margin
+		BotConfigFingerprint:   cfg.BotConfigFingerprint(),
+		ChunkConfigFingerprint: cfg.ChunkConfigFingerprint(),
+	}); err != nil {
+		t.Fatalf("PutSyncState: %v", err)
+	}
+
+	var issueUpdatedAt atomic.Int64
+	issueUpdatedAt.Store(t0.Unix())
+	var probeHits, issuesHits, prsHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		issTS := time.Unix(issueUpdatedAt.Load(), 0).UTC().Format(time.RFC3339)
+		prTS := t0.Format(time.RFC3339)
+		switch classifyGQLQuery(req.Query) {
+		case "probe":
+			probeHits.Add(1)
+			_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4990},"repository":{"issues":{"nodes":[{"updatedAt":%q}]},"pullRequests":{"nodes":[{"updatedAt":%q}]}}}}`, issTS, prTS)
+		case "issues":
+			issuesHits.Add(1)
+			_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4989},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"I_2","number":2,"title":"Next-second issue","body":"created at t0+1s","state":"OPEN","url":"https://example/issues/2","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"alice"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`, issTS, issTS)
+		case "prs":
+			prsHits.Add(1)
+			http.Error(w, "unexpected prsPageQuery", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	client := &GitHubClient{Endpoint: srv.URL, Token: "tok", HTTPClient: srv.Client()}
+
+	// 1. Unchanged settled poll: MUST issue ONLY the 1-point probe.
+	stats1, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil {
+		t.Fatalf("poll 1 failed: %v", err)
+	}
+	if probeHits.Load() != 1 || issuesHits.Load() != 0 || prsHits.Load() != 0 {
+		t.Fatalf("poll 1 hits probe=%d issues=%d prs=%d, want 1/0/0", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+	}
+	if stats1.GraphQLRequests != 1 || stats1.IssuesFetched != 0 || stats1.PRsFetched != 0 {
+		t.Fatalf("poll 1 stats=%+v, want req=1 issues=0 prs=0", stats1)
+	}
+
+	// 2. An issue updated at t0 + 1s (the very next GitHub timestamp) MUST be caught,
+	//    while PRs remain skipped via the probe.
+	nextSec := t0.Add(time.Second)
+	issueUpdatedAt.Store(nextSec.Unix())
+	stats2, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil {
+		t.Fatalf("poll 2 failed: %v", err)
+	}
+	if probeHits.Load() != 2 || issuesHits.Load() != 1 || prsHits.Load() != 0 {
+		t.Fatalf("poll 2 hits probe=%d issues=%d prs=%d, want 2/1/0", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+	}
+	if stats2.IssuesFetched != 1 || stats2.PRsFetched != 0 {
+		t.Fatalf("poll 2 stats=%+v, want issues=1 prs=0", stats2)
+	}
+	rec, ok, err := st.GetSyncState("github")
+	if err != nil || !ok {
+		t.Fatalf("GetSyncState: ok=%v err=%v", ok, err)
+	}
+	if !rec.LastIssueAt.Equal(nextSec) || !rec.LastPRAt.Equal(t0) {
+		t.Fatalf("watermarks issue=%v pr=%v, want %v / %v", rec.LastIssueAt, rec.LastPRAt, nextSec, t0)
+	}
+}
