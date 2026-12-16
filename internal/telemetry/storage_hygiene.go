@@ -1,8 +1,10 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"treedb.dev/collections"
@@ -46,7 +49,181 @@ const (
 	// 5-minute maintenance ticks while still alerting when compaction stalls.
 	StorageWarnTypedStorageLiveParts     = 6
 	StorageWarnTypedStorageMutationParts = 4
+
+	// StorageWarnVMACount and StorageWarnVMARatio alert when Linux
+	// /proc/self/maps VMA mappings approach vm.max_map_count.
+	StorageWarnVMACount = 15000
+	StorageWarnVMARatio = 0.50
+	// StorageCritVMACount and StorageCritVMARatio escalate to critical before
+	// hitting Linux's vm.max_map_count ceiling (commonly 65,530).
+	StorageCritVMACount = 35000
+	StorageCritVMARatio = 0.75
+
+	// StorageWarnOpenFDRatio and StorageCritOpenFDRatio alert when open file
+	// descriptors approach the process soft RLIMIT_NOFILE ceiling.
+	StorageWarnOpenFDRatio = 0.65
+	StorageCritOpenFDRatio = 0.85
+
+	// StorageWarnSealedLeafLogFiles and StorageCritSealedLeafLogFiles alert
+	// when leaf_vlog/*.log generations accumulate without compaction/GC.
+	StorageWarnSealedLeafLogFiles = 40
+	StorageCritSealedLeafLogFiles = 80
+
+	// StorageWarnConsecutivePlanErrors escalates to stale_compaction_plan_streak
+	// when CompactStoragePlan fails consecutively across watchdog scans.
+	StorageWarnConsecutivePlanErrors = 3
 )
+
+// ProcessResourceHealth captures process-level Linux /proc VMA and open FD
+// pressure metrics used by the storage hygiene self-check watchdog.
+type ProcessResourceHealth struct {
+	Supported      bool    `json:"supported"`
+	VMAMapCount    int     `json:"vma_map_count,omitempty"`
+	VMAMaxMapCount int     `json:"vma_max_map_count,omitempty"`
+	VMAMapRatio    float64 `json:"vma_map_ratio,omitempty"`
+	OpenFDCount    int     `json:"open_fd_count,omitempty"`
+	SoftFDLimit    uint64  `json:"soft_fd_limit,omitempty"`
+	OpenFDRatio    float64 `json:"open_fd_ratio,omitempty"`
+}
+
+var (
+	processLimitsMu     sync.RWMutex
+	processLimitsReader = ReadProcessResourceLimits
+)
+
+// CurrentProcessResourceLimits reads process VMA and open FD limits using the
+// configured process limits reader (defaults to ReadProcessResourceLimits).
+func CurrentProcessResourceLimits() ProcessResourceHealth {
+	processLimitsMu.RLock()
+	fn := processLimitsReader
+	processLimitsMu.RUnlock()
+	if fn == nil {
+		return ProcessResourceHealth{Supported: false}
+	}
+	return fn()
+}
+
+// SetProcessLimitsReader replaces the package-level process limits reader and
+// returns a restore function. Passing nil resets to ReadProcessResourceLimits.
+// Intended for deterministic tests that must not flake on host ulimit or VMA counts.
+func SetProcessLimitsReader(fn func() ProcessResourceHealth) func() {
+	processLimitsMu.Lock()
+	prev := processLimitsReader
+	if fn == nil {
+		processLimitsReader = ReadProcessResourceLimits
+	} else {
+		processLimitsReader = fn
+	}
+	processLimitsMu.Unlock()
+	return func() {
+		processLimitsMu.Lock()
+		processLimitsReader = prev
+		processLimitsMu.Unlock()
+	}
+}
+
+func roundRatio4(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	return math.Round(v*10000) / 10000
+}
+
+func countLinesFile(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	var buf [32 * 1024]byte
+	lines := 0
+	nonEmpty := false
+	var lastByte byte
+	for {
+		n, rErr := f.Read(buf[:])
+		if n > 0 {
+			chunk := buf[:n]
+			lines += bytes.Count(chunk, []byte{'\n'})
+			nonEmpty = true
+			lastByte = chunk[n-1]
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return lines, rErr
+		}
+	}
+	if nonEmpty && lastByte != '\n' {
+		lines++
+	}
+	return lines, nil
+}
+
+func parseProcMaxOpenFilesSoftLimit(data []byte) (uint64, bool) {
+	const prefix = "Max open files"
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return 0, false
+		}
+		if strings.EqualFold(fields[0], "unlimited") {
+			return 0, false
+		}
+		soft, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil || soft == 0 {
+			return 0, false
+		}
+		return soft, true
+	}
+	return 0, false
+}
+
+func readProcResourceLimits(mapsPath, maxMapCountPath, fdDirPath, limitsPath string) ProcessResourceHealth {
+	var h ProcessResourceHealth
+
+	if mapsPath != "" {
+		if count, err := countLinesFile(mapsPath); err == nil {
+			h.Supported = true
+			h.VMAMapCount = count
+		}
+	}
+	if maxMapCountPath != "" {
+		if raw, err := os.ReadFile(maxMapCountPath); err == nil {
+			if maxCount, parseErr := strconv.Atoi(strings.TrimSpace(string(raw))); parseErr == nil && maxCount > 0 {
+				h.VMAMaxMapCount = maxCount
+			}
+		}
+	}
+	if h.VMAMapCount > 0 && h.VMAMaxMapCount > 0 {
+		h.VMAMapRatio = roundRatio4(float64(h.VMAMapCount) / float64(h.VMAMaxMapCount))
+	}
+
+	if fdDirPath != "" {
+		if entries, err := os.ReadDir(fdDirPath); err == nil {
+			h.Supported = true
+			h.OpenFDCount = len(entries)
+		}
+	}
+	if limitsPath != "" {
+		if raw, err := os.ReadFile(limitsPath); err == nil {
+			if soft, ok := parseProcMaxOpenFilesSoftLimit(raw); ok {
+				h.SoftFDLimit = soft
+			}
+		}
+	}
+	if h.OpenFDCount > 0 && h.SoftFDLimit > 0 {
+		h.OpenFDRatio = roundRatio4(float64(h.OpenFDCount) / float64(h.SoftFDLimit))
+	}
+
+	return h
+}
 
 // OrphanedDirInfo describes an orphaned legacy or backup directory found under
 // a TreeDB root or db/treedb subdirectory.
@@ -61,7 +238,7 @@ type OrphanedDirInfo struct {
 // control-db or a mounted repository database.
 type StorageWarning struct {
 	Target     string  `json:"target"`
-	Kind       string  `json:"kind"` // orphaned_dir | column_asset_segments | column_asset_gc_reclaimable | compact_storage_debt
+	Kind       string  `json:"kind"` // orphaned_dir | column_asset_segments | column_asset_gc_reclaimable | compact_storage_debt | compact_plan_error | sealed_leaf_generations | stale_compaction_plan_streak | vma_map_pressure | open_fd_pressure
 	Severity   string  `json:"severity"`
 	Path       string  `json:"path,omitempty"`
 	Bytes      int64   `json:"bytes,omitempty"`
@@ -132,6 +309,8 @@ type DBStorageHygiene struct {
 	CompactReclaimableBytes      int64                                              `json:"compact_reclaimable_bytes"`
 	CompactBloatRatio            float64                                            `json:"compact_bloat_ratio,omitempty"`
 	LeafPackUnsupported          bool                                               `json:"leaf_pack_unsupported,omitempty"`
+	SealedLeafLogFiles           int                                                `json:"sealed_leaf_log_files,omitempty"`
+	ConsecutivePlanErrors        int                                                `json:"consecutive_plan_errors,omitempty"`
 	CompactDebt                  backenddb.CompactStorageDebt                       `json:"compact_debt"`
 	TypedStorageDebt             map[string]collections.TypedStorageCompactionStats `json:"typed_storage_debt,omitempty"`
 	BackgroundCompaction         *BackgroundCompactionStats                         `json:"background_compaction,omitempty"`
@@ -143,12 +322,13 @@ type DBStorageHygiene struct {
 // StorageHygieneReport aggregates storage hygiene across control-db and all
 // mounted repository databases.
 type StorageHygieneReport struct {
-	GeneratedAt        string             `json:"generated_at"`
-	TotalBytes         int64              `json:"total_bytes"`
-	TotalOrphanedBytes int64              `json:"total_orphaned_bytes"`
-	WarningCount       int                `json:"warning_count"`
-	Databases          []DBStorageHygiene `json:"databases"`
-	Warnings           []StorageWarning   `json:"warnings"`
+	GeneratedAt        string                 `json:"generated_at"`
+	TotalBytes         int64                  `json:"total_bytes"`
+	TotalOrphanedBytes int64                  `json:"total_orphaned_bytes"`
+	WarningCount       int                    `json:"warning_count"`
+	ProcessHealth      *ProcessResourceHealth `json:"process_health,omitempty"`
+	Databases          []DBStorageHygiene     `json:"databases"`
+	Warnings           []StorageWarning       `json:"warnings"`
 }
 
 func matchOrphanedDirName(name string) (string, bool) {
@@ -285,6 +465,49 @@ func pathWithinDir(path, dir string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
+func resolveLeafVlogDir(dbDir string) string {
+	cleanDir := filepath.Clean(strings.TrimSpace(dbDir))
+	if cleanDir == "" || cleanDir == "." {
+		return ""
+	}
+	var candidates []string
+	if store.IsLiveNestedMainDBLayout(cleanDir) {
+		candidates = []string{filepath.Join(cleanDir, "maindb", "leaf_vlog")}
+	} else {
+		candidates = []string{
+			filepath.Join(cleanDir, "leaf_vlog"),
+			filepath.Join(cleanDir, "treedb", "leaf_vlog"),
+		}
+	}
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			return cand
+		}
+	}
+	return filepath.Join(cleanDir, "leaf_vlog")
+}
+
+func countSealedLeafLogFiles(dbDir string) (int, string) {
+	leafDir := resolveLeafVlogDir(dbDir)
+	if leafDir == "" {
+		return 0, ""
+	}
+	entries, err := os.ReadDir(leafDir)
+	if err != nil {
+		return 0, leafDir
+	}
+	count := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(e.Name()), ".log") {
+			count++
+		}
+	}
+	return count, leafDir
+}
+
 func formatBytesMiB(n int64) string {
 	mib := float64(n) / (1024.0 * 1024.0)
 	if mib >= 10.0 {
@@ -322,6 +545,24 @@ func evaluateDBStorageWarnings(db *DBStorageHygiene) {
 			Bytes:    db.ColumnAssetsBytes,
 			Count:    db.ColumnAssetSegmentFiles,
 			Message:  fmt.Sprintf("%s: column_assets has %d segment files (> %d threshold, %s)", db.Target, db.ColumnAssetSegmentFiles, StorageWarnColumnAssetSegmentFiles, formatBytesMiB(db.ColumnAssetsBytes)),
+		})
+	}
+
+	if db.SealedLeafLogFiles >= StorageWarnSealedLeafLogFiles {
+		severity := "warning"
+		threshold := StorageWarnSealedLeafLogFiles
+		if db.SealedLeafLogFiles >= StorageCritSealedLeafLogFiles {
+			severity = "critical"
+			threshold = StorageCritSealedLeafLogFiles
+		}
+		db.Warnings = append(db.Warnings, StorageWarning{
+			Target:   db.Target,
+			Kind:     "sealed_leaf_generations",
+			Severity: severity,
+			Path:     resolveLeafVlogDir(db.DBDir),
+			Bytes:    db.LeafLogBytes,
+			Count:    db.SealedLeafLogFiles,
+			Message:  fmt.Sprintf("%s: leaf_vlog has %d .log generation files (>= %d %s threshold, %s)", db.Target, db.SealedLeafLogFiles, threshold, severity, formatBytesMiB(db.LeafLogBytes)),
 		})
 	}
 
@@ -472,6 +713,8 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 		}
 	}
 
+	sealedLeafLogs, _ := countSealedLeafLogFiles(dbDir)
+
 	out := DBStorageHygiene{
 		Target:                  "control-db",
 		RootDir:                 rootDir,
@@ -482,6 +725,7 @@ func (c *ControlStore) InspectStorageHygiene(ctx context.Context) DBStorageHygie
 		ValueLogBytes:           usage.ValueLogBytes,
 		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
+		SealedLeafLogFiles:      sealedLeafLogs,
 		OrphanedDirs:            orphans,
 	}
 	if orphErr != nil {
@@ -553,6 +797,15 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		}
 	}
 
+	var sealedLeafLogs int
+	if ctx.Err() == nil {
+		leafBase := strings.TrimSpace(snap.DBDir)
+		if leafBase == "" {
+			leafBase = strings.TrimSpace(snap.DataDir)
+		}
+		sealedLeafLogs, _ = countSealedLeafLogFiles(leafBase)
+	}
+
 	out := DBStorageHygiene{
 		Target:                       target,
 		RootDir:                      filepath.Clean(snap.DataDir),
@@ -569,6 +822,7 @@ func InspectStorageHygieneSnapshot(ctx context.Context, target string, snap stor
 		IncompleteColumnReachability: snap.IncompleteColumnReachability,
 		CompactReclaimableBytes:      snap.CompactReclaimableBytes,
 		LeafPackUnsupported:          snap.LeafPackUnsupported,
+		SealedLeafLogFiles:           sealedLeafLogs,
 		CompactDebt:                  snap.CompactDebt,
 		TypedStorageDebt:             snap.TypedStorageDebt,
 		BackgroundCompaction:         ParseBackgroundCompactionStats(snap.BGCompactStats),
@@ -620,6 +874,7 @@ func InspectDirStorageHygieneContext(ctx context.Context, target, rootDir, dbDir
 			totalBytes += o.SizeBytes
 		}
 	}
+	sealedLeafLogs, _ := countSealedLeafLogFiles(dbDir)
 	out := DBStorageHygiene{
 		Target:                  target,
 		RootDir:                 filepath.Clean(rootDir),
@@ -630,6 +885,7 @@ func InspectDirStorageHygieneContext(ctx context.Context, target, rootDir, dbDir
 		ValueLogBytes:           usage.ValueLogBytes,
 		ColumnAssetsBytes:       usage.ColumnAssetsBytes,
 		ColumnAssetSegmentFiles: usage.ColumnAssetSegmentFiles,
+		SealedLeafLogFiles:      sealedLeafLogs,
 		OrphanedDirs:            orphans,
 	}
 	if orphErr != nil {
@@ -671,4 +927,193 @@ func AggregateStorageHygiene(dbs ...DBStorageHygiene) *StorageHygieneReport {
 	}
 	rep.WarningCount = len(rep.Warnings)
 	return rep
+}
+
+// EvaluateProcessResourceWarnings evaluates Linux VMA and open FD resource
+// pressure thresholds against h and returns any actionable StorageWarnings.
+func EvaluateProcessResourceWarnings(h ProcessResourceHealth, observedAt string) []StorageWarning {
+	if !h.Supported {
+		return nil
+	}
+	obs := strings.TrimSpace(observedAt)
+	if obs == "" {
+		obs = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	var warnings []StorageWarning
+
+	vmaRatio := h.VMAMapRatio
+	if h.VMAMapCount > 0 && h.VMAMaxMapCount > 0 {
+		vmaRatio = float64(h.VMAMapCount) / float64(h.VMAMaxMapCount)
+	}
+	var vmaSeverity string
+	switch {
+	case h.VMAMapCount >= StorageCritVMACount || vmaRatio >= StorageCritVMARatio:
+		vmaSeverity = "critical"
+	case h.VMAMapCount >= StorageWarnVMACount || vmaRatio >= StorageWarnVMARatio:
+		vmaSeverity = "warning"
+	}
+	if vmaSeverity != "" {
+		msg := fmt.Sprintf("process: /proc/self/maps has %d VMAs (%.1f%% of vm.max_map_count=%d)", h.VMAMapCount, vmaRatio*100, h.VMAMaxMapCount)
+		if h.VMAMaxMapCount <= 0 {
+			msg = fmt.Sprintf("process: /proc/self/maps has %d VMAs (ratio=%.2f)", h.VMAMapCount, vmaRatio)
+		}
+		warnings = append(warnings, StorageWarning{
+			Target:     "process",
+			Kind:       "vma_map_pressure",
+			Severity:   vmaSeverity,
+			Path:       "/proc/self/maps",
+			Count:      h.VMAMapCount,
+			Ratio:      roundRatio4(vmaRatio),
+			ObservedAt: obs,
+			Message:    msg,
+		})
+	}
+
+	fdRatio := h.OpenFDRatio
+	if h.OpenFDCount > 0 && h.SoftFDLimit > 0 {
+		fdRatio = float64(h.OpenFDCount) / float64(h.SoftFDLimit)
+	}
+	var fdSeverity string
+	switch {
+	case fdRatio >= StorageCritOpenFDRatio:
+		fdSeverity = "critical"
+	case fdRatio >= StorageWarnOpenFDRatio:
+		fdSeverity = "warning"
+	}
+	if fdSeverity != "" {
+		msg := fmt.Sprintf("process: /proc/self/fd has %d open FDs (%.1f%% of soft RLIMIT_NOFILE=%d)", h.OpenFDCount, fdRatio*100, h.SoftFDLimit)
+		if h.SoftFDLimit == 0 {
+			msg = fmt.Sprintf("process: /proc/self/fd open FD ratio=%.2f (count=%d)", fdRatio, h.OpenFDCount)
+		}
+		warnings = append(warnings, StorageWarning{
+			Target:     "process",
+			Kind:       "open_fd_pressure",
+			Severity:   fdSeverity,
+			Path:       "/proc/self/fd",
+			Count:      h.OpenFDCount,
+			Ratio:      roundRatio4(fdRatio),
+			ObservedAt: obs,
+			Message:    msg,
+		})
+	}
+
+	return warnings
+}
+
+// ApplyProcessResourceHealth attaches health to report and updates process-level
+// VMA/FD pressure warnings idempotently.
+func ApplyProcessResourceHealth(report *StorageHygieneReport, health ProcessResourceHealth, observedAt string) {
+	if report == nil {
+		return
+	}
+	hCopy := health
+	report.ProcessHealth = &hCopy
+
+	filtered := report.Warnings[:0]
+	for _, w := range report.Warnings {
+		if w.Target == "process" && (w.Kind == "vma_map_pressure" || w.Kind == "open_fd_pressure") {
+			continue
+		}
+		filtered = append(filtered, w)
+	}
+	report.Warnings = filtered
+
+	obs := strings.TrimSpace(observedAt)
+	if obs == "" {
+		obs = report.GeneratedAt
+	}
+	if obs == "" {
+		obs = time.Now().UTC().Format(time.RFC3339)
+	}
+	if procWarnings := EvaluateProcessResourceWarnings(hCopy, obs); len(procWarnings) > 0 {
+		report.Warnings = append(report.Warnings, procWarnings...)
+	}
+	report.WarningCount = len(report.Warnings)
+}
+
+// HasCompactPlanError reports whether db recorded a CompactStoragePlan failure
+// during its hygiene inspection.
+func HasCompactPlanError(db DBStorageHygiene) bool {
+	for _, errMsg := range db.Errors {
+		if strings.HasPrefix(errMsg, "compact_storage_plan:") {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateConsecutivePlanErrorStreaks computes updated per-target consecutive
+// compact_storage_plan error counts from the latest fleet hygiene scan.
+// Targets completing a clean plan reset to 0; removed targets are pruned.
+func UpdateConsecutivePlanErrorStreaks(prev map[string]int, dbs []DBStorageHygiene) map[string]int {
+	next := make(map[string]int, len(dbs))
+	for _, db := range dbs {
+		if db.Target == "" {
+			continue
+		}
+		if HasCompactPlanError(db) {
+			next[db.Target] = prev[db.Target] + 1
+		}
+	}
+	return next
+}
+
+// ApplyConsecutivePlanErrorWarnings records per-DB ConsecutivePlanErrors from
+// streaks and emits stale_compaction_plan_streak warnings when any target reaches
+// StorageWarnConsecutivePlanErrors. It is idempotent if called repeatedly.
+func ApplyConsecutivePlanErrorWarnings(report *StorageHygieneReport, streaks map[string]int, observedAt string) {
+	if report == nil {
+		return
+	}
+	obs := strings.TrimSpace(observedAt)
+	if obs == "" {
+		obs = report.GeneratedAt
+	}
+	if obs == "" {
+		obs = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	filtered := report.Warnings[:0]
+	for _, w := range report.Warnings {
+		if w.Kind == "stale_compaction_plan_streak" {
+			continue
+		}
+		filtered = append(filtered, w)
+	}
+	report.Warnings = filtered
+
+	for i := range report.Databases {
+		db := &report.Databases[i]
+		dbFiltered := db.Warnings[:0]
+		for _, w := range db.Warnings {
+			if w.Kind == "stale_compaction_plan_streak" {
+				continue
+			}
+			dbFiltered = append(dbFiltered, w)
+		}
+		db.Warnings = dbFiltered
+
+		streak := streaks[db.Target]
+		db.ConsecutivePlanErrors = streak
+		if streak >= StorageWarnConsecutivePlanErrors {
+			severity := "warning"
+			if streak >= StorageWarnConsecutivePlanErrors*2 {
+				severity = "critical"
+			}
+			w := StorageWarning{
+				Target:     db.Target,
+				Kind:       "stale_compaction_plan_streak",
+				Severity:   severity,
+				Path:       db.DBDir,
+				Bytes:      db.TotalBytes,
+				Count:      streak,
+				ObservedAt: obs,
+				Message:    fmt.Sprintf("%s: CompactStoragePlan failed %d consecutive times (>= %d threshold, on-disk=%s)", db.Target, streak, StorageWarnConsecutivePlanErrors, formatBytesMiB(db.TotalBytes)),
+			}
+			db.Warnings = append(db.Warnings, w)
+			report.Warnings = append(report.Warnings, w)
+		}
+	}
+	report.WarningCount = len(report.Warnings)
 }

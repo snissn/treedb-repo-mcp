@@ -1,0 +1,398 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedb "treedb.dev"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/config"
+	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
+	"github.com/tree-db/treedb-repo-mcp/internal/traces"
+)
+
+func TestEncryptedParity_DBCompactHygieneAndTraceStoreReopen(t *testing.T) {
+	ctx := context.Background()
+
+	type parityCase struct {
+		name      string
+		encrypted bool
+		useEnv    bool
+	}
+	cases := []parityCase{
+		{name: "plaintext", encrypted: false},
+		{name: "encrypted_key_file", encrypted: true, useEnv: false},
+		{name: "encrypted_key_env", encrypted: true, useEnv: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			tracesDir := filepath.Join(tmp, "traces-db")
+
+			var (
+				keyRing      treedb.EncryptionKeyRing
+				compactFlags []string
+				wrongKeyFile string
+			)
+
+			if tc.encrypted {
+				rawKey := bytes.Repeat([]byte{0x5A}, 32)
+				wrongKey := bytes.Repeat([]byte{0xA5}, 32)
+				wrongKeyFile = filepath.Join(tmp, "wrong.key")
+				if err := os.WriteFile(wrongKeyFile, wrongKey, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				if tc.useEnv {
+					const envName = "TEST_PARITY_TIER3_KEY"
+					t.Setenv(envName, hex.EncodeToString(rawKey))
+					var err error
+					keyRing, err = resolveEncryptionKeyRing(true, "", envName)
+					if err != nil {
+						t.Fatalf("resolveEncryptionKeyRing(env): %v", err)
+					}
+					compactFlags = []string{"--encrypt-at-rest", "--encrypt-key-env", envName}
+				} else {
+					keyPath := filepath.Join(tmp, "tier3.key")
+					if err := os.WriteFile(keyPath, rawKey, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					keyRing, err = resolveEncryptionKeyRing(true, keyPath, "")
+					if err != nil {
+						t.Fatalf("resolveEncryptionKeyRing(file): %v", err)
+					}
+					compactFlags = []string{"--encrypt-at-rest", "--encrypt-key-file", keyPath}
+				}
+			} else {
+				// Decoy inherited env vars must never break plaintext `db compact`.
+				t.Setenv("TREEDB_ENCRYPT_AT_REST", "1")
+				t.Setenv("TREEDB_ENCRYPT_KEY_FILE", filepath.Join(tmp, "nonexistent.key"))
+				t.Setenv("TREEDB_ENCRYPT_KEY_ENV", "NONEXISTENT_KEY_ENV")
+			}
+
+			ts, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
+				EncryptionKeyRing: keyRing,
+				EnableBM25:        false,
+			})
+			if err != nil {
+				t.Fatalf("OpenTraceStore: %v", err)
+			}
+
+			baseNs := time.Now().UTC().UnixNano()
+			const numSpans = 32
+			wantSpans := make([]traces.SpanRecord, 0, numSpans)
+			for i := 0; i < numSpans; i++ {
+				wantSpans = append(wantSpans, traces.SpanRecord{
+					TraceID:    fmt.Sprintf("parity-trace-%02d", i/4),
+					SpanID:     fmt.Sprintf("parity-span-%04d", i),
+					AgentID:    "parity-agent-" + tc.name,
+					StartNs:    baseNs + int64(i)*int64(time.Millisecond),
+					InputText:  fmt.Sprintf("input-%04d %s", i, strings.Repeat("alpha-beta-gamma ", 24)),
+					OutputText: fmt.Sprintf("output-%04d %s", i, strings.Repeat("delta-epsilon-zeta ", 24)),
+				})
+			}
+			if _, err := ts.WriteSpans(ctx, wantSpans); err != nil {
+				_ = ts.Close()
+				t.Fatalf("WriteSpans: %v", err)
+			}
+
+			// 1. InspectStorageHygieneSnapshot parity before offline compaction.
+			snap := ts.InspectStorageHygiene(ctx)
+			hygiene := telemetry.InspectStorageHygieneSnapshot(ctx, "traces-db", snap)
+			if hygiene.TotalBytes <= 0 {
+				_ = ts.Close()
+				t.Fatalf("expected positive TotalBytes from InspectStorageHygieneSnapshot, got %+v", hygiene)
+			}
+			if len(hygiene.Errors) != 0 {
+				_ = ts.Close()
+				t.Fatalf("unexpected hygiene errors: %+v", hygiene.Errors)
+			}
+			if hygiene.BackgroundCompaction == nil || !hygiene.BackgroundCompaction.Enabled {
+				_ = ts.Close()
+				t.Fatalf("expected BackgroundCompaction.Enabled=true, got %+v", hygiene.BackgroundCompaction)
+			}
+
+			// 2. Online TraceStore CompactIfNeeded succeeds in both plaintext & encrypted modes.
+			if _, err := ts.CompactIfNeeded(ctx); err != nil {
+				_ = ts.Close()
+				t.Fatalf("CompactIfNeeded: %v", err)
+			}
+			if err := ts.Close(); err != nil {
+				t.Fatalf("Close before offline db compact: %v", err)
+			}
+
+			// 3. Offline `db compact` (compact-storage mode) succeeds with mode flags.
+			var out, errBuf bytes.Buffer
+			args := append([]string{"--db", tracesDir, "--json"}, compactFlags...)
+			if err := execDBCompact(args, &out, &errBuf); err != nil {
+				t.Fatalf("execDBCompact (%s): %v (stderr=%s)", tc.name, err, errBuf.String())
+			}
+			var sum dbCompactSummary
+			if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
+				t.Fatalf("unmarshal compact summary: %v (raw=%s)", err, out.String())
+			}
+			if sum.Mode != "compact-storage" {
+				t.Fatalf("compact mode=%q, want compact-storage", sum.Mode)
+			}
+			if actualAfter := dirSizeBytes(tracesDir); sum.After.TotalBytes <= 0 || sum.After.TotalBytes != actualAfter {
+				t.Fatalf("after.total_bytes=%d, want actual=%d", sum.After.TotalBytes, actualAfter)
+			}
+
+			// 4. Offline `db compact --maintain` parity.
+			out.Reset()
+			errBuf.Reset()
+			maintArgs := append([]string{"--db", tracesDir, "--maintain", "--json"}, compactFlags...)
+			if err := execDBCompact(maintArgs, &out, &errBuf); err != nil {
+				t.Fatalf("execDBCompact --maintain (%s): %v (stderr=%s)", tc.name, err, errBuf.String())
+			}
+			var maintSum dbCompactSummary
+			if err := json.Unmarshal(out.Bytes(), &maintSum); err != nil {
+				t.Fatalf("unmarshal maintain summary: %v (raw=%s)", err, out.String())
+			}
+			if maintSum.Mode != "maintain" {
+				t.Fatalf("maintain mode=%q, want maintain", maintSum.Mode)
+			}
+
+			// 5. Encrypted DBs must fail closed on missing or wrong key.
+			if tc.encrypted {
+				out.Reset()
+				errBuf.Reset()
+				if err := execDBCompact([]string{"--db", tracesDir, "--json"}, &out, &errBuf); err == nil {
+					t.Fatalf("expected encrypted db compact without --encrypt-at-rest to fail closed")
+				}
+				out.Reset()
+				errBuf.Reset()
+				if err := execDBCompact([]string{"--db", tracesDir, "--encrypt-at-rest", "--encrypt-key-file", wrongKeyFile, "--json"}, &out, &errBuf); err == nil {
+					t.Fatalf("expected encrypted db compact with wrong key to fail closed")
+				}
+			}
+
+			// 6. Reopen TraceStore and verify full span integrity + post-compact hygiene.
+			reopened, err := traces.OpenTraceStore(tracesDir, traces.TraceStoreOptions{
+				EncryptionKeyRing: keyRing,
+				EnableBM25:        false,
+			})
+			if err != nil {
+				t.Fatalf("reopen TraceStore after compaction: %v", err)
+			}
+			defer reopened.Close()
+
+			listed, err := reopened.ListTraces(ctx, traces.ListTracesQuery{Limit: 100})
+			if err != nil {
+				t.Fatalf("ListTraces after reopen: %v", err)
+			}
+			if listed.TotalTraces != numSpans/4 {
+				t.Fatalf("TotalTraces=%d, want %d", listed.TotalTraces, numSpans/4)
+			}
+			for _, want := range wantSpans {
+				got, found, gErr := reopened.GetSpan(ctx, want.TraceID, want.SpanID)
+				if gErr != nil || !found {
+					t.Fatalf("GetSpan(%s, %s) found=%v err=%v", want.TraceID, want.SpanID, found, gErr)
+				}
+				if got.AgentID != want.AgentID || got.InputText != want.InputText || got.OutputText != want.OutputText {
+					t.Fatalf("span mismatch after compact+reopen for %s/%s: got=%+v want=%+v", want.TraceID, want.SpanID, got, want)
+				}
+			}
+
+			afterHygiene := telemetry.InspectStorageHygieneSnapshot(ctx, "traces-db", reopened.InspectStorageHygiene(ctx))
+			if afterHygiene.TotalBytes <= 0 || len(afterHygiene.Errors) != 0 {
+				t.Fatalf("unexpected post-reopen hygiene: %+v", afterHygiene)
+			}
+		})
+	}
+}
+
+func TestEncryptedParity_MultiDaemonHealthWatchdogNonBlocking(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo-alpha")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package alpha\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	keyPath := filepath.Join(tmp, "traces.key")
+	if err := os.WriteFile(keyPath, bytes.Repeat([]byte{0x33}, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyRing, err := resolveEncryptionKeyRing(true, keyPath, "")
+	if err != nil {
+		t.Fatalf("resolveEncryptionKeyRing: %v", err)
+	}
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "org/alpha",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		HTTPAddr:     "127.0.0.1:0",
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/alpha",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "alpha-db"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, _, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var currentHealth atomic.Pointer[telemetry.ProcessResourceHealth]
+	currentHealth.Store(&telemetry.ProcessResourceHealth{
+		Supported:      true,
+		VMAMapCount:    512,
+		VMAMaxMapCount: 65530,
+		VMAMapRatio:    0.0078,
+		OpenFDCount:    64,
+		SoftFDLimit:    4096,
+		OpenFDRatio:    0.0156,
+	})
+	restoreLimits := telemetry.SetProcessLimitsReader(func() telemetry.ProcessResourceHealth {
+		return *currentHealth.Load()
+	})
+	defer restoreLimits()
+
+	md, err := daemon.NewMultiWithRegistryOTLP(regPath, reg, resolved, "", httpAddr, daemon.Options{}, daemon.OTLPConfig{
+		Enabled:                 true,
+		Explicit:                true,
+		TracesEncryptionKeyRing: keyRing,
+	})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistryOTLP: %v", err)
+	}
+	defer md.Close()
+
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	readyCh := make(chan struct{})
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- md.ServeWithReady(serveCtx, http.NotFoundHandler(), func() {
+			close(readyCh)
+		})
+	}()
+	defer func() {
+		cancelServe()
+		select {
+		case <-serveErrCh:
+		case <-time.After(5 * time.Second):
+		}
+	}()
+
+	select {
+	case <-readyCh:
+	case err := <-serveErrCh:
+		t.Fatalf("ServeWithReady failed early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for MultiDaemon HTTP listener")
+	}
+
+	addr := md.BoundHTTPAddr()
+	if addr == "" {
+		t.Fatalf("expected non-empty BoundHTTPAddr")
+	}
+
+	type healthResp struct {
+		OK                      bool                            `json:"ok"`
+		ProcessHealth           telemetry.ProcessResourceHealth `json:"process_health"`
+		StorageWatchdog         daemon.StorageWatchdogSummary   `json:"storage_watchdog"`
+		StorageWatchdogWarnings []telemetry.StorageWarning      `json:"storage_watchdog_warnings"`
+	}
+	fetchHealth := func() healthResp {
+		t.Helper()
+		resp, err := http.Get("http://" + addr + "/health")
+		if err != nil {
+			t.Fatalf("GET /health: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /health status=%d, want 200", resp.StatusCode)
+		}
+		var out healthResp
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode /health: %v", err)
+		}
+		return out
+	}
+
+	// 1. Before any fleet hygiene scan, /health is non-blocking (last_scan_at == "")
+	//    and reports clean process health.
+	h1 := fetchHealth()
+	if !h1.OK || !h1.ProcessHealth.Supported || h1.ProcessHealth.VMAMapCount != 512 {
+		t.Fatalf("unexpected initial /health: %+v", h1)
+	}
+	if h1.StorageWatchdog.LastScanAt != "" {
+		t.Fatalf("expected /health not to trigger synchronous hygiene scan, got last_scan_at=%q", h1.StorageWatchdog.LastScanAt)
+	}
+	if h1.StorageWatchdog.WarningCount != 0 || len(h1.StorageWatchdogWarnings) != 0 {
+		t.Fatalf("expected 0 warnings on healthy process, got %+v", h1)
+	}
+
+	// 2. Raise process VMA (critical) & FD (warning) pressure: /health surfaces
+	//    them immediately without running CompactStoragePlan.
+	currentHealth.Store(&telemetry.ProcessResourceHealth{
+		Supported:      true,
+		VMAMapCount:    40000,
+		VMAMaxMapCount: 65530,
+		VMAMapRatio:    0.6104,
+		OpenFDCount:    700,
+		SoftFDLimit:    1000,
+		OpenFDRatio:    0.70,
+	})
+	h2 := fetchHealth()
+	if h2.StorageWatchdog.LastScanAt != "" {
+		t.Fatalf("expected /health to remain strictly non-blocking (no sync scan), got last_scan_at=%q", h2.StorageWatchdog.LastScanAt)
+	}
+	if h2.StorageWatchdog.WarningCount != 2 || h2.StorageWatchdog.CriticalCount != 1 {
+		t.Fatalf("expected 2 warnings (1 critical) on /health, got %+v", h2.StorageWatchdog)
+	}
+	if len(h2.StorageWatchdogWarnings) != 2 {
+		t.Fatalf("expected 2 storage_watchdog_warnings on /health, got %+v", h2.StorageWatchdogWarnings)
+	}
+
+	// 3. Explicit CollectFleetStorageHygiene scans encrypted traces-db + fleet,
+	//    attaches ProcessHealth, and populates cached watchdog summary for /health.
+	rep, err := md.CollectFleetStorageHygiene(context.Background())
+	if err != nil {
+		t.Fatalf("CollectFleetStorageHygiene: %v", err)
+	}
+	if rep.ProcessHealth == nil || rep.ProcessHealth.VMAMapCount != 40000 {
+		t.Fatalf("expected ProcessHealth populated on StorageHygieneReport, got %+v", rep.ProcessHealth)
+	}
+	var sawTracesDB bool
+	for _, db := range rep.Databases {
+		if db.Target == "traces-db" {
+			sawTracesDB = true
+			if len(db.Errors) != 0 {
+				t.Fatalf("unexpected errors scanning encrypted traces-db: %+v", db.Errors)
+			}
+		}
+	}
+	if !sawTracesDB {
+		t.Fatalf("expected traces-db in fleet storage hygiene report: %+v", rep.Databases)
+	}
+
+	h3 := fetchHealth()
+	if h3.StorageWatchdog.LastScanAt == "" {
+		t.Fatalf("expected cached last_scan_at populated after CollectFleetStorageHygiene")
+	}
+}

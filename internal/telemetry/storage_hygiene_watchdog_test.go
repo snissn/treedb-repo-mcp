@@ -1,0 +1,485 @@
+package telemetry
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/store"
+)
+
+func TestProcessLimits_ReadProcFilesAndParsing(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Synthetic /proc files including a >64 KiB line and no trailing newline.
+	mapsPath := filepath.Join(tmp, "maps")
+	longLine := "7f0000000000-7f0000001000 r-xp 00000000 08:01 1234 " + strings.Repeat("a", 70*1024)
+	mapsContent := "00400000-00401000 r--p 00000000 08:01 1 /bin/app\n" +
+		longLine + "\n" +
+		"7fff00000000-7fff00021000 rw-p 00000000 00:00 0 [stack]"
+	if err := os.WriteFile(mapsPath, []byte(mapsContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	maxMapPath := filepath.Join(tmp, "max_map_count")
+	if err := os.WriteFile(maxMapPath, []byte("65530\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fdDir := filepath.Join(tmp, "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := os.WriteFile(filepath.Join(fdDir, fmt.Sprintf("%d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	limitsPath := filepath.Join(tmp, "limits")
+	limitsContent := strings.Join([]string{
+		"Limit                     Soft Limit           Hard Limit           Units     ",
+		"Max cpu time              unlimited            unlimited            seconds   ",
+		"Max open files            1024                 4096                 files     ",
+		"Max locked memory         65536                65536                bytes     ",
+	}, "\n") + "\n"
+	if err := os.WriteFile(limitsPath, []byte(limitsContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := readProcResourceLimits(mapsPath, maxMapPath, fdDir, limitsPath)
+	if !got.Supported {
+		t.Fatalf("expected Supported=true, got %+v", got)
+	}
+	if got.VMAMapCount != 3 || got.VMAMaxMapCount != 65530 {
+		t.Fatalf("unexpected VMA counts: %+v", got)
+	}
+	if got.OpenFDCount != 12 || got.SoftFDLimit != 1024 {
+		t.Fatalf("unexpected FD counts: %+v", got)
+	}
+	wantFDRatio := roundRatio4(12.0 / 1024.0)
+	if got.OpenFDRatio != wantFDRatio {
+		t.Fatalf("OpenFDRatio = %v, want %v", got.OpenFDRatio, wantFDRatio)
+	}
+
+	// 2. Unlimited Max open files should leave SoftFDLimit=0 and OpenFDRatio=0.
+	unlimitedPath := filepath.Join(tmp, "limits_unlimited")
+	if err := os.WriteFile(unlimitedPath, []byte("Max open files            unlimited            unlimited            files\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotUnlimited := readProcResourceLimits(mapsPath, maxMapPath, fdDir, unlimitedPath)
+	if !gotUnlimited.Supported || gotUnlimited.SoftFDLimit != 0 || gotUnlimited.OpenFDRatio != 0 {
+		t.Fatalf("unexpected unlimited limits result: %+v", gotUnlimited)
+	}
+
+	// 3. Unreadable/missing paths degrade cleanly to Supported=false.
+	missing := readProcResourceLimits(
+		filepath.Join(tmp, "missing-maps"),
+		filepath.Join(tmp, "missing-max"),
+		filepath.Join(tmp, "missing-fd"),
+		filepath.Join(tmp, "missing-limits"),
+	)
+	if missing.Supported || missing.VMAMapCount != 0 || missing.OpenFDCount != 0 {
+		t.Fatalf("expected Supported=false for missing /proc files, got %+v", missing)
+	}
+
+	// 4. Injectable package-level process limits reader hook & restore.
+	injected := ProcessResourceHealth{
+		Supported:      true,
+		VMAMapCount:    1234,
+		VMAMaxMapCount: 65530,
+		VMAMapRatio:    roundRatio4(1234.0 / 65530.0),
+		OpenFDCount:    42,
+		SoftFDLimit:    4096,
+		OpenFDRatio:    roundRatio4(42.0 / 4096.0),
+	}
+	restore := SetProcessLimitsReader(func() ProcessResourceHealth { return injected })
+	defer restore()
+	if cur := CurrentProcessResourceLimits(); cur != injected {
+		t.Fatalf("CurrentProcessResourceLimits() = %+v, want %+v", cur, injected)
+	}
+	restore()
+}
+
+func TestWatchdog_VMAMapAndOpenFDPressureThresholds(t *testing.T) {
+	const obs = "2026-12-16T03:00:00Z"
+
+	tests := []struct {
+		name     string
+		health   ProcessResourceHealth
+		wantKind map[string]string // kind -> severity
+	}{
+		{
+			name: "unsupported_emits_nothing",
+			health: ProcessResourceHealth{
+				Supported:      false,
+				VMAMapCount:    60000,
+				VMAMaxMapCount: 65530,
+				OpenFDCount:    950,
+				SoftFDLimit:    1000,
+			},
+			wantKind: map[string]string{},
+		},
+		{
+			name: "healthy_below_thresholds",
+			health: ProcessResourceHealth{
+				Supported:      true,
+				VMAMapCount:    5000,
+				VMAMaxMapCount: 65530,
+				OpenFDCount:    200,
+				SoftFDLimit:    1024,
+			},
+			wantKind: map[string]string{},
+		},
+		{
+			name: "vma_warning_by_count",
+			health: ProcessResourceHealth{
+				Supported:      true,
+				VMAMapCount:    StorageWarnVMACount,
+				VMAMaxMapCount: 100000,
+			},
+			wantKind: map[string]string{"vma_map_pressure": "warning"},
+		},
+		{
+			name: "vma_warning_by_ratio",
+			health: ProcessResourceHealth{
+				Supported:      true,
+				VMAMapCount:    10000,
+				VMAMaxMapCount: 20000,
+			},
+			wantKind: map[string]string{"vma_map_pressure": "warning"},
+		},
+		{
+			name: "vma_critical_by_count",
+			health: ProcessResourceHealth{
+				Supported:      true,
+				VMAMapCount:    StorageCritVMACount,
+				VMAMaxMapCount: 100000,
+			},
+			wantKind: map[string]string{"vma_map_pressure": "critical"},
+		},
+		{
+			name: "vma_critical_by_ratio",
+			health: ProcessResourceHealth{
+				Supported:      true,
+				VMAMapCount:    15000,
+				VMAMaxMapCount: 20000,
+			},
+			wantKind: map[string]string{"vma_map_pressure": "critical"},
+		},
+		{
+			name: "open_fd_warning",
+			health: ProcessResourceHealth{
+				Supported:   true,
+				OpenFDCount: 650,
+				SoftFDLimit: 1000,
+			},
+			wantKind: map[string]string{"open_fd_pressure": "warning"},
+		},
+		{
+			name: "open_fd_critical",
+			health: ProcessResourceHealth{
+				Supported:   true,
+				OpenFDCount: 850,
+				SoftFDLimit: 1000,
+			},
+			wantKind: map[string]string{"open_fd_pressure": "critical"},
+		},
+		{
+			name: "both_vma_and_fd_critical",
+			health: ProcessResourceHealth{
+				Supported:      true,
+				VMAMapCount:    50000,
+				VMAMaxMapCount: 65530,
+				OpenFDCount:    900,
+				SoftFDLimit:    1000,
+			},
+			wantKind: map[string]string{
+				"vma_map_pressure": "critical",
+				"open_fd_pressure": "critical",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateProcessResourceWarnings(tc.health, obs)
+			if len(got) != len(tc.wantKind) {
+				t.Fatalf("got %d warnings (%+v), want %d (%+v)", len(got), got, len(tc.wantKind), tc.wantKind)
+			}
+			for _, w := range got {
+				wantSev, ok := tc.wantKind[w.Kind]
+				if !ok {
+					t.Fatalf("unexpected warning kind %q: %+v", w.Kind, w)
+				}
+				if w.Severity != wantSev {
+					t.Fatalf("warning %q severity=%q, want %q", w.Kind, w.Severity, wantSev)
+				}
+				if w.Target != "process" || w.ObservedAt != obs {
+					t.Fatalf("unexpected warning metadata: %+v", w)
+				}
+			}
+		})
+	}
+
+	// Verify ApplyProcessResourceHealth attaches ProcessHealth and is idempotent.
+	rep := AggregateStorageHygiene(DBStorageHygiene{
+		Target:     "traces-db",
+		DBDir:      "/tmp/traces-db",
+		TotalBytes: 10 << 20,
+	})
+	crit := ProcessResourceHealth{
+		Supported:      true,
+		VMAMapCount:    40000,
+		VMAMaxMapCount: 65530,
+		OpenFDCount:    900,
+		SoftFDLimit:    1000,
+	}
+	ApplyProcessResourceHealth(rep, crit, obs)
+	ApplyProcessResourceHealth(rep, crit, obs)
+	if rep.ProcessHealth == nil || rep.ProcessHealth.VMAMapCount != 40000 {
+		t.Fatalf("expected ProcessHealth attached, got %+v", rep.ProcessHealth)
+	}
+	if rep.WarningCount != 2 || len(rep.Warnings) != 2 {
+		t.Fatalf("expected exactly 2 process warnings after idempotent apply, got count=%d warnings=%+v", rep.WarningCount, rep.Warnings)
+	}
+}
+
+func TestStorageHygiene_SealedLeafLogFilesAndThresholds(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Flat layout: 39 .log files + non-log noise -> below threshold.
+	flatRoot := filepath.Join(tmp, "flat-db")
+	flatLeafDir := filepath.Join(flatRoot, "leaf_vlog")
+	if err := os.MkdirAll(flatLeafDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(flatRoot, "index.db"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(flatLeafDir, "manifest.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(flatLeafDir, "nested.log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < StorageWarnSealedLeafLogFiles-1; i++ {
+		name := filepath.Join(flatLeafDir, fmt.Sprintf("value-l0-%06d.log", i))
+		if err := os.WriteFile(name, make([]byte, 1024), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	below := InspectDirStorageHygiene("traces-db", flatRoot, flatRoot)
+	if below.SealedLeafLogFiles != StorageWarnSealedLeafLogFiles-1 {
+		t.Fatalf("SealedLeafLogFiles = %d, want %d", below.SealedLeafLogFiles, StorageWarnSealedLeafLogFiles-1)
+	}
+	for _, w := range below.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			t.Fatalf("unexpected sealed_leaf_generations warning below threshold: %+v", w)
+		}
+	}
+
+	// 2. Add 1 more file -> reaches StorageWarnSealedLeafLogFiles (40) -> warning.
+	if err := os.WriteFile(filepath.Join(flatLeafDir, "value-l0-000039.log"), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	warnRep := InspectDirStorageHygiene("traces-db", flatRoot, flatRoot)
+	if warnRep.SealedLeafLogFiles != StorageWarnSealedLeafLogFiles {
+		t.Fatalf("SealedLeafLogFiles = %d, want %d", warnRep.SealedLeafLogFiles, StorageWarnSealedLeafLogFiles)
+	}
+	var gotWarn bool
+	for _, w := range warnRep.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			gotWarn = true
+			if w.Severity != "warning" || w.Count != StorageWarnSealedLeafLogFiles || w.Path != flatLeafDir {
+				t.Fatalf("unexpected sealed_leaf_generations warning: %+v", w)
+			}
+		}
+	}
+	if !gotWarn {
+		t.Fatalf("expected sealed_leaf_generations warning at %d files, got %+v", StorageWarnSealedLeafLogFiles, warnRep.Warnings)
+	}
+
+	// 3. Add up to StorageCritSealedLeafLogFiles (80) -> critical.
+	for i := StorageWarnSealedLeafLogFiles; i < StorageCritSealedLeafLogFiles; i++ {
+		name := filepath.Join(flatLeafDir, fmt.Sprintf("value-l0-%06d.log", i))
+		if err := os.WriteFile(name, make([]byte, 1024), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	critRep := InspectDirStorageHygiene("traces-db", flatRoot, flatRoot)
+	if critRep.SealedLeafLogFiles != StorageCritSealedLeafLogFiles {
+		t.Fatalf("SealedLeafLogFiles = %d, want %d", critRep.SealedLeafLogFiles, StorageCritSealedLeafLogFiles)
+	}
+	var gotCrit bool
+	for _, w := range critRep.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			gotCrit = true
+			if w.Severity != "critical" || w.Count != StorageCritSealedLeafLogFiles {
+				t.Fatalf("unexpected sealed_leaf_generations critical warning: %+v", w)
+			}
+		}
+	}
+	if !gotCrit {
+		t.Fatalf("expected critical sealed_leaf_generations warning at %d files, got %+v", StorageCritSealedLeafLogFiles, critRep.Warnings)
+	}
+
+	// 4. Nested treedb/leaf_vlog layout detected when dbDir points at store parent dir.
+	nestedRoot := filepath.Join(tmp, "repo-parent")
+	nestedLeafDir := filepath.Join(nestedRoot, "treedb", "leaf_vlog")
+	if err := os.MkdirAll(nestedLeafDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < StorageWarnSealedLeafLogFiles; i++ {
+		name := filepath.Join(nestedLeafDir, fmt.Sprintf("leaf-%04d.log", i))
+		if err := os.WriteFile(name, make([]byte, 512), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapRep := InspectStorageHygieneSnapshot(context.Background(), "org/nested", store.StorageHygieneSnapshot{
+		DataDir:      nestedRoot,
+		DBDir:        nestedRoot,
+		TotalBytes:   int64(StorageWarnSealedLeafLogFiles * 512),
+		LeafLogBytes: int64(StorageWarnSealedLeafLogFiles * 512),
+	})
+	if snapRep.SealedLeafLogFiles != StorageWarnSealedLeafLogFiles {
+		t.Fatalf("nested treedb/leaf_vlog SealedLeafLogFiles = %d, want %d", snapRep.SealedLeafLogFiles, StorageWarnSealedLeafLogFiles)
+	}
+	var gotNestedWarn bool
+	for _, w := range snapRep.Warnings {
+		if w.Kind == "sealed_leaf_generations" && w.Severity == "warning" && w.Path == nestedLeafDir {
+			gotNestedWarn = true
+		}
+	}
+	if !gotNestedWarn {
+		t.Fatalf("expected sealed_leaf_generations warning for nested treedb/leaf_vlog, got %+v", snapRep.Warnings)
+	}
+}
+
+func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *testing.T) {
+	tmp := t.TempDir()
+	tracesDir := filepath.Join(tmp, "traces-db")
+	leafDir := filepath.Join(tracesDir, "leaf_vlog")
+	if err := os.MkdirAll(leafDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 45; i++ {
+		if err := os.WriteFile(filepath.Join(leafDir, fmt.Sprintf("leaf-%04d.log", i)), make([]byte, 256), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const preservedBytes int64 = 250 << 30
+	failingSnap := store.StorageHygieneSnapshot{
+		DataDir:          tracesDir,
+		DBDir:            tracesDir,
+		TotalBytes:       preservedBytes,
+		IndexDBBytes:     150 << 30,
+		LeafLogBytes:     98 << 30,
+		ValueLogBytes:    2 << 30,
+		CompactPlanError: context.DeadlineExceeded.Error(),
+	}
+	cleanCtrl := DBStorageHygiene{
+		Target:     "control-db",
+		DBDir:      filepath.Join(tmp, "control-db"),
+		TotalBytes: 8 << 20,
+	}
+
+	var streaks map[string]int
+	const obs = "2026-12-16T03:05:00Z"
+
+	// Cycles 1..2: streak increments, TotalBytes preserved (non-zeroed), no stale_compaction_plan_streak yet.
+	for cycle := 1; cycle < StorageWarnConsecutivePlanErrors; cycle++ {
+		tracesDB := InspectStorageHygieneSnapshot(context.Background(), "traces-db", failingSnap)
+		if tracesDB.TotalBytes != preservedBytes {
+			t.Fatalf("cycle %d: expected TotalBytes=%d preserved on plan timeout, got %d", cycle, preservedBytes, tracesDB.TotalBytes)
+		}
+		if tracesDB.SealedLeafLogFiles != 45 {
+			t.Fatalf("cycle %d: SealedLeafLogFiles=%d, want 45", cycle, tracesDB.SealedLeafLogFiles)
+		}
+		rep := AggregateStorageHygiene(cleanCtrl, tracesDB)
+		streaks = UpdateConsecutivePlanErrorStreaks(streaks, rep.Databases)
+		ApplyConsecutivePlanErrorWarnings(rep, streaks, obs)
+
+		if streaks["traces-db"] != cycle {
+			t.Fatalf("cycle %d: streak=%d, want %d", cycle, streaks["traces-db"], cycle)
+		}
+		for _, w := range rep.Warnings {
+			if w.Kind == "stale_compaction_plan_streak" {
+				t.Fatalf("cycle %d: unexpected stale_compaction_plan_streak before threshold: %+v", cycle, w)
+			}
+		}
+	}
+
+	// Cycle 3: reaches threshold -> emits stale_compaction_plan_streak warning.
+	tracesDB3 := InspectStorageHygieneSnapshot(context.Background(), "traces-db", failingSnap)
+	rep3 := AggregateStorageHygiene(cleanCtrl, tracesDB3)
+	streaks = UpdateConsecutivePlanErrorStreaks(streaks, rep3.Databases)
+	ApplyConsecutivePlanErrorWarnings(rep3, streaks, obs)
+	// Verify idempotency when applied twice.
+	ApplyConsecutivePlanErrorWarnings(rep3, streaks, obs)
+
+	if streaks["traces-db"] != StorageWarnConsecutivePlanErrors {
+		t.Fatalf("cycle 3: streak=%d, want %d", streaks["traces-db"], StorageWarnConsecutivePlanErrors)
+	}
+	var streakWarnings []StorageWarning
+	for _, w := range rep3.Warnings {
+		if w.Kind == "stale_compaction_plan_streak" {
+			streakWarnings = append(streakWarnings, w)
+		}
+	}
+	if len(streakWarnings) != 1 {
+		t.Fatalf("expected exactly 1 stale_compaction_plan_streak warning, got %+v", streakWarnings)
+	}
+	if streakWarnings[0].Severity != "warning" || streakWarnings[0].Count != StorageWarnConsecutivePlanErrors || streakWarnings[0].Bytes != preservedBytes {
+		t.Fatalf("unexpected stale_compaction_plan_streak warning: %+v", streakWarnings[0])
+	}
+	if rep3.WarningCount != len(rep3.Warnings) {
+		t.Fatalf("WarningCount=%d != len(Warnings)=%d", rep3.WarningCount, len(rep3.Warnings))
+	}
+
+	// Escalate to 2x threshold -> critical.
+	for cycle := StorageWarnConsecutivePlanErrors + 1; cycle <= StorageWarnConsecutivePlanErrors*2; cycle++ {
+		db := InspectStorageHygieneSnapshot(context.Background(), "traces-db", failingSnap)
+		rep := AggregateStorageHygiene(cleanCtrl, db)
+		streaks = UpdateConsecutivePlanErrorStreaks(streaks, rep.Databases)
+		ApplyConsecutivePlanErrorWarnings(rep, streaks, obs)
+		if cycle == StorageWarnConsecutivePlanErrors*2 {
+			var foundCrit bool
+			for _, w := range rep.Warnings {
+				if w.Kind == "stale_compaction_plan_streak" && w.Severity == "critical" && w.Count == cycle {
+					foundCrit = true
+				}
+			}
+			if !foundCrit {
+				t.Fatalf("expected critical stale_compaction_plan_streak at streak=%d, got %+v", cycle, rep.Warnings)
+			}
+		}
+	}
+
+	// Clean plan resets streak to 0 and clears stale_compaction_plan_streak.
+	recoveredSnap := failingSnap
+	recoveredSnap.CompactPlanError = ""
+	recoveredDB := InspectStorageHygieneSnapshot(context.Background(), "traces-db", recoveredSnap)
+	repRecovered := AggregateStorageHygiene(cleanCtrl, recoveredDB)
+	streaks = UpdateConsecutivePlanErrorStreaks(streaks, repRecovered.Databases)
+	ApplyConsecutivePlanErrorWarnings(repRecovered, streaks, obs)
+
+	if streaks["traces-db"] != 0 {
+		t.Fatalf("expected streak reset to 0 after clean plan, got %d", streaks["traces-db"])
+	}
+	for _, db := range repRecovered.Databases {
+		if db.Target == "traces-db" && db.ConsecutivePlanErrors != 0 {
+			t.Fatalf("expected DB ConsecutivePlanErrors=0 after recovery, got %d", db.ConsecutivePlanErrors)
+		}
+	}
+	for _, w := range repRecovered.Warnings {
+		if w.Kind == "stale_compaction_plan_streak" {
+			t.Fatalf("expected stale_compaction_plan_streak cleared after recovery, got %+v", w)
+		}
+	}
+}

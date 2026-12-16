@@ -522,6 +522,12 @@ type MultiDaemon struct {
 	storageTrendMu   sync.Mutex
 	lastStorageTrend time.Time
 
+	watchdogMu           sync.RWMutex
+	planErrorStreaks     map[string]int
+	lastWatchdogReportAt string
+	lastWatchdogWarnings []telemetry.StorageWarning
+	processLimitsFn      func() telemetry.ProcessResourceHealth // optional test hook; defaults to telemetry.CurrentProcessResourceLimits
+
 	statusCache          atomic.Pointer[multiStatusCacheEntry]
 	statusRefreshRunning atomic.Bool
 	statusCacheGen       atomic.Uint64
@@ -1574,6 +1580,112 @@ const (
 	storageTrendMaxSamples     = 720
 )
 
+// StorageWatchdogSummary is a lightweight, non-blocking snapshot of the latest
+// cached storage hygiene watchdog state merged with live process VMA/FD checks.
+type StorageWatchdogSummary struct {
+	LastScanAt       string                     `json:"last_scan_at,omitempty"`
+	WarningCount     int                        `json:"warning_count"`
+	CriticalCount    int                        `json:"critical_count"`
+	Warnings         []telemetry.StorageWarning `json:"warnings"`
+	StalePlanStreaks map[string]int             `json:"stale_plan_streaks,omitempty"`
+}
+
+func (m *MultiDaemon) currentProcessResourceLimits() telemetry.ProcessResourceHealth {
+	if m == nil {
+		return telemetry.CurrentProcessResourceLimits()
+	}
+	m.watchdogMu.RLock()
+	fn := m.processLimitsFn
+	m.watchdogMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return telemetry.CurrentProcessResourceLimits()
+}
+
+func (m *MultiDaemon) applyWatchdogToHygieneReport(rep *telemetry.StorageHygieneReport) {
+	if m == nil || rep == nil {
+		return
+	}
+	procHealth := m.currentProcessResourceLimits()
+
+	m.watchdogMu.Lock()
+	nextStreaks := telemetry.UpdateConsecutivePlanErrorStreaks(m.planErrorStreaks, rep.Databases)
+	m.planErrorStreaks = nextStreaks
+	streaksCopy := make(map[string]int, len(nextStreaks))
+	for k, v := range nextStreaks {
+		streaksCopy[k] = v
+	}
+	telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
+
+	cachedWarnings := make([]telemetry.StorageWarning, 0, len(rep.Warnings))
+	for _, w := range rep.Warnings {
+		if w.Target != "process" {
+			cachedWarnings = append(cachedWarnings, w)
+		}
+	}
+	m.lastWatchdogReportAt = rep.GeneratedAt
+	m.lastWatchdogWarnings = cachedWarnings
+	m.watchdogMu.Unlock()
+
+	telemetry.ApplyProcessResourceHealth(rep, procHealth, rep.GeneratedAt)
+
+	for _, w := range rep.Warnings {
+		if w.Severity == "critical" ||
+			w.Kind == "vma_map_pressure" ||
+			w.Kind == "open_fd_pressure" ||
+			w.Kind == "sealed_leaf_generations" ||
+			w.Kind == "stale_compaction_plan_streak" {
+			m.logf("[storage-watchdog] severity=%s kind=%s target=%s %s", w.Severity, w.Kind, w.Target, w.Message)
+		}
+	}
+}
+
+// CachedStorageWatchdogSummary returns a strictly non-blocking summary of the
+// last cached fleet storage hygiene scan combined with live process resource
+// warnings derived from procHealth. It never scans disk or invokes CompactStoragePlan.
+func (m *MultiDaemon) CachedStorageWatchdogSummary(procHealth telemetry.ProcessResourceHealth) StorageWatchdogSummary {
+	out := StorageWatchdogSummary{
+		Warnings: make([]telemetry.StorageWarning, 0),
+	}
+	if m != nil {
+		m.watchdogMu.RLock()
+		out.LastScanAt = m.lastWatchdogReportAt
+		if len(m.lastWatchdogWarnings) > 0 {
+			out.Warnings = append(out.Warnings, m.lastWatchdogWarnings...)
+		}
+		if len(m.planErrorStreaks) > 0 {
+			out.StalePlanStreaks = make(map[string]int, len(m.planErrorStreaks))
+			for k, v := range m.planErrorStreaks {
+				if v > 0 {
+					out.StalePlanStreaks[k] = v
+				}
+			}
+			if len(out.StalePlanStreaks) == 0 {
+				out.StalePlanStreaks = nil
+			}
+		}
+		m.watchdogMu.RUnlock()
+	}
+	if procWarnings := telemetry.EvaluateProcessResourceWarnings(procHealth, time.Now().UTC().Format(time.RFC3339)); len(procWarnings) > 0 {
+		out.Warnings = append(out.Warnings, procWarnings...)
+	}
+	out.WarningCount = len(out.Warnings)
+	for _, w := range out.Warnings {
+		if w.Severity == "critical" {
+			out.CriticalCount++
+		}
+	}
+	return out
+}
+
+// CollectFleetStorageHygiene inspects all fleet databases, updates consecutive
+// compaction plan error streaks, caches the watchdog summary for /health, and
+// attaches process resource health telemetry.
+func (m *MultiDaemon) CollectFleetStorageHygiene(ctx context.Context) (*telemetry.StorageHygieneReport, error) {
+	return m.collectFleetStorageHygiene(ctx)
+}
+
 func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetry.StorageHygieneReport, error) {
 	if m == nil {
 		return telemetry.AggregateStorageHygiene(), nil
@@ -1653,7 +1765,9 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			}
 		}
 	}
-	return telemetry.AggregateStorageHygiene(dbs...), nil
+	rep := telemetry.AggregateStorageHygiene(dbs...)
+	m.applyWatchdogToHygieneReport(rep)
+	return rep, nil
 }
 
 // sampleStorageTrendIfDue records at most one fleet storage hygiene trend sample
@@ -2846,13 +2960,18 @@ func (m *MultiDaemon) ServeWithReady(ctx context.Context, mcpHandler http.Handle
 		} else {
 			st = m.MultiStatusCached(5 * time.Second)
 		}
+		procHealth := m.currentProcessResourceLimits()
+		watchdog := m.CachedStorageWatchdogSummary(procHealth)
 		w.Header().Set("Content-Type", "application/json")
 		_ = jsoncodec.NewEncoder(w).Encode(map[string]any{
-			"ok":             st.OverallHealth != "error",
-			"multi_repo":     true,
-			"repo_count":     st.RepoCount,
-			"overall_health": st.OverallHealth,
-			"summaries":      st.Summaries,
+			"ok":                        st.OverallHealth != "error",
+			"multi_repo":                true,
+			"repo_count":                st.RepoCount,
+			"overall_health":            st.OverallHealth,
+			"summaries":                 st.Summaries,
+			"process_health":            procHealth,
+			"storage_watchdog":          watchdog,
+			"storage_watchdog_warnings": watchdog.Warnings,
 		})
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
