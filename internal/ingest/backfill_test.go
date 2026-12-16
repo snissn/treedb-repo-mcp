@@ -172,15 +172,14 @@ func TestLegacyV1FingerprintMetadataUpgradeZeroReindex(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			var req struct {
-				Input []string `json:"input"`
-			}
-			if err := jsoncodec.Unmarshal(body, &req); err != nil {
+			reqMap, err := jsoncodec.DecodeMap(body)
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			data := make([]map[string]any, len(req.Input))
-			for i := range req.Input {
+			inputs, _ := reqMap["input"].([]any)
+			data := make([]map[string]any, len(inputs))
+			for i := range inputs {
 				data[i] = map[string]any{"index": i, "embedding": []float32{0.5, 0.5, 0.5, 0.5}}
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -235,13 +234,13 @@ func TestLegacyV1FingerprintMetadataUpgradeZeroReindex(t *testing.T) {
 		_ = st.Close()
 		t.Fatalf("GetJSON(main.go): %v", err)
 	}
-	var fm ingest.RepoFileMeta
-	if err := jsoncodec.Unmarshal(rawMeta, &fm); err != nil {
+	metaMap, err := jsoncodec.DecodeMap(rawMeta)
+	if err != nil {
 		_ = st.Close()
-		t.Fatalf("Unmarshal(RepoFileMeta): %v", err)
+		t.Fatalf("DecodeMap(RepoFileMeta): %v", err)
 	}
-	fm.EmbedFingerprint = legacyV1
-	downgradedRaw, err := jsoncodec.Marshal(fm)
+	metaMap["embed_fingerprint"] = legacyV1
+	downgradedRaw, err := jsoncodec.Marshal(metaMap)
 	if err != nil {
 		_ = st.Close()
 		t.Fatalf("Marshal(downgraded RepoFileMeta): %v", err)
@@ -272,14 +271,14 @@ func TestLegacyV1FingerprintMetadataUpgradeZeroReindex(t *testing.T) {
 		_ = st.Close()
 		t.Fatalf("GetJSON(main.go after upgrade): %v", err)
 	}
-	var fmAfter ingest.RepoFileMeta
-	if err := jsoncodec.Unmarshal(rawMetaAfter, &fmAfter); err != nil {
+	metaAfter, err := jsoncodec.DecodeMap(rawMetaAfter)
+	if err != nil {
 		_ = st.Close()
-		t.Fatalf("Unmarshal(fmAfter): %v", err)
+		t.Fatalf("DecodeMap(metaAfter): %v", err)
 	}
-	if fmAfter.EmbedFingerprint != cfg.Embedding.Fingerprint() {
+	if gotFP, _ := metaAfter["embed_fingerprint"].(string); gotFP != cfg.Embedding.Fingerprint() {
 		_ = st.Close()
-		t.Fatalf("expected repo_files_meta upgraded to v2 %q, got %q", cfg.Embedding.Fingerprint(), fmAfter.EmbedFingerprint)
+		t.Fatalf("expected repo_files_meta upgraded to v2 %q, got %q", cfg.Embedding.Fingerprint(), gotFP)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close after upgrade: %v", err)
