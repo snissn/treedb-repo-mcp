@@ -483,3 +483,50 @@ func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *test
 		}
 	}
 }
+
+func TestWatchdog_PartialScanStreaksPreserveUnobservedTargets(t *testing.T) {
+	prev := map[string]int{
+		"traces-db":      1,
+		"org/unobserved": 2,
+		"org/aborted":    2,
+		"org/recovered":  1,
+	}
+
+	observed := []DBStorageHygiene{
+		{
+			Target:     "traces-db",
+			TotalBytes: 200 << 30,
+			Errors:     []string{"compact_storage_plan: context deadline exceeded"},
+		},
+		{
+			Target:     "org/recovered",
+			TotalBytes: 20 << 20,
+		},
+		{
+			Target: "org/aborted",
+			Errors: []string{"dir_scan: context deadline exceeded"},
+		},
+	}
+
+	next := UpdateConsecutivePlanErrorStreaksPartial(prev, observed)
+	if next["traces-db"] != 2 {
+		t.Fatalf("traces-db streak = %d, want 2", next["traces-db"])
+	}
+	if next["org/unobserved"] != 2 {
+		t.Fatalf("org/unobserved streak = %d, want preserved 2", next["org/unobserved"])
+	}
+	if next["org/aborted"] != 2 {
+		t.Fatalf("org/aborted streak = %d, want preserved 2 after dir_scan abort", next["org/aborted"])
+	}
+	if next["org/recovered"] != 0 {
+		t.Fatalf("org/recovered streak = %d, want reset to 0", next["org/recovered"])
+	}
+
+	// Complete scan prunes removed targets and resets clean ones.
+	completeNext := UpdateConsecutivePlanErrorStreaks(next, []DBStorageHygiene{
+		{Target: "traces-db", TotalBytes: 200 << 30},
+	})
+	if len(completeNext) != 0 {
+		t.Fatalf("expected all streaks cleared/pruned after complete clean scan, got %+v", completeNext)
+	}
+}

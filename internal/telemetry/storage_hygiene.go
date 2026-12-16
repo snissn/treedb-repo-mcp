@@ -1043,8 +1043,30 @@ func HasCompactPlanError(db DBStorageHygiene) bool {
 	return false
 }
 
+// HasDirScanError reports whether db recorded a dir_scan error before storage
+// inspection could complete.
+func HasDirScanError(db DBStorageHygiene) bool {
+	for _, errMsg := range db.Errors {
+		if strings.HasPrefix(errMsg, "dir_scan:") {
+			return true
+		}
+	}
+	return false
+}
+
+// HasOrphanScanError reports whether db recorded an orphan_scan error during
+// hygiene inspection.
+func HasOrphanScanError(db DBStorageHygiene) bool {
+	for _, errMsg := range db.Errors {
+		if strings.HasPrefix(errMsg, "orphan_scan:") {
+			return true
+		}
+	}
+	return false
+}
+
 // UpdateConsecutivePlanErrorStreaks computes updated per-target consecutive
-// compact_storage_plan error counts from the latest fleet hygiene scan.
+// compact_storage_plan error counts from a completed fleet hygiene scan.
 // Targets completing a clean plan reset to 0; removed targets are pruned.
 func UpdateConsecutivePlanErrorStreaks(prev map[string]int, dbs []DBStorageHygiene) map[string]int {
 	next := make(map[string]int, len(dbs))
@@ -1054,7 +1076,41 @@ func UpdateConsecutivePlanErrorStreaks(prev map[string]int, dbs []DBStorageHygie
 		}
 		if HasCompactPlanError(db) {
 			next[db.Target] = prev[db.Target] + 1
+			continue
 		}
+		if HasDirScanError(db) && prev[db.Target] > 0 {
+			next[db.Target] = prev[db.Target]
+		}
+	}
+	return next
+}
+
+// UpdateConsecutivePlanErrorStreaksPartial updates per-target consecutive
+// compact_storage_plan error counts from a partial fleet scan (e.g. when a
+// fleet timeout interrupts scanning before all targets are visited). Observed
+// targets increment on compact_storage_plan errors and reset on clean plans;
+// unobserved targets and targets that failed during dir_scan before plan
+// execution preserve their prior streaks rather than being treated as recovered
+// or removed.
+func UpdateConsecutivePlanErrorStreaksPartial(prev map[string]int, observed []DBStorageHygiene) map[string]int {
+	next := make(map[string]int, len(prev)+len(observed))
+	for k, v := range prev {
+		if v > 0 {
+			next[k] = v
+		}
+	}
+	for _, db := range observed {
+		if db.Target == "" {
+			continue
+		}
+		if HasCompactPlanError(db) {
+			next[db.Target] = prev[db.Target] + 1
+			continue
+		}
+		if HasDirScanError(db) {
+			continue
+		}
+		delete(next, db.Target)
 	}
 	return next
 }

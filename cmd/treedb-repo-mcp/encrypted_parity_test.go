@@ -396,3 +396,189 @@ func TestEncryptedParity_MultiDaemonHealthWatchdogNonBlocking(t *testing.T) {
 		t.Fatalf("expected cached last_scan_at populated after CollectFleetStorageHygiene")
 	}
 }
+
+func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo-alpha")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package alpha\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noGH := true
+	noWatch := true
+	regPath := filepath.Join(tmp, "repos.toml")
+	reg := config.RegistryConfig{
+		DefaultRepo:  "org/alpha",
+		ControlDBDir: filepath.Join(tmp, "control-db"),
+		HTTPAddr:     "127.0.0.1:0",
+		Defaults:     config.RepoSettings{DisableGitHub: &noGH, DisableWatch: &noWatch},
+		Repos: []config.RepoEntry{{
+			Name:    "org/alpha",
+			Path:    repoDir,
+			DataDir: filepath.Join(tmp, "data", "alpha-db"),
+			Pinned:  true,
+		}},
+	}
+	if err := config.SaveRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+	resolved, _, httpAddr, err := config.ResolveRepoConfigs(reg, regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restoreLimits := telemetry.SetProcessLimitsReader(func() telemetry.ProcessResourceHealth {
+		return telemetry.ProcessResourceHealth{
+			Supported:      true,
+			VMAMapCount:    500,
+			VMAMaxMapCount: 65530,
+			OpenFDCount:    50,
+			SoftFDLimit:    4096,
+		}
+	})
+	defer restoreLimits()
+
+	md, err := daemon.NewMultiWithRegistry(regPath, reg, resolved, "", httpAddr, daemon.Options{})
+	if err != nil {
+		t.Fatalf("NewMultiWithRegistry: %v", err)
+	}
+	defer md.Close()
+
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	readyCh := make(chan struct{})
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- md.ServeWithReady(serveCtx, http.NotFoundHandler(), func() {
+			close(readyCh)
+		})
+	}()
+	defer func() {
+		cancelServe()
+		select {
+		case <-serveErrCh:
+		case <-time.After(5 * time.Second):
+		}
+	}()
+
+	select {
+	case <-readyCh:
+	case err := <-serveErrCh:
+		t.Fatalf("ServeWithReady failed early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for MultiDaemon HTTP listener")
+	}
+
+	addr := md.BoundHTTPAddr()
+	type healthResp struct {
+		StorageWatchdog         daemon.StorageWatchdogSummary `json:"storage_watchdog"`
+		StorageWatchdogWarnings []telemetry.StorageWarning    `json:"storage_watchdog_warnings"`
+	}
+	fetchHealth := func() healthResp {
+		t.Helper()
+		resp, err := http.Get("http://" + addr + "/health")
+		if err != nil {
+			t.Fatalf("GET /health: %v", err)
+		}
+		defer resp.Body.Close()
+		var out healthResp
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode /health: %v", err)
+		}
+		return out
+	}
+
+	// 1. Seed a target ("org/unobserved") with streak=2 and an orphaned_dir warning.
+	unobservedDB := telemetry.DBStorageHygiene{
+		Target:     "org/unobserved",
+		DBDir:      filepath.Join(tmp, "unobserved"),
+		TotalBytes: 100 << 20,
+		Errors:     []string{"compact_storage_plan: context deadline exceeded"},
+		Warnings: []telemetry.StorageWarning{{
+			Target:   "org/unobserved",
+			Kind:     "orphaned_dir",
+			Severity: "warning",
+			Path:     filepath.Join(tmp, "unobserved.bak"),
+			Bytes:    4096,
+			Message:  "org/unobserved: orphaned backup dir",
+		}},
+	}
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{unobservedDB}, true)
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{unobservedDB}, true)
+
+	// 2. Simulate 3 consecutive partial fleet scans (timeout before reaching org/unobserved)
+	//    where traces-db exhausts its per-DB plan budget each time.
+	const tracesBytes int64 = 250 << 30
+	failingTraces := telemetry.DBStorageHygiene{
+		Target:     "traces-db",
+		DBDir:      filepath.Join(tmp, "traces-db"),
+		TotalBytes: tracesBytes,
+		Errors:     []string{"compact_storage_plan: context deadline exceeded"},
+		Warnings: []telemetry.StorageWarning{{
+			Target:   "traces-db",
+			Kind:     "compact_plan_error",
+			Severity: "warning",
+			Path:     filepath.Join(tmp, "traces-db"),
+			Bytes:    tracesBytes,
+			Message:  "traces-db: CompactStoragePlan timed out",
+		}},
+	}
+	for cycle := 1; cycle <= telemetry.StorageWarnConsecutivePlanErrors; cycle++ {
+		rep := md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{failingTraces}, false)
+		if rep == nil {
+			t.Fatalf("cycle %d: expected non-nil partial report", cycle)
+		}
+		h := fetchHealth()
+		if h.StorageWatchdog.StalePlanStreaks["traces-db"] != cycle {
+			t.Fatalf("cycle %d: traces-db streak = %d, want %d", cycle, h.StorageWatchdog.StalePlanStreaks["traces-db"], cycle)
+		}
+		if h.StorageWatchdog.StalePlanStreaks["org/unobserved"] != 2 {
+			t.Fatalf("cycle %d: expected unobserved target streak preserved at 2, got %d", cycle, h.StorageWatchdog.StalePlanStreaks["org/unobserved"])
+		}
+		var sawUnobservedOrphan, sawTracesStreak bool
+		for _, w := range h.StorageWatchdogWarnings {
+			if w.Target == "org/unobserved" && w.Kind == "orphaned_dir" {
+				sawUnobservedOrphan = true
+			}
+			if w.Target == "traces-db" && w.Kind == "stale_compaction_plan_streak" && w.Count == cycle && w.Bytes == tracesBytes {
+				sawTracesStreak = true
+			}
+		}
+		if !sawUnobservedOrphan {
+			t.Fatalf("cycle %d: expected unobserved target orphaned_dir warning preserved on /health, got %+v", cycle, h.StorageWatchdogWarnings)
+		}
+		if cycle < telemetry.StorageWarnConsecutivePlanErrors && sawTracesStreak {
+			t.Fatalf("cycle %d: unexpected premature stale_compaction_plan_streak", cycle)
+		}
+		if cycle == telemetry.StorageWarnConsecutivePlanErrors && !sawTracesStreak {
+			t.Fatalf("cycle %d: expected stale_compaction_plan_streak for traces-db on /health after repeated partial timeouts, got %+v", cycle, h.StorageWatchdogWarnings)
+		}
+	}
+
+	// 3. An already-canceled CollectFleetStorageHygiene returns an error without
+	//    clobbering existing cached streaks or warnings.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := md.CollectFleetStorageHygiene(canceledCtx); err == nil {
+		t.Fatalf("expected error from CollectFleetStorageHygiene on canceled ctx")
+	}
+	hAfterCancel := fetchHealth()
+	if hAfterCancel.StorageWatchdog.StalePlanStreaks["traces-db"] != telemetry.StorageWarnConsecutivePlanErrors ||
+		hAfterCancel.StorageWatchdog.StalePlanStreaks["org/unobserved"] != 2 {
+		t.Fatalf("canceled fleet scan clobbered streaks: %+v", hAfterCancel.StorageWatchdog.StalePlanStreaks)
+	}
+
+	// 4. A complete scan with only traces-db clean resets traces-db and prunes
+	//    removed org/unobserved from both streaks and cached warnings.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:     "traces-db",
+		DBDir:      filepath.Join(tmp, "traces-db"),
+		TotalBytes: tracesBytes,
+	}}, true)
+	hClean := fetchHealth()
+	if len(hClean.StorageWatchdog.StalePlanStreaks) != 0 || hClean.StorageWatchdog.WarningCount != 0 {
+		t.Fatalf("expected streaks and warnings cleared after complete clean scan, got %+v", hClean.StorageWatchdog)
+	}
+}

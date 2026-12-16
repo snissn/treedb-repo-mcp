@@ -1603,14 +1603,32 @@ func (m *MultiDaemon) currentProcessResourceLimits() telemetry.ProcessResourceHe
 	return telemetry.CurrentProcessResourceLimits()
 }
 
-func (m *MultiDaemon) applyWatchdogToHygieneReport(rep *telemetry.StorageHygieneReport) {
+func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneReport, complete bool) {
 	if m == nil || rep == nil {
 		return
 	}
+	if !complete {
+		hasFreshObservation := false
+		for _, db := range rep.Databases {
+			if db.Target != "" && (telemetry.HasCompactPlanError(db) || !telemetry.HasDirScanError(db)) {
+				hasFreshObservation = true
+				break
+			}
+		}
+		if !hasFreshObservation {
+			return
+		}
+	}
+
 	procHealth := m.currentProcessResourceLimits()
 
 	m.watchdogMu.Lock()
-	nextStreaks := telemetry.UpdateConsecutivePlanErrorStreaks(m.planErrorStreaks, rep.Databases)
+	var nextStreaks map[string]int
+	if complete {
+		nextStreaks = telemetry.UpdateConsecutivePlanErrorStreaks(m.planErrorStreaks, rep.Databases)
+	} else {
+		nextStreaks = telemetry.UpdateConsecutivePlanErrorStreaksPartial(m.planErrorStreaks, rep.Databases)
+	}
 	m.planErrorStreaks = nextStreaks
 	streaksCopy := make(map[string]int, len(nextStreaks))
 	for k, v := range nextStreaks {
@@ -1618,14 +1636,52 @@ func (m *MultiDaemon) applyWatchdogToHygieneReport(rep *telemetry.StorageHygiene
 	}
 	telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
 
-	cachedWarnings := make([]telemetry.StorageWarning, 0, len(rep.Warnings))
-	for _, w := range rep.Warnings {
-		if w.Target != "process" {
-			cachedWarnings = append(cachedWarnings, w)
+	if complete {
+		cachedWarnings := make([]telemetry.StorageWarning, 0, len(rep.Warnings))
+		for _, w := range rep.Warnings {
+			if w.Target != "process" {
+				cachedWarnings = append(cachedWarnings, w)
+			}
 		}
+		m.lastWatchdogWarnings = cachedWarnings
+	} else {
+		observedTargets := make(map[string]struct{}, len(rep.Databases))
+		orphanScanFailed := make(map[string]struct{})
+		for _, db := range rep.Databases {
+			if db.Target == "" {
+				continue
+			}
+			if telemetry.HasCompactPlanError(db) || !telemetry.HasDirScanError(db) {
+				observedTargets[db.Target] = struct{}{}
+				if telemetry.HasOrphanScanError(db) {
+					orphanScanFailed[db.Target] = struct{}{}
+				}
+			}
+		}
+		mergedWarnings := make([]telemetry.StorageWarning, 0, len(m.lastWatchdogWarnings)+len(rep.Warnings))
+		for _, prevW := range m.lastWatchdogWarnings {
+			if prevW.Target == "process" {
+				continue
+			}
+			if _, observed := observedTargets[prevW.Target]; !observed {
+				mergedWarnings = append(mergedWarnings, prevW)
+				continue
+			}
+			if _, orphanErr := orphanScanFailed[prevW.Target]; orphanErr && prevW.Kind == "orphaned_dir" {
+				mergedWarnings = append(mergedWarnings, prevW)
+			}
+		}
+		for _, w := range rep.Warnings {
+			if w.Target == "process" {
+				continue
+			}
+			if _, observed := observedTargets[w.Target]; observed {
+				mergedWarnings = append(mergedWarnings, w)
+			}
+		}
+		m.lastWatchdogWarnings = mergedWarnings
 	}
 	m.lastWatchdogReportAt = rep.GeneratedAt
-	m.lastWatchdogWarnings = cachedWarnings
 	m.watchdogMu.Unlock()
 
 	telemetry.ApplyProcessResourceHealth(rep, procHealth, rep.GeneratedAt)
@@ -1639,6 +1695,19 @@ func (m *MultiDaemon) applyWatchdogToHygieneReport(rep *telemetry.StorageHygiene
 			m.logf("[storage-watchdog] severity=%s kind=%s target=%s %s", w.Severity, w.Kind, w.Target, w.Message)
 		}
 	}
+}
+
+// RecordWatchdogObservations aggregates per-database hygiene observations and
+// updates watchdog plan-error streaks and cached /health warnings. When
+// complete is false (partial fleet scan), unobserved targets retain their prior
+// streaks and cached warnings instead of being treated as recovered or removed.
+func (m *MultiDaemon) RecordWatchdogObservations(dbs []telemetry.DBStorageHygiene, complete bool) *telemetry.StorageHygieneReport {
+	if !complete && len(dbs) == 0 {
+		return nil
+	}
+	rep := telemetry.AggregateStorageHygiene(dbs...)
+	m.applyWatchdogObservations(rep, complete)
+	return rep
 }
 
 // CachedStorageWatchdogSummary returns a strictly non-blocking summary of the
@@ -1703,12 +1772,18 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	}
 
 	var dbs []telemetry.DBStorageHygiene
+	recordPartial := func() {
+		if len(dbs) > 0 {
+			m.RecordWatchdogObservations(dbs, false)
+		}
+	}
 	if m.control != nil {
 		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
 			return m.control.InspectStorageHygiene(dbCtx)
 		}))
 	}
 	if scanCtx.Err() != nil {
+		recordPartial()
 		return nil, scanCtx.Err()
 	}
 	if m.traces != nil {
@@ -1720,6 +1795,7 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 		}))
 	}
 	if scanCtx.Err() != nil {
+		recordPartial()
 		return nil, scanCtx.Err()
 	}
 	if m.globalStore != nil {
@@ -1728,6 +1804,7 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 		}))
 	}
 	if scanCtx.Err() != nil {
+		recordPartial()
 		return nil, scanCtx.Err()
 	}
 	for _, mr := range m.Repos() {
@@ -1735,6 +1812,7 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			continue
 		}
 		if scanCtx.Err() != nil {
+			recordPartial()
 			return nil, scanCtx.Err()
 		}
 		if st := mr.ActiveStore(); st != nil {
@@ -1756,17 +1834,18 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 		}
 	}
 	if scanCtx.Err() != nil {
+		recordPartial()
 		return nil, scanCtx.Err()
 	}
 	for _, db := range dbs {
 		for _, errMsg := range db.Errors {
 			if strings.HasPrefix(errMsg, "dir_scan:") || strings.HasPrefix(errMsg, "orphan_scan:") {
+				recordPartial()
 				return nil, fmt.Errorf("incomplete storage scan for %s: %s", db.Target, errMsg)
 			}
 		}
 	}
-	rep := telemetry.AggregateStorageHygiene(dbs...)
-	m.applyWatchdogToHygieneReport(rep)
+	rep := m.RecordWatchdogObservations(dbs, true)
 	return rep, nil
 }
 
