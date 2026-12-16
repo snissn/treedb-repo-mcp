@@ -195,3 +195,97 @@ func TestDaemonRunGitHubPoller_WakesImmediatelyOnScheduleShorten(t *testing.T) {
 	}
 	t.Fatalf("poller did not wake promptly after schedule shortened; hits=%d", gqlHits.Load())
 }
+
+func TestDaemonRunGitHubPoller_ReevaluatesLongWaitOnQueryActivity(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	initTestGitRepo(t, repoDir, map[string]string{"main.go": "package main\n"})
+
+	var gqlHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gqlHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4999},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]},"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+	}))
+	defer srv.Close()
+
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.GitHubRepo = "acme/query-reactivate"
+	cfg.DisableGitHub = false
+	cfg.DisableWatch = true
+	cfg.GitPollInterval = 0
+	cfg.MaintainInterval = 0
+	cfg.GitHubPollInterval = 25 * time.Millisecond
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	if err := st.PutSyncState("github", store.SyncStateRecord{
+		GitHubRepo:             "acme/query-reactivate",
+		LastIssueAt:            t0,
+		LastPRAt:               t0,
+		LastIssueObservedAt:    t0.Add(time.Minute),
+		LastPRObservedAt:       t0.Add(time.Minute),
+		SyncedAt:               t0.Add(time.Minute),
+		BotConfigFingerprint:   cfg.BotConfigFingerprint(),
+		ChunkConfigFingerprint: cfg.ChunkConfigFingerprint(),
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("PutSyncState: %v", err)
+	}
+
+	// Simulate an idle 10s cadence that transitions to an active 60ms cadence
+	// purely via ordinary query telemetry (NO NotifyGitHubPollScheduleChanged call).
+	var queryActive atomic.Bool
+	d, err := New(st, Options{
+		GitHubClient: &ingest.GitHubClient{
+			Endpoint:   srv.URL,
+			Token:      "tok",
+			HTTPClient: srv.Client(),
+		},
+		Logf: func(string, ...any) {},
+		GitHubPollIntervalFn: func() time.Duration {
+			if queryActive.Load() {
+				return 60 * time.Millisecond
+			}
+			return 10 * time.Second
+		},
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("daemon.New: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waitBG := d.StartBackgroundSync(ctx)
+	defer func() {
+		cancel()
+		waitBG()
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	if got := gqlHits.Load(); got != 0 {
+		t.Fatalf("unexpected poll while idle on 10s cadence: hits=%d", got)
+	}
+
+	// Ordinary query activity updates state without waking ghPollWakeCh; the
+	// poller's base-cadence re-evaluation must detect the shortened 60ms interval
+	// and poll promptly (well before 10s).
+	queryActive.Store(true)
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if gqlHits.Load() >= 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("poller did not re-evaluate long idle wait after ordinary query activity; hits=%d", gqlHits.Load())
+}

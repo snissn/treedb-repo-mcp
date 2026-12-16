@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -352,10 +354,17 @@ type gqlWatermarkProbeResp struct {
 	HasLatestPR         bool
 	LatestPRAt          time.Time
 	LatestPRFingerprint string
+	PRWindowSaturated   bool
 }
 
-func decodeGQLWatermarkConn(val []byte, capturePRMeta bool) (hasNodes bool, nodesCount int, hasLatest bool, latestAt time.Time, latestPRFP string, err error) {
+type gqlWatermarkNodeMeta struct {
+	updatedAt time.Time
+	fp        string
+}
+
+func decodeGQLWatermarkConn(val []byte, capturePRMeta bool) (hasNodes bool, nodesCount int, hasLatest bool, latestAt time.Time, latestPRFP string, windowSaturated bool, err error) {
 	var scratch []byte
+	var prNodes []gqlWatermarkNodeMeta
 	err = jsoncodec.DecodeObject(val, func(k, v []byte, dt jsonparser.ValueType) error {
 		if string(k) != "nodes" {
 			return nil
@@ -426,16 +435,41 @@ func decodeGQLWatermarkConn(val []byte, capturePRMeta bool) (hasNodes bool, node
 			if !nodeUpdatedAt.IsZero() && (!hasLatest || nodeUpdatedAt.After(latestAt)) {
 				hasLatest = true
 				latestAt = nodeUpdatedAt
-				if capturePRMeta {
-					latestPRFP = formatPRProbeFingerprint(id, state, isDraft, headRefOid, baseRefOid, headRefName, baseRefName)
-				}
-			} else if capturePRMeta && latestPRFP == "" && nodesCount == 1 {
-				latestPRFP = formatPRProbeFingerprint(id, state, isDraft, headRefOid, baseRefOid, headRefName, baseRefName)
+			}
+			if capturePRMeta {
+				prNodes = append(prNodes, gqlWatermarkNodeMeta{
+					updatedAt: nodeUpdatedAt,
+					fp:        formatPRProbeFingerprint(id, state, isDraft, headRefOid, baseRefOid, headRefName, baseRefName),
+				})
 			}
 			return nil
 		})
 	})
-	return hasNodes, nodesCount, hasLatest, latestAt, latestPRFP, err
+	if err != nil {
+		return hasNodes, nodesCount, hasLatest, latestAt, "", false, err
+	}
+	if capturePRMeta && len(prNodes) > 0 && hasLatest {
+		cutoff := latestAt.Add(-time.Second)
+		inWindow := 0
+		fps := make([]string, 0, len(prNodes))
+		for _, pn := range prNodes {
+			if pn.updatedAt.IsZero() || pn.updatedAt.Before(cutoff) {
+				continue
+			}
+			inWindow++
+			if pn.fp != "" {
+				fps = append(fps, pn.fp)
+			}
+		}
+		if nodesCount >= watermarkProbePRLimit && inWindow >= watermarkProbePRLimit {
+			windowSaturated = true
+		}
+		if len(fps) > 0 {
+			sort.Strings(fps)
+			latestPRFP = strings.Join(fps, "\n")
+		}
+	}
+	return hasNodes, nodesCount, hasLatest, latestAt, latestPRFP, windowSaturated, nil
 }
 
 func decodeGQLWatermarkProbe(data []byte, out *gqlWatermarkProbeResp) error {
@@ -456,7 +490,7 @@ func decodeGQLWatermarkProbe(data []byte, out *gqlWatermarkProbeResp) error {
 				}
 				switch string(rk) {
 				case "issues":
-					hasNodes, n, has, ts, _, err := decodeGQLWatermarkConn(rv, false)
+					hasNodes, n, has, ts, _, _, err := decodeGQLWatermarkConn(rv, false)
 					if err != nil {
 						return err
 					}
@@ -465,7 +499,7 @@ func decodeGQLWatermarkProbe(data []byte, out *gqlWatermarkProbeResp) error {
 					out.HasLatestIssue = has
 					out.LatestIssueAt = ts
 				case "pullRequests":
-					hasNodes, n, has, ts, fp, err := decodeGQLWatermarkConn(rv, true)
+					hasNodes, n, has, ts, fp, saturated, err := decodeGQLWatermarkConn(rv, true)
 					if err != nil {
 						return err
 					}
@@ -474,6 +508,7 @@ func decodeGQLWatermarkProbe(data []byte, out *gqlWatermarkProbeResp) error {
 					out.HasLatestPR = has
 					out.LatestPRAt = ts
 					out.LatestPRFingerprint = fp
+					out.PRWindowSaturated = saturated
 				}
 				return nil
 			})

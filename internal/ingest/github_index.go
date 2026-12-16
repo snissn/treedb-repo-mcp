@@ -583,13 +583,11 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 			return stats, nil
 		}
 		var latestIssue, latestPR time.Time
-		var latestPRFP string
 		for _, it := range items {
 			if it.Kind == "pr" {
 				stats.PRsFetched++
 				if it.UpdatedAt.After(latestPR) {
 					latestPR = it.UpdatedAt
-					latestPRFP = prItemProbeFingerprint(it)
 				}
 			} else {
 				stats.IssuesFetched++
@@ -598,6 +596,22 @@ func SyncGitHubWithOptions(ctx context.Context, st *store.Store, client *GitHubC
 				}
 			}
 			stats.CommentsFetched += len(it.Comments)
+		}
+		var latestPRFP string
+		if !latestPR.IsZero() {
+			cutoff := latestPR.Add(-time.Second)
+			var fps []string
+			for _, it := range items {
+				if it.Kind == "pr" && !it.UpdatedAt.IsZero() && !it.UpdatedAt.Before(cutoff) {
+					if fp := prItemProbeFingerprint(it); fp != "" {
+						fps = append(fps, fp)
+					}
+				}
+			}
+			if len(fps) > 0 {
+				sort.Strings(fps)
+				latestPRFP = strings.Join(fps, "\n")
+			}
 		}
 		_, _, oversized, err := indexGitHubItemsDetailed(ctx, st, items, useEmbeddings)
 		stats.OversizedEmbedTexts += oversized

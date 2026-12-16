@@ -1541,13 +1541,24 @@ func (d *Daemon) runGitHubPoller(ctx context.Context) {
 			if remaining <= 0 {
 				break
 			}
-			timer := time.NewTimer(remaining)
+			sleepFor := remaining
+			if d.cfg.GitHubPollInterval > 0 && sleepFor > d.cfg.GitHubPollInterval {
+				// Re-evaluate long adaptive waits (e.g. 15m idle) at the base
+				// cadence (e.g. 60s) while preserving waitStart so ordinary
+				// query activity reactivates an idle repo promptly without
+				// waiting the full idle timer.
+				sleepFor = d.cfg.GitHubPollInterval
+			}
+			timer := time.NewTimer(sleepFor)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
-				goto doPoll
+				interval = d.effectiveGitHubPollInterval()
+				if interval <= 0 {
+					return
+				}
 			case <-d.ghPollWakeCh:
 				timer.Stop()
 				interval = d.effectiveGitHubPollInterval()
@@ -1556,7 +1567,6 @@ func (d *Daemon) runGitHubPoller(ctx context.Context) {
 				}
 			}
 		}
-	doPoll:
 		if ctx.Err() != nil {
 			return
 		}

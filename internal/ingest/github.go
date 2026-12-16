@@ -417,6 +417,8 @@ func (c *GitHubClient) doGraphQL(ctx context.Context, query string, vars map[str
 	return lastErr
 }
 
+const watermarkProbePRLimit = 5
+
 const watermarkProbeQuery = `
 query($owner: String!, $name: String!) {
   rateLimit { cost remaining }
@@ -424,7 +426,7 @@ query($owner: String!, $name: String!) {
     issues(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes { updatedAt }
     }
-    pullRequests(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(first: 5, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
         updatedAt
         id
@@ -828,16 +830,17 @@ func (c *GitHubClient) fetchUpdatedSinceWithHints(
 		}
 		skipIssues = shouldSkipFetchAfterProbe(sinceIssue, probe.HasIssues, probe.IssuesNodes, probe.HasLatestIssue, probe.LatestIssueAt)
 		skipPRs = shouldSkipFetchAfterProbe(sincePR, probe.HasPRs, probe.PRsNodes, probe.HasLatestPR, probe.LatestPRAt)
-		if skipPRs && probe.PRsNodes > 0 && probe.LatestPRFingerprint != "" {
-			if hints.expectedPRFP != "" && probe.LatestPRFingerprint != hints.expectedPRFP {
-				// PR metadata (e.g. headRefOid or isDraft) changed without
-				// bumping updatedAt: fall back to the un-advanced watermark so
-				// fetchPRs re-fetches and re-indexes the updated PR.
+		advancedPRWatermark := !hints.rawSincePR.IsZero() && !sincePR.Equal(hints.rawSincePR)
+		if skipPRs && probe.PRsNodes > 0 && (hints.expectedPRFP != "" || advancedPRWatermark) {
+			if probe.PRWindowSaturated {
+				// Too many PRs share the top 1s overlap window to verify all
+				// of them from the 5-node probe: fall back to overlapping fetchPRs.
 				skipPRs = false
 				fetchPRSince = hints.rawSincePR
-			} else if hints.expectedPRFP == "" && !hints.rawSincePR.IsZero() && !sincePR.Equal(hints.rawSincePR) {
-				// Settled watermark with no recorded PR probe fingerprint yet:
-				// run one overlapping fetch to seed the fingerprint safely.
+			} else if probe.LatestPRFingerprint != "" && probe.LatestPRFingerprint != hints.expectedPRFP {
+				// PR metadata (e.g. headRefOid or isDraft) changed without
+				// bumping updatedAt (or fingerprint was not seeded yet): fall
+				// back to the un-advanced watermark so fetchPRs re-indexes.
 				skipPRs = false
 				fetchPRSince = hints.rawSincePR
 			}
@@ -975,10 +978,30 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 
 		batch := make([]GitHubItem, 0, len(resp.Nodes))
 		if cursor == nil && len(resp.Nodes) > 0 {
-			top := resp.Nodes[0]
-			stats.LatestPRProbeFingerprint = formatPRProbeFingerprint(
-				top.ID, top.State, top.IsDraft, top.HeadRefOid, top.BaseRefOid, top.HeadRefName, top.BaseRefName,
-			)
+			var topAt time.Time
+			for _, n := range resp.Nodes {
+				if n.UpdatedAt.After(topAt) {
+					topAt = n.UpdatedAt
+				}
+			}
+			if !topAt.IsZero() {
+				cutoff := topAt.Add(-time.Second)
+				var fps []string
+				for _, n := range resp.Nodes {
+					if n.UpdatedAt.IsZero() || n.UpdatedAt.Before(cutoff) {
+						continue
+					}
+					if fp := formatPRProbeFingerprint(
+						n.ID, n.State, n.IsDraft, n.HeadRefOid, n.BaseRefOid, n.HeadRefName, n.BaseRefName,
+					); fp != "" {
+						fps = append(fps, fp)
+					}
+				}
+				if len(fps) > 0 {
+					sort.Strings(fps)
+					stats.LatestPRProbeFingerprint = strings.Join(fps, "\n")
+				}
+			}
 		}
 		reachedWatermark := false
 		for _, n := range resp.Nodes {

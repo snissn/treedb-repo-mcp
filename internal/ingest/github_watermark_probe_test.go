@@ -20,7 +20,7 @@ import (
 
 func classifyGQLQuery(q string) string {
 	switch {
-	case strings.Contains(q, "issues(first: 1,") && strings.Contains(q, "pullRequests(first: 1,"):
+	case strings.Contains(q, "issues(first: 1,") && strings.Contains(q, "pullRequests(first: 5,"):
 		return "probe"
 	case strings.Contains(q, "issues(first: 50,"):
 		return "issues"
@@ -752,5 +752,101 @@ func TestSyncGitHubWithOptions_SettledPRMetadataChangeDetectedAtUnchangedUpdated
 	}
 	if probeHits.Load() != 4 || issuesHits.Load() != 1 || prsHits.Load() != 3 {
 		t.Fatalf("sync 5 hits probe=%d issues=%d prs=%d, want 4/1/3", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+	}
+}
+
+func TestSyncGitHubWithOptions_TwoPRsSameTimestampSecondPRMetadataDriftDetected(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+	cfg, err := config.DefaultConfig(repoDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	cfg.DataDir = dataDir
+	cfg.GitHubRepo = "acme/two-prs-tie"
+	cfg.DisableGitHub = false
+	cfg.DisableWatch = true
+
+	st, err := store.Open(cfg, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t1 := time.Date(2026, 12, 10, 15, 30, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	var prBHeadSHA atomic.Value
+	prBHeadSHA.Store("bbbb111111111111111111111111111111111111")
+	var probeHits, issuesHits, prsHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		prTS := t1.Format(time.RFC3339)
+		shaB := prBHeadSHA.Load().(string)
+		switch classifyGQLQuery(req.Query) {
+		case "probe":
+			probeHits.Add(1)
+			// PR A stays first with unchanged metadata; PR B shares the exact same updatedAt.
+			_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"remaining":4990},"repository":{"issues":{"nodes":[]},"pullRequests":{"nodes":[{"updatedAt":%q,"id":"PR_A","state":"OPEN","isDraft":false,"headRefOid":"aaaa1111","baseRefOid":"base0","headRefName":"feat/a","baseRefName":"main"},{"updatedAt":%q,"id":"PR_B","state":"OPEN","isDraft":false,"headRefOid":%q,"baseRefOid":"base0","headRefName":"feat/b","baseRefName":"main"}]}}}}`,
+				prTS, prTS, shaB)
+		case "issues":
+			issuesHits.Add(1)
+			_, _ = fmt.Fprint(w, `{"data":{"rateLimit":{"cost":1,"remaining":4989},"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`)
+		case "prs":
+			prsHits.Add(1)
+			_, _ = fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":2,"remaining":4987},"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"PR_A","number":10,"title":"PR A","body":"a","state":"OPEN","isDraft":false,"headRefOid":"aaaa1111","baseRefOid":"base0","headRefName":"feat/a","baseRefName":"main","url":"https://example/pull/10","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"alice"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"files":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}},{"id":"PR_B","number":11,"title":"PR B","body":"b","state":"OPEN","isDraft":false,"headRefOid":%q,"baseRefOid":"base0","headRefName":"feat/b","baseRefName":"main","url":"https://example/pull/11","createdAt":%q,"updatedAt":%q,"author":{"__typename":"User","login":"bob"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]},"files":{"pageInfo":{"hasNextPage":false},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}]}}}}`,
+				prTS, prTS, shaB, prTS, prTS)
+		}
+	}))
+	defer srv.Close()
+
+	client := &GitHubClient{
+		Endpoint:   srv.URL,
+		Token:      "tok",
+		HTTPClient: srv.Client(),
+		nowFn:      func() time.Time { return now },
+	}
+
+	// 1. Initial sync indexes both PR A and PR B at t1 (6 days old -> settled).
+	stats1, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	if stats1.PRsFetched != 2 {
+		t.Fatalf("sync 1 PRsFetched=%d, want 2", stats1.PRsFetched)
+	}
+
+	// 2. Unchanged poll takes the 1-point probe fast path (0 page fetches).
+	stats2, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if stats2.GraphQLRequests != 1 || stats2.PRsFetched != 0 {
+		t.Fatalf("sync 2 stats=%+v, want req=1 prs=0", stats2)
+	}
+
+	// 3. Change ONLY PR B's headRefOid while PR A remains first and updatedAt is unchanged.
+	prBHeadSHA.Store("bbbb222222222222222222222222222222222222")
+	stats3, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 3: %v", err)
+	}
+	if stats3.PRsFetched != 1 {
+		t.Fatalf("sync 3 PRsFetched=%d, want 1 (PR B re-indexed)", stats3.PRsFetched)
+	}
+	if probeHits.Load() != 2 || issuesHits.Load() != 1 || prsHits.Load() != 2 {
+		t.Fatalf("sync 3 hits probe=%d issues=%d prs=%d, want 2/1/2", probeHits.Load(), issuesHits.Load(), prsHits.Load())
+	}
+
+	// 4. Subsequent unchanged poll returns to 1-point probe fast path.
+	stats4, err := SyncGitHubWithOptions(ctx, st, client, false, GitHubSyncOptions{})
+	if err != nil {
+		t.Fatalf("sync 4: %v", err)
+	}
+	if stats4.GraphQLRequests != 1 || stats4.PRsFetched != 0 {
+		t.Fatalf("sync 4 stats=%+v, want req=1 prs=0", stats4)
 	}
 }
