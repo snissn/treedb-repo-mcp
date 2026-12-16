@@ -364,7 +364,7 @@ func TestSyncGitHub_PRMetadataRoundTripAndSnapshotChange(t *testing.T) {
 	ctx := context.Background()
 	repoDir := t.TempDir()
 	dataDir := filepath.Join(t.TempDir(), "data")
-	t1 := time.Now().UTC().Truncate(time.Second)
+	t1 := time.Date(2026, 12, 10, 15, 30, 0, 0, time.UTC)
 
 	var stateMu sync.Mutex
 	prIsDraft := true
@@ -382,18 +382,6 @@ func TestSyncGitHub_PRMetadataRoundTripAndSnapshotChange(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if strings.Contains(req.Query, "issues(first: 1,") && strings.Contains(req.Query, "pullRequests(first: 1,") {
-			_, _ = fmt.Fprintf(w, `{
-				"data": {
-					"rateLimit": {"cost": 1, "remaining": 4992},
-					"repository": {
-						"issues": {"nodes": [{"updatedAt": %q}]},
-						"pullRequests": {"nodes": [{"updatedAt": %q}]}
-					}
-				}
-			}`, t1.Add(-time.Hour).Format(time.RFC3339), t1.Format(time.RFC3339))
-			return
-		}
 		if strings.Contains(req.Query, "pullRequests(") {
 			for _, field := range []string{"isDraft", "headRefOid", "baseRefOid", "headRefName", "baseRefName"} {
 				if !strings.Contains(req.Query, field) {

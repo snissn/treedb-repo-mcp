@@ -116,16 +116,19 @@ type GitHubComment struct {
 
 // GitHubSyncStats summarizes one GitHub fetch pass.
 type GitHubSyncStats struct {
-	IssuesFetched       int
-	PRsFetched          int
-	CommentsFetched     int
-	GraphQLRequests     int
-	GraphQLCostTotal    int
-	RateRemaining       int
-	LatestIssueAt       time.Time
-	LatestPRAt          time.Time
-	FromCacheOnly       bool
-	OversizedEmbedTexts int
+	IssuesFetched            int
+	PRsFetched               int
+	CommentsFetched          int
+	GraphQLRequests          int
+	GraphQLCostTotal         int
+	RateRemaining            int
+	LatestIssueAt            time.Time
+	LatestPRAt               time.Time
+	LatestPRProbeFingerprint string `json:"-"`
+	IssuesPageFetched        bool   `json:"-"`
+	PRsPageFetched           bool   `json:"-"`
+	FromCacheOnly            bool
+	OversizedEmbedTexts      int
 }
 
 // GitHubClient fetches issues, PRs, reviews, and comments from the GitHub GraphQL API.
@@ -422,7 +425,16 @@ query($owner: String!, $name: String!) {
       nodes { updatedAt }
     }
     pullRequests(first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { updatedAt }
+      nodes {
+        updatedAt
+        id
+        state
+        isDraft
+        headRefOid
+        baseRefOid
+        headRefName
+        baseRefName
+      }
     }
   }
 }`
@@ -723,6 +735,29 @@ type gqlCommentNode struct {
 	Author    *gqlAuthor `json:"author"`
 }
 
+func formatPRProbeFingerprint(id, state string, isDraft bool, headSHA, baseSHA, headRef, baseRef string) string {
+	id = strings.TrimSpace(id)
+	state = strings.ToLower(strings.TrimSpace(state))
+	headSHA = strings.TrimSpace(headSHA)
+	baseSHA = strings.TrimSpace(baseSHA)
+	headRef = strings.TrimSpace(headRef)
+	baseRef = strings.TrimSpace(baseRef)
+	if id == "" && state == "" && !isDraft && headSHA == "" && baseSHA == "" && headRef == "" && baseRef == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s|%s|%t|%s|%s|%s|%s", id, state, isDraft, headSHA, baseSHA, headRef, baseRef)
+}
+
+func prItemProbeFingerprint(it GitHubItem) string {
+	return formatPRProbeFingerprint(it.NodeID, it.State, it.IsDraft, it.HeadSHA, it.BaseSHA, it.HeadRefName, it.BaseRefName)
+}
+
+type fetchWatermarkHints struct {
+	rawSinceIssue time.Time
+	rawSincePR    time.Time
+	expectedPRFP  string
+}
+
 func (c *GitHubClient) probeWatermarks(ctx context.Context, owner, name string, stats *GitHubSyncStats) (gqlWatermarkProbeResp, error) {
 	var resp gqlWatermarkProbeResp
 	if err := c.doGraphQL(withGitHubSyncTier(ctx, false), watermarkProbeQuery, map[string]any{
@@ -763,6 +798,20 @@ func (c *GitHubClient) FetchUpdatedSince(
 	sincePR time.Time,
 	onBatch func(items []GitHubItem) error,
 ) (GitHubSyncStats, error) {
+	return c.fetchUpdatedSinceWithHints(ctx, repoSlug, sinceIssue, sincePR, fetchWatermarkHints{
+		rawSinceIssue: sinceIssue,
+		rawSincePR:    sincePR,
+	}, onBatch)
+}
+
+func (c *GitHubClient) fetchUpdatedSinceWithHints(
+	ctx context.Context,
+	repoSlug string,
+	sinceIssue time.Time,
+	sincePR time.Time,
+	hints fetchWatermarkHints,
+	onBatch func(items []GitHubItem) error,
+) (GitHubSyncStats, error) {
 	var stats GitHubSyncStats
 	owner, name, ok := strings.Cut(strings.TrimSpace(repoSlug), "/")
 	if !ok || owner == "" || name == "" {
@@ -771,6 +820,7 @@ func (c *GitHubClient) FetchUpdatedSince(
 
 	skipIssues := false
 	skipPRs := false
+	fetchPRSince := sincePR
 	if !sinceIssue.IsZero() || !sincePR.IsZero() {
 		probe, err := c.probeWatermarks(ctx, owner, name, &stats)
 		if err != nil {
@@ -778,17 +828,36 @@ func (c *GitHubClient) FetchUpdatedSince(
 		}
 		skipIssues = shouldSkipFetchAfterProbe(sinceIssue, probe.HasIssues, probe.IssuesNodes, probe.HasLatestIssue, probe.LatestIssueAt)
 		skipPRs = shouldSkipFetchAfterProbe(sincePR, probe.HasPRs, probe.PRsNodes, probe.HasLatestPR, probe.LatestPRAt)
+		if skipPRs && probe.PRsNodes > 0 && probe.LatestPRFingerprint != "" {
+			if hints.expectedPRFP != "" && probe.LatestPRFingerprint != hints.expectedPRFP {
+				// PR metadata (e.g. headRefOid or isDraft) changed without
+				// bumping updatedAt: fall back to the un-advanced watermark so
+				// fetchPRs re-fetches and re-indexes the updated PR.
+				skipPRs = false
+				fetchPRSince = hints.rawSincePR
+			} else if hints.expectedPRFP == "" && !hints.rawSincePR.IsZero() && !sincePR.Equal(hints.rawSincePR) {
+				// Settled watermark with no recorded PR probe fingerprint yet:
+				// run one overlapping fetch to seed the fingerprint safely.
+				skipPRs = false
+				fetchPRSince = hints.rawSincePR
+			}
+		}
+		if skipPRs && probe.LatestPRFingerprint != "" {
+			stats.LatestPRProbeFingerprint = probe.LatestPRFingerprint
+		}
 	}
 
 	if !skipIssues {
 		if err := c.fetchIssues(withGitHubSyncTier(ctx, sinceIssue.IsZero()), owner, name, sinceIssue, onBatch, &stats); err != nil {
 			return stats, err
 		}
+		stats.IssuesPageFetched = true
 	}
 	if !skipPRs {
-		if err := c.fetchPRs(withGitHubSyncTier(ctx, sincePR.IsZero()), owner, name, sincePR, onBatch, &stats); err != nil {
+		if err := c.fetchPRs(withGitHubSyncTier(ctx, fetchPRSince.IsZero()), owner, name, fetchPRSince, onBatch, &stats); err != nil {
 			return stats, err
 		}
+		stats.PRsPageFetched = true
 	}
 	return stats, nil
 }
@@ -905,6 +974,12 @@ func (c *GitHubClient) fetchPRs(ctx context.Context, owner, name string, since t
 		}
 
 		batch := make([]GitHubItem, 0, len(resp.Nodes))
+		if cursor == nil && len(resp.Nodes) > 0 {
+			top := resp.Nodes[0]
+			stats.LatestPRProbeFingerprint = formatPRProbeFingerprint(
+				top.ID, top.State, top.IsDraft, top.HeadRefOid, top.BaseRefOid, top.HeadRefName, top.BaseRefName,
+			)
+		}
 		reachedWatermark := false
 		for _, n := range resp.Nodes {
 			if !since.IsZero() && n.UpdatedAt.Before(since.Add(-time.Second)) {
