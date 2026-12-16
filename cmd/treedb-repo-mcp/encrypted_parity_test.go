@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/tree-db/treedb-repo-mcp/internal/config"
 	"github.com/tree-db/treedb-repo-mcp/internal/daemon"
+	"github.com/tree-db/treedb-repo-mcp/internal/dashboard"
 	"github.com/tree-db/treedb-repo-mcp/internal/telemetry"
 	"github.com/tree-db/treedb-repo-mcp/internal/traces"
 )
@@ -490,9 +492,12 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		return out
 	}
 
-	// 1. Seed a target ("org/unobserved") with streak=2 and an orphaned_dir warning.
+	// 1. Seed a target ("org/unobserved") with streak=2 and an orphaned_dir warning
+	//    carrying a raw host path to verify /health redacts filesystem paths.
+	secretBackupPath := filepath.Join(tmp, "unobserved-secret.bak")
 	unobservedDB := telemetry.DBStorageHygiene{
 		Target:     "org/unobserved",
+		DatabaseID: "repo:org/unobserved",
 		DBDir:      filepath.Join(tmp, "unobserved"),
 		TotalBytes: 100 << 20,
 		Errors:     []string{"compact_storage_plan: context deadline exceeded"},
@@ -500,9 +505,9 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 			Target:   "org/unobserved",
 			Kind:     "orphaned_dir",
 			Severity: "warning",
-			Path:     filepath.Join(tmp, "unobserved.bak"),
+			Path:     secretBackupPath,
 			Bytes:    4096,
-			Message:  "org/unobserved: orphaned backup dir",
+			Message:  "org/unobserved: orphaned backup dir at " + secretBackupPath,
 		}},
 	}
 	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{unobservedDB}, true)
@@ -513,6 +518,7 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 	const tracesBytes int64 = 250 << 30
 	failingTraces := telemetry.DBStorageHygiene{
 		Target:     "traces-db",
+		DatabaseID: "aux:traces-db",
 		DBDir:      filepath.Join(tmp, "traces-db"),
 		TotalBytes: tracesBytes,
 		Errors:     []string{"compact_storage_plan: context deadline exceeded"},
@@ -522,7 +528,7 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 			Severity: "warning",
 			Path:     filepath.Join(tmp, "traces-db"),
 			Bytes:    tracesBytes,
-			Message:  "traces-db: CompactStoragePlan timed out",
+			Message:  "traces-db: CompactStoragePlan timed out at " + filepath.Join(tmp, "traces-db"),
 		}},
 	}
 	for cycle := 1; cycle <= telemetry.StorageWarnConsecutivePlanErrors; cycle++ {
@@ -531,14 +537,18 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 			t.Fatalf("cycle %d: expected non-nil partial report", cycle)
 		}
 		h := fetchHealth()
-		if h.StorageWatchdog.StalePlanStreaks["traces-db"] != cycle {
-			t.Fatalf("cycle %d: traces-db streak = %d, want %d", cycle, h.StorageWatchdog.StalePlanStreaks["traces-db"], cycle)
+		if h.StorageWatchdog.StalePlanStreaks["aux:traces-db"] != cycle {
+			t.Fatalf("cycle %d: aux:traces-db streak = %d, want %d (streaks=%+v)", cycle, h.StorageWatchdog.StalePlanStreaks["aux:traces-db"], cycle, h.StorageWatchdog.StalePlanStreaks)
 		}
-		if h.StorageWatchdog.StalePlanStreaks["org/unobserved"] != 2 {
-			t.Fatalf("cycle %d: expected unobserved target streak preserved at 2, got %d", cycle, h.StorageWatchdog.StalePlanStreaks["org/unobserved"])
+		if h.StorageWatchdog.StalePlanStreaks["repo:org/unobserved"] != 2 {
+			t.Fatalf("cycle %d: expected unobserved target streak preserved at 2, got %d", cycle, h.StorageWatchdog.StalePlanStreaks["repo:org/unobserved"])
 		}
 		var sawUnobservedOrphan, sawTracesStreak bool
 		for _, w := range h.StorageWatchdogWarnings {
+			// Verify unauthenticated /health NEVER leaks raw filesystem paths.
+			if w.Path != "" || strings.Contains(w.Message, tmp) {
+				t.Fatalf("cycle %d: /health leaked raw path in warning: %+v", cycle, w)
+			}
 			if w.Target == "org/unobserved" && w.Kind == "orphaned_dir" {
 				sawUnobservedOrphan = true
 			}
@@ -557,6 +567,54 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		}
 	}
 
+	// 2b. Verify skipped plan (HasCompactPlan=false, no plan error) preserves streak.
+	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
+		Target:         "traces-db",
+		DatabaseID:     "aux:traces-db",
+		DBDir:          filepath.Join(tmp, "traces-db"),
+		TotalBytes:     tracesBytes,
+		HasCompactPlan: false,
+	}}, false)
+	if hSkipped := fetchHealth(); hSkipped.StorageWatchdog.StalePlanStreaks["aux:traces-db"] != telemetry.StorageWarnConsecutivePlanErrors {
+		t.Fatalf("expected skipped plan (HasCompactPlan=false) to preserve streak=%d, got %+v",
+			telemetry.StorageWarnConsecutivePlanErrors, hSkipped.StorageWatchdog.StalePlanStreaks)
+	}
+
+	// 2c. Verify dashboard /api/schema-health?refresh=1 attaches process_health and
+	//     cached plan-error streak warnings without mutating streaks.
+	alphaStreakDB := telemetry.DBStorageHygiene{
+		Target:     "org/alpha",
+		DatabaseID: "repo:org/alpha",
+		DBDir:      filepath.Join(tmp, "data", "alpha-db", "treedb"),
+		TotalBytes: 64 << 20,
+		Errors:     []string{"compact_storage_plan: context deadline exceeded"},
+	}
+	for i := 0; i < telemetry.StorageWarnConsecutivePlanErrors; i++ {
+		md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{alphaStreakDB}, false)
+	}
+	dashHandler := dashboard.New(md)
+	dashRec := httptest.NewRecorder()
+	dashHandler.ServeHTTP(dashRec, httptest.NewRequest(http.MethodGet, "/api/schema-health?refresh=1", nil))
+	if dashRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/schema-health?refresh=1 code=%d body=%s", dashRec.Code, dashRec.Body.String())
+	}
+	var sh telemetry.SchemaHealthReport
+	if err := json.Unmarshal(dashRec.Body.Bytes(), &sh); err != nil {
+		t.Fatalf("decode /api/schema-health: %v", err)
+	}
+	if sh.StorageHygiene == nil || sh.StorageHygiene.ProcessHealth == nil || !sh.StorageHygiene.ProcessHealth.Supported {
+		t.Fatalf("expected dashboard StorageHygiene.ProcessHealth populated, got %+v", sh.StorageHygiene)
+	}
+	var sawDashStreak bool
+	for _, w := range sh.StorageHygiene.Warnings {
+		if w.Target == "org/alpha" && w.Kind == "stale_compaction_plan_streak" && w.Count == telemetry.StorageWarnConsecutivePlanErrors {
+			sawDashStreak = true
+		}
+	}
+	if !sawDashStreak {
+		t.Fatalf("expected dashboard StorageHygiene to include cached stale_compaction_plan_streak for org/alpha, got %+v", sh.StorageHygiene.Warnings)
+	}
+
 	// 3. An already-canceled CollectFleetStorageHygiene returns an error without
 	//    clobbering existing cached streaks or warnings.
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -565,20 +623,31 @@ func TestEncryptedParity_PartialFleetScanTimeoutEscalatesAndPreservesUnobserved(
 		t.Fatalf("expected error from CollectFleetStorageHygiene on canceled ctx")
 	}
 	hAfterCancel := fetchHealth()
-	if hAfterCancel.StorageWatchdog.StalePlanStreaks["traces-db"] != telemetry.StorageWarnConsecutivePlanErrors ||
-		hAfterCancel.StorageWatchdog.StalePlanStreaks["org/unobserved"] != 2 {
+	if hAfterCancel.StorageWatchdog.StalePlanStreaks["aux:traces-db"] != telemetry.StorageWarnConsecutivePlanErrors ||
+		hAfterCancel.StorageWatchdog.StalePlanStreaks["repo:org/unobserved"] != 2 {
 		t.Fatalf("canceled fleet scan clobbered streaks: %+v", hAfterCancel.StorageWatchdog.StalePlanStreaks)
 	}
 
-	// 4. A complete scan with only traces-db clean resets traces-db and prunes
-	//    removed org/unobserved from both streaks and cached warnings.
-	md.RecordWatchdogObservations([]telemetry.DBStorageHygiene{{
-		Target:     "traces-db",
-		DBDir:      filepath.Join(tmp, "traces-db"),
-		TotalBytes: tracesBytes,
-	}}, true)
+	// 4. Stale overlapping scan sequence (seqA < seqB) must NOT overwrite newer
+	//    clean scan results published under seqB.
+	seqA := md.BeginWatchdogScan()
+	seqB := md.BeginWatchdogScan()
+	md.RecordWatchdogObservationsWithSeq([]telemetry.DBStorageHygiene{{
+		Target:         "traces-db",
+		DatabaseID:     "aux:traces-db",
+		DBDir:          filepath.Join(tmp, "traces-db"),
+		TotalBytes:     tracesBytes,
+		HasCompactPlan: true,
+	}}, true, seqB)
 	hClean := fetchHealth()
 	if len(hClean.StorageWatchdog.StalePlanStreaks) != 0 || hClean.StorageWatchdog.WarningCount != 0 {
 		t.Fatalf("expected streaks and warnings cleared after complete clean scan, got %+v", hClean.StorageWatchdog)
+	}
+
+	// Now publish the older seqA failure: it must be rejected so clean state stays intact.
+	md.RecordWatchdogObservationsWithSeq([]telemetry.DBStorageHygiene{failingTraces}, false, seqA)
+	hAfterStale := fetchHealth()
+	if len(hAfterStale.StorageWatchdog.StalePlanStreaks) != 0 || hAfterStale.StorageWatchdog.WarningCount != 0 {
+		t.Fatalf("stale overlapping scan seqA overwrote newer seqB state: %+v", hAfterStale.StorageWatchdog)
 	}
 }

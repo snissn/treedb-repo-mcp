@@ -250,6 +250,17 @@ func (h *Handler) invalidateStorageHygieneCache() {
 	h.hygieneCache.Store(nil)
 }
 
+func (h *Handler) attachWatchdogTelemetry(rep *telemetry.StorageHygieneReport) {
+	if rep == nil {
+		return
+	}
+	if h != nil && h.md != nil {
+		h.md.EnrichStorageHygieneReport(rep)
+		return
+	}
+	telemetry.ApplyProcessResourceHealth(rep, telemetry.CurrentProcessResourceLimits(), rep.GeneratedAt)
+}
+
 // cachedStorageHygieneStaleWhileRevalidate returns the latest cached storage
 // hygiene report immediately (never blocking /api/dashboard on slow DB scans
 // while repos are actively indexing) and triggers at most one background
@@ -268,7 +279,9 @@ func (h *Handler) cachedStorageHygieneStaleWhileRevalidate() *telemetry.StorageH
 	if entry != nil && entry.report != nil {
 		return entry.report
 	}
-	return telemetry.AggregateStorageHygiene()
+	empty := telemetry.AggregateStorageHygiene()
+	h.attachWatchdogTelemetry(empty)
+	return empty
 }
 
 func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *telemetry.StorageHygieneReport {
@@ -303,7 +316,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 		if prev != nil && prev.report != nil {
 			return prev.report
 		}
-		return telemetry.AggregateStorageHygiene()
+		empty := telemetry.AggregateStorageHygiene()
+		h.attachWatchdogTelemetry(empty)
+		return empty
 	}
 
 	h.hygieneRefreshCount.Add(1)
@@ -322,7 +337,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 			tasks = append(tasks, hygieneScanTask{
 				target: "control-db",
 				run: func(tctx context.Context) telemetry.DBStorageHygiene {
-					return c.InspectStorageHygiene(tctx)
+					db := c.InspectStorageHygiene(tctx)
+					db.DatabaseID = "aux:control-db"
+					return db
 				},
 			})
 		}
@@ -331,7 +348,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 			tasks = append(tasks, hygieneScanTask{
 				target: "traces-db",
 				run: func(tctx context.Context) telemetry.DBStorageHygiene {
-					return telemetry.InspectStorageHygieneSnapshot(tctx, "traces-db", t.InspectStorageHygiene(tctx))
+					db := telemetry.InspectStorageHygieneSnapshot(tctx, "traces-db", t.InspectStorageHygiene(tctx))
+					db.DatabaseID = "aux:traces-db"
+					return db
 				},
 			})
 		}
@@ -340,7 +359,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 			tasks = append(tasks, hygieneScanTask{
 				target: "global-memory",
 				run: func(tctx context.Context) telemetry.DBStorageHygiene {
-					return telemetry.InspectStoreStorageHygiene(tctx, "global-memory", g)
+					db := telemetry.InspectStoreStorageHygiene(tctx, "global-memory", g)
+					db.DatabaseID = "aux:global-memory"
+					return db
 				},
 			})
 		}
@@ -354,7 +375,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 				tasks = append(tasks, hygieneScanTask{
 					target: repoName,
 					run: func(tctx context.Context) telemetry.DBStorageHygiene {
-						return telemetry.InspectStoreStorageHygiene(tctx, repoName, s)
+						db := telemetry.InspectStoreStorageHygiene(tctx, repoName, s)
+						db.DatabaseID = "repo:" + repoName
+						return db
 					},
 				})
 			} else {
@@ -365,7 +388,9 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 					tasks = append(tasks, hygieneScanTask{
 						target: repoName,
 						run: func(tctx context.Context) telemetry.DBStorageHygiene {
-							return telemetry.InspectDirStorageHygieneContext(tctx, repoName, dataDir, dbDir)
+							db := telemetry.InspectDirStorageHygieneContext(tctx, repoName, dataDir, dbDir)
+							db.DatabaseID = "repo:" + repoName
+							return db
 						},
 					})
 				}
@@ -474,6 +499,7 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 				})
 			}
 			partial := telemetry.AggregateStorageHygiene(merged...)
+			h.attachWatchdogTelemetry(partial)
 			if h.hygieneGen.Load() == scanGen {
 				h.hygieneCache.Store(&storageHygieneCacheEntry{
 					report:    partial,
@@ -485,9 +511,12 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 
 		// Back off retries after a timed-out scan and preserve any previous
 		// good snapshot so subsequent HTTP requests do not stampede 15s scans.
-		fallback := telemetry.AggregateStorageHygiene()
+		var fallback *telemetry.StorageHygieneReport
 		if prev != nil && prev.report != nil {
 			fallback = prev.report
+		} else {
+			fallback = telemetry.AggregateStorageHygiene()
+			h.attachWatchdogTelemetry(fallback)
 		}
 		if h.hygieneGen.Load() == scanGen {
 			h.hygieneCache.Store(&storageHygieneCacheEntry{
@@ -499,6 +528,7 @@ func (h *Handler) cachedStorageHygiene(ctx context.Context, forceRefresh bool) *
 	}
 
 	rep := telemetry.AggregateStorageHygiene(snapshotDBs...)
+	h.attachWatchdogTelemetry(rep)
 	if h.hygieneGen.Load() == scanGen {
 		h.hygieneCache.Store(&storageHygieneCacheEntry{
 			report:    rep,

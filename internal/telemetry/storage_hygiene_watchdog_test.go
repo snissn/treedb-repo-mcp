@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
@@ -50,7 +51,7 @@ func TestProcessLimits_ReadProcFilesAndParsing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := readProcResourceLimits(mapsPath, maxMapPath, fdDir, limitsPath)
+	got := readProcResourceLimits(mapsPath, maxMapPath, fdDir, limitsPath, false)
 	if !got.Supported {
 		t.Fatalf("expected Supported=true, got %+v", got)
 	}
@@ -65,12 +66,27 @@ func TestProcessLimits_ReadProcFilesAndParsing(t *testing.T) {
 		t.Fatalf("OpenFDRatio = %v, want %v", got.OpenFDRatio, wantFDRatio)
 	}
 
+	// 1b. Linux excludeCensusFD=true subtracts the directory FD opened by ReadDir
+	//     without changing synthetic directory counts when false.
+	gotLinuxAdjusted := readProcResourceLimits(mapsPath, maxMapPath, fdDir, limitsPath, true)
+	if gotLinuxAdjusted.OpenFDCount != 11 {
+		t.Fatalf("OpenFDCount with excludeCensusFD=true = %d, want 11", gotLinuxAdjusted.OpenFDCount)
+	}
+	emptyFDDir := filepath.Join(tmp, "empty-fd")
+	if err := os.MkdirAll(emptyFDDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotEmptyAdjusted := readProcResourceLimits(mapsPath, maxMapPath, emptyFDDir, limitsPath, true)
+	if gotEmptyAdjusted.OpenFDCount != 0 {
+		t.Fatalf("OpenFDCount on empty dir with excludeCensusFD=true = %d, want 0", gotEmptyAdjusted.OpenFDCount)
+	}
+
 	// 2. Unlimited Max open files should leave SoftFDLimit=0 and OpenFDRatio=0.
 	unlimitedPath := filepath.Join(tmp, "limits_unlimited")
 	if err := os.WriteFile(unlimitedPath, []byte("Max open files            unlimited            unlimited            files\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gotUnlimited := readProcResourceLimits(mapsPath, maxMapPath, fdDir, unlimitedPath)
+	gotUnlimited := readProcResourceLimits(mapsPath, maxMapPath, fdDir, unlimitedPath, false)
 	if !gotUnlimited.Supported || gotUnlimited.SoftFDLimit != 0 || gotUnlimited.OpenFDRatio != 0 {
 		t.Fatalf("unexpected unlimited limits result: %+v", gotUnlimited)
 	}
@@ -81,6 +97,7 @@ func TestProcessLimits_ReadProcFilesAndParsing(t *testing.T) {
 		filepath.Join(tmp, "missing-max"),
 		filepath.Join(tmp, "missing-fd"),
 		filepath.Join(tmp, "missing-limits"),
+		true,
 	)
 	if missing.Supported || missing.VMAMapCount != 0 || missing.OpenFDCount != 0 {
 		t.Fatalf("expected Supported=false for missing /proc files, got %+v", missing)
@@ -391,6 +408,7 @@ func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *test
 
 	var streaks map[string]int
 	const obs = "2026-12-16T03:05:00Z"
+	tracesKey := StorageHygieneStreakKey(DBStorageHygiene{Target: "traces-db", DBDir: tracesDir})
 
 	// Cycles 1..2: streak increments, TotalBytes preserved (non-zeroed), no stale_compaction_plan_streak yet.
 	for cycle := 1; cycle < StorageWarnConsecutivePlanErrors; cycle++ {
@@ -405,8 +423,8 @@ func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *test
 		streaks = UpdateConsecutivePlanErrorStreaks(streaks, rep.Databases)
 		ApplyConsecutivePlanErrorWarnings(rep, streaks, obs)
 
-		if streaks["traces-db"] != cycle {
-			t.Fatalf("cycle %d: streak=%d, want %d", cycle, streaks["traces-db"], cycle)
+		if streaks[tracesKey] != cycle {
+			t.Fatalf("cycle %d: streak=%d, want %d", cycle, streaks[tracesKey], cycle)
 		}
 		for _, w := range rep.Warnings {
 			if w.Kind == "stale_compaction_plan_streak" {
@@ -423,8 +441,8 @@ func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *test
 	// Verify idempotency when applied twice.
 	ApplyConsecutivePlanErrorWarnings(rep3, streaks, obs)
 
-	if streaks["traces-db"] != StorageWarnConsecutivePlanErrors {
-		t.Fatalf("cycle 3: streak=%d, want %d", streaks["traces-db"], StorageWarnConsecutivePlanErrors)
+	if streaks[tracesKey] != StorageWarnConsecutivePlanErrors {
+		t.Fatalf("cycle 3: streak=%d, want %d", streaks[tracesKey], StorageWarnConsecutivePlanErrors)
 	}
 	var streakWarnings []StorageWarning
 	for _, w := range rep3.Warnings {
@@ -461,16 +479,17 @@ func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *test
 		}
 	}
 
-	// Clean plan resets streak to 0 and clears stale_compaction_plan_streak.
+	// Clean plan (HasCompactPlan=true) resets streak to 0 and clears stale_compaction_plan_streak.
 	recoveredSnap := failingSnap
 	recoveredSnap.CompactPlanError = ""
+	recoveredSnap.HasCompactPlan = true
 	recoveredDB := InspectStorageHygieneSnapshot(context.Background(), "traces-db", recoveredSnap)
 	repRecovered := AggregateStorageHygiene(cleanCtrl, recoveredDB)
 	streaks = UpdateConsecutivePlanErrorStreaks(streaks, repRecovered.Databases)
 	ApplyConsecutivePlanErrorWarnings(repRecovered, streaks, obs)
 
-	if streaks["traces-db"] != 0 {
-		t.Fatalf("expected streak reset to 0 after clean plan, got %d", streaks["traces-db"])
+	if streaks[tracesKey] != 0 {
+		t.Fatalf("expected streak reset to 0 after clean plan, got %d", streaks[tracesKey])
 	}
 	for _, db := range repRecovered.Databases {
 		if db.Target == "traces-db" && db.ConsecutivePlanErrors != 0 {
@@ -486,47 +505,202 @@ func TestWatchdog_ConsecutivePlanErrorStreakEscalationResetAndNonZeroing(t *test
 
 func TestWatchdog_PartialScanStreaksPreserveUnobservedTargets(t *testing.T) {
 	prev := map[string]int{
-		"traces-db":      1,
-		"org/unobserved": 2,
-		"org/aborted":    2,
-		"org/recovered":  1,
+		"aux:traces-db":       1,
+		"repo:org/unobserved": 2,
+		"repo:org/aborted":    2,
+		"repo:org/skipped":    2,
+		"repo:org/recovered":  1,
 	}
 
 	observed := []DBStorageHygiene{
 		{
 			Target:     "traces-db",
+			DatabaseID: "aux:traces-db",
 			TotalBytes: 200 << 30,
 			Errors:     []string{"compact_storage_plan: context deadline exceeded"},
 		},
 		{
-			Target:     "org/recovered",
-			TotalBytes: 20 << 20,
+			Target:         "org/recovered",
+			DatabaseID:     "repo:org/recovered",
+			TotalBytes:     20 << 20,
+			HasCompactPlan: true,
 		},
 		{
-			Target: "org/aborted",
-			Errors: []string{"dir_scan: context deadline exceeded"},
+			Target:     "org/aborted",
+			DatabaseID: "repo:org/aborted",
+			Errors:     []string{"dir_scan: context deadline exceeded"},
+		},
+		{
+			Target:         "org/skipped",
+			DatabaseID:     "repo:org/skipped",
+			TotalBytes:     50 << 20,
+			HasCompactPlan: false, // e.g. budget expired during ColumnAssetGC before CompactStoragePlan ran
 		},
 	}
 
 	next := UpdateConsecutivePlanErrorStreaksPartial(prev, observed)
-	if next["traces-db"] != 2 {
-		t.Fatalf("traces-db streak = %d, want 2", next["traces-db"])
+	if next["aux:traces-db"] != 2 {
+		t.Fatalf("aux:traces-db streak = %d, want 2", next["aux:traces-db"])
 	}
-	if next["org/unobserved"] != 2 {
-		t.Fatalf("org/unobserved streak = %d, want preserved 2", next["org/unobserved"])
+	if next["repo:org/unobserved"] != 2 {
+		t.Fatalf("repo:org/unobserved streak = %d, want preserved 2", next["repo:org/unobserved"])
 	}
-	if next["org/aborted"] != 2 {
-		t.Fatalf("org/aborted streak = %d, want preserved 2 after dir_scan abort", next["org/aborted"])
+	if next["repo:org/aborted"] != 2 {
+		t.Fatalf("repo:org/aborted streak = %d, want preserved 2 after dir_scan abort", next["repo:org/aborted"])
 	}
-	if next["org/recovered"] != 0 {
-		t.Fatalf("org/recovered streak = %d, want reset to 0", next["org/recovered"])
+	if next["repo:org/skipped"] != 2 {
+		t.Fatalf("repo:org/skipped streak = %d, want preserved 2 when HasCompactPlan=false", next["repo:org/skipped"])
+	}
+	if next["repo:org/recovered"] != 0 {
+		t.Fatalf("repo:org/recovered streak = %d, want reset to 0", next["repo:org/recovered"])
 	}
 
-	// Complete scan prunes removed targets and resets clean ones.
+	// Complete scan preserves skipped-plan target, resets successful plan, and prunes removed targets.
 	completeNext := UpdateConsecutivePlanErrorStreaks(next, []DBStorageHygiene{
-		{Target: "traces-db", TotalBytes: 200 << 30},
+		{Target: "traces-db", DatabaseID: "aux:traces-db", TotalBytes: 200 << 30, HasCompactPlan: true},
+		{Target: "org/skipped", DatabaseID: "repo:org/skipped", TotalBytes: 50 << 20, HasCompactPlan: false},
 	})
-	if len(completeNext) != 0 {
-		t.Fatalf("expected all streaks cleared/pruned after complete clean scan, got %+v", completeNext)
+	if completeNext["aux:traces-db"] != 0 {
+		t.Fatalf("expected aux:traces-db reset on HasCompactPlan=true, got %+v", completeNext)
+	}
+	if completeNext["repo:org/skipped"] != 2 {
+		t.Fatalf("expected repo:org/skipped preserved on HasCompactPlan=false, got %+v", completeNext)
+	}
+	if _, exists := completeNext["repo:org/unobserved"]; exists {
+		t.Fatalf("expected removed repo:org/unobserved pruned on complete scan, got %+v", completeNext)
+	}
+}
+
+func TestProcessLimits_EMFILEEmitsCriticalOpenFDPressure(t *testing.T) {
+	emfileFS := procFSReader{
+		countLines: func(string) (int, error) {
+			return 0, &os.PathError{Op: "open", Path: "/proc/self/maps", Err: syscall.EMFILE}
+		},
+		readFile: func(string) ([]byte, error) {
+			return nil, &os.PathError{Op: "open", Path: "/proc/self/limits", Err: syscall.EMFILE}
+		},
+		readDir: func(string) ([]os.DirEntry, error) {
+			return nil, &os.PathError{Op: "open", Path: "/proc/self/fd", Err: syscall.EMFILE}
+		},
+	}
+	h := readProcResourceLimitsWithFS("/proc/self/maps", "/proc/sys/vm/max_map_count", "/proc/self/fd", "/proc/self/limits", true, emfileFS)
+	if !h.Supported || !h.OpenFDExhausted || h.OpenFDRatio < 1.0 {
+		t.Fatalf("expected Supported=true, OpenFDExhausted=true, OpenFDRatio=1.0 on EMFILE, got %+v", h)
+	}
+	warnings := EvaluateProcessResourceWarnings(h, "2026-12-16T03:30:00Z")
+	var gotCrit bool
+	for _, w := range warnings {
+		if w.Kind == "open_fd_pressure" && w.Severity == "critical" && w.Target == "process" {
+			gotCrit = true
+		}
+	}
+	if !gotCrit {
+		t.Fatalf("expected critical open_fd_pressure warning on EMFILE, got %+v", warnings)
+	}
+}
+
+func TestStorageHygiene_BlankDBDirUsesCountedLeafPathAndReportsUnreadableLeafDir(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Blank snap.DBDir falls back to snap.DataDir and warning Path must match the counted directory.
+	parentDir := filepath.Join(tmp, "blank-dbdir")
+	leafDir := filepath.Join(parentDir, "treedb", "leaf_vlog")
+	if err := os.MkdirAll(leafDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < StorageWarnSealedLeafLogFiles; i++ {
+		if err := os.WriteFile(filepath.Join(leafDir, fmt.Sprintf("leaf-%04d.log", i)), make([]byte, 128), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep := InspectStorageHygieneSnapshot(context.Background(), "org/blank", store.StorageHygieneSnapshot{
+		DataDir:      parentDir,
+		DBDir:        "",
+		TotalBytes:   int64(StorageWarnSealedLeafLogFiles * 128),
+		LeafLogBytes: int64(StorageWarnSealedLeafLogFiles * 128),
+	})
+	var gotPath string
+	for _, w := range rep.Warnings {
+		if w.Kind == "sealed_leaf_generations" {
+			gotPath = w.Path
+		}
+	}
+	if gotPath != leafDir {
+		t.Fatalf("sealed_leaf_generations Path = %q, want %q", gotPath, leafDir)
+	}
+
+	// 2. Unreadable leaf_vlog directory records leaf_vlog_scan error + warning instead of silent 0.
+	if os.Geteuid() != 0 {
+		unreadableRoot := filepath.Join(tmp, "unreadable-db")
+		unreadableLeaf := filepath.Join(unreadableRoot, "leaf_vlog")
+		if err := os.MkdirAll(unreadableLeaf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(unreadableLeaf, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableLeaf, 0o755) })
+
+		unreadableRep := InspectDirStorageHygiene("org/unreadable", unreadableRoot, unreadableRoot)
+		var sawErr, sawWarn bool
+		for _, e := range unreadableRep.Errors {
+			if strings.HasPrefix(e, "leaf_vlog_scan:") {
+				sawErr = true
+			}
+		}
+		for _, w := range unreadableRep.Warnings {
+			if w.Kind == "leaf_vlog_scan_error" && w.Path == unreadableLeaf {
+				sawWarn = true
+			}
+		}
+		if !sawErr || !sawWarn {
+			t.Fatalf("expected leaf_vlog_scan error and warning for unreadable leaf_vlog, errors=%+v warnings=%+v", unreadableRep.Errors, unreadableRep.Warnings)
+		}
+	}
+}
+
+func TestWatchdog_DatabaseIdentityPreventsTargetNameCollision(t *testing.T) {
+	auxTraces := DBStorageHygiene{
+		Target:     "traces-db",
+		DatabaseID: "aux:traces-db",
+		DBDir:      "/var/lib/treedb/traces/db",
+		TotalBytes: 200 << 30,
+		Errors:     []string{"compact_storage_plan: context deadline exceeded"},
+	}
+	repoTraces := DBStorageHygiene{
+		Target:         "traces-db",
+		DatabaseID:     "repo:traces-db",
+		DBDir:          "/var/lib/treedb/repos/traces-db/treedb",
+		TotalBytes:     50 << 20,
+		HasCompactPlan: true,
+	}
+
+	var streaks map[string]int
+	var rep *StorageHygieneReport
+	for i := 0; i < StorageWarnConsecutivePlanErrors; i++ {
+		rep = AggregateStorageHygiene(auxTraces, repoTraces)
+		streaks = UpdateConsecutivePlanErrorStreaks(streaks, rep.Databases)
+		ApplyConsecutivePlanErrorWarnings(rep, streaks, "2026-12-16T03:35:00Z")
+	}
+
+	var auxDB, repoDB *DBStorageHygiene
+	for i := range rep.Databases {
+		switch rep.Databases[i].DatabaseID {
+		case "aux:traces-db":
+			auxDB = &rep.Databases[i]
+		case "repo:traces-db":
+			repoDB = &rep.Databases[i]
+		}
+	}
+	if auxDB == nil || repoDB == nil {
+		t.Fatalf("expected both aux:traces-db and repo:traces-db in report, got %+v", rep.Databases)
+	}
+	if auxDB.ConsecutivePlanErrors != StorageWarnConsecutivePlanErrors || len(auxDB.Warnings) != 1 {
+		t.Fatalf("expected aux:traces-db to escalate to streak=%d with 1 warning, got streak=%d warnings=%+v",
+			StorageWarnConsecutivePlanErrors, auxDB.ConsecutivePlanErrors, auxDB.Warnings)
+	}
+	if repoDB.ConsecutivePlanErrors != 0 || len(repoDB.Warnings) != 0 {
+		t.Fatalf("expected clean repo:traces-db not to inherit aux:traces-db warning, got streak=%d warnings=%+v",
+			repoDB.ConsecutivePlanErrors, repoDB.Warnings)
 	}
 }

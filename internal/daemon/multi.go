@@ -522,11 +522,13 @@ type MultiDaemon struct {
 	storageTrendMu   sync.Mutex
 	lastStorageTrend time.Time
 
-	watchdogMu           sync.RWMutex
-	planErrorStreaks     map[string]int
-	lastWatchdogReportAt string
-	lastWatchdogWarnings []telemetry.StorageWarning
-	processLimitsFn      func() telemetry.ProcessResourceHealth // optional test hook; defaults to telemetry.CurrentProcessResourceLimits
+	watchdogMu               sync.RWMutex
+	watchdogScanSeq          atomic.Uint64
+	lastWatchdogSeq          uint64
+	planErrorStreaks         map[string]int
+	lastWatchdogReportAt     string
+	lastWatchdogWarningsByDB map[string][]telemetry.StorageWarning
+	processLimitsFn          func() telemetry.ProcessResourceHealth // optional test hook; defaults to telemetry.CurrentProcessResourceLimits
 
 	statusCache          atomic.Pointer[multiStatusCacheEntry]
 	statusRefreshRunning atomic.Bool
@@ -1603,14 +1605,77 @@ func (m *MultiDaemon) currentProcessResourceLimits() telemetry.ProcessResourceHe
 	return telemetry.CurrentProcessResourceLimits()
 }
 
-func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneReport, complete bool) {
+func sanitizeWatchdogWarningForHealth(w telemetry.StorageWarning) telemetry.StorageWarning {
+	out := telemetry.StorageWarning{
+		Target:     w.Target,
+		Kind:       w.Kind,
+		Severity:   w.Severity,
+		Bytes:      w.Bytes,
+		Count:      w.Count,
+		Ratio:      w.Ratio,
+		ObservedAt: w.ObservedAt,
+	}
+	switch w.Kind {
+	case "vma_map_pressure":
+		out.Message = fmt.Sprintf("process: VMA map pressure (%s, count=%d, ratio=%.2f)", w.Severity, w.Count, w.Ratio)
+	case "open_fd_pressure":
+		if w.Count > 0 {
+			out.Message = fmt.Sprintf("process: open FD pressure (%s, count=%d, ratio=%.2f)", w.Severity, w.Count, w.Ratio)
+		} else {
+			out.Message = fmt.Sprintf("process: open FD limit exhausted (%s)", w.Severity)
+		}
+	case "sealed_leaf_generations":
+		out.Message = fmt.Sprintf("%s: sealed leaf log generations (%d files)", w.Target, w.Count)
+	case "leaf_vlog_scan_error":
+		out.Message = fmt.Sprintf("%s: leaf_vlog directory unreadable", w.Target)
+	case "stale_compaction_plan_streak":
+		out.Message = fmt.Sprintf("%s: stale compaction plan streak (%d consecutive failures)", w.Target, w.Count)
+	case "compact_plan_error":
+		out.Message = fmt.Sprintf("%s: compaction plan failed", w.Target)
+	case "compact_storage_debt":
+		out.Message = fmt.Sprintf("%s: compaction storage debt (ratio=%.2fx)", w.Target, w.Ratio)
+	case "orphaned_dir":
+		out.Message = fmt.Sprintf("%s: orphaned storage directory detected", w.Target)
+	case "column_asset_segments":
+		out.Message = fmt.Sprintf("%s: column asset segment fragmentation (%d files)", w.Target, w.Count)
+	case "column_asset_gc_reclaimable":
+		out.Message = fmt.Sprintf("%s: reclaimable column asset segments (%d segments)", w.Target, w.Count)
+	case "column_reachability_incomplete":
+		out.Message = fmt.Sprintf("%s: column asset reachability incomplete (%d)", w.Target, w.Count)
+	default:
+		out.Message = fmt.Sprintf("%s: %s (%s)", w.Target, w.Kind, w.Severity)
+	}
+	return out
+}
+
+func sanitizeStreakKeyForHealth(key string) string {
+	if idx := strings.IndexByte(key, 0); idx >= 0 {
+		key = key[:idx]
+	}
+	key = strings.TrimSpace(key)
+	if key == "" || strings.HasPrefix(key, "/") || filepath.IsAbs(key) {
+		return "database"
+	}
+	return key
+}
+
+// BeginWatchdogScan allocates a monotonic scan sequence number so overlapping
+// fleet scans cannot overwrite newer watchdog observations.
+func (m *MultiDaemon) BeginWatchdogScan() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.watchdogScanSeq.Add(1)
+}
+
+func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneReport, complete bool, seq uint64) {
 	if m == nil || rep == nil {
 		return
 	}
 	if !complete {
 		hasFreshObservation := false
 		for _, db := range rep.Databases {
-			if db.Target != "" && (telemetry.HasCompactPlanError(db) || !telemetry.HasDirScanError(db)) {
+			if telemetry.StorageHygieneStreakKey(db) != "" && (telemetry.HasCompactPlanError(db) || !telemetry.HasDirScanError(db)) {
 				hasFreshObservation = true
 				break
 			}
@@ -1623,6 +1688,24 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 	procHealth := m.currentProcessResourceLimits()
 
 	m.watchdogMu.Lock()
+	if seq > 0 && seq < m.lastWatchdogSeq {
+		// Stale overlapping scan: enrich caller's report from current state
+		// without overwriting newer cached watchdog streaks or warnings.
+		streaksCopy := make(map[string]int, len(m.planErrorStreaks))
+		for k, v := range m.planErrorStreaks {
+			if v > 0 {
+				streaksCopy[k] = v
+			}
+		}
+		m.watchdogMu.Unlock()
+		telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
+		telemetry.ApplyProcessResourceHealth(rep, procHealth, rep.GeneratedAt)
+		return
+	}
+	if seq > m.lastWatchdogSeq {
+		m.lastWatchdogSeq = seq
+	}
+
 	var nextStreaks map[string]int
 	if complete {
 		nextStreaks = telemetry.UpdateConsecutivePlanErrorStreaks(m.planErrorStreaks, rep.Databases)
@@ -1637,49 +1720,54 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 	telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
 
 	if complete {
-		cachedWarnings := make([]telemetry.StorageWarning, 0, len(rep.Warnings))
-		for _, w := range rep.Warnings {
-			if w.Target != "process" {
-				cachedWarnings = append(cachedWarnings, w)
-			}
-		}
-		m.lastWatchdogWarnings = cachedWarnings
-	} else {
-		observedTargets := make(map[string]struct{}, len(rep.Databases))
-		orphanScanFailed := make(map[string]struct{})
+		nextByDB := make(map[string][]telemetry.StorageWarning, len(rep.Databases))
 		for _, db := range rep.Databases {
-			if db.Target == "" {
+			key := telemetry.StorageHygieneStreakKey(db)
+			if key == "" {
 				continue
 			}
-			if telemetry.HasCompactPlanError(db) || !telemetry.HasDirScanError(db) {
-				observedTargets[db.Target] = struct{}{}
-				if telemetry.HasOrphanScanError(db) {
-					orphanScanFailed[db.Target] = struct{}{}
+			var dbWarnings []telemetry.StorageWarning
+			for _, w := range db.Warnings {
+				if w.Target != "process" {
+					dbWarnings = append(dbWarnings, w)
 				}
 			}
-		}
-		mergedWarnings := make([]telemetry.StorageWarning, 0, len(m.lastWatchdogWarnings)+len(rep.Warnings))
-		for _, prevW := range m.lastWatchdogWarnings {
-			if prevW.Target == "process" {
-				continue
-			}
-			if _, observed := observedTargets[prevW.Target]; !observed {
-				mergedWarnings = append(mergedWarnings, prevW)
-				continue
-			}
-			if _, orphanErr := orphanScanFailed[prevW.Target]; orphanErr && prevW.Kind == "orphaned_dir" {
-				mergedWarnings = append(mergedWarnings, prevW)
+			if len(dbWarnings) > 0 {
+				nextByDB[key] = dbWarnings
 			}
 		}
-		for _, w := range rep.Warnings {
-			if w.Target == "process" {
+		m.lastWatchdogWarningsByDB = nextByDB
+	} else {
+		if m.lastWatchdogWarningsByDB == nil {
+			m.lastWatchdogWarningsByDB = make(map[string][]telemetry.StorageWarning)
+		}
+		for _, db := range rep.Databases {
+			key := telemetry.StorageHygieneStreakKey(db)
+			if key == "" {
 				continue
 			}
-			if _, observed := observedTargets[w.Target]; observed {
-				mergedWarnings = append(mergedWarnings, w)
+			if !telemetry.HasCompactPlanError(db) && telemetry.HasDirScanError(db) {
+				continue
+			}
+			var nextWarnings []telemetry.StorageWarning
+			if telemetry.HasOrphanScanError(db) {
+				for _, prevW := range m.lastWatchdogWarningsByDB[key] {
+					if prevW.Kind == "orphaned_dir" {
+						nextWarnings = append(nextWarnings, prevW)
+					}
+				}
+			}
+			for _, w := range db.Warnings {
+				if w.Target != "process" {
+					nextWarnings = append(nextWarnings, w)
+				}
+			}
+			if len(nextWarnings) > 0 {
+				m.lastWatchdogWarningsByDB[key] = nextWarnings
+			} else {
+				delete(m.lastWatchdogWarningsByDB, key)
 			}
 		}
-		m.lastWatchdogWarnings = mergedWarnings
 	}
 	m.lastWatchdogReportAt = rep.GeneratedAt
 	m.watchdogMu.Unlock()
@@ -1691,6 +1779,7 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 			w.Kind == "vma_map_pressure" ||
 			w.Kind == "open_fd_pressure" ||
 			w.Kind == "sealed_leaf_generations" ||
+			w.Kind == "leaf_vlog_scan_error" ||
 			w.Kind == "stale_compaction_plan_streak" {
 			m.logf("[storage-watchdog] severity=%s kind=%s target=%s %s", w.Severity, w.Kind, w.Target, w.Message)
 		}
@@ -1702,17 +1791,53 @@ func (m *MultiDaemon) applyWatchdogObservations(rep *telemetry.StorageHygieneRep
 // complete is false (partial fleet scan), unobserved targets retain their prior
 // streaks and cached warnings instead of being treated as recovered or removed.
 func (m *MultiDaemon) RecordWatchdogObservations(dbs []telemetry.DBStorageHygiene, complete bool) *telemetry.StorageHygieneReport {
+	return m.RecordWatchdogObservationsWithSeq(dbs, complete, m.BeginWatchdogScan())
+}
+
+// RecordWatchdogObservationsWithSeq records per-database watchdog observations
+// tagged with a scan sequence from BeginWatchdogScan, rejecting stale
+// publications from older overlapping scans.
+func (m *MultiDaemon) RecordWatchdogObservationsWithSeq(dbs []telemetry.DBStorageHygiene, complete bool, seq uint64) *telemetry.StorageHygieneReport {
 	if !complete && len(dbs) == 0 {
 		return nil
 	}
 	rep := telemetry.AggregateStorageHygiene(dbs...)
-	m.applyWatchdogObservations(rep, complete)
+	m.applyWatchdogObservations(rep, complete, seq)
 	return rep
 }
 
-// CachedStorageWatchdogSummary returns a strictly non-blocking summary of the
-// last cached fleet storage hygiene scan combined with live process resource
-// warnings derived from procHealth. It never scans disk or invokes CompactStoragePlan.
+// EnrichStorageHygieneReport attaches current process resource health and
+// cached plan-error streak warnings to rep without mutating streak counters or
+// duplicating DB warnings. Safe to call from dashboard reads and cache refreshes.
+func (m *MultiDaemon) EnrichStorageHygieneReport(rep *telemetry.StorageHygieneReport) {
+	if rep == nil {
+		return
+	}
+	procHealth := m.currentProcessResourceLimits()
+	if m != nil {
+		m.watchdogMu.RLock()
+		var streaksCopy map[string]int
+		if len(m.planErrorStreaks) > 0 {
+			streaksCopy = make(map[string]int, len(m.planErrorStreaks))
+			for k, v := range m.planErrorStreaks {
+				if v > 0 {
+					streaksCopy[k] = v
+				}
+			}
+		}
+		m.watchdogMu.RUnlock()
+		if len(streaksCopy) > 0 {
+			telemetry.ApplyConsecutivePlanErrorWarnings(rep, streaksCopy, rep.GeneratedAt)
+		}
+	}
+	telemetry.ApplyProcessResourceHealth(rep, procHealth, rep.GeneratedAt)
+}
+
+// CachedStorageWatchdogSummary returns a strictly non-blocking, sanitized
+// summary of the last cached fleet storage hygiene scan combined with live
+// process resource warnings derived from procHealth. Raw filesystem paths and
+// raw OS error strings are omitted so unauthenticated /health probes never leak
+// host layout details. It never scans disk or invokes CompactStoragePlan.
 func (m *MultiDaemon) CachedStorageWatchdogSummary(procHealth telemetry.ProcessResourceHealth) StorageWatchdogSummary {
 	out := StorageWatchdogSummary{
 		Warnings: make([]telemetry.StorageWarning, 0),
@@ -1720,14 +1845,26 @@ func (m *MultiDaemon) CachedStorageWatchdogSummary(procHealth telemetry.ProcessR
 	if m != nil {
 		m.watchdogMu.RLock()
 		out.LastScanAt = m.lastWatchdogReportAt
-		if len(m.lastWatchdogWarnings) > 0 {
-			out.Warnings = append(out.Warnings, m.lastWatchdogWarnings...)
+		if len(m.lastWatchdogWarningsByDB) > 0 {
+			keys := make([]string, 0, len(m.lastWatchdogWarningsByDB))
+			for k := range m.lastWatchdogWarningsByDB {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				for _, w := range m.lastWatchdogWarningsByDB[k] {
+					out.Warnings = append(out.Warnings, sanitizeWatchdogWarningForHealth(w))
+				}
+			}
 		}
 		if len(m.planErrorStreaks) > 0 {
 			out.StalePlanStreaks = make(map[string]int, len(m.planErrorStreaks))
 			for k, v := range m.planErrorStreaks {
 				if v > 0 {
-					out.StalePlanStreaks[k] = v
+					sk := sanitizeStreakKeyForHealth(k)
+					if v > out.StalePlanStreaks[sk] {
+						out.StalePlanStreaks[sk] = v
+					}
 				}
 			}
 			if len(out.StalePlanStreaks) == 0 {
@@ -1737,7 +1874,9 @@ func (m *MultiDaemon) CachedStorageWatchdogSummary(procHealth telemetry.ProcessR
 		m.watchdogMu.RUnlock()
 	}
 	if procWarnings := telemetry.EvaluateProcessResourceWarnings(procHealth, time.Now().UTC().Format(time.RFC3339)); len(procWarnings) > 0 {
-		out.Warnings = append(out.Warnings, procWarnings...)
+		for _, w := range procWarnings {
+			out.Warnings = append(out.Warnings, sanitizeWatchdogWarningForHealth(w))
+		}
 	}
 	out.WarningCount = len(out.Warnings)
 	for _, w := range out.Warnings {
@@ -1762,6 +1901,7 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	scanSeq := m.BeginWatchdogScan()
 	scanCtx, cancel := context.WithTimeout(ctx, storageTrendScanTimeout)
 	defer cancel()
 
@@ -1774,12 +1914,14 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	var dbs []telemetry.DBStorageHygiene
 	recordPartial := func() {
 		if len(dbs) > 0 {
-			m.RecordWatchdogObservations(dbs, false)
+			m.RecordWatchdogObservationsWithSeq(dbs, false, scanSeq)
 		}
 	}
 	if m.control != nil {
 		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-			return m.control.InspectStorageHygiene(dbCtx)
+			db := m.control.InspectStorageHygiene(dbCtx)
+			db.DatabaseID = "aux:control-db"
+			return db
 		}))
 	}
 	if scanCtx.Err() != nil {
@@ -1791,7 +1933,9 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			// Run CompactStoragePlan under the per-DB budget, then scan sibling
 			// orphan directories under the parent scanCtx so a slow plan does not
 			// skip orphan accounting.
-			return telemetry.InspectStorageHygieneSnapshot(scanCtx, "traces-db", m.traces.InspectStorageHygiene(dbCtx))
+			db := telemetry.InspectStorageHygieneSnapshot(scanCtx, "traces-db", m.traces.InspectStorageHygiene(dbCtx))
+			db.DatabaseID = "aux:traces-db"
+			return db
 		}))
 	}
 	if scanCtx.Err() != nil {
@@ -1800,7 +1944,9 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 	}
 	if m.globalStore != nil {
 		dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-			return telemetry.InspectStorageHygieneSnapshot(scanCtx, "global-memory", m.globalStore.InspectStorageHygiene(dbCtx))
+			db := telemetry.InspectStorageHygieneSnapshot(scanCtx, "global-memory", m.globalStore.InspectStorageHygiene(dbCtx))
+			db.DatabaseID = "aux:global-memory"
+			return db
 		}))
 	}
 	if scanCtx.Err() != nil {
@@ -1819,7 +1965,9 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			s := st
 			name := mr.Name
 			dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-				return telemetry.InspectStorageHygieneSnapshot(scanCtx, name, s.InspectStorageHygiene(dbCtx))
+				db := telemetry.InspectStorageHygieneSnapshot(scanCtx, name, s.InspectStorageHygiene(dbCtx))
+				db.DatabaseID = "repo:" + name
+				return db
 			}))
 			continue
 		}
@@ -1829,7 +1977,9 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			dataDir := cfg.DataDir
 			dbDir := cfg.DBDir()
 			dbs = append(dbs, withPerDBTimeout(func(dbCtx context.Context) telemetry.DBStorageHygiene {
-				return telemetry.InspectDirStorageHygieneContext(dbCtx, name, dataDir, dbDir)
+				db := telemetry.InspectDirStorageHygieneContext(dbCtx, name, dataDir, dbDir)
+				db.DatabaseID = "repo:" + name
+				return db
 			}))
 		}
 	}
@@ -1845,7 +1995,7 @@ func (m *MultiDaemon) collectFleetStorageHygiene(ctx context.Context) (*telemetr
 			}
 		}
 	}
-	rep := m.RecordWatchdogObservations(dbs, true)
+	rep := m.RecordWatchdogObservationsWithSeq(dbs, true, scanSeq)
 	return rep, nil
 }
 

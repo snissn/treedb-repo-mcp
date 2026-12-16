@@ -10,5 +10,6 @@ func ReadProcessResourceLimits() ProcessResourceHealth {
 		"/proc/sys/vm/max_map_count",
 		"/proc/self/fd",
 		"/proc/self/limits",
+		true,
 	)
 }
