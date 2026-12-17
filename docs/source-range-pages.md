@@ -38,7 +38,8 @@ item. Drop items before `path_index`, set the first remaining range's
 `start_line` from `next`, and keep its original `end_line`. Use the same
 commit SHA and byte cap. For a single `path`, update the top-level
 `start_line`. A continuation may occur when the byte cap or the server's
-121-line range limit is reached. No `next` means all requested items
+512-line lookahead per path is reached. Legacy requests without
+`max_bytes` keep the 121-line range limit. No `next` means all requested items
 were completed or reached a terminal status. If a line alone cannot fit,
 the error gives its path index and line. Raise the cap up to 16384 or
 request that line without `max_bytes`.

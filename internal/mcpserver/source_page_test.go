@@ -52,9 +52,11 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 	}
 	git("init", "-b", "main")
 	longLines := []string{"package example", ""}
-	clampLines := []string{"package example"}
+	clampLines := []string{"package example", ""}
 	for i := 3; i <= 155; i++ {
 		longLines = append(longLines, fmt.Sprintf("// line %03d %s", i, strings.Repeat("\\\"\t世🌱", 10)))
+	}
+	for i := 3; i <= 600; i++ {
 		clampLines = append(clampLines, fmt.Sprintf("// %03d", i))
 	}
 	longLines[63] = ""
@@ -186,12 +188,12 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 
 	t.Run("single path clamp and EOF", func(t *testing.T) {
 		result := page(t, map[string]any{"path": "clamp.go", "start_line": 1, "end_line": 999}, base, 16384)
-		if len(result.Files) != 1 || result.Files[0].Content != strings.Join(clampLines[:121], "\n") ||
-			result.Next == nil || result.Next.PathIndex != 0 || result.Next.StartLine != 122 {
-			t.Fatalf("clamped page must resume at line 122: %+v", result)
+		if len(result.Files) != 1 || result.Files[0].Content != strings.Join(clampLines[:512], "\n") ||
+			result.Next == nil || result.Next.PathIndex != 0 || result.Next.StartLine != 513 {
+			t.Fatalf("clamped page must resume at line 513: %+v", result)
 		}
-		result = page(t, map[string]any{"path": "clamp.go", "start_line": 122, "end_line": 999}, base, 16384)
-		if len(result.Files) != 1 || result.Files[0].Content != strings.Join(clampLines[121:], "\n") ||
+		result = page(t, map[string]any{"path": "clamp.go", "start_line": 513, "end_line": 999}, base, 16384)
+		if len(result.Files) != 1 || result.Files[0].Content != strings.Join(clampLines[512:], "\n") ||
 			result.Files[0].EndLine != len(clampLines) || result.Next != nil {
 			t.Fatalf("EOF must terminate the range: %+v", result)
 		}

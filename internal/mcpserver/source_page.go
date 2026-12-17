@@ -13,8 +13,9 @@ import (
 const (
 	minSourcePageBytes = 4096
 	maxSourcePageBytes = 16384
-	// Explicit MCP ranges allow end_line to be at most start_line + 120.
-	maxSourcePageLineDelta = 120
+	// Byte-bounded pages can fill more of the budget than legacy 121-line
+	// reads. Bound lookahead per path even when the client asks for all lines.
+	maxSourcePageLineDelta = 511
 )
 
 type sourcePagePosition struct {
