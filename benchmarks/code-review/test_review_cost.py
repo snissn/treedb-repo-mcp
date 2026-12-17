@@ -97,3 +97,13 @@ class CostTest(unittest.TestCase):
         got = compare(repeat(self.old), repeat(self.new))
         self.assertEqual(got["verdict"], "inconclusive")
         self.assertEqual(got["missing_cache"][0][-1], 2)
+
+    def test_later_detection_does_not_hide_miss(self):
+        for rows in [self.old, self.new]:
+            rows[0]["expected"].append("bug-2")
+            rows.extend([dict(row, repeat=2, evidence=row["evidence"]+"-2",
+                              found=list(row["expected"])) for row in rows])
+        got = compare(self.old, self.new[::-1])
+        self.assertEqual(got["verdict"], "pass")
+        self.assertEqual(got["undetected"], [(got["cells"][0]["cell"], "bug-2")])
+        self.assertEqual(got["undetected"][0][0][-1], 1)

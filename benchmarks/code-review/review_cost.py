@@ -105,7 +105,7 @@ def compare(baseline, candidate):
         raise ValueError("cannot reuse receipts between arms")
     cells, failures, missing = [], [], []
     controls, baseline_cache = {}, {}
-    required, recovered = set(), set()
+    undetected = []
     for key, a in old.items():
         b = new[key]
         if set(a["expected"]) != set(b["expected"]):
@@ -115,9 +115,7 @@ def compare(baseline, candidate):
         flags = controls.setdefault(group, set())
         if a["clean"] or a["found"]:
             flags.add(a["clean"])
-        case = key[:5]
-        required.update((case, defect) for defect in a["expected"])
-        recovered.update((case, defect) for defect in b["found"])
+        undetected.extend((key, defect) for defect in set(b["expected"]) - set(b["found"]))
         lost = sorted(set(a["found"]) - set(b["found"]))
         added = sorted(set(b["false_positives"]) - set(a["false_positives"]))
         if lost or added:
@@ -142,7 +140,7 @@ def compare(baseline, candidate):
     return dict(verdict=verdict, baseline=before, candidate=after,
                 savings_pct=round(float(savings), 4), cells=cells,
                 cache=cache_delta(before, after), regressions=failures, missing_pairs=missing,
-                missing_cache=missing_cache, undetected=sorted(required - recovered))
+                missing_cache=missing_cache, undetected=sorted(undetected))
 
 
 def main():
