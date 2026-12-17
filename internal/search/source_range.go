@@ -16,14 +16,24 @@ func fillExactSourceRanges(ctx context.Context, repoDir string, sha string, reqs
 	if len(paths) == 0 {
 		return
 	}
-	blobs := readExactSourceBlobs(ctx, repoDir, sha, paths)
+	blobs := readExactSourceBlobs(ctx, repoDir, sha, paths, defaultMaxOverlayTotalBytes)
 	for i := range files {
 		item := &files[i]
 		if !item.sourceNeedsBlob {
 			continue
 		}
 		item.sourceNeedsBlob = false
-		source := blobs[item.Path]
+		blob := blobs[item.Path]
+		if blob.deferred {
+			item.SourceDeferred = true
+			item.Error = "source batch budget exhausted; resume at this path"
+			continue
+		}
+		if blob.oversized {
+			item.Error = "source blob exceeds the per-page read budget"
+			continue
+		}
+		source := blob.data
 		if !utf8.Valid(source) {
 			item.Error = "pinned source is not valid UTF-8"
 			continue
@@ -57,7 +67,12 @@ func fillExactSourceRanges(ctx context.Context, repoDir string, sha string, reqs
 	}
 }
 
-func readExactSourceBlobs(ctx context.Context, repoDir, sha string, paths []string) map[string][]byte {
+type exactSourceBlob struct {
+	data                []byte
+	deferred, oversized bool
+}
+
+func readExactSourceBlobs(ctx context.Context, repoDir, sha string, paths []string, budget int64) map[string]exactSourceBlob {
 	prefix, err := gitRepoSubdirPrefix(ctx, repoDir)
 	if err != nil {
 		return nil
@@ -76,26 +91,41 @@ func readExactSourceBlobs(ctx context.Context, repoDir, sha string, paths []stri
 	if err != nil {
 		return nil
 	}
-	// Match the existing aggregate bound for commit overlay blob reads.
-	var total int64
+	// Admit a prefix in request order. A blob that cannot fit even on an
+	// empty page is a terminal path error, so it cannot stall the cursor.
+	byPath := make(map[string]exactSourceBlob, len(paths))
+	selected := make(map[string]bool, len(sizes))
+	remaining := budget
 	oids = oids[:0]
-	for oid, size := range sizes {
-		if size > defaultMaxOverlayTotalBytes-total {
-			return nil
+	for _, path := range paths {
+		oid := oidsByPath[path]
+		size, ok := sizes[oid]
+		if !ok || selected[oid] {
+			continue
 		}
-		total += size
+		if size > budget {
+			byPath[path] = exactSourceBlob{oversized: true}
+			continue
+		}
+		if size > remaining {
+			byPath[path] = exactSourceBlob{deferred: true}
+			break
+		}
+		remaining -= size
+		selected[oid] = true
 		oids = append(oids, oid)
 	}
 	if len(oids) == 0 {
-		return nil
+		return byPath
 	}
 	blobs, err := gitBatchReadBlobsByOID(ctx, repoDir, oids)
 	if err != nil {
-		return nil
+		return byPath
 	}
-	byPath := make(map[string][]byte, len(blobs))
 	for path, oid := range oidsByPath {
-		byPath[path] = blobs[oid]
+		if data, ok := blobs[oid]; ok {
+			byPath[path] = exactSourceBlob{data: data}
+		}
 	}
 	return byPath
 }

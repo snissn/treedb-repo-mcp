@@ -27,6 +27,9 @@ func TestReviewPageBudget(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &page); err != nil {
 			t.Fatal(err)
 		}
+		if page.Impact == nil || !page.Impact.Truncated {
+			t.Fatalf("%s lost impact truncation", p.View)
+		}
 		return page
 	}
 	o := read()
@@ -34,6 +37,10 @@ func TestReviewPageBudget(t *testing.T) {
 	t.Logf("legacy=%d outline=%d", old, size)
 	if old <= 20480 || len(o.ChangedFiles) != 34 || len(o.ChangedSymbols) != 34 || !o.ChangedSymbols[0].SignatureChanged || o.ChangedSymbols[0].HeadSig != "" || !o.Impact.Truncated || o.Counts.Tests != 1 || o.Counts.StaleMemories != 1 || o.NextOffset != 0 || o.Snapshot.VerifiedCommit != p.Ref {
 		t.Fatal("incomplete outline")
+	}
+	for _, view := range []string{"memories", "tests", "callers"} {
+		p.View = view
+		read()
 	}
 	p.View = "symbols"
 	var n int
@@ -110,5 +117,19 @@ func TestReviewOutlineAcrossSections(t *testing.T) {
 	}
 	if nf != 400 || ns != 1 || nm != 1 || nn != 400 {
 		t.Fatalf("lost rows %d %d %d %d", nf, ns, nm, nn)
+	}
+}
+
+func TestReviewPageDefersNextSourcePath(t *testing.T) {
+	paths := []fileContextPathArg{{Path: "a.go", StartLine: 1, EndLine: 1}, {Path: "b.go", StartLine: 7, EndLine: 7}}
+	reqs := []search.FileContextRequest{{StartLine: 1, EndLine: 1}, {StartLine: 7, EndLine: 7}}
+	batch := search.BatchFileContextResponse{Files: []search.FileContextItem{
+		{Path: "a.go", Status: "indexed", StartLine: 1, EndLine: 1, TotalLines: 1, Content: "abc"},
+		{Path: "b.go", Status: "indexed", SourceDeferred: true, Error: "deferred"},
+	}}
+	got := packSourcePage(batch, paths, reqs, 4096)
+	var page sourcePage
+	if got.IsError || json.Unmarshal([]byte(got.Content[0].Text), &page) != nil || len(page.Files) != 1 || page.Files[0].Content != "abc" || page.Next == nil || page.Next.PathIndex != 1 || page.Next.StartLine != 7 {
+		t.Fatalf("expected continuation to deferred path: %+v", got)
 	}
 }

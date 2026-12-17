@@ -1357,7 +1357,7 @@ export function createPiTreeDBExtension(opts: PiTreeDBOptions = {}) {
           reviewCoverage?.observe(reviewRead, resolveSessionId(ctx), tryParseObject(text));
         }
         if (reviewRead.omitted.length > 0) {
-          reuseNotice = `TreeDB review reuse omitted previously visible ${reviewRead.omitted.join(", ")} (path numbers are 1-based in this request). Follow any continuation using the narrowed range. To fetch the original ranges again, omit max_bytes.`;
+          reuseNotice = `TreeDB review reuse omitted previously visible ${reviewRead.omitted.join(", ")} (path numbers are 1-based in this request). Follow any continuation using the narrowed range. To reread, request only omitted lines with max_bytes or disable reuse.`;
           responseBytes += Buffer.byteLength(`\n${reuseNotice}`, "utf8");
         }
       }

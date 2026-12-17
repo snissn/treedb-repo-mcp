@@ -3184,11 +3184,11 @@ test("opt-in review reuse narrows only contiguous partial overlaps and names omi
   const changed = h.result(partial, response);
   assert.equal(changed.content[0].text, JSON.stringify(response));
   assert.match(changed.content[1].text, /12.15/);
-  assert.match(changed.content[1].text, /omit max_bytes/);
+  assert.match(changed.content[1].text, /only omitted lines with max_bytes/);
   const suffix = await h.call({ path: "code.go", start_line: 8, end_line: 13 });
   assert.deepEqual([suffix.input.start_line, suffix.input.end_line], [8, 9]);
   const error = h.result(suffix, "failure", { isError: true });
-  assert.match(error.content[1].text, /omit max_bytes/);
+  assert.match(error.content[1].text, /only omitted lines with max_bytes/);
 });
 
 test("review reuse requires matching visible pinned source and discards stale pending calls", async (t) => {

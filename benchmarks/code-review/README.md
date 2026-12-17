@@ -79,10 +79,12 @@ python3 benchmarks/code-review/review_cost.py baseline.json candidate.json
 
 For #556 use DeepSeek low only. Pair the original TreeDB #490 diff with a separately adjudicated clean control in both arms. Freeze the exact diff, provider, model, effort, tool set, cache policy and repeat index before collecting receipts. Use fresh sessions and the same trusted metadata and untrusted content. Record any skill, server, adapter or completeness-marker change. Verify the pinned head and base and check each cited path and line outside the model. Keep raw prompts, private traces and credentials outside the repository.
 
-Configure the Pi adapter as in [the package README](../../packages/pi-treedb/README.md) with an isolated agent directory and only the review-profile MCP tools. Set TREEDB_REVIEW_REUSE=1 in the candidate only. Supply the matching skill and review prompt on stdin. For example, with PI_ADAPTER pointing at the package directory:
+Configure the Pi adapter as in [the package README](../../packages/pi-treedb/README.md) with an isolated agent directory and only the review-profile MCP tools. Set REUSE=0 for the baseline and REUSE=1 for the candidate. Point REVIEW_AGENT_DIR at the isolated directory containing mcp.json. Supply the matching skill and review prompt on stdin. For example, with PI_ADAPTER pointing at the package directory:
 
 ```sh
-pi -p --mode json -e "$PI_ADAPTER" --provider openrouter --model deepseek/deepseek-v4.1-flash-1214 \
+PI_CODING_AGENT_DIR="${REVIEW_AGENT_DIR:?}" TREEDB_REVIEW_REUSE="${REUSE:?}" \
+  TREEDB_PI_AUTO_MEMORY=0 TREEDB_PI_AUTO_PRESENCE=0 TREEDB_PI_PUSH=0 \
+  pi -p --mode json -e "$PI_ADAPTER" --provider openrouter --model deepseek/deepseek-v4.1-flash-1214 \
   --thinking low --no-session --no-context-files --no-prompt-templates --no-builtin-tools \
   --tools 'mcp__treedb__get_file_context,mcp__treedb__search_code,mcp__treedb__find_symbol,mcp__treedb__code_graph,mcp__treedb__review_context,mcp__treedb__phrase_search' <prompt
 ```

@@ -104,6 +104,9 @@ func packSourcePage(batch search.BatchFileContextResponse, paths []fileContextPa
 	page.Files = make([]search.FileContextItem, 0, len(batch.Files))
 	var lastGood toolCallResult
 	for i, item := range batch.Files {
+		if item.SourceDeferred && lastGood.Content != nil {
+			return lastGood
+		}
 		req := reqs[i]
 		item.ChunkOrdinal = nil
 		hasLines := item.Status == "indexed" && item.Error == ""

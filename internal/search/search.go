@@ -3318,6 +3318,8 @@ type FileContextItem struct {
 	SkipReason      string `json:"skip_reason,omitempty"`
 	Error           string `json:"error,omitempty"`
 	sourceNeedsBlob bool
+	// SourceDeferred tells the page encoder to resume at this path on a fresh budget.
+	SourceDeferred bool `json:"-"`
 }
 
 // BatchFileContextResponse is returned by GetFilesContextAtRef and batch MCP

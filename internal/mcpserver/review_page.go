@@ -118,7 +118,7 @@ func reviewPageResult(r search.ReviewContextResponse, p reviewContextParams) too
 		}
 	}
 	render := func(end int) toolCallResult {
-		page := reviewPage{Repo: r.Repo, Snapshot: r.Snapshot, View: p.View, Counts: counts, Offset: start}
+		page := reviewPage{Repo: r.Repo, Snapshot: r.Snapshot, View: p.View, Counts: counts, Offset: start, Impact: &impact}
 		if end < total {
 			page.NextOffset = end
 			page.PageToken = digest
@@ -140,7 +140,6 @@ func reviewPageResult(r search.ReviewContextResponse, p reviewContextParams) too
 			page.Memories = r.Memories[lo:hi]
 			lo, hi = bounds(counts.Notes)
 			page.Notes = r.Notes[lo:hi]
-			page.Impact = &impact
 		case "symbols":
 			page.ChangedSymbols = r.ChangedSymbols[start:end]
 		case "callers":

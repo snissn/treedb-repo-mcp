@@ -503,7 +503,7 @@ func gitRepoSubdirPrefix(ctx context.Context, repoDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	p := filepath.ToSlash(strings.TrimSpace(string(out)))
+	p := filepath.ToSlash(strings.TrimSuffix(string(out), "\n"))
 	if p == "." || p == "./" {
 		return "", nil
 	}
@@ -1074,8 +1074,8 @@ func gitBatchListBlobOIDsAtCommit(ctx context.Context, repoDir, subdirPrefix, ta
 	if len(relPaths) == 0 {
 		return nil, nil
 	}
-	args := make([]string, 0, len(relPaths)+5)
-	args = append(args, "ls-tree", "--full-tree", "-z", targetSHA, "--")
+	args := make([]string, 0, len(relPaths)+6)
+	args = append(args, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", targetSHA, "--")
 	for _, p := range relPaths {
 		if subdirPrefix != "" {
 			args = append(args, subdirPrefix+p)

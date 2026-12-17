@@ -1,6 +1,9 @@
 package search
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -22,5 +25,50 @@ func TestExactSourceDoesNotCertifyStitchedGap(t *testing.T) {
 	fillExactSourceRanges(t.Context(), t.TempDir(), strings.Repeat("a", 40), []FileContextRequest{req}, files)
 	if got := files[0]; got.Error == "" || got.StartLine != 0 || got.EndLine != 0 || got.Content != "" {
 		t.Fatalf("unavailable source must be an error without coverage: %+v", got)
+	}
+}
+
+func TestExactSourceLiteralPathsAndBatchBudget(t *testing.T) {
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		if _, err := gitRunStdout(t.Context(), repo, nil, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init")
+	sources := map[string]string{" src/ok.go": "want", "src/ok.go": "other", "a.go": "1234", "b.go": "1234", "c.go": "5678", "big.go": "123456"}
+	if runtime.GOOS != "windows" {
+		sources[":note.go"] = "note"
+	}
+	for name, body := range sources {
+		path := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "-A")
+	git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "fixture")
+	fromDir := readExactSourceBlobs(t.Context(), filepath.Join(repo, " src"), "HEAD", []string{"ok.go"}, 10)
+	if string(fromDir["ok.go"].data) != "want" {
+		t.Fatalf("wrong sibling: %v", fromDir)
+	}
+	if runtime.GOOS != "windows" {
+		literal := readExactSourceBlobs(t.Context(), repo, "HEAD", []string{":note.go"}, 10)
+		if string(literal[":note.go"].data) != "note" {
+			t.Fatalf("pathspec interpreted: %v", literal)
+		}
+	}
+	paths := []string{"big.go", "a.go", "b.go", "c.go"}
+	got := readExactSourceBlobs(t.Context(), repo, "HEAD", paths, 5)
+	if !got["big.go"].oversized || string(got["a.go"].data) != "1234" || string(got["b.go"].data) != "1234" || !got["c.go"].deferred {
+		t.Fatalf("expected shared blob and deferred tail: %v", got)
+	}
+	tail := readExactSourceBlobs(t.Context(), repo, "HEAD", paths[3:], 5)
+	if string(tail["c.go"].data) != "5678" {
+		t.Fatalf("resume failed: %v", tail)
 	}
 }

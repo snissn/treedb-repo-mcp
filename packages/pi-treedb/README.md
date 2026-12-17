@@ -80,8 +80,9 @@ Add `TREEDB_REVIEW_REUSE=1` to the isolated Pi command above. Use the direct
 `ref`, explicit line ranges, and `max_bytes: 16384`. A direct request can reuse
 previously visible lines at the same repo, commit, and path when the remaining
 range is contiguous. The result names the omitted lines. Apply any cursor
-against the narrowed ranges. Omit `max_bytes` for a deliberate reread or when
-a server does not support bounded calls. Fully covered ranges still execute
+against the narrowed ranges. For an exact reread, request only the omitted lines
+with `max_bytes` or restart with reuse disabled. Omit `max_bytes` only for
+legacy servers and check the actual returned end line. Fully covered ranges still execute
 as requested. Coverage is cleared on session changes, history navigation, and
 compaction, and nested codemode results are ineligible for reuse.
 
