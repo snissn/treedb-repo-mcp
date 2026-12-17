@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 CELL = ("repo", "case", "head", "base", "diff_sha256", "provider", "model", "effort", "cache", "repeat")
-COUNTS = ("calls", "verified", "source_reads", "overflows", "requests", "billed_requests",
+COUNTS = ("calls", "verified", "source_reads", "overflows", "requests", "billed_requests", "usage_requests",
           "input", "cache_read", "cache_write", "reasoning", "other_output")
 
 
@@ -45,6 +45,9 @@ def index(rows):
         charge(row)
         if row["requests"] == 0 or row["requests"] != row["billed_requests"]:
             raise ValueError(f"incomplete provider receipts for run {i}")
+        if (row["usage_requests"] != row["requests"] or prompt_tokens(row) < row["requests"]
+                or row["reasoning"] + row["other_output"] < row["requests"] or not row["other_output"]):
+            raise ValueError(f"incomplete provider token usage for run {i}")
         for k in ("found", "false_positives", "expected"):
             ids = row.get(k)
             if (not isinstance(ids, list) or not all(isinstance(x, str) and x.strip() for x in ids)

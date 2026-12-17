@@ -11,7 +11,7 @@ class CostTest(unittest.TestCase):
                    cache="cold", repeat=1, clean=False, expected=["bug-1"],
                    found=["bug-1"], false_positives=[], evidence="checked/b",
                    review_verified=True, calls=4, verified=4, source_reads=2,
-                   overflows=1, requests=3, billed_requests=3, usd="0.10",
+                   overflows=1, requests=3, billed_requests=3, usage_requests=3, usd="0.10",
                    input=50, cache_read=100, cache_write=0, reasoning=5,
                    other_output=2, server="a", adapter="b", skill="v1")
         self.old = [row, dict(row, case="clean", head="e"*40, diff_sha256="d"*64,
@@ -41,6 +41,17 @@ class CostTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(self.old, self.old)
 
+    def test_incomplete_token_usage(self):
+        for change in [dict(input=0, cache_read=0), dict(reasoning=0, other_output=0),
+                       dict(other_output=0), dict(usage_requests=2),
+                       dict(input=0, cache_read=0, reasoning=0, other_output=0)]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare(self.old, [dict(self.new[0], **change), self.new[1]])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                summarize([dict(self.old[0], **change)])
+        # Real all-cache-hit prompts and non-reasoning output remain valid.
+        summarize([dict(self.old[0], input=0, reasoning=0, other_output=3)])
+
     def test_no_false_savings(self):
         for idx, change in [(0,dict(found=[])),(1,dict(false_positives=["new"])),(0,dict(usd="0.13"))]:
             rows=copy.deepcopy(self.new)
@@ -55,7 +66,7 @@ class CostTest(unittest.TestCase):
 
     def test_cache_decomposition(self):
         for row in self.new:
-            row.update(requests=2, billed_requests=2, cache_read=50)
+            row.update(requests=2, billed_requests=2, usage_requests=2, cache_read=50)
         got = compare(self.old, self.new)
         self.assertEqual(got["cache"]["saved"], 100)
         self.assertAlmostEqual(got["cache"]["from_request_count"], 200/3, places=3)
