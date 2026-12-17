@@ -2718,6 +2718,9 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	if err := decodeReviewContextParams(args, &params); err != nil {
 		return errToolResult("invalid arguments for review_context: " + err.Error())
 	}
+	if msg := params.pageError(); msg != "" {
+		return errToolResult(msg)
+	}
 	target, err := s.resolveOneTarget(params.Repo)
 	if err != nil {
 		return errToolResult(err.Error())
@@ -2766,6 +2769,9 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	}
 	if includeMemory && memSvc != nil && res.Snapshot != nil && res.Snapshot.VerifiedCommit != "" {
 		res.Memories = enrichReviewContextMemories(ctx, memSvc, target.Name, s.multiMode, &res, params.MaxMemoryTokens)
+	}
+	if params.View != "" {
+		return reviewPageResult(res, params)
 	}
 	return jsonToolResult(res)
 }
@@ -3675,12 +3681,15 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "review_context",
-			Description: "Diff-aware PR review: changed files/hunks, AST symbol/callee deltas, untouched 1-2 hop callers/tests, drift-checked memories.",
+			Description: "Diff-aware PR review: changed files/hunks, AST symbol/callee deltas, untouched 1-2 hop callers/tests, drift-checked memories. Optional 16 KiB views require full base/head SHAs. Resume same view with offset=next_offset and page_token.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo":              map[string]any{"type": "string"},
+					"view":              map[string]any{"type": "string", "enum": []string{"outline", "symbols", "callers", "tests", "memories"}},
+					"offset":            map[string]any{"type": "integer", "minimum": 0},
+					"page_token":        map[string]any{"type": "string"},
 					"base_ref":          map[string]any{"type": "string"},
 					"ref":               map[string]any{"type": "string"},
 					"depth":             map[string]any{"type": "integer"},

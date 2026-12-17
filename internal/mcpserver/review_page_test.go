@@ -1,0 +1,114 @@
+package mcpserver
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/tree-db/treedb-repo-mcp/internal/search"
+)
+
+func TestReviewPageBudget(t *testing.T) {
+	p := reviewContextParams{View: "outline", BaseRef: strings.Repeat("a", 40), Ref: strings.Repeat("b", 40)}
+	r := search.ReviewContextResponse{Snapshot: &search.ReviewSnapshot{BaseCommit: p.BaseRef, VerifiedCommit: p.Ref}, Impact: &search.ReviewImpact{Truncated: true, UntouchedTestFiles: []string{"f_test.go"}}, Memories: []search.ReviewMemorySummary{{ID: "1", Title: "test", Body: "invariant", StaleCodeWarning: true}}}
+	for i := 0; i < 34; i++ {
+		r.ChangedFiles = append(r.ChangedFiles, search.ChangedFileSummary{Path: "f.go", Status: "M", Hunks: []search.DiffHunkRange{{StartLine: i + 1, EndLine: i + 2}}})
+		r.ChangedSymbols = append(r.ChangedSymbols, search.ChangedSymbolDelta{Path: "f.go", Name: "Name", StartLine: i + 1, SignatureChanged: true, HeadSig: strings.Repeat("界\n\"_", 180)})
+	}
+	old := len(jsonToolResult(r).Content[0].Text)
+	read := func() reviewPage {
+		t.Helper()
+		got := reviewPageResult(r, p)
+		raw := got.Content[0].Text
+		if got.IsError || len(raw) > 16384 {
+			t.Fatalf("failed %s size=%d %.160s", p.View, len(raw), raw)
+		}
+		var page reviewPage
+		if err := json.Unmarshal([]byte(raw), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	o := read()
+	size := len(jsonToolResult(o).Content[0].Text)
+	t.Logf("legacy=%d outline=%d", old, size)
+	if old <= 20480 || len(o.ChangedFiles) != 34 || len(o.ChangedSymbols) != 34 || !o.ChangedSymbols[0].SignatureChanged || o.ChangedSymbols[0].HeadSig != "" || !o.Impact.Truncated || o.Counts.Tests != 1 || o.Counts.StaleMemories != 1 || o.NextOffset != 0 || o.Snapshot.VerifiedCommit != p.Ref {
+		t.Fatal("incomplete outline")
+	}
+	p.View = "symbols"
+	var n int
+	for {
+		pg := read()
+		for _, s := range pg.ChangedSymbols {
+			if s.StartLine != n+1 || s.HeadSig != r.ChangedSymbols[n].HeadSig {
+				t.Fatal("changed entry")
+			}
+			n++
+		}
+		if pg.NextOffset == 0 {
+			break
+		}
+		if pg.NextOffset != n || pg.NextOffset <= p.Offset || pg.PageToken == "" {
+			t.Fatal("invalid cursor")
+		}
+		p.PageToken, p.Offset = pg.PageToken, pg.NextOffset
+		r.ElapsedMs++
+	}
+	if n != 34 || p.Offset == 0 {
+		t.Fatal("expected multiple pages")
+	}
+	r.Memories[0].Body = "changed"
+	if !reviewPageResult(r, p).IsError {
+		t.Fatal("stale continuation")
+	}
+	r.Memories[0].Body = "invariant"
+	p.View = "outline"
+	if !reviewPageResult(r, p).IsError {
+		t.Fatal("cross-view continuation")
+	}
+	p.View = "symbols"
+	p.Offset = 0
+	p.PageToken = ""
+	r.ChangedSymbols[0].HeadSig = strings.Repeat("x", 18000)
+	if !reviewPageResult(r, p).IsError {
+		t.Fatal("oversized record")
+	}
+}
+
+func TestReviewOutlineAcrossSections(t *testing.T) {
+	p := reviewContextParams{View: "outline", BaseRef: strings.Repeat("a", 40), Ref: strings.Repeat("b", 40)}
+	r := search.ReviewContextResponse{Snapshot: &search.ReviewSnapshot{BaseCommit: p.BaseRef, VerifiedCommit: p.Ref}}
+	for i := 0; i < 400; i++ {
+		r.ChangedFiles = append(r.ChangedFiles, search.ChangedFileSummary{Path: strings.Repeat("文", 35), Status: "M", AddedLines: i + 1})
+		r.Notes = append(r.Notes, strings.Repeat("x", 90))
+	}
+	r.ChangedSymbols = []search.ChangedSymbolDelta{{Name: "foo"}}
+	r.Memories = []search.ReviewMemorySummary{{Title: "bar", StaleCodeWarning: true}}
+	var nf, ns, nm, nn int
+	for {
+		got := reviewPageResult(r, p)
+		var pg reviewPage
+		if got.IsError || len(got.Content[0].Text) > 16384 || json.Unmarshal([]byte(got.Content[0].Text), &pg) != nil {
+			t.Fatal("invalid page")
+		}
+		for _, f := range pg.ChangedFiles {
+			nf++
+			if f.AddedLines != nf {
+				t.Fatal("bad order")
+			}
+		}
+		ns += len(pg.ChangedSymbols)
+		nm += len(pg.Memories)
+		nn += len(pg.Notes)
+		if pg.NextOffset == 0 {
+			break
+		}
+		if pg.NextOffset <= p.Offset || pg.NextOffset != nf+ns+nm+nn {
+			t.Fatal("bad offset")
+		}
+		p.Offset, p.PageToken = pg.NextOffset, pg.PageToken
+	}
+	if nf != 400 || ns != 1 || nm != 1 || nn != 400 {
+		t.Fatalf("lost rows %d %d %d %d", nf, ns, nm, nn)
+	}
+}
