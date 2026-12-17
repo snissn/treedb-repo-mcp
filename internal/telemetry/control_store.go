@@ -297,6 +297,7 @@ func buildControlStoreTreeDBOptions(dbDir string) treedb.Options {
 	opts.ValueLog.PointerThreshold = 512
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = 5 * time.Minute
 	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	return opts
 }

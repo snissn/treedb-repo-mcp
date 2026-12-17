@@ -106,6 +106,7 @@ func buildTraceStoreTreeDBOptions(profile treedb.Profile, dbDir string, opts Tra
 	tdbOpts.ValueLog.PointerThreshold = 512
 	tdbOpts.BackgroundCheckpointInterval = -1
 	tdbOpts.BackgroundCheckpointIdleDuration = -1
+	tdbOpts.BackgroundIndexVacuumInterval = 5 * time.Minute
 	tdbOpts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
 	if opts.EnableBM25 && opts.PayloadCipher == nil {
 		tdbOpts.FlushThreshold = 8 << 20

@@ -507,9 +507,9 @@ func TestControlStore_CompactIfNeeded_ConcurrentDashboardLatency(t *testing.T) {
 	if testRaceEnabled {
 		// Go's race detector adds 5-10x instrumentation and GC overhead while
 		// live writers now run concurrently with CompactIfNeeded without a
-		// writeMu stall; keep a strict non-blocking bound while enforcing
-		// < 15ms on non-race builds.
-		maxP99 = 250 * time.Millisecond
+		// writeMu stall (and CI runs all packages in parallel on 2 vCPUs);
+		// keep a strict non-blocking bound while enforcing < 15ms on non-race builds.
+		maxP99 = 500 * time.Millisecond
 	}
 	t.Logf("concurrent dashboard reads overlapping CompactIfNeeded: overlap_samples=%d total_samples=%d coord_reads=%d p50=%s p99=%s max=%s deferredDuringBurst=%v (race=%v, limit=%s)",
 		len(overlapLatencies), len(latencies), coordReadOps.Load(), overlapLatencies[len(overlapLatencies)/2], p99, overlapLatencies[len(overlapLatencies)-1], deferredAny.Load(), testRaceEnabled, maxP99)
