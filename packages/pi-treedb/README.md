@@ -67,6 +67,7 @@ per-tool overrides when editing an existing configuration.
         "batch_query": "direct",
         "find_symbol": "direct",
         "search_code": "direct",
+        "phrase_search": "direct",
         "code_graph": "direct",
         "memory_pack": "direct"
       }
