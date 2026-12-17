@@ -493,6 +493,12 @@ func TestMCPWireCompactionAndAliases(t *testing.T) {
 	if err := json.Unmarshal(rawMulti, &envMulti); err != nil {
 		t.Fatalf("unmarshal multi: %v", err)
 	}
+	for _, key := range []string{"view", "offset", "page_token", "max_bytes"} {
+		if !strings.Contains(string(rawMulti), `"`+key+`"`) {
+			t.Fatalf("review profile missing %s", key)
+		}
+	}
+	t.Logf("multi review tools/list: %d B", len(rawMulti))
 	if len(envMulti.Result.Tools) != 11 || len(rawMulti) >= 9000 {
 		t.Fatalf("expected 11 multi-repo review tools (<9000 B), got count=%d wire=%d B", len(envMulti.Result.Tools), len(rawMulti))
 	}

@@ -747,8 +747,8 @@ func (s *Server) serverInstructionsFor(ctx context.Context) string {
 			"Inspect PDFs via get_file_context(path=..., outline=true) for O(1) TOC + page map, then get_file_context(path=..., start_page=..., end_page=..., include_image=true) (<=3 pages for rendered PNG inspection), and trace citations via doc_graph(mode=\"summary\"|\"citations\"|\"cited_by\"|\"path\")."
 	}
 	if s.activeProfile(ctx) == ProfileReview {
-		return "TreeDB code-review MCP. Start with ONE review_context(base_ref, ref) call to get diff hunks, changed symbols, untouched callers/tests, and path-linked memories. " +
-			"Follow with batched get_file_context(paths=[...], ref=...) on key untouched callers or memory_pack(changed_paths=[...], ref=...). Verify [STALE CODE] memories against ref before commenting; emit zero findings on clean PRs."
+		return "TreeDB code-review MCP. Start with review_context(base_ref, ref, view=\"outline\") at full SHAs. Check hunks and symbol flags, then fetch relevant callers, tests or memories. " +
+			"Verify key callers with get_file_context(paths=[...], ref=..., max_bytes=16384) or memory_pack(changed_paths=[...], ref=...). Verify [STALE CODE] memories against ref before commenting; emit zero findings on clean PRs."
 	}
 	return "Use treedb-repo-mcp FIRST before local recursive grep/rg scans or GitHub API pagination whenever researching or navigating any registered or GitHub repository. " +
 		"Start by calling list_repos; if a needed repository is not mounted, call register_repo(github_repo=\"owner/repo\", pinned=false, wait_lexical_sec=15) so lexical and AST symbol search are ready in seconds. " +
@@ -3684,7 +3684,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "review_context",
-			Description: "Diff-aware PR review: changed files/hunks, AST symbol/callee deltas, untouched 1-2 hop callers/tests, drift-checked memories. Optional 16 KiB views require full base/head SHAs. Resume same view with offset=next_offset and page_token.",
+			Description: "PR hunks, symbol deltas, callers, tests and memories. For 16 KiB views use full SHAs, then offset=next_offset with page_token.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3745,7 +3745,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Fetch file lines/chunks, PDF outline/pages (+<=3 PNGs), or batch <=16 paths. Page pinned line ranges with max_bytes.",
+			Description: "Fetch file lines/chunks, PDF outline/pages (+<=3 PNGs), or batch <=16 paths.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3780,10 +3780,6 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"outline":       map[string]any{"type": "boolean"},
 					"include_image": map[string]any{"type": "boolean"},
 					"full":          map[string]any{"type": "boolean"},
-					"max_bytes": map[string]any{
-						"type": "integer", "minimum": minSourcePageBytes, "maximum": maxSourcePageBytes,
-						"description": "Byte cap on JSON for explicit line ranges at a full commit SHA. Resume from next.path_index and next.start_line.",
-					},
 				},
 			},
 		},
@@ -4207,6 +4203,19 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 			},
 		},
 	}
+	// Keep the small code and document profiles unchanged.
+	if profile != ProfileCode && profile != ProfileDocs && !memoryOnly {
+		for i := range all {
+			if all[i].Name == "get_file_context" {
+				props := all[i].InputSchema["properties"].(map[string]any)
+				props["max_bytes"] = map[string]any{
+					"type": "integer", "minimum": minSourcePageBytes, "maximum": maxSourcePageBytes,
+					"description": "JSON cap for explicit line ranges at a full SHA. Resume at next.path_index and next.start_line.",
+				}
+				break
+			}
+		}
+	}
 	if memoryOnly {
 		out := make([]toolDefinition, 0, 8)
 		for _, td := range all {
@@ -4247,6 +4256,14 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 
 func compactReviewToolDef(td toolDefinition, multiMode bool) toolDefinition {
 	switch td.Name {
+	case "review_context":
+		td.Description = "PR impact. Full SHAs for views. Resume via offset=next_offset and page_token."
+	case "get_file_context":
+		td.Description = "Read lines at ref. Batch <=16 paths."
+	case "memory_pack":
+		td.Description = "Budgeted memories, handoff, drift and graph."
+	case "list_repos":
+		td.Description = "Mounted repos, SHAs and health."
 	case "search_code":
 		td.Description = "Search code/docs. Supply a query or file filter (e.g. path_glob)."
 	case "phrase_search":
