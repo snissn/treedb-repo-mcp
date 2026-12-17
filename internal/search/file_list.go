@@ -17,6 +17,20 @@ import (
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 )
 
+// HasSearchScope reports whether a code search supplies a term or file filter.
+// A repository or revision alone selects a snapshot, not a subset of its files.
+func (opts CodeOptions) HasSearchScope() bool {
+	if strings.TrimSpace(opts.Query) != "" || hasFileListFilter(opts) {
+		return true
+	}
+	for _, q := range opts.Queries {
+		if strings.TrimSpace(q) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func hasFileListFilter(opts CodeOptions) bool {
 	return strings.TrimSpace(opts.PathPrefix) != "" ||
 		strings.TrimSpace(opts.PathGlob) != "" ||
