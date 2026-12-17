@@ -63,10 +63,10 @@ func (s *Server) readSourcePage(ctx context.Context, params getFileContextParams
 			return errToolResult(fmt.Sprintf("max_bytes requires source text at path index %d; use document context for this path", i))
 		}
 		reqs[i] = search.FileContextRequest{
-			Path:              path.Path,
-			StartLine:         path.StartLine,
-			EndLine:           path.StartLine + min(path.EndLine-path.StartLine, maxSourcePageLineDelta),
-			RequireContiguous: true,
+			Path:        path.Path,
+			StartLine:   path.StartLine,
+			EndLine:     path.StartLine + min(path.EndLine-path.StartLine, maxSourcePageLineDelta),
+			ExactSource: true,
 		}
 	}
 

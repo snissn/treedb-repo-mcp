@@ -3302,8 +3302,8 @@ type FileContextRequest struct {
 	StartLine    int    `json:"start_line,omitempty"`
 	EndLine      int    `json:"end_line,omitempty"`
 	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
-	// RequireContiguous verifies source coverage before stitching a bounded range.
-	RequireContiguous bool `json:"-"`
+	// ExactSource uses indexed eligibility and reads lines from the pinned Git blob.
+	ExactSource bool `json:"-"`
 }
 
 // FileContextItem is one per-file result entry returned by GetFilesContextAtRef.
@@ -3353,6 +3353,9 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 		}
 		if req.StartLine > 0 && req.EndLine > 0 && req.EndLine < req.StartLine {
 			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: end_line (%d) must be >= start_line (%d)", i, req.EndLine, req.StartLine)
+		}
+		if req.ExactSource && (strings.TrimSpace(ref) == "" || req.StartLine == 0 || req.EndLine == 0 || req.ChunkOrdinal != nil) {
+			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: exact source requires a ref and explicit line range", i)
 		}
 		if req.ChunkOrdinal != nil && *req.ChunkOrdinal < 0 {
 			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: chunk_ordinal must be >= 0", i)
@@ -3462,6 +3465,12 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 					continue
 				}
 
+				// Index chunks can be sanitized or omit Markdown frontmatter.
+				// For exact source only the eligibility check is needed here.
+				if req.ExactSource {
+					plans[i] = plan
+					continue
+				}
 				plan.baseIDs = ids
 				plan.lastID = ids[len(ids)-1]
 				addID(plan.lastID)
@@ -3524,6 +3533,10 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 		files := make([]FileContextItem, len(reqs))
 		for i, req := range reqs {
 			plan := plans[i]
+			if req.ExactSource && !plan.missingBase && (!plan.masked || (plan.ovFile != nil && plan.ovFile.Status == "indexed")) {
+				files[i] = FileContextItem{Path: plan.lookupPath, Status: "indexed", sourceNeedsBlob: true}
+				continue
+			}
 			if plan.masked {
 				ovFile := plan.ovFile
 				if ovFile == nil || ovFile.Status == "deleted" {
@@ -3681,22 +3694,6 @@ func buildFileContextItem(path string, totalLines int, req FileContextRequest, m
 	if len(matched) == 0 {
 		item.Error = "file is indexed but no chunks match the requested ordinal or line range"
 		return item
-	}
-	if req.RequireContiguous {
-		if !hasContiguousFileContext(req, totalLines, matched) {
-			item.Error = "indexed chunks do not cover the requested source range contiguously"
-			return item
-		}
-		// Chunks do not store byte offsets. When a line may have crossed a
-		// chunk boundary, heuristic text stitching cannot prove line identity.
-		// Frontmatter-only Markdown can also contain a synthetic empty chunk
-		// at the closing delimiter, even at ordinal zero.
-		if len(matched) > 1 || matched[0].Body == "" ||
-			(matched[0].StartLine == req.StartLine && matched[0].ChunkOrdinal > 0) ||
-			strings.ContainsRune(matched[0].Body, utf8.RuneError) {
-			item.sourceNeedsBlob = true
-			return item
-		}
 	}
 	if req.ChunkOrdinal == nil && (req.StartLine > 0 || req.EndLine > 0) {
 		content, actualStart, actualEnd := sliceStitchedChunksToRange(matched, req.StartLine, req.EndLine)

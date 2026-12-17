@@ -24,6 +24,11 @@ Both input forms return the same JSON object with `ref`, `snapshot`, and
 the UTF-8 JSON carried in the MCP text block, including escaped source,
 metadata, and any continuation.
 
+TreeDB checks indexed eligibility and batches original Git blob reads at the
+verified commit (32 MiB aggregate cap). This preserves source lines omitted
+or normalized by indexing, including Markdown frontmatter. Invalid UTF-8
+and inaccessible blobs produce per-file errors without verified ranges.
+
 The `files` entries follow the request order, including repeated paths.
 Successful entries have `status: "indexed"`, inclusive actual
 `start_line` and `end_line`, `total_lines`, and newline-separated

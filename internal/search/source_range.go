@@ -6,18 +6,6 @@ import (
 	"unicode/utf8"
 )
 
-func hasContiguousFileContext(req FileContextRequest, totalLines int, chunks []FileChunkView) bool {
-	covered := req.StartLine - 1
-	wantEnd := min(req.EndLine, totalLines)
-	for _, chunk := range chunks {
-		if chunk.StartLine <= 0 || chunk.EndLine < chunk.StartLine || chunk.StartLine-1 > covered {
-			return false
-		}
-		covered = max(covered, chunk.EndLine)
-	}
-	return covered >= wantEnd
-}
-
 func fillExactSourceRanges(ctx context.Context, repoDir string, sha string, reqs []FileContextRequest, files []FileContextItem) {
 	var paths []string
 	for _, item := range files {
@@ -36,7 +24,11 @@ func fillExactSourceRanges(ctx context.Context, repoDir string, sha string, reqs
 		}
 		item.sourceNeedsBlob = false
 		source := blobs[item.Path]
-		if len(source) == 0 || !utf8.Valid(source) {
+		if !utf8.Valid(source) {
+			item.Error = "pinned source is not valid UTF-8"
+			continue
+		}
+		if len(source) == 0 {
 			item.Error = "could not verify whole source lines from the commit blob; try a narrower path batch"
 			continue
 		}
@@ -75,8 +67,10 @@ func readExactSourceBlobs(ctx context.Context, repoDir, sha string, paths []stri
 		return nil
 	}
 	oids := make([]string, 0, len(oidsByPath))
-	for _, oid := range oidsByPath {
-		oids = append(oids, oid)
+	for _, path := range paths {
+		if oid := oidsByPath[path]; oid != "" {
+			oids = append(oids, oid)
+		}
 	}
 	sizes, err := gitBatchCheckBlobSizes(ctx, repoDir, oids)
 	if err != nil {

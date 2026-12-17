@@ -62,6 +62,8 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 	longLines[63] = ""
 	write("escaped.go", strings.Join(longLines, "\n")+"\n")
 	write("clamp.go", strings.Join(clampLines, "\n")+"\n")
+	write("invalid.go", "package example\n// before \xff\n")
+	write("with-body.md", "---\ntype: Metric\ntitle: Indexed\n---\nBody.\n")
 	write("blank.go", "package example\n\n// final")
 	splitLine := "//" + strings.Repeat("\"", 3000)
 	write("split.go", "package example\n"+splitLine+"\n")
@@ -91,6 +93,8 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 	git("checkout", "-b", "changed")
 	overlayLines := append([]string(nil), longLines...)
 	overlayLines[3] = "// overlay-only version"
+	write("invalid.go", "package example\n// overlay \xfe\n")
+	write("with-body.md", "---\ntype: Metric\ntitle: Overlay\n---\nBody.\n")
 	write("concept.md", "---\ntype: Metric\ntitle: Revenue\nstatus: stable\n---\n")
 	write("escaped.go", strings.Join(overlayLines, "\n")+"\n")
 	git("add", ".")
@@ -213,6 +217,28 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 		result := page(t, map[string]any{"path": "concept.md", "start_line": 5, "end_line": 5}, head, 4096)
 		if len(result.Files) != 1 || result.Files[0].Content != "---" || result.Files[0].Error != "" {
 			t.Fatalf("expected closing delimiter from pinned blob, got %+v", result.Files)
+		}
+	})
+
+	t.Run("commit bytes before chunk normalization", func(t *testing.T) {
+		for _, tc := range []struct{ ref, title string }{{base, "Indexed"}, {head, "Overlay"}} {
+			result := page(t, map[string]any{"paths": []sourceRange{
+				{"invalid.go", 1, 2}, {"with-body.md", 1, 3}, {"with-body.md", 3, 5},
+			}}, tc.ref, 4096)
+			if len(result.Files) != 3 || result.Next != nil {
+				t.Fatalf("expected all three statuses: %+v", result)
+			}
+			if bad := result.Files[0]; bad.Error == "" || bad.Content != "" || bad.StartLine != 0 || bad.EndLine != 0 {
+				t.Errorf("certified invalid source at %s: %+v", tc.title, bad)
+			}
+			if result.Files[1].Content != "---\ntype: Metric\ntitle: "+tc.title ||
+				result.Files[2].Content != "title: "+tc.title+"\n---\nBody." {
+				t.Errorf("incomplete Markdown at %s: %+v", tc.title, result.Files)
+			}
+		}
+		result := page(t, map[string]any{"path": "concept.md", "start_line": 1, "end_line": 5}, head, 4096)
+		if len(result.Files) != 1 || result.Files[0].Content != "---\ntype: Metric\ntitle: Revenue\nstatus: stable\n---" {
+			t.Fatalf("missing concept metadata: %+v", result.Files)
 		}
 	})
 
