@@ -48,7 +48,7 @@ type ReviewRequest struct {
 	Repo          string
 	RepoDir       string
 	PRNumber      int
-	BaseSHA       string
+	BaseSHA       string // merge base of the supplied PR diff
 	HeadSHA       string
 	PRTitle       string
 	PRBody        string

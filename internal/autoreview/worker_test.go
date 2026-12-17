@@ -1201,6 +1201,34 @@ func TestMergeBaseDiff_ExcludesTargetBranchOnlyCommits(t *testing.T) {
 	if !IsLineInDiffHunk(hunks, "added.go", 5) {
 		t.Fatalf("expected PR change in added.go:5 to be in diff hunks")
 	}
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var reviewed ReviewRequest
+	mgr, err := NewManager(ManagerConfig{
+		Store:           store,
+		Config:          config.AutoReviewConfig{Enabled: true, Mode: config.AutoReviewModeDryRun, Allowlist: []string{"tree-db/*"}},
+		RepoDirResolver: func(context.Context, string) (string, error) { return fx.MirrorDir, nil },
+		Runner: fakeRunnerFunc(func(_ context.Context, req ReviewRequest) (ReviewOutput, error) {
+			reviewed = req
+			return ReviewOutput{Summary: "Checked"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := mgr.RunOnce(ctx, PRCandidate{Repo: "tree-db/demo", PRNumber: 50, BaseSHA: newMainSHA, HeadSHA: fx.HeadSHA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := BuildReviewPrompt("", reviewed)
+	if rec.BaseSHA != newMainSHA || reviewed.BaseSHA != fx.BaseSHA || reviewed.HeadSHA != fx.HeadSHA ||
+		reviewed.Diff != diffText || !strings.Contains(prompt, "- base_sha: "+fx.BaseSHA+"\n") || strings.Contains(prompt, "main_only.go") {
+		t.Fatalf("target %s, review %s..%s, expected %s..%s", rec.BaseSHA, reviewed.BaseSHA, reviewed.HeadSHA, fx.BaseSHA, fx.HeadSHA)
+	}
+
 }
 
 func TestGitEnvNonInteractive_ClearsRepoLocalGitSelectors(t *testing.T) {
