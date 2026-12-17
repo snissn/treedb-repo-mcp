@@ -2698,7 +2698,16 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	const phraseMaxPostings = 262144
 
 	if opts.Explain && len(leaves) == 0 {
-		fetchTopK := min(max(reqTopK, topK*maxPerParent), 400)
+		const maxExplainFetchTopK = 2000
+		fetchTopK := reqTopK
+		if topK > 0 && maxPerParent > 0 {
+			if topK > maxExplainFetchTopK/maxPerParent {
+				fetchTopK = max(fetchTopK, maxExplainFetchTopK)
+			} else {
+				fetchTopK = max(fetchTopK, topK*maxPerParent)
+			}
+		}
+		fetchTopK = min(fetchTopK, maxExplainFetchTopK)
 		tResp, err := col.SearchText(collections.TextSearchOptions{
 			IndexName:            store.TextIndexName,
 			Phrase:               phraseQ,
