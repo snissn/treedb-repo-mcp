@@ -51,6 +51,13 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 		}
 	}
 	git("init", "-b", "main")
+	for _, dir := range []string{" src", "src"} {
+		if err := os.Mkdir(filepath.Join(repo, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(" src/ok.go", "package spaced\n")
+	write("src/ok.go", "package canonical\n")
 	longLines := []string{"package example", ""}
 	clampLines := []string{"package example", ""}
 	for i := 3; i <= 155; i++ {
@@ -119,6 +126,22 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 		t.Logf("source page: %d/%d bytes, %d items", len(raw), limit, len(result.Files))
 		return result
 	}
+
+	t.Run("exact source never substitutes a normalized sibling", func(t *testing.T) {
+		for _, ref := range []string{base, head} {
+			for _, path := range []string{" src/ok.go", "src/ok.go ", "./src/ok.go", "src//ok.go", `src\ok.go`} {
+				args := map[string]any{"path": path, "start_line": 1, "end_line": 1, "ref": ref, "max_bytes": 4096}
+				raw, isErr := callMCPToolRaw(t, srv, "get_file_context", args)
+				if !isErr || !strings.Contains(raw, "canonical repository-relative path") {
+					t.Fatalf("unexpected response for %q: %s", path, raw)
+				}
+			}
+			result := page(t, map[string]any{"paths": []sourceRange{{"src/ok.go", 1, 1}}}, ref, 4096)
+			if len(result.Files) != 1 || result.Files[0].Path != "src/ok.go" || result.Files[0].Content != "package canonical" {
+				t.Fatalf("wrong sibling: %+v", result.Files)
+			}
+		}
+	})
 
 	t.Run("escaped batch reconstruction", func(t *testing.T) {
 		paths := []sourceRange{{"escaped.go", 1, 121}, {"missing.go", 1, 5}, {"blank.go", 2, 999}, {"escaped.go", 30, 155}}

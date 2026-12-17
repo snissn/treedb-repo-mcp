@@ -3356,6 +3356,11 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 		if req.StartLine > 0 && req.EndLine > 0 && req.EndLine < req.StartLine {
 			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: end_line (%d) must be >= start_line (%d)", i, req.EndLine, req.StartLine)
 		}
+		if req.ExactSource {
+			if norm, ok := normalizeSafeRelPath(req.Path); !ok || norm != req.Path || strings.ContainsRune(req.Path, 0) {
+				return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: exact source requires a canonical repository-relative path", i)
+			}
+		}
 		if req.ExactSource && (strings.TrimSpace(ref) == "" || req.StartLine == 0 || req.EndLine == 0 || req.ChunkOrdinal != nil) {
 			return BatchFileContextResponse{}, fmt.Errorf("paths[%d]: exact source requires a ref and explicit line range", i)
 		}

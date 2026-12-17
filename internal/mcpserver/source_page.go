@@ -97,13 +97,16 @@ func (s *Server) readSourcePage(ctx context.Context, params getFileContextParams
 }
 
 func packSourcePage(batch search.BatchFileContextResponse, paths []fileContextPathArg, reqs []search.FileContextRequest, maxBytes int) toolCallResult {
-	if len(batch.Files) != len(reqs) {
+	if len(batch.Files) != len(reqs) || len(paths) != len(reqs) {
 		return errToolResult("get_file_context returned a mismatched batch")
 	}
 	page := sourcePage{BatchFileContextResponse: batch}
 	page.Files = make([]search.FileContextItem, 0, len(batch.Files))
 	var lastGood toolCallResult
 	for i, item := range batch.Files {
+		if item.Path != paths[i].Path {
+			return errToolResult(fmt.Sprintf("get_file_context returned a different path at index %d", i))
+		}
 		if item.SourceDeferred && lastGood.Content != nil {
 			return lastGood
 		}

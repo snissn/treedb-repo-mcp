@@ -4,7 +4,9 @@ Set `max_bytes` to an integer from 4096 to 16384 when calling
 `get_file_context` with a full commit SHA in `ref` and explicit, inclusive,
 1-based `start_line` and `end_line`. Supply either a single `path` and its
 range or up to 16 `paths` objects, each with its own range. This option is
-for source text. Document outlines, document pages, images, chunk ordinals,
+for source text. Use canonical repository-relative paths with forward
+slashes. Paths that normalization would change, including paths with outer
+whitespace, are rejected to avoid returning a different file. Document outlines, document pages, images, chunk ordinals,
 and full-file mode use the existing calls without `max_bytes`.
 
 ```json
@@ -43,7 +45,9 @@ item. Drop items before `path_index`, set the first remaining range's
 `start_line` from `next`, and keep its original `end_line`. Use the same
 commit SHA and byte cap. For a single `path`, update the top-level
 `start_line`. A continuation may occur when the byte cap or the server's
-512-line lookahead per path is reached. Legacy requests without
+512-line lookahead per path is reached, or before the next distinct Git
+blob would exceed the 32 MiB aggregate read budget. A single blob larger
+than this budget produces a terminal path error. Legacy requests without
 `max_bytes` keep the 121-line range limit. No `next` means all requested items
 were completed or reached a terminal status. If a line alone cannot fit,
 the error gives its path index and line. Raise the cap up to 16384 or
