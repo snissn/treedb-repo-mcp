@@ -91,6 +91,7 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 	git("checkout", "-b", "changed")
 	overlayLines := append([]string(nil), longLines...)
 	overlayLines[3] = "// overlay-only version"
+	write("concept.md", "---\ntype: Metric\ntitle: Revenue\nstatus: stable\n---\n")
 	write("escaped.go", strings.Join(overlayLines, "\n")+"\n")
 	git("add", ".")
 	git("commit", "-m", "change the source")
@@ -205,6 +206,13 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 		result = page(t, map[string]any{"path": "blank.go", "start_line": 4, "end_line": 8}, base, 4096)
 		if len(result.Files) != 1 || result.Files[0].Error == "" || result.Next != nil {
 			t.Fatalf("range past EOF must terminate: %+v", result)
+		}
+	})
+
+	t.Run("frontmatter only concept", func(t *testing.T) {
+		result := page(t, map[string]any{"path": "concept.md", "start_line": 5, "end_line": 5}, head, 4096)
+		if len(result.Files) != 1 || result.Files[0].Content != "---" || result.Files[0].Error != "" {
+			t.Fatalf("expected closing delimiter from pinned blob, got %+v", result.Files)
 		}
 	})
 

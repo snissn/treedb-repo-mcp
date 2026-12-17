@@ -3689,7 +3689,10 @@ func buildFileContextItem(path string, totalLines int, req FileContextRequest, m
 		}
 		// Chunks do not store byte offsets. When a line may have crossed a
 		// chunk boundary, heuristic text stitching cannot prove line identity.
-		if len(matched) > 1 || (matched[0].StartLine == req.StartLine && matched[0].ChunkOrdinal > 0) ||
+		// Frontmatter-only Markdown can also contain a synthetic empty chunk
+		// at the closing delimiter, even at ordinal zero.
+		if len(matched) > 1 || matched[0].Body == "" ||
+			(matched[0].StartLine == req.StartLine && matched[0].ChunkOrdinal > 0) ||
 			strings.ContainsRune(matched[0].Body, utf8.RuneError) {
 			item.sourceNeedsBlob = true
 			return item

@@ -78,3 +78,11 @@ class CostTest(unittest.TestCase):
         self.assertEqual(got["undetected"][0][1], "also-missed")
         self.old[0]["found"].clear()
         self.assertEqual(compare(self.old, self.new)["verdict"], "inconclusive")
+
+    def test_repeat_without_cache_is_inconclusive(self):
+        def repeat(rows):
+            return rows + [dict(r, repeat=2, cache_read=0, evidence=r["evidence"]+"-2") for r in rows]
+
+        got = compare(repeat(self.old), repeat(self.new))
+        self.assertEqual(got["verdict"], "inconclusive")
+        self.assertEqual(got["missing_cache"][0][-1], 2)

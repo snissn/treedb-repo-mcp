@@ -101,13 +101,14 @@ def compare(baseline, candidate):
     if {r["evidence"] for r in baseline}.intersection(r["evidence"] for r in candidate):
         raise ValueError("cannot reuse receipts between arms")
     cells, failures, missing = [], [], []
-    controls = {}
+    controls, baseline_cache = {}, {}
     required, recovered = set(), set()
     for key, a in old.items():
         b = new[key]
         if set(a["expected"]) != set(b["expected"]):
             raise ValueError("changed adjudication between arms")
         group = tuple(a[k] for k in ("provider", "model", "effort", "cache", "repeat"))
+        baseline_cache[group] = baseline_cache.get(group, 0) + a["cache_read"]
         flags = controls.setdefault(group, set())
         if a["clean"] or a["found"]:
             flags.add(a["clean"])
@@ -127,7 +128,8 @@ def compare(baseline, candidate):
     before, after = totals(baseline), totals(candidate)
     savings = 100 * (1 - Decimal(after["usd"]) / Decimal(before["usd"]))
     verdict = "pass"
-    if missing or not before["cache_read"]:
+    missing_cache = [group for group, tokens in baseline_cache.items() if not tokens]
+    if missing or missing_cache:
         verdict = "inconclusive"
     elif (savings < 25 or after["cache_read"] >= before["cache_read"]
           or prompt_tokens(after) >= prompt_tokens(before)):
@@ -137,7 +139,7 @@ def compare(baseline, candidate):
     return dict(verdict=verdict, baseline=before, candidate=after,
                 savings_pct=round(float(savings), 4), cells=cells,
                 cache=cache_delta(before, after), regressions=failures, missing_pairs=missing,
-                undetected=sorted(required - recovered))
+                missing_cache=missing_cache, undetected=sorted(required - recovered))
 
 
 def main():
