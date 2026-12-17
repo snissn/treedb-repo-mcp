@@ -3,6 +3,7 @@ package search
 import (
 	"bytes"
 	"context"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -17,6 +18,10 @@ func fillExactSourceRanges(ctx context.Context, repoDir string, sha string, reqs
 		return
 	}
 	blobs := readExactSourceBlobs(ctx, repoDir, sha, paths, defaultMaxOverlayTotalBytes)
+	applyExactSourceRanges(reqs, files, blobs)
+}
+
+func applyExactSourceRanges(reqs []FileContextRequest, files []FileContextItem, blobs map[string]exactSourceBlob) {
 	for i := range files {
 		item := &files[i]
 		if !item.sourceNeedsBlob {
@@ -34,16 +39,15 @@ func fillExactSourceRanges(ctx context.Context, repoDir string, sha string, reqs
 			continue
 		}
 		source := blob.data
-		if !utf8.Valid(source) {
+		if blob.invalid {
 			item.Error = "pinned source is not valid UTF-8"
 			continue
 		}
-		if len(source) == 0 {
+		if blob.lines == 0 {
 			item.Error = "could not verify whole source lines from the commit blob; try a narrower path batch"
 			continue
 		}
-		source = bytes.TrimSuffix(source, []byte{'\n'})
-		item.TotalLines = bytes.Count(source, []byte{'\n'}) + 1
+		item.TotalLines = blob.lines
 		req := reqs[i]
 		if req.StartLine > item.TotalLines {
 			item.Error = "source range starts beyond EOF"
@@ -52,24 +56,39 @@ func fillExactSourceRanges(ctx context.Context, repoDir string, sha string, reqs
 		item.StartLine = req.StartLine
 		item.EndLine = min(req.EndLine, item.TotalLines)
 		for line := 1; line < item.StartLine; line++ {
-			source = source[bytes.IndexByte(source, '\n')+1:]
+			source = source[strings.IndexByte(source, '\n')+1:]
 		}
 		end := 0
 		for line := item.StartLine; line < item.EndLine; line++ {
-			end += bytes.IndexByte(source[end:], '\n') + 1
+			end += strings.IndexByte(source[end:], '\n') + 1
 		}
-		if n := bytes.IndexByte(source[end:], '\n'); n >= 0 {
+		if n := strings.IndexByte(source[end:], '\n'); n >= 0 {
 			end += n
 		} else {
 			end = len(source)
 		}
-		item.Content = string(source[:end])
+		item.Content = source[:end]
 	}
 }
 
 type exactSourceBlob struct {
-	data                []byte
+	data                string
+	lines               int
+	invalid             bool
 	deferred, oversized bool
+}
+
+// Share a single immutable backing string by Git object ID, including
+// identical content reached via different paths. A range is just a slice.
+func prepareExactSource(data []byte) exactSourceBlob {
+	if len(data) == 0 {
+		return exactSourceBlob{}
+	}
+	if !utf8.Valid(data) {
+		return exactSourceBlob{invalid: true}
+	}
+	text := string(bytes.TrimSuffix(data, []byte{'\n'}))
+	return exactSourceBlob{data: text, lines: strings.Count(text, "\n") + 1}
 }
 
 func readExactSourceBlobs(ctx context.Context, repoDir, sha string, paths []string, budget int64) map[string]exactSourceBlob {
@@ -122,9 +141,13 @@ func readExactSourceBlobs(ctx context.Context, repoDir, sha string, paths []stri
 	if err != nil {
 		return byPath
 	}
+	prepared := make(map[string]exactSourceBlob, len(blobs))
+	for oid, data := range blobs {
+		prepared[oid] = prepareExactSource(data)
+	}
 	for path, oid := range oidsByPath {
-		if data, ok := blobs[oid]; ok {
-			byPath[path] = exactSourceBlob{data: data}
+		if blob, ok := prepared[oid]; ok {
+			byPath[path] = blob
 		}
 	}
 	return byPath

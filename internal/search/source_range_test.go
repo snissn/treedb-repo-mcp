@@ -53,22 +53,47 @@ func TestExactSourceLiteralPathsAndBatchBudget(t *testing.T) {
 	git("add", "-A")
 	git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "fixture")
 	fromDir := readExactSourceBlobs(t.Context(), filepath.Join(repo, " src"), "HEAD", []string{"ok.go"}, 10)
-	if string(fromDir["ok.go"].data) != "want" {
+	if fromDir["ok.go"].data != "want" {
 		t.Fatalf("wrong sibling: %v", fromDir)
 	}
 	if runtime.GOOS != "windows" {
 		literal := readExactSourceBlobs(t.Context(), repo, "HEAD", []string{":note.go"}, 10)
-		if string(literal[":note.go"].data) != "note" {
+		if literal[":note.go"].data != "note" {
 			t.Fatalf("pathspec interpreted: %v", literal)
 		}
 	}
 	paths := []string{"big.go", "a.go", "b.go", "c.go"}
 	got := readExactSourceBlobs(t.Context(), repo, "HEAD", paths, 5)
-	if !got["big.go"].oversized || string(got["a.go"].data) != "1234" || string(got["b.go"].data) != "1234" || !got["c.go"].deferred {
+	if !got["big.go"].oversized || got["a.go"].data != "1234" || got["b.go"].data != "1234" || !got["c.go"].deferred {
 		t.Fatalf("expected shared blob and deferred tail: %v", got)
 	}
 	tail := readExactSourceBlobs(t.Context(), repo, "HEAD", paths[3:], 5)
-	if string(tail["c.go"].data) != "5678" {
+	if tail["c.go"].data != "5678" {
 		t.Fatalf("resume failed: %v", tail)
+	}
+}
+
+func TestExactSourceRepeatedLongLineAllocations(t *testing.T) {
+	line := strings.Repeat("a", 128<<10)
+	blobs := map[string]exactSourceBlob{"x.go": prepareExactSource([]byte(line))}
+	reqs := make([]FileContextRequest, MaxFileContextBatch)
+	files := make([]FileContextItem, len(reqs))
+	for i := range reqs {
+		reqs[i] = FileContextRequest{Path: "x.go", StartLine: 1, EndLine: 1, ExactSource: true}
+	}
+	allocs := testing.AllocsPerRun(10, func() {
+		for i := range files {
+			files[i] = FileContextItem{Path: "x.go", sourceNeedsBlob: true}
+		}
+		applyExactSourceRanges(reqs, files, blobs)
+	})
+	for _, item := range files {
+		if item.Content != line || item.EndLine != 1 {
+			t.Fatal("lost line")
+		}
+	}
+	t.Logf("range allocations for %d copies of %d-byte line: %.1f", len(reqs), len(line), allocs)
+	if allocs > 1 {
+		t.Fatalf("range copies per call: %.1f", allocs)
 	}
 }
