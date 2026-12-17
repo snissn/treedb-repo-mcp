@@ -806,7 +806,14 @@ func compactStorageHasDeferredPhase(phases []backenddb.CompactStoragePhaseStats)
 }
 
 func isTransientCompactConflict(err error) bool {
-	if err == nil {
+	if err == nil ||
+		backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if isRetriableRootPublishErr(err) ||

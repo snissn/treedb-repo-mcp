@@ -906,7 +906,7 @@ func (s *Store) settleRetiringLeafGenerations(ctx context.Context, storage *back
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, backenddb.ErrRecoverableRootSetStale) && !isRetryableMaintainError(err) {
+		if !isRetryableMaintainError(err) {
 			return fmt.Errorf("settle retiring leaf generations: %w", err)
 		}
 		if attempt+1 == maxAttempts {

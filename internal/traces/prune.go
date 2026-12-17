@@ -269,7 +269,14 @@ func compactStorageHasDeferredPhase(phases []backenddb.CompactStoragePhaseStats)
 }
 
 func isTransientCompactConflict(err error) bool {
-	if err == nil {
+	if err == nil ||
+		backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrClosed) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if isRetriableRootPublishErr(err) ||
@@ -597,7 +604,7 @@ func (s *TraceStore) settleRetiringLeafGenerations(ctx context.Context, storage 
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, backenddb.ErrRecoverableRootSetStale) && !isTransientCompactConflict(err) {
+		if !isTransientCompactConflict(err) {
 			return false, fmt.Errorf("traces: leaf generation gc: %w", err)
 		}
 		if attempt+1 == maxAttempts {

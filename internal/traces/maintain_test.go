@@ -10,6 +10,8 @@ import (
 	"time"
 
 	treedb "treedb.dev"
+	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/store"
 )
@@ -259,5 +261,98 @@ func TestTraceStore_CompactIfNeeded_DoesNotBlockConcurrentWriteSpans(t *testing.
 	writeWG.Wait()
 	if writeErr != nil {
 		t.Fatalf("concurrent WriteSpans failed during CompactIfNeeded: %v", writeErr)
+	}
+}
+
+func TestTraceStore_TreeDBAutoMaintenanceHookCompactsColumnPartsAndReducesDebt(t *testing.T) {
+	ctx := context.Background()
+	ts, err := OpenTraceStore(t.TempDir(), TraceStoreOptions{
+		EnableBM25:      true,
+		EnableEngineRLS: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenTraceStore: %v", err)
+	}
+	defer func() { _ = ts.Close() }()
+
+	base := time.Now().UTC().Add(-2 * time.Hour)
+	// Exceed collections.DefaultTypedStorageCompactPartThreshold (16) so the
+	// TreeDB StorageMaintenanceCoordinatorHook sees real insert-only part
+	// compaction debt and merges parts automatically without daemon loops.
+	for b := 0; b < 18; b++ {
+		batch := make([]SpanRecord, 0, 4)
+		for i := 0; i < 4; i++ {
+			idx := b*4 + i
+			batch = append(batch, SpanRecord{
+				TraceID:      fmt.Sprintf("auto-trace-%02d", b),
+				SpanID:       fmt.Sprintf("auto-span-%03d", idx),
+				TenantID:     fmt.Sprintf("tenant-%d", idx%2),
+				SessionID:    "sess-auto",
+				AgentID:      "agent-auto",
+				Client:       "codex",
+				Repo:         "tree-db/treedb-repo-mcp",
+				Model:        "gpt-5",
+				Status:       "ok",
+				StartNs:      base.Add(time.Duration(idx) * time.Second).UnixNano(),
+				DurationMs:   15,
+				InputTokens:  80,
+				OutputTokens: 40,
+				InputText:    fmt.Sprintf("auto hook input %d", idx),
+				OutputText:   fmt.Sprintf("auto hook output %d", idx),
+			})
+		}
+		if _, err := ts.WriteSpans(ctx, batch); err != nil {
+			t.Fatalf("WriteSpans batch %d: %v", b, err)
+		}
+		if err := ts.SyncDurable(); err != nil {
+			t.Fatalf("SyncDurable batch %d: %v", b, err)
+		}
+	}
+
+	planOpts := collections.CompactStorageOptions{
+		Mode:                    backenddb.CompactStorageFull,
+		AllowStaleAuditSnapshot: true,
+	}
+	planBefore, err := ts.manager.CompactStoragePlan(ctx, planOpts)
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(before): %v", err)
+	}
+	if !planBefore.TypedStorage[ColSpans].RemainingPartCompactionDebt {
+		t.Fatalf("expected typed-column part compaction debt before TreeDB auto-maintenance hook, got %+v", planBefore.TypedStorage[ColSpans])
+	}
+
+	coordPlan, err := ts.backend.PlanStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("PlanStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !coordPlan.StructuralDebt {
+		t.Fatalf("expected TreeDB coordinator hook to detect trace typed-column StructuralDebt, got %+v", coordPlan)
+	}
+
+	didWork, err := ts.backend.RunStorageMaintenanceCoordinatorHooks(ctx)
+	if err != nil {
+		t.Fatalf("RunStorageMaintenanceCoordinatorHooks: %v", err)
+	}
+	if !didWork {
+		t.Fatalf("expected TreeDB coordinator hook to compact trace column parts (didWork=false)")
+	}
+
+	planAfter, err := ts.manager.CompactStoragePlan(ctx, planOpts)
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(after): %v", err)
+	}
+	if planAfter.TypedStorage[ColSpans].RemainingPartCompactionDebt {
+		t.Fatalf("expected typed-column part compaction debt cleared by TreeDB auto-maintenance hook, got %+v", planAfter.TypedStorage[ColSpans])
+	}
+
+	rollups, err := ts.ComputeRollups(ctx, RollupQuery{
+		Scope:         &SecurityContext{TenantID: "tenant-0"},
+		ForceColumnar: true,
+	})
+	if err != nil {
+		t.Fatalf("ComputeRollups after TreeDB auto-maintenance hook: %v", err)
+	}
+	if rollups.TotalSpans != 36 {
+		t.Fatalf("expected 36 spans for tenant-0 after TreeDB auto-maintenance hook, got %d", rollups.TotalSpans)
 	}
 }
