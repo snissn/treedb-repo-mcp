@@ -145,12 +145,19 @@ func packSourcePage(batch search.BatchFileContextResponse, paths []fileContextPa
 		if hasLines && item.EndLine > item.StartLine {
 			// Every shorter prefix still resumes at this path. Encoded lengths grow
 			// monotonically as lines and their separators are appended.
-			lines := strings.Split(item.Content, "\n")
-			for lo, hi := 1, len(lines)-1; lo <= hi; {
+			// JSON escaping cannot shorten the raw bytes. Only consider
+			// complete line prefixes within the cap, without copying them.
+			ends := make([]int, 0, min(maxSourcePageLineDelta, item.EndLine-item.StartLine))
+			for pos := 0; pos < min(maxBytes, len(item.Content)); pos++ {
+				if item.Content[pos] == '\n' {
+					ends = append(ends, pos)
+				}
+			}
+			for lo, hi := 1, len(ends); lo <= hi; {
 				n := lo + (hi-lo)/2
 				prefix := item
 				prefix.EndLine = item.StartLine + (n - 1)
-				prefix.Content = strings.Join(lines[:n], "\n")
+				prefix.Content = item.Content[:ends[n-1]]
 				page.Files[i] = prefix
 				page.Next = &sourcePagePosition{PathIndex: i, StartLine: prefix.EndLine + 1}
 				candidate := jsonToolResult(page)

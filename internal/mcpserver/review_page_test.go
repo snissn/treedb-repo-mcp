@@ -133,3 +133,28 @@ func TestReviewPageDefersNextSourcePath(t *testing.T) {
 		t.Fatalf("expected continuation to deferred path: %+v", got)
 	}
 }
+
+func TestReviewPageOversizedPrefix(t *testing.T) {
+	paths := []fileContextPathArg{{Path: "a.go", StartLine: 1, EndLine: 512}}
+	reqs := []search.FileContextRequest{{StartLine: 1, EndLine: 512}}
+	batch := search.BatchFileContextResponse{Files: []search.FileContextItem{
+		{Path: "a.go", Status: "indexed", StartLine: 1, EndLine: 512, TotalLines: 512},
+	}}
+	huge := strings.Repeat("\"", 128<<10)
+	batch.Files[0].Content = huge + strings.Repeat("\nx", 511)
+	allocs := testing.AllocsPerRun(5, func() {
+		if !packSourcePage(batch, paths, reqs, 4096).IsError {
+			t.Fatal("oversized first line was accepted")
+		}
+	})
+	t.Logf("oversized prefix allocations: %.1f", allocs)
+	if allocs > 20 {
+		t.Errorf("excessive oversized prefix allocations: %.1f", allocs)
+	}
+	batch.Files[0].Content = "ok\n" + huge + strings.Repeat("\nx", 510)
+	got := packSourcePage(batch, paths, reqs, 4096)
+	var page sourcePage
+	if got.IsError || json.Unmarshal([]byte(got.Content[0].Text), &page) != nil || len(page.Files) != 1 || page.Files[0].Content != "ok" || page.Next == nil || page.Next.StartLine != 2 {
+		t.Fatalf("lost fitting prefix: %+v", got)
+	}
+}
