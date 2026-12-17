@@ -127,6 +127,22 @@ func TestMCPSourcePageReconstructsPinnedRanges(t *testing.T) {
 		return result
 	}
 
+	t.Run("ignore local replacement objects after indexing", func(t *testing.T) {
+		oid := git("rev-parse", base+":src/ok.go")
+		alt := git("rev-parse", base+":blank.go")
+		git("replace", oid, alt)
+		defer git("replace", "-d", oid)
+		if got := git("cat-file", "blob", oid); !strings.Contains(got, "// final") {
+			t.Fatalf("ineffective replacement fixture: %q", got)
+		}
+		for _, ref := range []string{base, head} {
+			result := page(t, map[string]any{"path": "src/ok.go", "start_line": 1, "end_line": 1}, ref, 4096)
+			if len(result.Files) != 1 || result.Files[0].Content != "package canonical" {
+				t.Fatalf("certified local replacement: %+v", result.Files)
+			}
+		}
+	})
+
 	t.Run("exact source never substitutes a normalized sibling", func(t *testing.T) {
 		for _, ref := range []string{base, head} {
 			for _, path := range []string{" src/ok.go", "src/ok.go ", "./src/ok.go", "src//ok.go", `src\ok.go`} {
