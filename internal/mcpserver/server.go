@@ -1977,6 +1977,9 @@ func (s *Server) dispatchToolInner(ctx context.Context, name string, args jsonco
 		if !hasPath && !hasPaths {
 			return errToolResult("path or paths is required")
 		}
+		if params.MaxBytes != nil {
+			return s.readSourcePage(ctx, params)
+		}
 		if hasPaths {
 			if params.IncludeImage || params.Outline || params.StartPage > 0 || params.EndPage > 0 {
 				return errToolResult("outline, start_page, end_page, and include_image are only supported with single-path `path` (not batch `paths`)")
@@ -3742,7 +3745,7 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Fetch file lines/chunks, PDF outline/pages (+<=3 PNGs), or batch <=16 paths.",
+			Description: "Fetch file lines/chunks, PDF outline/pages (+<=3 PNGs), or batch <=16 paths. Page pinned line ranges with max_bytes.",
 			Annotations: readOnlyAnn,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -3777,6 +3780,10 @@ func toolDefinitions(hasEmbedder, memoryOnly bool, profile string, multiMode boo
 					"outline":       map[string]any{"type": "boolean"},
 					"include_image": map[string]any{"type": "boolean"},
 					"full":          map[string]any{"type": "boolean"},
+					"max_bytes": map[string]any{
+						"type": "integer", "minimum": minSourcePageBytes, "maximum": maxSourcePageBytes,
+						"description": "Byte cap on JSON for explicit line ranges at a full commit SHA. Resume from next.path_index and next.start_line.",
+					},
 				},
 			},
 		},

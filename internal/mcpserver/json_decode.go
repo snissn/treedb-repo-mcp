@@ -576,6 +576,7 @@ type getFileContextParams struct {
 	Outline      bool
 	IncludeImage bool
 	Full         bool
+	MaxBytes     *int
 }
 
 func decodeGetFileContextParams(data []byte, out *getFileContextParams) error {
@@ -621,6 +622,10 @@ func decodeGetFileContextParams(data []byte, out *getFileContextParams) error {
 			out.IncludeImage, err = jsoncodec.Bool(val, dt)
 		case "full":
 			out.Full, err = jsoncodec.Bool(val, dt)
+		case "max_bytes":
+			var maxBytes int
+			maxBytes, err = jsoncodec.Int(val, dt)
+			out.MaxBytes = &maxBytes
 		}
 		return err
 	})

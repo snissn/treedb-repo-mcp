@@ -3302,19 +3302,22 @@ type FileContextRequest struct {
 	StartLine    int    `json:"start_line,omitempty"`
 	EndLine      int    `json:"end_line,omitempty"`
 	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
+	// RequireContiguous verifies source coverage before stitching a bounded range.
+	RequireContiguous bool `json:"-"`
 }
 
 // FileContextItem is one per-file result entry returned by GetFilesContextAtRef.
 type FileContextItem struct {
-	Path         string `json:"path"`
-	StartLine    int    `json:"start_line,omitempty"`
-	EndLine      int    `json:"end_line,omitempty"`
-	TotalLines   int    `json:"total_lines,omitempty"`
-	Content      string `json:"content,omitempty"`
-	ChunkOrdinal *int   `json:"chunk_ordinal,omitempty"`
-	Status       string `json:"status,omitempty"`
-	SkipReason   string `json:"skip_reason,omitempty"`
-	Error        string `json:"error,omitempty"`
+	Path            string `json:"path"`
+	StartLine       int    `json:"start_line,omitempty"`
+	EndLine         int    `json:"end_line,omitempty"`
+	TotalLines      int    `json:"total_lines,omitempty"`
+	Content         string `json:"content,omitempty"`
+	ChunkOrdinal    *int   `json:"chunk_ordinal,omitempty"`
+	Status          string `json:"status,omitempty"`
+	SkipReason      string `json:"skip_reason,omitempty"`
+	Error           string `json:"error,omitempty"`
+	sourceNeedsBlob bool
 }
 
 // BatchFileContextResponse is returned by GetFilesContextAtRef and batch MCP
@@ -3633,6 +3636,9 @@ func (e *Engine) GetFilesContextAtRef(ctx context.Context, reqs []FileContextReq
 			files[i] = buildFileContextItem(plan.lookupPath, totalLines, req, matched)
 		}
 
+		if ov != nil {
+			fillExactSourceRanges(ctx, cfg.RepoDir, ov.TargetSHA, reqs, files)
+		}
 		snap := e.currentSnapshot()
 		if ov != nil {
 			snap = ov.stampSnapshot(snap)
@@ -3675,6 +3681,19 @@ func buildFileContextItem(path string, totalLines int, req FileContextRequest, m
 	if len(matched) == 0 {
 		item.Error = "file is indexed but no chunks match the requested ordinal or line range"
 		return item
+	}
+	if req.RequireContiguous {
+		if !hasContiguousFileContext(req, totalLines, matched) {
+			item.Error = "indexed chunks do not cover the requested source range contiguously"
+			return item
+		}
+		// Chunks do not store byte offsets. When a line may have crossed a
+		// chunk boundary, heuristic text stitching cannot prove line identity.
+		if len(matched) > 1 || (matched[0].StartLine == req.StartLine && matched[0].ChunkOrdinal > 0) ||
+			strings.ContainsRune(matched[0].Body, utf8.RuneError) {
+			item.sourceNeedsBlob = true
+			return item
+		}
 	}
 	if req.ChunkOrdinal == nil && (req.StartLine > 0 || req.EndLine > 0) {
 		content, actualStart, actualEnd := sliceStitchedChunksToRange(matched, req.StartLine, req.EndLine)
