@@ -62,6 +62,8 @@ type reviewEvidenceRelation struct {
 	CalleeQualifiedName string                        `json:"callee_qualified_name,omitempty"`
 	CallLine            int                           `json:"call_line"`
 	CallEndLine         int                           `json:"call_end_line,omitempty"`
+	EnclosingStartLine  int                           `json:"enclosing_start_line,omitempty"`
+	EnclosingEndLine    int                           `json:"enclosing_end_line,omitempty"`
 	Relation            string                        `json:"relation"`
 	RouteKind           string                        `json:"route_kind,omitempty"`
 	Hop                 int                           `json:"hop"`
@@ -818,6 +820,7 @@ func packReviewEvidencePage(
 			if callEndLine == c.CallLine {
 				callEndLine = 0
 			}
+			var enclosingStart, enclosingEnd int
 			var wireRoute []reviewEvidenceWireRouteStep
 			if len(c.Route) > 1 || (len(c.Route) == 1 && (c.Route[0].CallerName != c.CallerName || c.Route[0].CalleeName != c.CalleeName || c.Route[0].Path != c.Path || c.Route[0].CallLine != c.CallLine)) {
 				wireRoute = make([]reviewEvidenceWireRouteStep, len(c.Route))
@@ -849,6 +852,13 @@ func packReviewEvidencePage(
 						LineChanged:         rs.LineChanged,
 					}
 				}
+			} else if len(c.Route) == 1 {
+				enclosingStart = c.Route[0].EnclosingStartLine
+				enclosingEnd = c.Route[0].EnclosingEndLine
+			}
+			if enclosingStart == 0 && len(wireRoute) == 0 {
+				enclosingStart = c.EnclosingStartLine
+				enclosingEnd = c.EnclosingEndLine
 			}
 			var wireArgs []reviewEvidenceWireArg
 			if len(c.Arguments) > 0 {
@@ -890,6 +900,8 @@ func packReviewEvidencePage(
 				CalleeQualifiedName: calleeQual,
 				CallLine:            c.CallLine,
 				CallEndLine:         callEndLine,
+				EnclosingStartLine:  enclosingStart,
+				EnclosingEndLine:    enclosingEnd,
 				Relation:            c.Relation,
 				RouteKind:           c.RouteKind,
 				Hop:                 c.Hop,

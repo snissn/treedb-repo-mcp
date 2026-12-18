@@ -878,6 +878,7 @@ func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
 							CallerName: "WrapShort", CallerQualifiedName: "WrapShort",
 							CalleeName: "BuildWithOpts", CalleeQualifiedName: "BuildWithOpts",
 							Path: "pkg/a.go", CallLine: 10, CallEndLine: 10,
+							EnclosingStartLine: 7, EnclosingEndLine: 12,
 						},
 					},
 					Arguments: []search.ReviewEvidenceArgExpr{
@@ -942,6 +943,9 @@ func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
 	}
 	if r0.CallEndLine != 0 {
 		t.Fatalf("expected single-line call_end_line to be omitted, got %d", r0.CallEndLine)
+	}
+	if r0.EnclosingStartLine != 7 || r0.EnclosingEndLine != 12 {
+		t.Fatalf("expected enclosing bounds (7..12) to be preserved when singleton route is omitted, got %d..%d", r0.EnclosingStartLine, r0.EnclosingEndLine)
 	}
 	if r0.Arguments[0].Location != nil || r0.Arguments[1].Location != nil {
 		t.Fatalf("expected same-line argument locations to be omitted, got %+v", r0.Arguments)
