@@ -1255,3 +1255,71 @@ func TestReviewEvidence_LevelByLevelBFSProtectsSecondSeedDirectCaller(t *testing
 		t.Fatalf("expected partial status when hop-2 exhausts edge budget, got %s", res.Evidence.Status)
 	}
 }
+
+func TestReviewEvidence_PerSeedCapProtectsSecondSeedFirstHopCaller(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	reviewEvidenceRunGit(t, repoDir, "init", "-b", "main")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.email", "test@example.com")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.name", "Test")
+	reviewEvidenceWriteFile(t, repoDir, "go.mod", "module example.com/perseed\n\ngo 1.22\n")
+
+	var fanout strings.Builder
+	fanout.WriteString("package p\n\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&fanout, "func DirectA%d() int { return SeedA(%d) }\n", i, i)
+	}
+	fanout.WriteString("func DirectB() int { return SeedB(99) }\n")
+	reviewEvidenceWriteFile(t, repoDir, "p/callers.go", fanout.String())
+
+	reviewEvidenceWriteFile(t, repoDir, "p/seeds.go", "package p\n\nfunc SeedA(x int) int { return x }\nfunc SeedB(x int) int { return x }\n")
+	reviewEvidenceRunGit(t, repoDir, "add", ".")
+	reviewEvidenceRunGit(t, repoDir, "commit", "-m", "base")
+	baseSHA := reviewEvidenceRunGit(t, repoDir, "rev-parse", "HEAD")
+
+	reviewEvidenceWriteFile(t, repoDir, "p/seeds.go", "package p\n\nfunc SeedA(x int) int { return x + 1 }\nfunc SeedB(x int) int { return x + 2 }\n")
+	reviewEvidenceRunGit(t, repoDir, "add", ".")
+	reviewEvidenceRunGit(t, repoDir, "commit", "-m", "head")
+	headSHA := reviewEvidenceRunGit(t, repoDir, "rev-parse", "HEAD")
+
+	st, err := store.Open(config.Config{
+		RepoDir:       repoDir,
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	// SeedA has 8 hop-1 callers, exceeding the global budget of 6. With the per-seed
+	// cap (3), SeedA cannot exhaust the global budget and SeedB's DirectB survives.
+	res, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef:         baseSHA,
+		Ref:             headSHA,
+		IncludeEvidence: true,
+		Evidence: &search.ReviewEvidenceOptions{
+			MaxInspectedEdges: 6,
+			MaxHops:           1,
+			MaxSeeds:          8,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+	sawDirectB := false
+	for _, c := range res.Evidence.Candidates {
+		if c.CallerName == "DirectB" {
+			sawDirectB = true
+			break
+		}
+	}
+	if !sawDirectB {
+		t.Fatalf("expected DirectB hop-1 caller to survive high-fan-in SeedA under per-seed cap; candidates=%+v", res.Evidence.Candidates)
+	}
+}

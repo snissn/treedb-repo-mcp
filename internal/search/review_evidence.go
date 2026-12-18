@@ -1418,6 +1418,16 @@ func (e *Engine) computeReviewEvidence(
 		se          seedEntry
 		visitedNode map[string]struct{}
 		frontier    []bfsNode
+		edgesUsed   int
+	}
+
+	perSeedEdgeCap := opts.maxInspectedEdges
+	if len(allSeeds) > 1 {
+		if opts.maxInspectedEdges >= 32 {
+			perSeedEdgeCap = max(16, opts.maxInspectedEdges/4)
+		} else {
+			perSeedEdgeCap = max(1, opts.maxInspectedEdges/2)
+		}
 	}
 
 	seedStates := make([]seedBFSState, 0, len(allSeeds))
@@ -1489,9 +1499,56 @@ func (e *Engine) computeReviewEvidence(
 					break
 				}
 
-				callRes, err := e.boundedLookupCallers(ctx, cur.symbol, includeTests, eqc, budget)
+				if len(allSeeds) > 1 && st.edgesUsed >= perSeedEdgeCap {
+					ev.Truncated = true
+					for _, rem := range frontier[idx:] {
+						addFrontier(ReviewEvidenceFrontierEntry{
+							Symbol: rem.symbol,
+							Path:   rem.path,
+							Line:   rem.line,
+							Hop:    hop,
+							Reason: "edge_budget",
+						})
+					}
+					break
+				}
+
+				callBudget := budget
+				var localBudget evidenceBudget
+				if len(allSeeds) > 1 {
+					localBudget = *budget
+					seedRem := perSeedEdgeCap - st.edgesUsed
+					if seedRem < 0 {
+						seedRem = 0
+					}
+					localLimit := budget.edgesInspected + seedRem
+					if localLimit < localBudget.maxInspectedEdges {
+						localBudget.maxInspectedEdges = localLimit
+					}
+					localBudget.exhausted = false
+					localBudget.exhaustReason = ""
+					callBudget = &localBudget
+				}
+				prevEdges := callBudget.edgesInspected
+				callRes, err := e.boundedLookupCallers(ctx, cur.symbol, includeTests, eqc, callBudget)
 				if err != nil {
 					return nil, err
+				}
+				if len(allSeeds) > 1 {
+					deltaEdges := localBudget.edgesInspected - prevEdges
+					if deltaEdges > 0 {
+						st.edgesUsed += deltaEdges
+					}
+					budget.edgesInspected = localBudget.edgesInspected
+					budget.docsFetched = localBudget.docsFetched
+					budget.docBytesDecoded = localBudget.docBytesDecoded
+					budget.overlayPathsPrepared = localBudget.overlayPathsPrepared
+					budget.sortedOverlayPaths = localBudget.sortedOverlayPaths
+					if budget.edgesInspected >= budget.maxInspectedEdges {
+						budget.markExhausted("edge_budget")
+					} else if localBudget.exhausted && localBudget.exhaustReason != "edge_budget" {
+						budget.markExhausted(localBudget.exhaustReason)
+					}
 				}
 				if callRes.truncated {
 					ev.Truncated = true

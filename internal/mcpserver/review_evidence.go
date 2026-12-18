@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tree-db/treedb-repo-mcp/internal/jsoncodec"
 	"github.com/tree-db/treedb-repo-mcp/internal/search"
@@ -65,6 +66,7 @@ type reviewEvidenceRelation struct {
 	CallEndLine         int                           `json:"call_end_line,omitempty"`
 	EnclosingStartLine  int                           `json:"enclosing_start_line,omitempty"`
 	EnclosingEndLine    int                           `json:"enclosing_end_line,omitempty"`
+	EnclosingSignature  string                        `json:"enclosing_signature,omitempty"`
 	Relation            string                        `json:"relation"`
 	RouteKind           string                        `json:"route_kind,omitempty"`
 	Hop                 int                           `json:"hop"`
@@ -915,6 +917,75 @@ func packReviewEvidencePage(
 				Route:               wireRoute,
 				CallSpan:            c.CallSpan,
 				Arguments:           wireArgs,
+			}
+		}
+
+		// Fetch enclosing function signature lines when EnclosingStartLine falls
+		// outside the relation's fetched source window (bounded to maxEvidenceFilesPerPage).
+		type sigKey struct {
+			path string
+			line int
+		}
+		sigByKey := make(map[sigKey]string)
+		if fetchFn != nil {
+			var sigReqs []search.FileContextRequest
+			sigSeen := make(map[sigKey]struct{})
+			for i := range rels {
+				fi := rels[i].FileIndex
+				encLine := candidates[start+i].EnclosingStartLine
+				if encLine <= 0 && len(candidates[start+i].Route) > 0 {
+					encLine = candidates[start+i].Route[0].EnclosingStartLine
+				}
+				if encLine <= 0 || fi < 0 || fi >= len(files) || files[fi].Status != "indexed" {
+					continue
+				}
+				if encLine >= files[fi].StartLine && encLine <= files[fi].EndLine {
+					continue
+				}
+				sk := sigKey{path: rels[i].Path, line: encLine}
+				if _, dup := sigSeen[sk]; dup {
+					continue
+				}
+				if len(sigReqs) >= maxEvidenceFilesPerPage {
+					break
+				}
+				sigSeen[sk] = struct{}{}
+				sigReqs = append(sigReqs, search.FileContextRequest{
+					Path:      sk.path,
+					StartLine: sk.line,
+					EndLine:   sk.line,
+				})
+			}
+			if len(sigReqs) > 0 {
+				if sigBatch, sigErr := fetchFn(ctx, headSHA, sigReqs); sigErr == nil && sigBatch.Snapshot != nil &&
+					strings.EqualFold(strings.TrimSpace(sigBatch.Snapshot.VerifiedCommit), headSHA) &&
+					(sigBatch.Snapshot.Drift == nil || !*sigBatch.Snapshot.Drift) {
+					for idx, item := range sigBatch.Files {
+						if idx >= len(sigReqs) || item.Status != "indexed" || item.Content == "" {
+							continue
+						}
+						sigLine := strings.TrimSpace(strings.SplitN(item.Content, "\n", 2)[0])
+						if len(sigLine) > 200 {
+							cut := 200
+							for cut > 0 && !utf8.RuneStart(sigLine[cut]) {
+								cut--
+							}
+							sigLine = sigLine[:cut]
+						}
+						if sigLine != "" {
+							sigByKey[sigKey{path: sigReqs[idx].Path, line: sigReqs[idx].StartLine}] = sigLine
+						}
+					}
+				}
+			}
+			for i := range rels {
+				encLine := candidates[start+i].EnclosingStartLine
+				if encLine <= 0 && len(candidates[start+i].Route) > 0 {
+					encLine = candidates[start+i].Route[0].EnclosingStartLine
+				}
+				if sig, ok := sigByKey[sigKey{path: rels[i].Path, line: encLine}]; ok {
+					rels[i].EnclosingSignature = sig
+				}
 			}
 		}
 

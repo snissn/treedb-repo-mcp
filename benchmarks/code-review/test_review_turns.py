@@ -538,6 +538,29 @@ class ReviewTurnsTest(unittest.TestCase):
         nibble_run = review_turns.summarize_stream(io.StringIO("\n".join(json.dumps(r) for r in nibble_recs)))["runs"][0]
         self.assertEqual(nibble_run["small_single_read_turns"], 1)
 
+        # Full-function 120-line single read must NOT count as a small nibbling read.
+        full_fn = [
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant", "stopReason": "toolUse",
+                    "usage": {"input": 100, "cacheRead": 50, "cacheWrite": 0, "output": 20, "reasoning": 0, "provider_usd": "0.001", "cost_source": "provider_total"},
+                },
+            },
+            {"type": "tool_execution_start", "toolCallId": "g2", "toolName": "mcp__treedb__get_file_context", "timestamp": 100, "args": {"path": "a.go", "start_line": 1, "end_line": 120}},
+            {"type": "tool_execution_end", "toolCallId": "g2", "toolName": "mcp__treedb__get_file_context", "timestamp": 120, "isError": False, "result": {"details": {"verified": True}}},
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant", "stopReason": "stop",
+                    "usage": {"input": 100, "cacheRead": 100, "cacheWrite": 0, "output": 20, "reasoning": 0, "provider_usd": "0.001", "cost_source": "provider_total"},
+                },
+            },
+        ]
+        full_recs = list(review_turns.convert_pi_events(full_fn, run_id="full-fn"))
+        full_run = review_turns.summarize_stream(io.StringIO("\n".join(json.dumps(r) for r in full_recs)))["runs"][0]
+        self.assertEqual(full_run["small_single_read_turns"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
