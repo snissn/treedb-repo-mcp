@@ -1,0 +1,169 @@
+import json
+import os
+import pathlib
+import shlex
+import subprocess
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import bridge
+import hook
+import install
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.sid = "11111111-1111-1111-1111-111111111111"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = patch.object(hook, "ROOT", pathlib.Path(tmp.name))
+        p.start()
+        self.addCleanup(p.stop)
+        self.d = hook.directory(self.sid)
+        self.m = {
+            "id": "msg_1",
+            "to_agent_id": "my-agent",
+            "created_at": int(time.time()),
+            "body": "FORBIDDEN",
+        }
+
+    def event(self, e):
+        return hook.hook(e, {"session_id": self.sid})
+
+    def test_active(self):
+        self.event("SessionStart")
+        bridge.on_message(self.d, self.m)
+        self.assertIn("additionalContext", str(self.event("PostToolUse")))
+        bridge.on_message(self.d, self.m)
+        self.assertFalse(self.event("PostToolUse"))
+
+    @patch("bridge.subprocess.run")
+    def test_armed(self, run):
+
+        d = self.d
+        bridge.write(d / "arm", str(time.time() + 50))
+        self.event("Stop")
+        os.utime(d / "activity", (1, 1))
+        for to in ("*", "ALL", "broadcast"):
+            bridge.on_message(d, dict(self.m, to_agent_id=to))
+        self.assertFalse((d / "pending").exists())
+        old = (d / "arm").stat().st_mtime_ns - 1
+        bridge.on_message(d, dict(self.m, id=f"msg_{old:016x}_00000001"))
+        bridge.wake(d, "codex")
+        run.assert_not_called()
+        bridge.on_message(d, dict(self.m, id=f"msg_{time.time_ns():016x}_00000002"))
+        bridge.wake(d, "codex")
+        bridge.wake(d, "codex")
+        run.assert_called_once()
+        self.assertNotIn("FORBIDDEN", str(run.call_args))
+
+    @patch("bridge.subprocess.run")
+    def test_unarmed(self, run):
+
+        self.event("Stop")
+        os.utime(self.d / "activity", (1, 1))
+        bridge.on_message(self.d, self.m)
+        bridge.wake(self.d, "codex")
+        run.assert_not_called()
+        bridge.write(self.d / "arm", str(time.time() + 50))
+        self.event("UserPromptSubmit")
+        self.assertFalse((self.d / "arm").exists())
+
+
+class Installation(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="test home ")
+        self.addCleanup(temp.cleanup)
+        self.home = pathlib.Path(temp.name)
+        self.root = self.home / ".codex/treedb-bridge"
+        self.hooks = self.root.parent / "hooks.json"
+        self.root.parent.mkdir()
+        self.initial = {"hooks": {"Stop": [install.hook_group("echo custom")]}}
+        self.hooks.write_text(json.dumps(self.initial))
+        self.cli = self.home / "codex"
+        self.cli.write_text("#!/bin/sh\necho --resume\n")
+        self.cli.chmod(0o700)
+        self.env = {
+            "CODEX_HOME": str(self.root.parent),
+            "PATH": str(self.home) + os.pathsep + os.environ["PATH"],
+            "CODEX_THREAD_ID": "11111111-1111-1111-1111-111111111111",
+        }
+        self.running = False
+        self.starts = 0
+        for p in (
+            patch.dict(os.environ, self.env),
+            patch.object(install, "launch", self.launch),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def launch(self, action, *args, **kwargs):
+        if action == "bootstrap":
+            self.starts += 1
+            self.running = True
+        elif action == "bootout":
+            self.running = False
+        return SimpleNamespace(returncode=int(not self.running))
+
+    def setup_action(self, action):
+        assets = {
+            n: pathlib.Path(__file__).with_name(n).read_text()
+            for n in ("hook.py", "bridge.py")
+        }
+        install.configure(
+            self.home,
+            action,
+            str(self.home / "watch"),
+            "https://example.org/mcp",
+            assets,
+        )
+
+    def test_install(self):
+        self.setup_action("check")
+        self.assertFalse(self.root.exists())
+        self.setup_action("install")
+        self.setup_action("install")
+        self.assertEqual(self.starts, 1)
+        hooks = json.loads(self.hooks.read_text())["hooks"]
+        self.assertEqual(len(hooks["Stop"]), 2)
+        command = hooks["SessionStart"][0]["hooks"][0]["command"]
+        subprocess.run(
+            shlex.split(command),
+            input=json.dumps(
+                {
+                    "session_id": self.env["CODEX_THREAD_ID"],
+                    "hook_event_name": "SessionStart",
+                }
+            ),
+            text=True,
+            check=True,
+        )
+        wrapper = self.root / "bridge"
+        self.assertIn("active", subprocess.check_output([wrapper, "status"], text=True))
+        self.setup_action("remove")
+        self.assertEqual(json.loads(self.hooks.read_text()), self.initial)
+        self.assertFalse(self.running)
+        self.setup_action("install")
+        (self.root / "bridge.py").write_text("custom")
+        with self.assertRaises(ValueError):
+            self.setup_action("remove")
+
+    def test_rollback(self):
+        with (
+            patch.object(
+                install,
+                "launch",
+                side_effect=[SimpleNamespace(returncode=1), OSError("bootstrap")],
+            ),
+            self.assertRaises(OSError),
+        ):
+            self.setup_action("install")
+        self.assertEqual(json.loads(self.hooks.read_text()), self.initial)
+        self.assertFalse(self.root.exists())
+        self.hooks.write_text("{")
+        with self.assertRaises(ValueError):
+            self.setup_action("check")
+        self.assertEqual(self.hooks.read_text(), "{")

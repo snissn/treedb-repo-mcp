@@ -304,6 +304,7 @@ func runAgentWatch(args []string) error {
 	repo := fs.String("repo", "", "Optional repository filter")
 	host, _ := os.Hostname()
 	hostFlag := fs.String("host", host, "Host machine name reported in live presence")
+	sessionID := fs.String("session-id", "", "Canonical session UUID for routing and acknowledgement")
 	format := fs.String("format", "json", "Output format: json (NDJSON) or text")
 	autoAck := fs.Bool("ack", false, "Automatically acknowledge each received message")
 	once := fs.Bool("once", false, "Exit cleanly after receiving the first message")
@@ -333,6 +334,9 @@ func runAgentWatch(args []string) error {
 		q := url.Values{}
 		q.Set("agent_id", aid)
 		q.Set("transport", "watch")
+		if sid := strings.TrimSpace(*sessionID); sid != "" {
+			q.Set("session_id", sid)
+		}
 		if strings.TrimSpace(*repo) != "" {
 			q.Set("repo", strings.TrimSpace(*repo))
 		}
@@ -420,7 +424,7 @@ func runAgentWatch(args []string) error {
 				runWatchExecHook(ctx, *execCmd, msg, payload)
 			}
 			if *autoAck && msg.ID != "" {
-				ackRaw, _ := jsoncodec.Marshal(coord.AckInput{AgentID: aid, MessageID: msg.ID})
+				ackRaw, _ := jsoncodec.Marshal(coord.AckInput{AgentID: aid, SessionID: strings.TrimSpace(*sessionID), MessageID: msg.ID})
 				if ackResp, aErr := ackClient.Post(base+"/api/messages/ack", "application/json", bytes.NewReader(ackRaw)); aErr == nil {
 					_ = ackResp.Body.Close()
 				}
