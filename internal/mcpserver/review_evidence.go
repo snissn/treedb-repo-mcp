@@ -100,10 +100,12 @@ func (s *Server) buildReviewEvidencePage(
 }
 
 type candidateSpan struct {
-	coreStart int
-	coreEnd   int
-	winStart  int
-	winEnd    int
+	coreStart     int
+	coreEnd       int
+	origCoreEnd   int
+	coreClipped   bool
+	winStart      int
+	winEnd        int
 }
 
 func computeCandidateSpan(c search.ReviewEvidenceCandidate) candidateSpan {
@@ -134,8 +136,11 @@ func computeCandidateSpan(c search.ReviewEvidenceCandidate) candidateSpan {
 	if coreEnd < coreStart {
 		coreEnd = coreStart
 	}
+	origCoreEnd := coreEnd
+	coreClipped := false
 	if coreEnd-coreStart > maxSourcePageLineDelta {
 		coreEnd = coreStart + maxSourcePageLineDelta
+		coreClipped = true
 	}
 
 	winStart := max(1, coreStart-evidenceContextBefore)
@@ -153,14 +158,27 @@ func computeCandidateSpan(c search.ReviewEvidenceCandidate) candidateSpan {
 	if winEnd < winStart {
 		winEnd = winStart
 	}
+	// Preserve the full core span before adding context; only trim leading/trailing
+	// context when winEnd-winStart exceeds maxSourcePageLineDelta.
 	if winEnd-winStart > maxSourcePageLineDelta {
-		winEnd = winStart + maxSourcePageLineDelta
+		avail := maxSourcePageLineDelta - (coreEnd - coreStart)
+		if avail <= 0 {
+			winStart = coreStart
+			winEnd = coreEnd
+		} else {
+			leadRoom := min(coreStart-winStart, avail/2)
+			trailRoom := min(winEnd-coreEnd, avail-leadRoom)
+			winStart = coreStart - leadRoom
+			winEnd = coreEnd + trailRoom
+		}
 	}
 	return candidateSpan{
-		coreStart: coreStart,
-		coreEnd:   coreEnd,
-		winStart:  winStart,
-		winEnd:    winEnd,
+		coreStart:   coreStart,
+		coreEnd:     coreEnd,
+		origCoreEnd: origCoreEnd,
+		coreClipped: coreClipped,
+		winStart:    winStart,
+		winEnd:      winEnd,
 	}
 }
 
@@ -439,32 +457,53 @@ func packReviewEvidencePage(
 	sort.Strings(deletedPathList)
 
 	candidates := ev.Candidates
-	total := len(candidates)
-	start := p.Offset
-	if start < 0 || (start >= total && start != 0) {
+	// Support both full-slice responses (e.g. unit tests with Offset=0 and full Candidates)
+	// and engine-sliced continuation pages (Offset > 0 where ev.Candidates starts at p.Offset).
+	baseOffset := 0
+	if ev.Offset > 0 {
+		baseOffset = ev.Offset
+	}
+	totalCandidates := ev.TotalCandidates
+	if totalCandidates < baseOffset+len(candidates) {
+		totalCandidates = baseOffset + len(candidates)
+	}
+	localStart := p.Offset - baseOffset
+	if p.Offset < 0 || localStart < 0 || (localStart >= len(candidates) && p.Offset != 0) {
 		return errToolResult("review_context: offset outside view, restart at zero")
 	}
 
 	// Compute stateless SHA-256 continuation token bound to query, refs,
-	// snapshot, and ordered evidence, excluding volatile timings.
+	// snapshot, and ordered evidence (excluding volatile timings).
+	// When the caller passes the full slice (ev.Offset == 0 && len == TotalCandidates),
+	// include the full ordered candidate list; when the engine returned a sliced page
+	// (ev.Offset > 0), bind to the full-result invariant metadata + query + snapshot.
 	token := p.PageToken
 	normParams := p
 	normParams.Offset, normParams.PageToken = 0, ""
 	h := sha256.New()
+	var hashCandidates []search.ReviewEvidenceCandidate
+	if ev.Offset == 0 && len(candidates) == totalCandidates {
+		hashCandidates = candidates
+	}
 	if err := jsoncodec.NewEncoder(h).Encode(struct {
-		Query        reviewContextParams
-		Snapshot     search.ReviewSnapshot
-		Evidence     search.ReviewEvidence
-		DeletedPaths []string
-	}{normParams, *r.Snapshot, *ev, deletedPathList}); err != nil {
+		Query           reviewContextParams
+		Snapshot        search.ReviewSnapshot
+		Status          search.ReviewEvidenceStatus
+		TotalCandidates int
+		Truncated       bool
+		PartialReasons  []search.ReviewEvidencePartialReason
+		Frontier        []search.ReviewEvidenceFrontierEntry
+		Candidates      []search.ReviewEvidenceCandidate
+		DeletedPaths    []string
+	}{normParams, *r.Snapshot, ev.Status, totalCandidates, ev.Truncated, ev.PartialReasons, ev.Frontier, hashCandidates, deletedPathList}); err != nil {
 		return errToolResult("review_context: cannot fingerprint evidence result")
 	}
 	digest := hex.EncodeToString(h.Sum(nil))
-	if start > 0 && digest != token {
+	if p.Offset > 0 && digest != token {
 		return errToolResult("review_context: result or query changed, restart at zero")
 	}
 
-	analysisTruncated := ev.Truncated || ev.TotalCandidates > len(ev.Candidates)
+	analysisTruncated := ev.Truncated
 	partialReasons := ev.PartialReasons
 	frontier := ev.Frontier
 
@@ -497,6 +536,8 @@ func packReviewEvidencePage(
 		return errToolResult("review_context: evidence metadata exceeds 16384-byte page budget; use a narrower lookup")
 	}
 
+	total := len(candidates)
+	start := localStart
 	if total == 0 {
 		trunc, truncReason := combineTruncationReason(analysisTruncated, false)
 		return fitEmptyOrMetadata(reviewEvidencePage{
@@ -509,11 +550,11 @@ func packReviewEvidencePage(
 			PartialReasons:   partialReasons,
 			Frontier:         frontier,
 			Work:             ev.Work,
-			Offset:           0,
+			Offset:           p.Offset,
 			Truncated:        trunc,
 			TruncationReason: truncReason,
-			OmittedRelations: max(0, ev.TotalCandidates),
-			TotalRelations:   ev.TotalCandidates,
+			OmittedRelations: max(0, totalCandidates),
+			TotalRelations:   totalCandidates,
 			Relations:        []reviewEvidenceRelation{},
 			Files:            []reviewEvidenceFile{},
 		})
@@ -665,11 +706,24 @@ func packReviewEvidencePage(
 	buildPage := func(end int, useCore bool) reviewEvidencePage {
 		wins, r2w := coalesceEvidenceWindows(candidates, spans, start, end, useCore, fullRelToWin)
 		files := make([]reviewEvidenceFile, len(wins))
+		anyFileClipped := false
 		for i, w := range wins {
 			srcIdx := fullRelToWin[w.relationIDs[0]-start]
 			src := resolved[srcIdx]
 			if src.status == "indexed" {
 				sliced, sLine, eLine := sliceVerifiedLines(src.content, src.startLine, src.endLine, w.startLine, w.endLine)
+				clipped := false
+				clipReason := ""
+				for _, relID := range w.relationIDs {
+					sp := spans[relID]
+					if sp.coreClipped || (sp.origCoreEnd > eLine && eLine < src.totalLines) {
+						clipped = true
+						anyFileClipped = true
+						nextStart := eLine + 1
+						clipReason = fmt.Sprintf("call span exceeds %d-line source cap (through line %d); retrieve remaining lines with get_file_context(path=%q, ref=%q, start_line=%d, end_line=%d)", maxSourcePageLineDelta+1, sp.origCoreEnd, w.path, headSHA, nextStart, sp.origCoreEnd)
+						break
+					}
+				}
 				files[i] = reviewEvidenceFile{
 					Path:        w.path,
 					Ref:         headSHA,
@@ -678,6 +732,8 @@ func packReviewEvidencePage(
 					TotalLines:  src.totalLines,
 					Content:     sliced,
 					Status:      "indexed",
+					Truncated:   clipped,
+					Reason:      clipReason,
 					RelationIDs: w.relationIDs,
 				}
 			} else {
@@ -705,7 +761,7 @@ func packReviewEvidencePage(
 				calleeQual = ""
 			}
 			rels[i] = reviewEvidenceRelation{
-				ID:                  start + i,
+				ID:                  baseOffset + start + i,
 				FileIndex:           r2w[i],
 				Path:                c.Path,
 				CallerName:          c.CallerName,
@@ -730,8 +786,20 @@ func packReviewEvidencePage(
 			}
 		}
 
-		trunc, truncReason := combineTruncationReason(analysisTruncated, false)
-		omitted := ev.TotalCandidates - len(rels)
+		// Re-map file relation_ids to global candidate IDs when baseOffset > 0.
+		if baseOffset > 0 {
+			for fi := range files {
+				gids := make([]int, len(files[fi].RelationIDs))
+				for k, id := range files[fi].RelationIDs {
+					gids[k] = baseOffset + id
+				}
+				files[fi].RelationIDs = gids
+			}
+		}
+
+		globalEnd := baseOffset + end
+		trunc, truncReason := combineTruncationReason(analysisTruncated, anyFileClipped)
+		omitted := totalCandidates - len(rels)
 		if omitted < 0 {
 			omitted = 0
 		}
@@ -745,16 +813,16 @@ func packReviewEvidencePage(
 			PartialReasons:   partialReasons,
 			Frontier:         frontier,
 			Work:             ev.Work,
-			Offset:           start,
+			Offset:           baseOffset + start,
 			Truncated:        trunc,
 			TruncationReason: truncReason,
 			OmittedRelations: omitted,
-			TotalRelations:   ev.TotalCandidates,
+			TotalRelations:   totalCandidates,
 			Relations:        rels,
 			Files:            files,
 		}
-		if end < total {
-			page.NextOffset = end
+		if globalEnd < totalCandidates {
+			page.NextOffset = globalEnd
 			page.PageToken = digest
 		}
 		return page

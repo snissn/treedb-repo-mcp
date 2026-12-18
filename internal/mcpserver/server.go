@@ -2736,7 +2736,7 @@ func (s *Server) handleReviewContext(ctx context.Context, args jsoncodec.RawMess
 	if isEvidence {
 		evOpts = &search.ReviewEvidenceOptions{
 			PageSize: maxEvidenceRelationsPerQuery,
-			Offset:   0,
+			Offset:   params.Offset,
 		}
 	}
 	res, err := target.Engine.ReviewContext(ctx, search.ReviewContextOptions{
