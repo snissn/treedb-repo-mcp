@@ -100,12 +100,12 @@ func (s *Server) buildReviewEvidencePage(
 }
 
 type candidateSpan struct {
-	coreStart     int
-	coreEnd       int
-	origCoreEnd   int
-	coreClipped   bool
-	winStart      int
-	winEnd        int
+	coreStart   int
+	coreEnd     int
+	origCoreEnd int
+	coreClipped bool
+	winStart    int
+	winEnd      int
 }
 
 func computeCandidateSpan(c search.ReviewEvidenceCandidate) candidateSpan {
@@ -473,17 +473,17 @@ func packReviewEvidencePage(
 	}
 
 	// Compute stateless SHA-256 continuation token bound to query, refs,
-	// snapshot, and ordered evidence (excluding volatile timings).
-	// When the caller passes the full slice (ev.Offset == 0 && len == TotalCandidates),
-	// include the full ordered candidate list; when the engine returned a sliced page
-	// (ev.Offset > 0), bind to the full-result invariant metadata + query + snapshot.
+	// snapshot, and full ordered evidence (offset-independent, excluding volatile timings).
+	// When the engine populated ev.OrderedDigest, use that offset-independent digest;
+	// otherwise (e.g. direct unit-test fixture with full Candidates slice), hash candidates directly.
 	token := p.PageToken
 	normParams := p
 	normParams.Offset, normParams.PageToken = 0, ""
 	h := sha256.New()
-	var hashCandidates []search.ReviewEvidenceCandidate
-	if ev.Offset == 0 && len(candidates) == totalCandidates {
-		hashCandidates = candidates
+	orderedDigest := ev.OrderedDigest
+	var fallbackCandidates []search.ReviewEvidenceCandidate
+	if orderedDigest == "" {
+		fallbackCandidates = candidates
 	}
 	if err := jsoncodec.NewEncoder(h).Encode(struct {
 		Query           reviewContextParams
@@ -493,9 +493,10 @@ func packReviewEvidencePage(
 		Truncated       bool
 		PartialReasons  []search.ReviewEvidencePartialReason
 		Frontier        []search.ReviewEvidenceFrontierEntry
+		OrderedDigest   string
 		Candidates      []search.ReviewEvidenceCandidate
 		DeletedPaths    []string
-	}{normParams, *r.Snapshot, ev.Status, totalCandidates, ev.Truncated, ev.PartialReasons, ev.Frontier, hashCandidates, deletedPathList}); err != nil {
+	}{normParams, *r.Snapshot, ev.Status, totalCandidates, ev.Truncated, ev.PartialReasons, ev.Frontier, orderedDigest, fallbackCandidates, deletedPathList}); err != nil {
 		return errToolResult("review_context: cannot fingerprint evidence result")
 	}
 	digest := hex.EncodeToString(h.Sum(nil))

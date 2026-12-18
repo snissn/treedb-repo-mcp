@@ -645,6 +645,44 @@ func TestReviewEvidencePaginationBoundaryAndEdgeCases(t *testing.T) {
 		if !mismatch.IsError {
 			t.Fatalf("expected mismatched query page_token to be rejected")
 		}
+
+		// Simulate engine-sliced continuation pages (ev.Offset > 0 with identical OrderedDigest)
+		// to prove page_token stays consistent across sliced engine responses.
+		slicedResp0 := makeResp(cands[:16])
+		slicedResp0.Evidence.TotalCandidates = len(cands)
+		slicedResp0.Evidence.Offset = 0
+		slicedResp0.Evidence.OrderedDigest = "fixed-full-ordered-digest"
+		sPage0Res := packReviewEvidencePage(context.Background(), slicedResp0, reviewContextParams{
+			View: "evidence", BaseRef: baseSHA, Ref: headSHA, Offset: 0,
+		}, fetchFn, nil)
+		if sPage0Res.IsError {
+			t.Fatalf("sliced page 0 failed: %s", sPage0Res.Content[0].Text)
+		}
+		var sPage0 reviewEvidencePage
+		if err := json.Unmarshal([]byte(sPage0Res.Content[0].Text), &sPage0); err != nil {
+			t.Fatalf("decode sliced page 0: %v", err)
+		}
+		if sPage0.NextOffset == 0 || sPage0.PageToken == "" {
+			t.Fatalf("expected continuation on sliced page 0, got next=%d token=%q", sPage0.NextOffset, sPage0.PageToken)
+		}
+		slicedResp1 := makeResp(cands[sPage0.NextOffset:])
+		slicedResp1.Evidence.TotalCandidates = len(cands)
+		slicedResp1.Evidence.Offset = sPage0.NextOffset
+		slicedResp1.Evidence.OrderedDigest = "fixed-full-ordered-digest"
+		sPage1Res := packReviewEvidencePage(context.Background(), slicedResp1, reviewContextParams{
+			View: "evidence", BaseRef: baseSHA, Ref: headSHA, Offset: sPage0.NextOffset, PageToken: sPage0.PageToken,
+		}, fetchFn, nil)
+		if sPage1Res.IsError {
+			t.Fatalf("sliced continuation page 1 failed: %s", sPage1Res.Content[0].Text)
+		}
+		// Mutated OrderedDigest on continuation must fail closed.
+		slicedResp1.Evidence.OrderedDigest = "mutated-ordered-digest"
+		sPage1Mut := packReviewEvidencePage(context.Background(), slicedResp1, reviewContextParams{
+			View: "evidence", BaseRef: baseSHA, Ref: headSHA, Offset: sPage0.NextOffset, PageToken: sPage0.PageToken,
+		}, fetchFn, nil)
+		if !sPage1Mut.IsError {
+			t.Fatalf("expected mutated OrderedDigest continuation to be rejected")
+		}
 	})
 
 	t.Run("exact 16384-byte boundary acceptance", func(t *testing.T) {
