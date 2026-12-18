@@ -200,6 +200,7 @@ def convert_pi_events(
                 continue
             role = msg.get("role")
             if role == "assistant":
+                pending_args.clear()
                 ordinal += 1
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
                 cost_obj = usage.get("cost") if isinstance(usage.get("cost"), dict) else {}
@@ -214,11 +215,11 @@ def convert_pi_events(
                 if not cost_src:
                     cost_src = "provider_total" if provider_usd is not None else default_cost_source
                 out_usage: dict[str, Any] = {
-                    "input": usage.get("input", 0),
-                    "cache_read": usage.get("cacheRead", usage.get("cache_read", 0)),
-                    "cache_write": usage.get("cacheWrite", usage.get("cache_write", 0)),
-                    "output": usage.get("output", 0),
-                    "reasoning": usage.get("reasoning", 0),
+                    "input": usage.get("input"),
+                    "cache_read": usage.get("cacheRead") if "cacheRead" in usage else usage.get("cache_read"),
+                    "cache_write": usage.get("cacheWrite") if "cacheWrite" in usage else usage.get("cache_write"),
+                    "output": usage.get("output"),
+                    "reasoning": usage.get("reasoning"),
                     "cost_source": cost_src,
                 }
                 if provider_usd is not None:
@@ -366,10 +367,12 @@ class _RunAccumulator:
         self.rpc_calls = 0
         self.logical_calls = 0
         self.nested_calls = 0
+        self.nested_verified_calls = 0
         self.verified_calls = 0
         self.source_reads = 0
         self.bounded_requests = 0
         self.spills = 0
+        self.nested_spills = 0
         self.error_retries = 0
         self.repeated_intervals = 0
         self.elapsed_tool_union_ms = 0
@@ -555,7 +558,8 @@ class _RunAccumulator:
             else:
                 self.missing_timing = True
 
-            if parent_id:
+            is_nested = bool(parent_id)
+            if is_nested:
                 self.nested_calls += 1
             else:
                 self.turn_rpc_calls += 1
@@ -567,14 +571,20 @@ class _RunAccumulator:
             if bool(ev.get("bounded", started["bounded"])):
                 self.bounded_requests += 1
             if bool(ev.get("spill", False)):
-                self.spills += 1
+                if is_nested:
+                    self.nested_spills += 1
+                else:
+                    self.spills += 1
             is_err = bool(ev.get("is_error", False))
             if is_err:
                 self.error_retries += 1
             else:
                 if ev.get("verified") is True:
-                    self.verified_calls += 1
-                if ev.get("source_read") is True:
+                    if is_nested:
+                        self.nested_verified_calls += 1
+                    else:
+                        self.verified_calls += 1
+                if not is_nested and ev.get("source_read") is True:
                     self.source_reads += 1
                 for iv in _extract_verified_intervals(ev.get("visible_intervals")):
                     key = (iv["path"], iv["ref"])
@@ -635,6 +645,8 @@ class _RunAccumulator:
             "rpc_calls": self.rpc_calls,
             "logical_calls": self.logical_calls,
             "nested_calls": self.nested_calls,
+            "nested_verified_calls": self.nested_verified_calls,
+            "nested_spills": self.nested_spills,
             "calls_per_turn": round(self.rpc_calls / self.requests, 4) if self.requests else 0.0,
             "calls_per_tool_turn": round(self.rpc_calls / self.tool_using_turns, 4) if self.tool_using_turns else 0.0,
             "verified_calls": self.verified_calls,
@@ -683,28 +695,34 @@ class _RunAccumulator:
             },
         }
         if baseline_rates:
-            norm = _compute_rate_normalized_usd(
-                self.input_tokens, self.cache_read, self.output_tokens, baseline_rates
+            norm, excluded_cw = _compute_rate_normalized_usd(
+                self.input_tokens, self.cache_read, self.cache_write, self.output_tokens, baseline_rates
             )
             if norm is not None:
                 out["rate_normalized_usd"] = str(norm)
+                if excluded_cw > 0:
+                    out["rate_normalized_excluded_cache_write_tokens"] = excluded_cw
         return out
 
 
 def _compute_rate_normalized_usd(
-    inp: int, cache_read: int, output: int, rates: dict[str, Any]
-) -> Decimal | None:
+    inp: int, cache_read: int, cache_write: int, output: int, rates: dict[str, Any]
+) -> tuple[Decimal | None, int]:
     r_in = _dec(rates.get("input_per_m"))
     r_cr = _dec(rates.get("cache_read_per_m"))
     r_out = _dec(rates.get("output_per_m"))
     if None in (r_in, r_cr, r_out):
-        return None
+        return None, 0
+    r_cw = _dec(rates.get("cache_write_per_m")) if "cache_write_per_m" in rates else None
     million = Decimal("1000000")
-    return (
-        Decimal(inp) * r_in
-        + Decimal(cache_read) * r_cr
-        + Decimal(output) * r_out
-    ) / million
+    total = Decimal(inp) * r_in + Decimal(cache_read) * r_cr + Decimal(output) * r_out
+    excluded_cw = 0
+    if cache_write > 0:
+        if r_cw is not None:
+            total += Decimal(cache_write) * r_cw
+        else:
+            excluded_cw = cache_write
+    return total / million, excluded_cw
 
 
 def summarize_stream(
@@ -916,7 +934,7 @@ def _parse_rates(spec: str | None) -> dict[str, str] | None:
             raise ValueError(f"invalid rate specification: {part!r}")
         k, v = part.split("=", 1)
         key = k.strip()
-        if key not in ("input_per_m", "cache_read_per_m", "output_per_m"):
+        if key not in ("input_per_m", "cache_read_per_m", "cache_write_per_m", "output_per_m"):
             raise ValueError(f"unsupported rate key: {key!r}")
         out[key] = v.strip()
     return out
@@ -955,6 +973,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out_receipts:
         receipts = [to_cost_receipt(r) for r in result["runs"]]
+        review_cost.index(receipts)
         args.out_receipts.write_text(json.dumps(receipts, indent=2) + "\n", encoding="utf-8")
 
     print(json.dumps(result, indent=2))

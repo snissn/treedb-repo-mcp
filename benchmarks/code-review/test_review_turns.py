@@ -393,6 +393,60 @@ class ReviewTurnsTest(unittest.TestCase):
         self.assertNotIn("raw_text", json.dumps(summary))
         self.assertNotIn("raw_result", json.dumps(summary))
 
+    def test_pi_conversion_preserves_missing_usage_and_top_level_verification_scope(self):
+        # Missing counters in Pi usage must NOT be defaulted to 0.
+        incomplete_pi = [
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "usage": {
+                        "cacheRead": 100,
+                        "output": 20,
+                        "provider_usd": "0.001",
+                        "cost_source": "provider_total",
+                    },
+                },
+            }
+        ]
+        recs = list(review_turns.convert_pi_events(incomplete_pi, run_id="missing-counters"))
+        res = review_turns.summarize_stream(io.StringIO("\n".join(json.dumps(r) for r in recs)))
+        run = res["runs"][0]
+        self.assertFalse(run["qualifiable"])
+        self.assertIn("negative_or_missing_token_counts", run["non_qualifiable_reasons"])
+
+        # Verified nested calls must not inflate top-level verified_calls past rpc_calls.
+        base_lines = SYNTHETIC_FIXTURE.read_text(encoding="utf-8").splitlines()
+        nested_lines = base_lines[:4] + [
+            json.dumps({"type": "tool_start", "call_id": "call_b/1", "parent_call_id": "call_b", "tool_name": "find_symbol", "tool_category": "F", "timestamp_ms": 1360}),
+            json.dumps({"type": "tool_end", "call_id": "call_b/1", "parent_call_id": "call_b", "tool_name": "find_symbol", "tool_category": "F", "timestamp_ms": 1400, "is_error": False, "verified": True}),
+        ] + base_lines[4:]
+        nested_run = review_turns.summarize_stream(io.StringIO("\n".join(nested_lines)))["runs"][0]
+        self.assertEqual(nested_run["rpc_calls"], 2)
+        self.assertEqual(nested_run["verified_calls"], 2)
+        self.assertEqual(nested_run["nested_calls"], 1)
+        self.assertEqual(nested_run["nested_verified_calls"], 1)
+        receipt = review_turns.to_cost_receipt(nested_run)
+        self.assertEqual(review_cost.summarize([receipt])["calls"], 2)
+
+        # Cache-write pricing & omission labeling in rate_normalized_usd.
+        cw_events = [
+            {"type": "assistant_turn", "request_ordinal": 1, "stop_reason": "stop", "usage": {"input": 1000, "cache_read": 2000, "cache_write": 500, "output": 100, "reasoning": 0, "provider_usd": "0.001", "cost_source": "provider_total"}},
+        ]
+        cw_jsonl = "\n".join(json.dumps(e) for e in cw_events)
+        r_no_cw = review_turns.summarize_stream(
+            io.StringIO(cw_jsonl),
+            baseline_rates={"input_per_m": "1.0", "cache_read_per_m": "0.1", "output_per_m": "2.0"},
+        )["runs"][0]
+        self.assertEqual(r_no_cw["rate_normalized_excluded_cache_write_tokens"], 500)
+        r_with_cw = review_turns.summarize_stream(
+            io.StringIO(cw_jsonl),
+            baseline_rates={"input_per_m": "1.0", "cache_read_per_m": "0.1", "cache_write_per_m": "0.5", "output_per_m": "2.0"},
+        )["runs"][0]
+        self.assertNotIn("rate_normalized_excluded_cache_write_tokens", r_with_cw)
+        self.assertGreater(Decimal(r_with_cw["rate_normalized_usd"]), Decimal(r_no_cw["rate_normalized_usd"]))
+
 
 if __name__ == "__main__":
     unittest.main()
