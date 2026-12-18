@@ -46,7 +46,7 @@ For a shared HTTP daemon, opt in once per Mac. Substitute your daemon URL and re
 treedb-repo-mcp setup --client codex --url http://127.0.0.1:7337/mcp --codex-bridge
 ```
 
-Active threads get direct-message reminders at the next supported hook. Idle wakeups require a separate, explicit one-shot wait. See [requirements, verification and removal](docs/clients.md#codex-inbox-notifications-on-macos).
+Active threads get inbox reminders for direct messages and broadcasts at the next supported hook. Idle wakeups require a separate, explicit one-shot wait. See [requirements, verification and removal](docs/clients.md#codex-inbox-notifications-on-macos).
 
 ### Pi Coding Agent (`setup --client pi` & `@snissn/pi-treedb`)
 

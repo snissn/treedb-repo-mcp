@@ -68,6 +68,27 @@ class Checks(unittest.TestCase):
             (d / "trigger").unlink()
 
     @patch("bridge.subprocess.Popen")
+    def test_broadcast_only_reminds_at_hook(self, run):
+        d = self.d
+        bridge.write(d / "arm", str(time.time() + 50))
+        for i, to in enumerate(("*", "ALL", "broadcast", "", "my-agent")):
+            self.event("Stop")
+            os.utime(d / "activity", (1, 1))
+            msg = dict(
+                self.m,
+                id=f"msg_0000000000000002_{i:08x}",
+                to_agent_id=to,
+                broadcast=to == "my-agent",
+            )
+            bridge.on_message(d, msg)
+            bridge.wake(d, "codex")
+            run.assert_not_called()
+            reminder = str(self.event("PostToolUse"))
+            self.assertIn("additionalContext", reminder)
+            self.assertNotIn("FORBIDDEN", reminder)
+            self.assertTrue((d / "arm").exists())
+
+    @patch("bridge.subprocess.Popen")
     def test_armed(self, run):
         run.return_value.communicate.return_value = ("Queued message", "")
         run.return_value.returncode = 0
@@ -76,9 +97,6 @@ class Checks(unittest.TestCase):
         bridge.write(d / "arm", str(time.time() + 50))
         self.event("Stop")
         os.utime(d / "activity", (1, 1))
-        for to in ("*", "ALL", "broadcast"):
-            bridge.on_message(d, dict(self.m, to_agent_id=to))
-        self.assertFalse((d / "pending").exists())
         old = 1
         bridge.on_message(d, dict(self.m, id=f"msg_{old:016x}_00000001"))
         bridge.wake(d, "codex")

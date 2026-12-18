@@ -44,13 +44,14 @@ def log(d, event):
 
 def on_message(d, m):
     mid = m.get("id", "")
-    if m.get("broadcast") or str(m.get("to_agent_id") or "").strip().lower() in (
+    broadcast = m.get("broadcast") or str(
+        m.get("to_agent_id") or ""
+    ).strip().lower() in (
         "*",
         "all",
         "broadcast",
         "",
-    ):
-        return
+    )
     if not re.fullmatch("msg_[a-zA-Z0-9_]+", mid):
         return
     if m.get("from_agent_id") == "codex-" + d.name:
@@ -66,7 +67,8 @@ def on_message(d, m):
         # clock, whereas the Mac's wall time may be ahead or behind.
         cursor = read(d / "cursor")
         if (
-            m.get("from_session_id") != d.name
+            not broadcast
+            and m.get("from_session_id") != d.name
             and arm.exists()
             and MESSAGE_ID.fullmatch(cursor)
             and MESSAGE_ID.fullmatch(mid)
