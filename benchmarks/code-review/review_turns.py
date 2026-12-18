@@ -96,7 +96,11 @@ def _infer_batch_width(tool_name: str | None, args: Any) -> int:
     short = (tool_name or "").rsplit("__", 1)[-1]
     if short == "get_file_context" and isinstance(args.get("paths"), list) and args["paths"]:
         return len(args["paths"])
-    if short == "find_symbol" and isinstance(args.get("symbols"), list) and args["symbols"]:
+    if short == "find_symbol":
+        for key in ("names", "symbols", "paths"):
+            if isinstance(args.get(key), list) and args[key]:
+                return len(args[key])
+    if short == "code_graph" and isinstance(args.get("symbols"), list) and args["symbols"]:
         return len(args["symbols"])
     if short == "phrase_search" and isinstance(args.get("phrases"), list) and args["phrases"]:
         return len(args["phrases"])

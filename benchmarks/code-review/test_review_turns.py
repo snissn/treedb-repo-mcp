@@ -447,6 +447,32 @@ class ReviewTurnsTest(unittest.TestCase):
         self.assertNotIn("rate_normalized_excluded_cache_write_tokens", r_with_cw)
         self.assertGreater(Decimal(r_with_cw["rate_normalized_usd"]), Decimal(r_no_cw["rate_normalized_usd"]))
 
+        # Batch width inference for find_symbol (names/paths) and code_graph (symbols).
+        batch_pi = [
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant", "stopReason": "toolUse",
+                    "usage": {"input": 100, "cacheRead": 50, "cacheWrite": 0, "output": 20, "reasoning": 0, "provider_usd": "0.001", "cost_source": "provider_total"},
+                },
+            },
+            {"type": "tool_execution_start", "toolCallId": "fs1", "toolName": "mcp__treedb__find_symbol", "timestamp": 100, "args": {"names": ["A", "B", "C"]}},
+            {"type": "tool_execution_end", "toolCallId": "fs1", "toolName": "mcp__treedb__find_symbol", "timestamp": 120, "isError": False, "result": {"details": {"verified": True}}},
+            {"type": "tool_execution_start", "toolCallId": "cg1", "toolName": "mcp__treedb__code_graph", "timestamp": 130, "args": {"symbols": ["X", "Y"]}},
+            {"type": "tool_execution_end", "toolCallId": "cg1", "toolName": "mcp__treedb__code_graph", "timestamp": 150, "isError": False, "result": {"details": {"verified": True}}},
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant", "stopReason": "stop",
+                    "usage": {"input": 100, "cacheRead": 100, "cacheWrite": 0, "output": 20, "reasoning": 0, "provider_usd": "0.001", "cost_source": "provider_total"},
+                },
+            },
+        ]
+        batch_recs = list(review_turns.convert_pi_events(batch_pi, run_id="batch-width"))
+        batch_run = review_turns.summarize_stream(io.StringIO("\n".join(json.dumps(r) for r in batch_recs)))["runs"][0]
+        self.assertEqual(batch_run["rpc_calls"], 2)
+        self.assertEqual(batch_run["logical_calls"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
