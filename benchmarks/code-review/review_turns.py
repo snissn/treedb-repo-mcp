@@ -209,10 +209,13 @@ def convert_pi_events(
                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
                 cost_obj = usage.get("cost") if isinstance(usage.get("cost"), dict) else {}
                 cost_src = str(usage.get("cost_source") or usage.get("costSource") or "").strip()
+                total_from_provider = bool(cost_obj.get("totalFromProvider") is True or cost_obj.get("total_from_provider") is True)
+                if not cost_src and total_from_provider:
+                    cost_src = "provider_total"
                 provider_usd = usage.get("provider_usd")
                 pi_est = usage.get("pi_estimate_usd")
                 if cost_obj.get("total") is not None:
-                    if cost_src == "provider_total" and provider_usd is None:
+                    if (cost_src == "provider_total" or total_from_provider) and provider_usd is None:
                         provider_usd = str(cost_obj["total"])
                     elif pi_est is None:
                         pi_est = str(cost_obj["total"])
