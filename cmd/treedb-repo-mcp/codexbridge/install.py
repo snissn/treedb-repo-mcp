@@ -53,7 +53,13 @@ def load_hooks(path, previous, command):
             old = hook_group(previous)
             if old in entries:
                 entries.remove(old)
-            elif previous in json.dumps(entries, ensure_ascii=False):
+            if any(
+                previous in hook.get("command", "")
+                for group in entries
+                if isinstance(group, dict)
+                for hook in group.get("hooks", [])
+                if isinstance(hook, dict) and isinstance(hook.get("command"), str)
+            ):
                 raise ValueError(f"edited {event} bridge hook, reconcile manually")
         if command:
             entries.append(hook_group(command))

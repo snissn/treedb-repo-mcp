@@ -150,7 +150,7 @@ class Checks(unittest.TestCase):
 
 class Installation(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="test home ")
+        temp = tempfile.TemporaryDirectory(prefix="O'Connor test home ")
         self.addCleanup(temp.cleanup)
         self.home = pathlib.Path(temp.name)
         self.root = self.home / ".codex/treedb-bridge"
@@ -225,6 +225,17 @@ class Installation(unittest.TestCase):
         (self.root / "bridge.py").write_text("custom")
         with self.assertRaises(ValueError):
             self.setup_action("remove")
+
+    def test_edited_hook_in_quoted_path(self):
+        self.setup_action("install")
+        config = json.loads(self.hooks.read_text())
+        config["hooks"]["Stop"][-1]["hooks"][0]["timeout"] = 10
+        self.hooks.write_text(json.dumps(config))
+        for action in ("install", "remove"):
+            with self.assertRaisesRegex(ValueError, "edited Stop"):
+                self.setup_action(action)
+            self.assertEqual(json.loads(self.hooks.read_text()), config)
+            self.assertTrue(self.running)
 
     def test_rollback(self):
         with (
