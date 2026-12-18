@@ -335,11 +335,19 @@ func runAgentWatch(args []string) error {
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
+			if *cursorOnly {
+				return ctx.Err()
+			}
 			return nil
 		}
 		q := url.Values{}
 		q.Set("agent_id", aid)
-		q.Set("transport", "watch")
+		if *cursorOnly {
+			// A passive lookup must not stamp live messages as delivered.
+			q.Set("transport", "mcp-sse")
+		} else {
+			q.Set("transport", "watch")
+		}
 		if sid := strings.TrimSpace(*sessionID); sid != "" {
 			q.Set("session_id", sid)
 		}
@@ -364,6 +372,9 @@ func runAgentWatch(args []string) error {
 
 		resp, err := streamClient.Do(req)
 		if err != nil {
+			if *cursorOnly {
+				return err
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -379,6 +390,9 @@ func runAgentWatch(args []string) error {
 		if resp.StatusCode != http.StatusOK {
 			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
+			if *cursorOnly {
+				return fmt.Errorf("server message cursor: HTTP %d", resp.StatusCode)
+			}
 			fmt.Fprintf(os.Stderr, "[agent watch] HTTP %d (%s); retrying in %s\n", resp.StatusCode, strings.TrimSpace(string(msg)), backoff)
 			select {
 			case <-time.After(backoff):
@@ -472,6 +486,12 @@ func runAgentWatch(args []string) error {
 			}
 		}
 		resp.Body.Close()
+		if *cursorOnly {
+			if err := sc.Err(); err != nil {
+				return err
+			}
+			return errors.New("stream closed before server message cursor")
+		}
 		if ctx.Err() != nil {
 			return nil
 		}

@@ -121,7 +121,7 @@ func TestAgentWatchSessionRouting(t *testing.T) {
 
 func TestAgentWatchCursorOnly(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("deliver_unread") != "false" || r.URL.Query().Get("session_id") != "cursor-session" {
+		if r.URL.Query().Get("deliver_unread") != "false" || r.URL.Query().Get("session_id") != "cursor-session" || r.URL.Query().Get("transport") != "mcp-sse" {
 			t.Error(r.URL)
 		}
 		fmt.Fprint(w, "event: connected\ndata: {\"cursor\":\"msg_0000000000000001_ffffffff\"}\n\n")
@@ -141,5 +141,16 @@ func TestAgentWatchCursorOnly(t *testing.T) {
 	out, readErr := io.ReadAll(reader)
 	if err != nil || readErr != nil || string(out) != "msg_0000000000000001_ffffffff\n" {
 		t.Fatalf("cursor %q, errors %v %v", out, err, readErr)
+	}
+}
+
+func TestAgentWatchCursorOnlyMissing(t *testing.T) {
+	for _, body := range []string{"", "event: connected\ndata: {}\n\n"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+		err := runAgentWatch([]string{"--url", server.URL, "--agent-id", "peer", "--cursor-only"})
+		server.Close()
+		if err == nil {
+			t.Fatalf("expected cursor error for %q", body)
+		}
 	}
 }
