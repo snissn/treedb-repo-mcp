@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hook import ROOT, directory, transition, write
 
+MESSAGE_ID = re.compile(r"msg_[0-9a-f]{16}_[0-9a-f]{8}")
 NOTICE = (
     "Automated TreeDB notification for a previously armed wait. Check the TreeDB inbox "
     "for this thread using agent_message(action=inbox) with the session and agent below. "
@@ -54,8 +55,6 @@ def on_message(d, m):
         return
     if m.get("from_agent_id") == "codex-" + d.name:
         return
-    if m.get("expires_at") and int(m["expires_at"]) <= time.time():
-        return
     seen = d / "seen"
     ids = read(seen).splitlines()
     if mid in ids:
@@ -63,13 +62,15 @@ def on_message(d, m):
     with transition(d):
         write(d / "pending", "1")
         arm = d / "arm"
-        # TreeDB IDs encode Unix nanoseconds. Avoid arming on a same-second replay.
-        stamp = re.fullmatch(r"msg_([0-9a-f]{16})_[0-9a-f]{8}", mid)
-        created_ns = int(stamp[1], 16) if stamp else int(m.get("created_at", 0)) * 10**9
+        # The server filters expired messages. Its IDs and cursor share a
+        # clock, whereas the Mac's wall time may be ahead or behind.
+        cursor = read(d / "cursor")
         if (
             m.get("from_session_id") != d.name
             and arm.exists()
-            and created_ns >= arm.stat().st_mtime_ns
+            and MESSAGE_ID.fullmatch(cursor)
+            and MESSAGE_ID.fullmatch(mid)
+            and mid > cursor
         ):
             write(d / "trigger", mid)
     write(seen, "\n".join((ids + [mid])[-512:]))
@@ -120,6 +121,36 @@ def wake(d, cli):
         log(d, "queue unavailable; check inbox")
 
 
+def watch_command(settings, d):
+    return [
+        settings["mcp"],
+        "agent",
+        "watch",
+        "--url",
+        settings["url"],
+        "--agent-id",
+        "codex-" + d.name,
+        "--session-id",
+        d.name,
+    ]
+
+
+def arm_wait(d, minutes, settings):
+    # Called inside transition so a message sent just after the cursor was
+    # sampled cannot be recorded as seen before the new arm is visible.
+    for name in ("arm", "cursor", "trigger"):
+        (d / name).unlink(missing_ok=True)
+    cursor = subprocess.check_output(
+        [*watch_command(settings, d), "--cursor-only"],
+        timeout=3,
+        text=True,
+    ).strip()
+    if not MESSAGE_ID.fullmatch(cursor):
+        raise ValueError("invalid cursor")
+    write(d / "cursor", cursor)
+    write(d / "arm", str(time.time() + minutes * 60))
+
+
 def run():
     settings = json.loads((ROOT.parent / "settings.json").read_bytes())
     sel = selectors.DefaultSelector()
@@ -160,17 +191,7 @@ def run():
                     continue
                 if d not in children and time.time() >= retry.get(d, 0):
                     p = subprocess.Popen(
-                        [
-                            settings["mcp"],
-                            "agent",
-                            "watch",
-                            "--url",
-                            settings["url"],
-                            "--agent-id",
-                            "codex-" + d.name,
-                            "--session-id",
-                            d.name,
-                        ],
+                        watch_command(settings, d),
                         stdout=subprocess.PIPE,
                         bufsize=0,
                     )
@@ -212,8 +233,16 @@ if __name__ == "__main__":
             if args.action == "arm":
                 if not 1 <= args.minutes <= 240:
                     p.error("choose 1–240 minutes")
-                (d / "trigger").unlink(missing_ok=True)
-                write(d / "arm", str(time.time() + args.minutes * 60))
+                try:
+                    arm_wait(
+                        d,
+                        args.minutes,
+                        json.loads((ROOT.parent / "settings.json").read_bytes()),
+                    )
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    p.error(
+                        "could not obtain the server message cursor. Wait is disarmed. Check the inbox and server connection."
+                    )
             if args.action == "disarm":
                 for name in ["arm", "trigger"]:
                     (d / name).unlink(missing_ok=True)

@@ -24,6 +24,7 @@ class Checks(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.d = hook.directory(self.sid)
+        bridge.write(self.d / "cursor", "msg_0000000000000001_ffffffff")
         self.m = {
             "id": "msg_1",
             "to_agent_id": "my-agent",
@@ -41,6 +42,31 @@ class Checks(unittest.TestCase):
         bridge.on_message(self.d, self.m)
         self.assertFalse(self.event("PostToolUse"))
 
+    @patch("bridge.subprocess.check_output")
+    def test_arm_requires_server_cursor(self, query):
+        settings = {"mcp": "treedb-repo-mcp", "url": "http://localhost/mcp"}
+        query.return_value = "msg_0000000000000002_ffffffff\n"
+        bridge.arm_wait(self.d, 1, settings)
+        self.assertIn("--cursor-only", query.call_args.args[0])
+        self.assertEqual((self.d / "cursor").read_text(), query.return_value.strip())
+        query.return_value = ""
+        with self.assertRaises(ValueError):
+            bridge.arm_wait(self.d, 1, settings)
+        self.assertFalse((self.d / "arm").exists())
+
+    def test_only_server_cursor_controls_freshness(self):
+        d = self.d
+        bridge.write(d / "arm", str(time.time() + 60))
+        for offset in (-3600, 3600):
+            now = time.time_ns() + offset * 10**9
+            bridge.write(d / "cursor", f"msg_{now:016x}_ffffffff")
+            bridge.on_message(d, dict(self.m, id=f"msg_{now:016x}_00000001"))
+            self.assertFalse((d / "trigger").exists())
+            fresh = f"msg_{now + 1:016x}_00000001"
+            bridge.on_message(d, dict(self.m, id=fresh, expires_at=now // 10**9 + 300))
+            self.assertEqual((d / "trigger").read_text(), fresh)
+            (d / "trigger").unlink()
+
     @patch("bridge.subprocess.Popen")
     def test_armed(self, run):
         run.return_value.communicate.return_value = ("Queued message", "")
@@ -53,7 +79,7 @@ class Checks(unittest.TestCase):
         for to in ("*", "ALL", "broadcast"):
             bridge.on_message(d, dict(self.m, to_agent_id=to))
         self.assertFalse((d / "pending").exists())
-        old = (d / "arm").stat().st_mtime_ns - 1
+        old = 1
         bridge.on_message(d, dict(self.m, id=f"msg_{old:016x}_00000001"))
         bridge.wake(d, "codex")
         run.assert_not_called()

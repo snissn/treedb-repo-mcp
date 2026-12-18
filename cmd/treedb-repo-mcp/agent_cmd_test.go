@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -114,5 +116,30 @@ func TestAgentWatchSessionRouting(t *testing.T) {
 		}
 	default:
 		t.Error("missing ack")
+	}
+}
+
+func TestAgentWatchCursorOnly(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("deliver_unread") != "false" || r.URL.Query().Get("session_id") != "cursor-session" {
+			t.Error(r.URL)
+		}
+		fmt.Fprint(w, "event: connected\ndata: {\"cursor\":\"msg_0000000000000001_ffffffff\"}\n\n")
+	}))
+	defer server.Close()
+	old := os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	os.Stdout = writer
+	defer func() { os.Stdout = old }()
+	err = runAgentWatch([]string{"--url", server.URL, "--agent-id", "peer", "--session-id", "cursor-session", "--cursor-only"})
+	os.Stdout = old
+	writer.Close()
+	out, readErr := io.ReadAll(reader)
+	if err != nil || readErr != nil || string(out) != "msg_0000000000000001_ffffffff\n" {
+		t.Fatalf("cursor %q, errors %v %v", out, err, readErr)
 	}
 }
