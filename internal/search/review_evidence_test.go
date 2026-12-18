@@ -1178,3 +1178,80 @@ func TestPhraseSearchPunctuationOnlyReturnsEmptyWithNote(t *testing.T) {
 		t.Fatalf("expected actionable note for punctuation-only phrase_search")
 	}
 }
+
+func TestReviewEvidence_LevelByLevelBFSProtectsSecondSeedDirectCaller(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	reviewEvidenceRunGit(t, repoDir, "init", "-b", "main")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.email", "test@example.com")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.name", "Test")
+	reviewEvidenceWriteFile(t, repoDir, "go.mod", "module example.com/lvlbfs\n\ngo 1.22\n")
+
+	var fanout strings.Builder
+	fanout.WriteString("package p\n\nfunc MidA() int { return SeedA(1) }\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&fanout, "func TopA%d() int { return MidA() }\n", i)
+	}
+	fanout.WriteString("func DirectB() int { return SeedB(2) }\n")
+	reviewEvidenceWriteFile(t, repoDir, "p/callers.go", fanout.String())
+
+	reviewEvidenceWriteFile(t, repoDir, "p/seeds.go", "package p\n\nfunc SeedA(x int) int { return x }\nfunc SeedB(x int) int { return x }\n")
+	reviewEvidenceRunGit(t, repoDir, "add", ".")
+	reviewEvidenceRunGit(t, repoDir, "commit", "-m", "base")
+	baseSHA := reviewEvidenceRunGit(t, repoDir, "rev-parse", "HEAD")
+
+	reviewEvidenceWriteFile(t, repoDir, "p/seeds.go", "package p\n\nfunc SeedA(x int) int { return x + 1 }\nfunc SeedB(x int) int { return x + 2 }\n")
+	reviewEvidenceRunGit(t, repoDir, "add", ".")
+	reviewEvidenceRunGit(t, repoDir, "commit", "-m", "head")
+	headSHA := reviewEvidenceRunGit(t, repoDir, "rev-parse", "HEAD")
+
+	st, err := store.Open(config.Config{
+		RepoDir:       repoDir,
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+
+	eng := search.NewEngine(st)
+	// Edge budget of 4 is enough for SeedA hop-1 (1 edge) + SeedB hop-1 (1 edge),
+	// but NOT enough for SeedA hop-2 (8 edges). Level-by-level BFS must discover
+	// DirectB before MidA's hop-2 fanout exhausts the edge budget.
+	res, err := eng.ReviewContext(ctx, search.ReviewContextOptions{
+		BaseRef:         baseSHA,
+		Ref:             headSHA,
+		IncludeEvidence: true,
+		Evidence: &search.ReviewEvidenceOptions{
+			MaxInspectedEdges: 4,
+			MaxHops:           2,
+			MaxSeeds:          8,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReviewContext: %v", err)
+	}
+	if res.Evidence == nil {
+		t.Fatalf("expected non-nil Evidence")
+	}
+	var sawMidA, sawDirectB bool
+	for _, c := range res.Evidence.Candidates {
+		if c.CallerName == "MidA" {
+			sawMidA = true
+		}
+		if c.CallerName == "DirectB" {
+			sawDirectB = true
+		}
+	}
+	if !sawMidA || !sawDirectB {
+		t.Fatalf("expected both hop-1 callers (MidA=%v, DirectB=%v) to survive tight edge budget; candidates=%+v", sawMidA, sawDirectB, res.Evidence.Candidates)
+	}
+	if res.Evidence.Status != search.ReviewEvidenceStatusPartial {
+		t.Fatalf("expected partial status when hop-2 exhausts edge budget, got %s", res.Evidence.Status)
+	}
+}

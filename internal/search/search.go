@@ -2684,7 +2684,7 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	resp := Response{Query: opts.Phrase, Mode: "phrase", Snapshot: e.currentSnapshot(), Hits: []Hit{}}
 	hasIndexableToken := false
 	for _, r := range opts.Phrase {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			hasIndexableToken = true
 			break
 		}

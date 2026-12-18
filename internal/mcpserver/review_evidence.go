@@ -301,10 +301,9 @@ func coalesceEvidenceWindows(
 			if len(windows) > 0 && windows[len(windows)-1].path == path && windows[len(windows)-1].groupID == itGroup {
 				prev := &windows[len(windows)-1]
 				newEnd := max(prev.endLine, it.endLine)
-				overlaps := it.startLine <= prev.endLine
 				withinGap := it.startLine <= prev.endLine+mergeGap
 				withinSpan := newEnd-prev.startLine <= maxSourcePageLineDelta
-				withinWidth := overlaps || (newEnd-prev.startLine <= evidenceMaxCoalescedWidth)
+				withinWidth := newEnd-prev.startLine <= evidenceMaxCoalescedWidth
 				if withinGap && withinSpan && withinWidth {
 					prev.endLine = newEnd
 					prev.coreStart = min(prev.coreStart, it.coreStart)
