@@ -1610,14 +1610,15 @@ func (e *Engine) computeReviewEvidence(
 	}
 	sortEvidenceCandidates(ranked)
 
-	// Enrich candidates in the requested page (plus a bounded lookahead for ranking
-	// stability on default_literal vs forwarded_expr contrast).
-	enrichLimit := min(len(ranked), opts.offset+opts.pageSize*2)
-	if enrichLimit > 0 {
-		e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[:enrichLimit], &ev.Work, addPartial)
-		// Re-sort enriched prefix so route_kind contrast (default_literal vs forwarded_expr)
-		// is reflected deterministically.
-		sortEvidenceCandidates(ranked[:enrichLimit])
+	// Enrich a fixed, offset-independent prefix via bounded syntax inspection
+	// (call spans + argument expressions) so pagination never reorders, repeats,
+	// or skips candidates as Offset advances. Any remaining candidates beyond
+	// the fixed enrichment cap still receive syntax enrichment on their page
+	// without re-sorting the already-ordered list.
+	fixedEnrichCap := min(len(ranked), maxEvidencePageSize)
+	if fixedEnrichCap > 0 {
+		e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[:fixedEnrichCap], &ev.Work, addPartial)
+		sortEvidenceCandidates(ranked[:fixedEnrichCap])
 	}
 
 	ev.TotalCandidates = len(ranked)
@@ -1626,6 +1627,10 @@ func (e *Engine) computeReviewEvidence(
 		ev.OmittedCount = len(ranked)
 	} else {
 		end := min(opts.offset+opts.pageSize, len(ranked))
+		if end > fixedEnrichCap {
+			start := max(opts.offset, fixedEnrichCap)
+			e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[start:end], &ev.Work, addPartial)
+		}
 		ev.Candidates = ranked[opts.offset:end]
 		ev.OmittedCount = len(ranked) - len(ev.Candidates)
 	}
@@ -2168,10 +2173,9 @@ func extractGoCallArgsForCandidate(pc *parsedGoFileCache, c *ReviewEvidenceCandi
 	}
 
 	var bestCall *ast.CallExpr
+	bestExactStart := false
+	bestSpanLen := int(^uint(0) >> 1)
 	ast.Inspect(pc.file, func(n ast.Node) bool {
-		if bestCall != nil {
-			return false
-		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok || call == nil {
 			return true
@@ -2192,8 +2196,14 @@ func extractGoCallArgsForCandidate(pc *parsedGoFileCache, c *ReviewEvidenceCandi
 		if bareCallee != "" && !strings.EqualFold(funName, bareCallee) {
 			return true
 		}
-		bestCall = call
-		return false
+		exactStart := startPos.Line == c.CallLine
+		spanLen := int(call.End() - call.Pos())
+		if bestCall == nil || (exactStart && !bestExactStart) || (exactStart == bestExactStart && spanLen < bestSpanLen) {
+			bestCall = call
+			bestExactStart = exactStart
+			bestSpanLen = spanLen
+		}
+		return true
 	})
 
 	if bestCall == nil {
