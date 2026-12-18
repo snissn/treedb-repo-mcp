@@ -215,7 +215,7 @@ def convert_pi_events(
                 provider_usd = usage.get("provider_usd")
                 pi_est = usage.get("pi_estimate_usd")
                 if cost_obj.get("total") is not None:
-                    if (cost_src == "provider_total" or total_from_provider) and provider_usd is None:
+                    if cost_src == "provider_total" and provider_usd is None:
                         provider_usd = str(cost_obj["total"])
                     elif pi_est is None:
                         pi_est = str(cost_obj["total"])
