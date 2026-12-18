@@ -3552,6 +3552,9 @@ test("issue #567: canonical relative-path, document extension, mixed batch, 16-p
     "docs/sheet.xlsx",
     "docs/deck.pptx",
     "docs/book.epub",
+    "docs/guide.html",
+    "docs/guide.htm",
+    "docs/GUIDE.HTML",
   ];
   for (const badPath of ineligiblePaths) {
     const res = await h.call({ path: badPath, start_line: 10, end_line: 40 });
@@ -3565,6 +3568,10 @@ test("issue #567: canonical relative-path, document extension, mixed batch, 16-p
     [
       { path: "pkg/a.go", start_line: 1, end_line: 20 },
       { path: "docs/spec.pdf", start_line: 1, end_line: 5 },
+    ],
+    [
+      { path: "pkg/a.go", start_line: 1, end_line: 20 },
+      { path: "docs/guide.html", start_line: 1, end_line: 20 },
     ],
     [
       { path: "pkg/a.go", start_line: 1, end_line: 20 },

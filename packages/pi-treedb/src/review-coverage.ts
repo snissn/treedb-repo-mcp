@@ -6,7 +6,7 @@ export const MAX_SOURCE_PAGE_BYTES = 16384;
 export const DEFAULT_REVIEW_MAX_BYTES = MAX_SOURCE_PAGE_BYTES;
 const FULL_SHA = /^[a-f0-9]{40}$/i;
 const INCOMPATIBLE_MODES = ["full", "outline", "include_image", "start_page", "end_page", "chunk_ordinal"];
-const DOCUMENT_EXTENSIONS = new Set([".pdf", ".docx", ".xlsx", ".pptx", ".epub"]);
+const DOCUMENT_EXTENSIONS = new Set([".pdf", ".docx", ".xlsx", ".pptx", ".epub", ".html", ".htm"]);
 const LINE_RANGE_TYPO_KEY = /^(?:(?:start|end)_line.+|.+_(?:start|end)_line|(?:start|end)Line|from_line|to_line)$/i;
 const OVERSIZED_LINE_ERROR_RE = /\bmax_bytes=\d+\s+cannot fit a complete result\b/;
 const RANGE_EXAMPLE = '{"path":"pkg/x.go","start_line":10,"end_line":40}';
