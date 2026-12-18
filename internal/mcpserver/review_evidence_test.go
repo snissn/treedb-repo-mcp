@@ -59,13 +59,24 @@ func callEvidenceTool(t *testing.T, srv *Server, name string, args map[string]an
 	return env.Result.Content[0].Text, env.Result.IsError
 }
 
-func runEvidenceGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(),
+func scrubbedEvidenceGitEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "GIT_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
 		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
 	)
+}
+
+func runEvidenceGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = scrubbedEvidenceGitEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -76,6 +87,7 @@ func runEvidenceGit(t *testing.T, dir string, args ...string) string {
 func gitExactLines(t *testing.T, repoDir, sha, relPath string) []string {
 	t.Helper()
 	cmd := exec.Command("git", "-C", repoDir, "--no-replace-objects", "cat-file", "blob", sha+":"+relPath)
+	cmd.Env = scrubbedEvidenceGitEnv()
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("git cat-file %s:%s: %v", sha, relPath, err)

@@ -388,22 +388,33 @@ func sliceVerifiedLines(content string, contentStart, contentEnd, wantStart, wan
 	return content[lo:hi], s, e
 }
 
-func deletedBaseHint(path, baseSHA string, startLine, endLine int) string {
-	return fmt.Sprintf("path deleted at head_ref; retrieve from base_ref with get_file_context(path=%q, ref=%q, start_line=%d, end_line=%d)", path, baseSHA, startLine, endLine)
+func formatGetFileContextHint(repo, path, ref string, startLine, endLine int) string {
+	if repo != "" {
+		return fmt.Sprintf("get_file_context(repo=%q, path=%q, ref=%q, start_line=%d, end_line=%d)", repo, path, ref, startLine, endLine)
+	}
+	return fmt.Sprintf("get_file_context(path=%q, ref=%q, start_line=%d, end_line=%d)", path, ref, startLine, endLine)
 }
 
-func oversizedLineHint(path, headSHA string, startLine, endLine int) string {
-	return fmt.Sprintf("line %d exceeds %d-byte page budget; retrieve directly with get_file_context(path=%q, ref=%q, start_line=%d, end_line=%d)", startLine, reviewPageLimit, path, headSHA, startLine, endLine)
+func deletedBaseHint(repo, path, baseSHA string, startLine, endLine int) string {
+	return fmt.Sprintf("path deleted at head_ref; retrieve from base_ref with %s", formatGetFileContextHint(repo, path, baseSHA, startLine, endLine))
 }
 
-func combineTruncationReason(analysisTruncated, pageTruncated bool) (bool, string) {
+func oversizedLineHint(repo, path, headSHA string, startLine, endLine int) string {
+	return fmt.Sprintf("line %d exceeds %d-byte page budget; retrieve directly with %s", startLine, reviewPageLimit, formatGetFileContextHint(repo, path, headSHA, startLine, endLine))
+}
+
+func combineTruncationReason(analysisTruncated, lineCapTruncated, byteTruncated bool) (bool, string) {
 	switch {
-	case analysisTruncated && pageTruncated:
+	case analysisTruncated && byteTruncated:
 		return true, "analysis_and_byte_budget"
+	case analysisTruncated && lineCapTruncated:
+		return true, "analysis_and_line_cap"
 	case analysisTruncated:
 		return true, "analysis_budget"
-	case pageTruncated:
+	case byteTruncated:
 		return true, "byte_budget"
+	case lineCapTruncated:
+		return true, "line_cap"
 	default:
 		return false, ""
 	}
@@ -473,7 +484,8 @@ func packReviewEvidencePage(
 	}
 
 	// Compute stateless SHA-256 continuation token bound to query, refs,
-	// snapshot, and full ordered evidence (offset-independent, excluding volatile timings).
+	// snapshot, and full ordered evidence (offset-independent, excluding volatile timings
+	// and page-local syntax enrichment diagnostics).
 	// When the engine populated ev.OrderedDigest, use that offset-independent digest;
 	// otherwise (e.g. direct unit-test fixture with full Candidates slice), hash candidates directly.
 	token := p.PageToken
@@ -488,15 +500,13 @@ func packReviewEvidencePage(
 	if err := jsoncodec.NewEncoder(h).Encode(struct {
 		Query           reviewContextParams
 		Snapshot        search.ReviewSnapshot
-		Status          search.ReviewEvidenceStatus
 		TotalCandidates int
 		Truncated       bool
-		PartialReasons  []search.ReviewEvidencePartialReason
 		Frontier        []search.ReviewEvidenceFrontierEntry
 		OrderedDigest   string
 		Candidates      []search.ReviewEvidenceCandidate
 		DeletedPaths    []string
-	}{normParams, *r.Snapshot, ev.Status, totalCandidates, ev.Truncated, ev.PartialReasons, ev.Frontier, orderedDigest, fallbackCandidates, deletedPathList}); err != nil {
+	}{normParams, *r.Snapshot, totalCandidates, ev.Truncated, ev.Frontier, orderedDigest, fallbackCandidates, deletedPathList}); err != nil {
 		return errToolResult("review_context: cannot fingerprint evidence result")
 	}
 	digest := hex.EncodeToString(h.Sum(nil))
@@ -517,7 +527,7 @@ func packReviewEvidencePage(
 		if len(page.Frontier) > 0 {
 			for len(page.Frontier) > 0 {
 				page.Frontier = page.Frontier[:len(page.Frontier)/2]
-				page.Truncated, page.TruncationReason = combineTruncationReason(analysisTruncated, true)
+				page.Truncated, page.TruncationReason = combineTruncationReason(analysisTruncated, false, true)
 				res = jsonToolResult(page)
 				if !res.IsError && len(res.Content[0].Text) <= reviewPageLimit {
 					return res
@@ -527,7 +537,7 @@ func packReviewEvidencePage(
 		if len(page.PartialReasons) > 1 {
 			for len(page.PartialReasons) > 1 {
 				page.PartialReasons = page.PartialReasons[:len(page.PartialReasons)/2]
-				page.Truncated, page.TruncationReason = combineTruncationReason(analysisTruncated, true)
+				page.Truncated, page.TruncationReason = combineTruncationReason(analysisTruncated, false, true)
 				res = jsonToolResult(page)
 				if !res.IsError && len(res.Content[0].Text) <= reviewPageLimit {
 					return res
@@ -540,7 +550,7 @@ func packReviewEvidencePage(
 	total := len(candidates)
 	start := localStart
 	if total == 0 {
-		trunc, truncReason := combineTruncationReason(analysisTruncated, false)
+		trunc, truncReason := combineTruncationReason(analysisTruncated, false, false)
 		return fitEmptyOrMetadata(reviewEvidencePage{
 			Repo:             r.Repo,
 			View:             "evidence",
@@ -591,7 +601,7 @@ func packReviewEvidencePage(
 				status:    "deleted",
 				startLine: w.coreStart,
 				endLine:   w.coreEnd,
-				reason:    deletedBaseHint(w.path, baseSHA, w.coreStart, w.coreEnd),
+				reason:    deletedBaseHint(r.Repo, w.path, baseSHA, w.coreStart, w.coreEnd),
 			}
 			continue
 		}
@@ -682,7 +692,7 @@ func packReviewEvidencePage(
 			}
 			if st == "not_found" {
 				reason = reason + "; if deleted in this diff, retrieve from base_ref with " +
-					fmt.Sprintf("get_file_context(path=%q, ref=%q, start_line=%d, end_line=%d)", w.path, baseSHA, w.coreStart, w.coreEnd)
+					formatGetFileContextHint(r.Repo, w.path, baseSHA, w.coreStart, w.coreEnd)
 			}
 			resolved[winIdx] = resolvedEvidenceSource{
 				status:    st,
@@ -704,13 +714,21 @@ func packReviewEvidencePage(
 		}
 	}
 
-	buildPage := func(end int, useCore bool) reviewEvidencePage {
+	buildPage := func(end int, useCore bool) (reviewEvidencePage, []int) {
 		wins, r2w := coalesceEvidenceWindows(candidates, spans, start, end, useCore, fullRelToWin)
 		files := make([]reviewEvidenceFile, len(wins))
+		origCoreEnds := make([]int, len(wins))
 		anyFileClipped := false
 		for i, w := range wins {
 			srcIdx := fullRelToWin[w.relationIDs[0]-start]
 			src := resolved[srcIdx]
+			maxOrigEnd := 0
+			for _, relID := range w.relationIDs {
+				if spans[relID].origCoreEnd > maxOrigEnd {
+					maxOrigEnd = spans[relID].origCoreEnd
+				}
+			}
+			origCoreEnds[i] = maxOrigEnd
 			if src.status == "indexed" {
 				sliced, sLine, eLine := sliceVerifiedLines(src.content, src.startLine, src.endLine, w.startLine, w.endLine)
 				clipped := false
@@ -721,7 +739,7 @@ func packReviewEvidencePage(
 						clipped = true
 						anyFileClipped = true
 						nextStart := eLine + 1
-						clipReason = fmt.Sprintf("call span exceeds %d-line source cap (through line %d); retrieve remaining lines with get_file_context(path=%q, ref=%q, start_line=%d, end_line=%d)", maxSourcePageLineDelta+1, sp.origCoreEnd, w.path, headSHA, nextStart, sp.origCoreEnd)
+						clipReason = fmt.Sprintf("call span exceeds %d-line source cap (through line %d); retrieve remaining lines with %s", maxSourcePageLineDelta+1, sp.origCoreEnd, formatGetFileContextHint(r.Repo, w.path, headSHA, nextStart, sp.origCoreEnd))
 						break
 					}
 				}
@@ -799,7 +817,7 @@ func packReviewEvidencePage(
 		}
 
 		globalEnd := baseOffset + end
-		trunc, truncReason := combineTruncationReason(analysisTruncated, anyFileClipped)
+		trunc, truncReason := combineTruncationReason(analysisTruncated, anyFileClipped, false)
 		omitted := totalCandidates - len(rels)
 		if omitted < 0 {
 			omitted = 0
@@ -826,11 +844,12 @@ func packReviewEvidencePage(
 			page.NextOffset = globalEnd
 			page.PageToken = digest
 		}
-		return page
+		return page, origCoreEnds
 	}
 
 	render := func(end int, useCore bool) (toolCallResult, int) {
-		res := jsonToolResult(buildPage(end, useCore))
+		pg, _ := buildPage(end, useCore)
+		res := jsonToolResult(pg)
 		if res.IsError || len(res.Content) == 0 {
 			return res, reviewPageLimit + 1
 		}
@@ -843,26 +862,20 @@ func packReviewEvidencePage(
 		return fullRes
 	}
 
-	// Pass 2: binary search both full context and core-only spans.
-	// Prioritize coverage diversity (more relations) before window width.
+	// Pass 2: scan candidate prefixes in descending order (bounded by maxEnd <= start+64)
+	// because coalesced window bridging or dropping the terminal cursor can make a larger
+	// prefix smaller than a smaller prefix. Prioritize coverage diversity before window width.
 	searchBest := func(useCore bool) (int, toolCallResult) {
-		var bestEnd int
-		var bestRes toolCallResult
-		for lo, hi := start+1, maxEnd; lo <= hi; {
-			mid := lo + (hi-lo)/2
-			res, n := render(mid, useCore)
+		for end := maxEnd; end >= start+1; end-- {
+			res, n := render(end, useCore)
 			if res.IsError {
 				return -1, res
 			}
 			if n <= reviewPageLimit {
-				bestEnd = mid
-				bestRes = res
-				lo = mid + 1
-			} else {
-				hi = mid - 1
+				return end, res
 			}
 		}
-		return bestEnd, bestRes
+		return 0, toolCallResult{}
 	}
 
 	bestFullEnd, bestFullRes := searchBest(false)
@@ -881,11 +894,18 @@ func packReviewEvidencePage(
 	}
 
 	// Pass 3: even a single relation's core span exceeded 16,384 bytes.
-	// Try trimming a multiline excerpt to the longest fitting whole-line prefix,
-	// or emit a non-success oversized status with direct retrieval hint.
-	page := buildPage(start+1, true)
+	// First try trimming optional frontier/partial_reasons metadata while keeping
+	// the verified core excerpt intact before truncating lines or marking oversized.
+	page, origCoreEnds := buildPage(start+1, true)
+	if res := fitEmptyOrMetadata(page); !res.IsError {
+		return res
+	}
 	if len(page.Files) == 1 && page.Files[0].Status == "indexed" {
 		f := page.Files[0]
+		hintEnd := f.EndLine
+		if len(origCoreEnds) > 0 && origCoreEnds[0] > hintEnd {
+			hintEnd = origCoreEnds[0]
+		}
 		if f.EndLine > f.StartLine {
 			ends := make([]int, 0, min(maxSourcePageLineDelta, f.EndLine-f.StartLine))
 			limit := min(reviewPageLimit, len(f.Content))
@@ -901,10 +921,10 @@ func packReviewEvidencePage(
 				trimmed.EndLine = f.StartLine + (n - 1)
 				trimmed.Content = f.Content[:ends[n-1]]
 				trimmed.Truncated = true
-				trimmed.Reason = fmt.Sprintf("excerpt truncated to fit %d-byte page budget; retrieve remaining lines with get_file_context(path=%q, ref=%q, start_line=%d, end_line=%d)", reviewPageLimit, f.Path, headSHA, trimmed.EndLine+1, f.EndLine)
+				trimmed.Reason = fmt.Sprintf("excerpt truncated to fit %d-byte page budget; retrieve remaining lines with %s", reviewPageLimit, formatGetFileContextHint(r.Repo, f.Path, headSHA, trimmed.EndLine+1, hintEnd))
 				pCopy := page
 				pCopy.Files = []reviewEvidenceFile{trimmed}
-				pCopy.Truncated, pCopy.TruncationReason = combineTruncationReason(analysisTruncated, true)
+				pCopy.Truncated, pCopy.TruncationReason = combineTruncationReason(analysisTruncated, false, true)
 				cand := jsonToolResult(pCopy)
 				if cand.IsError {
 					return cand
@@ -930,11 +950,11 @@ func packReviewEvidencePage(
 			TotalLines:  f.TotalLines,
 			Status:      "oversized",
 			Truncated:   true,
-			Reason:      oversizedLineHint(f.Path, headSHA, f.StartLine, f.EndLine),
+			Reason:      oversizedLineHint(r.Repo, f.Path, headSHA, f.StartLine, hintEnd),
 			RelationIDs: f.RelationIDs,
 		}
 		page.Files = []reviewEvidenceFile{oversized}
-		page.Truncated, page.TruncationReason = combineTruncationReason(analysisTruncated, true)
+		page.Truncated, page.TruncationReason = combineTruncationReason(analysisTruncated, false, true)
 		return fitEmptyOrMetadata(page)
 	}
 
