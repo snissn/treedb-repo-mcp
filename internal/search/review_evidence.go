@@ -1617,7 +1617,9 @@ func (e *Engine) computeReviewEvidence(
 	// without re-sorting the already-ordered list.
 	fixedEnrichCap := min(len(ranked), maxEvidencePageSize)
 	if fixedEnrichCap > 0 {
-		e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[:fixedEnrichCap], &ev.Work, addPartial)
+		if err := e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[:fixedEnrichCap], &ev.Work, addPartial); err != nil {
+			return nil, err
+		}
 		sortEvidenceCandidates(ranked[:fixedEnrichCap])
 	}
 
@@ -1629,7 +1631,9 @@ func (e *Engine) computeReviewEvidence(
 		end := min(opts.offset+opts.pageSize, len(ranked))
 		if end > fixedEnrichCap {
 			start := max(opts.offset, fixedEnrichCap)
-			e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[start:end], &ev.Work, addPartial)
+			if err := e.enrichEvidenceCandidatesSyntax(ctx, cfg, repoDir, subdirPrefix, headSHA, opts, in.headBlobsByPath, ranked[start:end], &ev.Work, addPartial); err != nil {
+				return nil, err
+			}
 		}
 		ev.Candidates = ranked[opts.offset:end]
 		ev.OmittedCount = len(ranked) - len(ev.Candidates)
@@ -1862,9 +1866,12 @@ func (e *Engine) enrichEvidenceCandidatesSyntax(
 	cands []ReviewEvidenceCandidate,
 	work *ReviewEvidenceWork,
 	addPartial func(ReviewEvidencePartialReason),
-) {
+) error {
 	if len(cands) == 0 {
-		return
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Collect unique paths needed for syntax inspection.
@@ -1939,6 +1946,9 @@ func (e *Engine) enrichEvidenceCandidatesSyntax(
 		}
 		sizes, err := gitBatchCheckBlobSizesScrubbed(ctx, repoDir, specs)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			for _, p := range needFetchPaths {
 				unavailable[p] = err.Error()
 			}
@@ -1965,6 +1975,9 @@ func (e *Engine) enrichEvidenceCandidatesSyntax(
 			if len(toReadSpecs) > 0 {
 				fetched, rErr := gitBatchReadBlobsByOIDScrubbed(ctx, repoDir, toReadSpecs)
 				if rErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
 					for _, sp := range toReadSpecs {
 						unavailable[specToPath[sp]] = rErr.Error()
 					}
@@ -1984,8 +1997,8 @@ func (e *Engine) enrichEvidenceCandidatesSyntax(
 
 	parsedCache := make(map[string]*parsedGoFileCache, len(blobs))
 	for i := range cands {
-		if ctx.Err() != nil {
-			return
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		c := &cands[i]
 		p := c.Path
@@ -2051,6 +2064,13 @@ func (e *Engine) enrichEvidenceCandidatesSyntax(
 			})
 			continue
 		}
+		if pc.err != nil {
+			addPartial(ReviewEvidencePartialReason{
+				Code:    "parse_error",
+				Path:    p,
+				Message: fmt.Sprintf("partial Go AST parse error in %s: %v", p, pc.err),
+			})
+		}
 
 		matched, dynamic := extractGoCallArgsForCandidate(pc, c)
 		if dynamic {
@@ -2106,6 +2126,7 @@ func (e *Engine) enrichEvidenceCandidatesSyntax(
 			c.RouteKind = "direct"
 		}
 	}
+	return ctx.Err()
 }
 
 func isGeneratedGoSource(src []byte) bool {
