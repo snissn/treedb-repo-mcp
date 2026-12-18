@@ -473,6 +473,18 @@ class ReviewTurnsTest(unittest.TestCase):
         self.assertEqual(batch_run["rpc_calls"], 2)
         self.assertEqual(batch_run["logical_calls"], 5)
 
+        # Unverified top-level call must disqualify the run before to_cost_receipt().
+        unver_lines = [
+            ln.replace('"call_id":"call_b","parent_call_id":null,"tool_name":"mcp__treedb__search_code","tool_category":"S","timestamp_ms":1450,"is_error":false,"spill":false,"bounded":true,"logical_calls":1,"rpc_calls":1,"verified":true',
+                       '"call_id":"call_b","parent_call_id":null,"tool_name":"mcp__treedb__search_code","tool_category":"S","timestamp_ms":1450,"is_error":false,"spill":false,"bounded":true,"logical_calls":1,"rpc_calls":1,"verified":false')
+            for ln in SYNTHETIC_FIXTURE.read_text(encoding="utf-8").splitlines()
+        ]
+        unver_run = review_turns.summarize_stream(io.StringIO("\n".join(unver_lines)))["runs"][0]
+        self.assertFalse(unver_run["qualifiable"])
+        self.assertIn("unverified_top_level_calls", unver_run["non_qualifiable_reasons"])
+        with self.assertRaises(ValueError):
+            review_turns.to_cost_receipt(unver_run)
+
 
 if __name__ == "__main__":
     unittest.main()

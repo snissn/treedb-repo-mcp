@@ -617,8 +617,17 @@ class _RunAccumulator:
             for spans in self.visible_by_key.values()
         )
         unique_intervals = sum(len(spans) for spans in self.visible_by_key.values())
-        if not self.count_only and self.source_reads == 0:
-            self._flag_non_qualifiable("missing_verified_source_reads")
+        if not self.count_only:
+            if self.source_reads == 0:
+                self._flag_non_qualifiable("missing_verified_source_reads")
+            if self.verified_calls != self.rpc_calls:
+                self._flag_non_qualifiable("unverified_top_level_calls")
+            if self.rpc_calls > 0 and self.source_reads >= self.rpc_calls:
+                self._flag_non_qualifiable("source_reads_must_be_less_than_calls")
+            if self.spills > self.rpc_calls:
+                self._flag_non_qualifiable("spills_exceed_calls")
+            if self.meta.get("review_verified") is not True:
+                self._flag_non_qualifiable("review_not_verified")
 
         n_req = len(self.request_cache_reads)
         half = n_req // 2
