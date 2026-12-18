@@ -132,10 +132,10 @@ programmatic runner setup) to keep direct commit-pinned text range reads bounded
   document/page/outline/full/chunk requests, non-canonical paths, mixed batches,
   and codemode/nested calls without normalizing or partially rewriting inputs.
 - **Oversized single-line escape:** if a single line cannot fit in `16384`
-  bytes, the error appends an opt-out hint explaining how to disable
-  `TREEDB_REVIEW_BOUND_RANGES` (unset or `0`) for an isolated explicit
-  single-line retry without `max_bytes` (marking unresolved evidence if still
-  truncated).
+  bytes, the error appends an opt-out hint explaining how to restart with
+  `TREEDB_REVIEW_BOUND_RANGES` unset or `0` for an isolated explicit
+  single-line retry without `max_bytes` (marking unresolved evidence if the line
+  still fails or is truncated).
 
 ## What's New in v0.3.1
 

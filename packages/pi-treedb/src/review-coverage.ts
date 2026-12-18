@@ -13,8 +13,8 @@ const RANGE_EXAMPLE = '{"path":"pkg/x.go","start_line":10,"end_line":40}';
 
 export const OVERSIZED_LINE_ESCAPE_NOTICE =
   "Bounded range defaulting (TREEDB_REVIEW_BOUND_RANGES=1) re-applies max_bytes=16384 when max_bytes is omitted. " +
-  "For an isolated explicit single-line retry without max_bytes, disable TREEDB_REVIEW_BOUND_RANGES (unset or set TREEDB_REVIEW_BOUND_RANGES=0); " +
-  "if the line is still truncated, mark it as unresolved evidence.";
+  "For an isolated explicit single-line retry without max_bytes, unset TREEDB_REVIEW_BOUND_RANGES or set TREEDB_REVIEW_BOUND_RANGES=0 before starting the process; " +
+  "if the line still fails or is truncated, mark it as unresolved evidence.";
 
 type Row = Record<string, unknown>;
 type Span = { start: number; end: number };
