@@ -1,9 +1,11 @@
 """Local hook. No network calls and no persisted prompt or message text."""
 
+import fcntl
 import json
 import os
 import re
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent / "state"
@@ -23,26 +25,35 @@ def write(path, text):
     tmp.replace(path)
 
 
+@contextmanager
+def transition(d):
+    """Serialize per-thread changes across hooks, the CLI and the manager."""
+    with (d / "transition.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def hook(event, payload):
     sid = payload.get("session_id", "")
     d = directory(sid)
-    idle = event == "Stop"
-    write(d / "activity", "idle" if idle else "active")
-    if event == "UserPromptSubmit":
-        # A new prompt supersedes any previously armed idle wait.
-        for name in ["arm", "trigger"]:
-            (d / name).unlink(missing_ok=True)
-    if idle:
-        return {}
-    if event not in ("PostToolUse", "UserPromptSubmit", "SessionStart"):
-        return {}
-    try:
-        (d / "pending").unlink()
-    except FileNotFoundError:
-        return {}
-    if (d / "trigger").exists():
-        (d / "trigger").unlink(missing_ok=True)
-        (d / "arm").unlink(missing_ok=True)
+    with transition(d):
+        idle = event == "Stop"
+        write(d / "activity", "idle" if idle else "active")
+        if event == "UserPromptSubmit":
+            # A new prompt supersedes any previously armed idle wait.
+            for name in ["arm", "trigger"]:
+                (d / name).unlink(missing_ok=True)
+        if idle:
+            return {}
+        if event not in ("PostToolUse", "UserPromptSubmit", "SessionStart"):
+            return {}
+        try:
+            (d / "pending").unlink()
+        except FileNotFoundError:
+            return {}
+        if (d / "trigger").exists():
+            (d / "trigger").unlink(missing_ok=True)
+            (d / "arm").unlink(missing_ok=True)
     note = (
         "TreeDB inbox notification. Check agent_message(action=inbox, agent_id=codex-"
         + sid

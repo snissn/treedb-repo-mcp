@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import pathlib
@@ -40,8 +41,10 @@ class Checks(unittest.TestCase):
         bridge.on_message(self.d, self.m)
         self.assertFalse(self.event("PostToolUse"))
 
-    @patch("bridge.subprocess.run")
+    @patch("bridge.subprocess.Popen")
     def test_armed(self, run):
+        run.return_value.communicate.return_value = ("Queued message", "")
+        run.return_value.returncode = 0
 
         d = self.d
         bridge.write(d / "arm", str(time.time() + 50))
@@ -60,7 +63,53 @@ class Checks(unittest.TestCase):
         run.assert_called_once()
         self.assertNotIn("FORBIDDEN", str(run.call_args))
 
-    @patch("bridge.subprocess.run")
+    @patch("bridge.subprocess.Popen")
+    def test_prompt_and_launch_are_serialized(self, start):
+        d = self.d
+        bridge.write(d / "arm", str(time.time() + 60))
+        self.event("Stop")
+        os.utime(d / "activity", (1, 1))
+        bridge.on_message(d, dict(self.m, id=f"msg_{time.time_ns():016x}_00000003"))
+        proc = start.return_value
+
+        def launching(*args, **kwargs):
+            # A concurrent prompt cannot finish cancellation before process start.
+            with (
+                (d / "transition.lock").open("a") as lock,
+                self.assertRaises(BlockingIOError),
+            ):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return proc
+
+        def waiting(**kwargs):
+            # The potentially slow queue response must not block a new hook.
+            with (d / "transition.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.event("UserPromptSubmit")
+            return ("Queued message", "")
+
+        start.side_effect = launching
+        proc.communicate.side_effect = waiting
+        proc.returncode = 0
+        bridge.wake(d, "codex")
+        self.assertEqual((d / "activity").read_text(), "active")
+        start.assert_called_once()
+
+    @patch("bridge.subprocess.Popen")
+    def test_prompt_wins_before_launch(self, start):
+        bridge.write(self.d / "arm", str(time.time() + 60))
+        self.event("Stop")
+        bridge.on_message(
+            self.d, dict(self.m, id=f"msg_{time.time_ns():016x}_00000004")
+        )
+        self.assertTrue((self.d / "trigger").exists())
+        self.event("UserPromptSubmit")
+        self.event("Stop")
+        os.utime(self.d / "activity", (1, 1))
+        bridge.wake(self.d, "codex")
+        start.assert_not_called()
+
+    @patch("bridge.subprocess.Popen")
     def test_unarmed(self, run):
 
         self.event("Stop")

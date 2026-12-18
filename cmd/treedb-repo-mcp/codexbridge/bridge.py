@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hook import ROOT, directory, write
+from hook import ROOT, directory, transition, write
 
 NOTICE = (
     "Automated TreeDB notification for a previously armed wait. Check the TreeDB inbox "
@@ -60,22 +60,23 @@ def on_message(d, m):
     ids = read(seen).splitlines()
     if mid in ids:
         return
-    write(d / "pending", "1")
-    arm = d / "arm"
-    # TreeDB IDs encode Unix nanoseconds. Avoid arming on a same-second replay.
-    stamp = re.fullmatch(r"msg_([0-9a-f]{16})_[0-9a-f]{8}", mid)
-    created_ns = int(stamp[1], 16) if stamp else int(m.get("created_at", 0)) * 10**9
-    if (
-        m.get("from_session_id") != d.name
-        and arm.exists()
-        and created_ns >= arm.stat().st_mtime_ns
-    ):
-        write(d / "trigger", mid)
+    with transition(d):
+        write(d / "pending", "1")
+        arm = d / "arm"
+        # TreeDB IDs encode Unix nanoseconds. Avoid arming on a same-second replay.
+        stamp = re.fullmatch(r"msg_([0-9a-f]{16})_[0-9a-f]{8}", mid)
+        created_ns = int(stamp[1], 16) if stamp else int(m.get("created_at", 0)) * 10**9
+        if (
+            m.get("from_session_id") != d.name
+            and arm.exists()
+            and created_ns >= arm.stat().st_mtime_ns
+        ):
+            write(d / "trigger", mid)
     write(seen, "\n".join((ids + [mid])[-512:]))
     log(d, "inbox pending")
 
 
-def wake(d, cli):
+def start_wake(d, cli):
     if not (d / "trigger").exists() or not (d / "pending").exists():
         return
     arm = d / "arm"
@@ -91,19 +92,29 @@ def wake(d, cli):
     (d / "lastwake").touch()
     (d / "trigger").unlink(missing_ok=True)
     msg = NOTICE + " Session " + d.name + ", agent codex-" + d.name + "."
+    return subprocess.Popen(
+        [cli, "queue", "--thread", d.name, "--message", msg, "--resume"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def wake(d, cli):
     try:
-        result = subprocess.run(
-            [cli, "queue", "--thread", d.name, "--message", msg, "--resume"],
-            check=False,
-            capture_output=True,
-            timeout=15,
-            text=True,
-        )
-        ok = (
-            result.returncode == 0
-            and not result.stderr.strip()
-            and "Queued message" in result.stdout
-        )
+        # Cancellation wins until the queue command starts. Do not hold the
+        # transition lock while waiting for Codex (which can itself run hooks).
+        with transition(d):
+            proc = start_wake(d, cli)
+        if proc is None:
+            return
+        try:
+            stdout, stderr = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        ok = proc.returncode == 0 and not stderr.strip() and "Queued message" in stdout
         log(d, "queued" if ok else "queue uncertain; check inbox")
     except (OSError, subprocess.TimeoutExpired):
         log(d, "queue unavailable; check inbox")
@@ -197,14 +208,15 @@ if __name__ == "__main__":
         run()
     else:
         d = directory(os.environ.get("CODEX_THREAD_ID", ""))
-        if args.action == "arm":
-            if not 1 <= args.minutes <= 240:
-                p.error("choose 1–240 minutes")
-            (d / "trigger").unlink(missing_ok=True)
-            write(d / "arm", str(time.time() + args.minutes * 60))
-        if args.action == "disarm":
-            for name in ["arm", "trigger"]:
-                (d / name).unlink(missing_ok=True)
+        with transition(d):
+            if args.action == "arm":
+                if not 1 <= args.minutes <= 240:
+                    p.error("choose 1–240 minutes")
+                (d / "trigger").unlink(missing_ok=True)
+                write(d / "arm", str(time.time() + args.minutes * 60))
+            if args.action == "disarm":
+                for name in ["arm", "trigger"]:
+                    (d / name).unlink(missing_ok=True)
         print(
             d.name,
             read(d / "activity"),

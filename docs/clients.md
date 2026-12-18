@@ -85,7 +85,7 @@ Dry run previews changes. The actual install checks prerequisites, performs norm
 ~/.codex/treedb-bridge/bridge disarm
 ```
 
-An armed wait lasts 1–240 minutes and can start one billable Codex turn. New user prompts cancel the wait. Broadcasts do not trigger it. Disarm on completion, cancellation or halt. Active listeners expire after an hour without hook activity. Notifications cannot interrupt a running command. For deadlines, stay in the active turn. Sleep, network loss or daemon errors may delay or prevent delivery. An uncertain queue result consumes the arm to avoid duplicate turns. Check the durable inbox on resume.
+An armed wait lasts 1–240 minutes and can start one billable Codex turn. New user prompts and disarm cancel a pending wait until the queue command starts. They cannot recall an already launched turn. Broadcasts do not trigger it. Disarm on completion, cancellation or halt. Active listeners expire after an hour without hook activity. Notifications cannot interrupt a running command. For deadlines, stay in the active turn. Sleep, network loss or daemon errors may delay or prevent delivery. An uncertain queue result consumes the arm to avoid duplicate turns. Check the durable inbox on resume.
 
 **Troubleshooting and removal**
 
