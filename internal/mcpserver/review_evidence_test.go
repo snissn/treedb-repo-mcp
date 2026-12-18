@@ -881,9 +881,9 @@ func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
 						},
 					},
 					Arguments: []search.ReviewEvidenceArgExpr{
-						{Index: 0, Kind: "ident", Expr: "p", Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 10, EndLine: 10}},
-						{Index: 1, Kind: "literal", Expr: "false", IsBoolLit: true, IsZeroLit: true, Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 10, EndLine: 10}},
-						{Index: 2, Kind: "literal", Expr: "false", IsBoolLit: true, IsZeroLit: true, Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 11, EndLine: 11}},
+						{Index: 0, Kind: "ident", Expr: "p", Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 10, EndLine: 10, StartCol: 15, EndCol: 16}},
+						{Index: 1, Kind: "literal", Expr: "nil", IsNilLit: true, IsZeroLit: true, Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 10, EndLine: 10, StartCol: 18, EndCol: 21}},
+						{Index: 2, Kind: "literal", Expr: "false", IsBoolLit: true, IsZeroLit: true, Location: search.ReviewEvidenceSpan{Path: "pkg/a.go", StartLine: 11, EndLine: 11, StartCol: 2, EndCol: 7}},
 					},
 				},
 				{
@@ -945,6 +945,12 @@ func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
 	}
 	if r0.Arguments[0].Location != nil || r0.Arguments[1].Location != nil {
 		t.Fatalf("expected same-line argument locations to be omitted, got %+v", r0.Arguments)
+	}
+	if r0.Arguments[0].StartCol != 15 || r0.Arguments[0].EndCol != 16 || r0.Arguments[1].StartCol != 18 || r0.Arguments[1].EndCol != 21 {
+		t.Fatalf("expected same-line argument columns to be preserved, got %+v", r0.Arguments)
+	}
+	if !r0.Arguments[1].IsNilLit || !r0.Arguments[1].IsZeroLit {
+		t.Fatalf("expected is_nil_lit and is_zero_lit to be preserved for nil arg, got %+v", r0.Arguments[1])
 	}
 	if r0.Arguments[2].Location == nil || r0.Arguments[2].Location.StartLine != 11 {
 		t.Fatalf("expected multi-line argument location to be preserved, got %+v", r0.Arguments[2])

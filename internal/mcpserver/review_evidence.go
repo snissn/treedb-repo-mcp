@@ -28,7 +28,10 @@ type reviewEvidenceWireArg struct {
 	Index     int                        `json:"index"`
 	Kind      string                     `json:"kind"`
 	Expr      string                     `json:"expr,omitempty"`
+	StartCol  int                        `json:"start_col,omitempty"`
+	EndCol    int                        `json:"end_col,omitempty"`
 	Location  *search.ReviewEvidenceSpan `json:"location,omitempty"`
+	IsNilLit  bool                       `json:"is_nil_lit,omitempty"`
 	IsBoolLit bool                       `json:"is_bool_lit,omitempty"`
 	IsZeroLit bool                       `json:"is_zero_lit,omitempty"`
 }
@@ -852,10 +855,14 @@ func packReviewEvidencePage(
 				wireArgs = make([]reviewEvidenceWireArg, len(c.Arguments))
 				for ai, arg := range c.Arguments {
 					var loc *search.ReviewEvidenceSpan
+					var startCol, endCol int
 					sameLine := (arg.Location.Path == "" || arg.Location.Path == c.Path) &&
 						arg.Location.StartLine == c.CallLine &&
 						(arg.Location.EndLine == 0 || arg.Location.EndLine == c.CallLine)
-					if !sameLine && (arg.Location.Path != "" || arg.Location.StartLine > 0) {
+					if sameLine {
+						startCol = arg.Location.StartCol
+						endCol = arg.Location.EndCol
+					} else if arg.Location.Path != "" || arg.Location.StartLine > 0 {
 						locCopy := arg.Location
 						loc = &locCopy
 					}
@@ -863,7 +870,10 @@ func packReviewEvidencePage(
 						Index:     arg.Index,
 						Kind:      arg.Kind,
 						Expr:      arg.Expr,
+						StartCol:  startCol,
+						EndCol:    endCol,
 						Location:  loc,
+						IsNilLit:  arg.IsNilLit,
 						IsBoolLit: arg.IsBoolLit,
 						IsZeroLit: arg.IsZeroLit,
 					}
