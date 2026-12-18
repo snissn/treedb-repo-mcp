@@ -900,7 +900,7 @@ func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
 					Hop:                 2,
 					SeedSymbol:          "BuildWithOpts",
 					Route: []search.ReviewEvidenceRouteStep{
-						{CallerName: "Outer", CallerQualifiedName: "Outer", CalleeName: "WrapShort", CalleeQualifiedName: "WrapShort", Path: "pkg/b.go", CallLine: 20, CallEndLine: 21},
+						{CallerName: "Outer", CallerQualifiedName: "Outer", CalleeName: "WrapShort", CalleeQualifiedName: "WrapShort", Path: "pkg/b_test.go", CallLine: 20, CallEndLine: 21, IsTest: true},
 						{CallerName: "WrapShort", CallerQualifiedName: "WrapShort", CalleeName: "BuildWithOpts", CalleeQualifiedName: "BuildWithOpts", Path: "pkg/a.go", CallLine: 10, CallEndLine: 10},
 					},
 				},
@@ -965,5 +965,8 @@ func TestReviewEvidenceCompactWireRelationEncoding(t *testing.T) {
 	}
 	if r1.Route[0].CallerQualifiedName != "" || r1.Route[0].CalleeQualifiedName != "" {
 		t.Fatalf("expected duplicate route qualified names to be omitted, got %+v", r1.Route[0])
+	}
+	if !r1.Route[0].IsTest {
+		t.Fatalf("expected route[0].is_test=true to be preserved, got %+v", r1.Route[0])
 	}
 }

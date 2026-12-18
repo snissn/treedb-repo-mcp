@@ -49,6 +49,7 @@ type reviewEvidenceWireRouteStep struct {
 	EnclosingEndLine    int    `json:"enclosing_end_line,omitempty"`
 	FileChanged         bool   `json:"file_changed,omitempty"`
 	LineChanged         bool   `json:"line_changed,omitempty"`
+	IsTest              bool   `json:"is_test,omitempty"`
 }
 
 type reviewEvidenceRelation struct {
@@ -850,6 +851,7 @@ func packReviewEvidencePage(
 						EnclosingEndLine:    rs.EnclosingEndLine,
 						FileChanged:         rs.FileChanged,
 						LineChanged:         rs.LineChanged,
+						IsTest:              rs.IsTest,
 					}
 				}
 			} else if len(c.Route) == 1 {
