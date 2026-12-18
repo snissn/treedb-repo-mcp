@@ -1414,35 +1414,62 @@ func (e *Engine) computeReviewEvidence(
 		line   int
 		route  []ReviewEvidenceRouteStep
 	}
+	type seedBFSState struct {
+		se          seedEntry
+		visitedNode map[string]struct{}
+		frontier    []bfsNode
+	}
 
+	seedStates := make([]seedBFSState, 0, len(allSeeds))
 	for _, se := range allSeeds {
+		seedStates = append(seedStates, seedBFSState{
+			se: se,
+			visitedNode: map[string]struct{}{
+				strings.ToLower(se.seed.Symbol) + "|" + se.seed.Path: {},
+			},
+			frontier: []bfsNode{{
+				symbol: se.seed.Symbol,
+				path:   se.seed.Path,
+			}},
+		})
+	}
+
+	// Level-by-level BFS across all prioritized seeds so every seed expands
+	// hop-1 callers before any single seed consumes budget on hop-2/3.
+	for hop := 1; hop <= opts.maxHops; hop++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if budget.exhausted {
-			ev.Truncated = true
-			addFrontier(ReviewEvidenceFrontierEntry{
-				Symbol: se.seed.Symbol,
-				Path:   se.seed.Path,
-				Hop:    1,
-				Reason: budget.exhaustReason,
-			})
-			continue
-		}
-		ev.Work.SeedsExpanded++
-
-		visitedNode := map[string]struct{}{
-			strings.ToLower(se.seed.Symbol) + "|" + se.seed.Path: {},
-		}
-		frontier := []bfsNode{{
-			symbol: se.seed.Symbol,
-			path:   se.seed.Path,
-		}}
-
-		for hop := 1; hop <= opts.maxHops && len(frontier) > 0; hop++ {
+		anyActive := false
+		for si := range seedStates {
+			st := &seedStates[si]
+			se := st.se
+			if len(st.frontier) == 0 {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			if budget.exhausted {
+				ev.Truncated = true
+				for _, rem := range st.frontier {
+					addFrontier(ReviewEvidenceFrontierEntry{
+						Symbol: rem.symbol,
+						Path:   rem.path,
+						Line:   rem.line,
+						Hop:    hop,
+						Reason: budget.exhaustReason,
+					})
+				}
+				st.frontier = nil
+				continue
+			}
+			anyActive = true
+			if hop == 1 {
+				ev.Work.SeedsExpanded++
+			}
+			visitedNode := st.visitedNode
+			frontier := st.frontier
 			var nextFrontier []bfsNode
 			for idx, cur := range frontier {
 				if err := ctx.Err(); err != nil {
@@ -1638,7 +1665,10 @@ func (e *Engine) computeReviewEvidence(
 					}
 				}
 			}
-			frontier = nextFrontier
+			st.frontier = nextFrontier
+		}
+		if !anyActive {
+			break
 		}
 	}
 

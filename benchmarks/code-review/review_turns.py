@@ -371,6 +371,8 @@ class _RunAccumulator:
         self.final_turns = 0
         self.single_tool_turns = 0
         self.multi_tool_turns = 0
+        self.small_single_read_turns = 0
+        self.turn_single_small_read = False
         self.rpc_calls = 0
         self.logical_calls = 0
         self.nested_calls = 0
@@ -413,6 +415,8 @@ class _RunAccumulator:
             self.tool_using_turns += 1
             if self.turn_rpc_calls == 1:
                 self.single_tool_turns += 1
+                if self.turn_single_small_read:
+                    self.small_single_read_turns += 1
             else:
                 self.multi_tool_turns += 1
         elif self.active_turn_stop == "stop":
@@ -420,6 +424,7 @@ class _RunAccumulator:
         self.elapsed_tool_union_ms += _union_intervals_ms(self.turn_completed_spans)
         self.turn_completed_spans.clear()
         self.turn_rpc_calls = 0
+        self.turn_single_small_read = False
         self.active_turn_open = False
 
     def handle_event(self, ev: dict[str, Any]) -> None:
@@ -573,6 +578,11 @@ class _RunAccumulator:
                 rpc_inc = _nonneg_int(ev.get("rpc_calls"))
                 self.rpc_calls += rpc_inc if rpc_inc is not None else 1
                 logical_inc = _nonneg_int(ev.get("logical_calls"))
+                eff_logical = logical_inc if logical_inc is not None else started["batch_width"]
+                if self.turn_rpc_calls == 1 and cat == "G" and eff_logical == 1:
+                    self.turn_single_small_read = True
+                else:
+                    self.turn_single_small_read = False
                 self.logical_calls += logical_inc if logical_inc is not None else started["batch_width"]
 
             if bool(ev.get("bounded", started["bounded"])):
@@ -658,6 +668,7 @@ class _RunAccumulator:
             "final_turns": self.final_turns,
             "single_tool_turns": self.single_tool_turns,
             "multi_tool_turns": self.multi_tool_turns,
+            "small_single_read_turns": self.small_single_read_turns,
             "rpc_calls": self.rpc_calls,
             "logical_calls": self.logical_calls,
             "nested_calls": self.nested_calls,

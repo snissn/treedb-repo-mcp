@@ -1134,3 +1134,47 @@ func activeEntry(src Source, n int) int {
 		t.Fatalf("expected zz/engine.go legacyEntry caller to survive tight edge budget ahead of overloaded src.Get; seeds=%+v candidates=%+v", res.Evidence.Seeds, res.Evidence.Candidates)
 	}
 }
+
+func TestPhraseSearchPunctuationOnlyReturnsEmptyWithNote(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	reviewEvidenceRunGit(t, repoDir, "init", "-b", "main")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.email", "test@example.com")
+	reviewEvidenceRunGit(t, repoDir, "config", "user.name", "Test")
+	reviewEvidenceWriteFile(t, repoDir, "main.go", "package main\nfunc f() { x := 1; _ = x }\n")
+	reviewEvidenceRunGit(t, repoDir, "add", ".")
+	reviewEvidenceRunGit(t, repoDir, "commit", "-m", "init")
+	headSHA := reviewEvidenceRunGit(t, repoDir, "rev-parse", "HEAD")
+
+	st, err := store.Open(config.Config{
+		RepoDir:       repoDir,
+		DataDir:       t.TempDir(),
+		DisableGitHub: true,
+		DisableWatch:  true,
+	}, false)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if _, err := ingest.SyncRepo(ctx, st, ingest.RepoSyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	eng := search.NewEngine(st)
+	resp, err := eng.PhraseSearch(ctx, search.PhraseOptions{
+		Phrase: ":=",
+		Ref:    headSHA,
+		TopK:   5,
+	})
+	if err != nil {
+		t.Fatalf("expected non-error empty response for punctuation-only phrase, got err=%v", err)
+	}
+	if len(resp.Hits) != 0 {
+		t.Fatalf("expected 0 hits, got %d", len(resp.Hits))
+	}
+	if resp.Snapshot == nil || resp.Snapshot.VerifiedCommit != headSHA {
+		t.Fatalf("expected verified snapshot %s, got %+v", headSHA, resp.Snapshot)
+	}
+	if len(resp.Notes) == 0 {
+		t.Fatalf("expected actionable note for punctuation-only phrase_search")
+	}
+}

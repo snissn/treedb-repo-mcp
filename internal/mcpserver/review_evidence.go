@@ -20,8 +20,8 @@ const (
 	maxEvidenceWireFrontier       = 4
 	evidenceContextBefore         = 2
 	evidenceContextAfter          = 2
-	evidenceMaxEnclosingLookback  = 6
-	evidenceMaxCoalescedWidth     = 40
+	evidenceMaxEnclosingLookback  = 12
+	evidenceMaxCoalescedWidth     = 48
 )
 
 type reviewEvidenceWireArg struct {
@@ -269,7 +269,7 @@ func coalesceEvidenceWindows(
 		})
 	}
 
-	mergeGap := 3
+	mergeGap := 15
 	if useCore {
 		mergeGap = 1
 	}
