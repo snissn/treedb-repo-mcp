@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -37,19 +38,22 @@ type PRCandidate struct {
 
 // ManagerConfig configures an auto-review Manager.
 type ManagerConfig struct {
-	Store            *Store
-	Config           config.AutoReviewConfig
-	MCPBaseURL       string
-	GitHubToken      string
-	GitHubAPIBase    string
-	GitHubHTTPClient *http.Client
-	TrustedAuthors   []string
-	SkillPrompt      string
-	RepoDirResolver  RepoDirResolver
-	Runner           Runner
-	Poster           Poster
-	QueueSize        int
-	Logf             func(string, ...any)
+	Store             *Store
+	Config            config.AutoReviewConfig
+	MCPBaseURL        string
+	GitHubToken       string
+	GitHubAPIBase     string
+	GitHubHTTPClient  *http.Client
+	TrustedAuthors    []string
+	SkillPrompt       string
+	RepoDirResolver   RepoDirResolver
+	StaticAnalyzers   *AnalyzerRegistry
+	Runner            Runner
+	PassRunnerFactory PassRunnerFactory
+	Pass3Defender     Pass3Defender
+	Poster            Poster
+	QueueSize         int
+	Logf              func(string, ...any)
 }
 
 type pendingReleaseEntry struct {
@@ -64,6 +68,7 @@ type Manager struct {
 	cfg             config.AutoReviewConfig
 	mcpBaseURL      string
 	repoDirResolver RepoDirResolver
+	staticAnalyzers *AnalyzerRegistry
 	runner          Runner
 	poster          Poster
 	logf            func(string, ...any)
@@ -98,6 +103,21 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("autoreview: %w", err)
 	}
+	saTimeout, err := cfg.Config.EffectiveStaticAnalysisTimeout()
+	if err != nil {
+		return nil, fmt.Errorf("autoreview: %w", err)
+	}
+	staticAnalyzers := cfg.StaticAnalyzers
+	if staticAnalyzers == nil && cfg.Config.StaticAnalysisEnabled {
+		reg := NewAnalyzerRegistry()
+		if rErr := reg.Register(&GoStaticAnalyzer{
+			Timeout: saTimeout,
+			Logf:    cfg.Logf,
+		}); rErr != nil {
+			return nil, fmt.Errorf("autoreview: register default go static analyzer: %w", rErr)
+		}
+		staticAnalyzers = reg
+	}
 	maxConc := cfg.Config.EffectiveMaxConcurrency()
 	if maxConc <= 0 {
 		maxConc = config.DefaultAutoReviewMaxConcurrency
@@ -113,7 +133,32 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 
 	runner := cfg.Runner
-	if runner == nil {
+	if cfg.Config.EffectivePipelineMode() == config.AutoReviewPipelineMultipass {
+		if runner == nil {
+			runner = &MultiPassRunner{
+				Config:        cfg.Config,
+				SkillPrompt:   cfg.SkillPrompt,
+				MCPBaseURL:    strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:       timeout,
+				RunnerFactory: cfg.PassRunnerFactory,
+				Pass3:         cfg.Pass3Defender,
+				Logf:          cfg.Logf,
+			}
+		} else if _, ok := runner.(reviewV2Runner); !ok {
+			supplied := runner
+			runner = &MultiPassRunner{
+				Config:      cfg.Config,
+				SkillPrompt: cfg.SkillPrompt,
+				MCPBaseURL:  strings.TrimSpace(cfg.MCPBaseURL),
+				Timeout:     timeout,
+				RunnerFactory: func(int, config.PassConfig) Runner {
+					return supplied
+				},
+				Pass3: cfg.Pass3Defender,
+				Logf:  cfg.Logf,
+			}
+		}
+	} else if runner == nil {
 		runner = &CLIRunner{
 			Runner:      cfg.Config.EffectiveRunner(),
 			Bin:         strings.TrimSpace(cfg.Config.RunnerBin),
@@ -143,6 +188,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		cfg:             cfg.Config,
 		mcpBaseURL:      strings.TrimSpace(cfg.MCPBaseURL),
 		repoDirResolver: cfg.RepoDirResolver,
+		staticAnalyzers: staticAnalyzers,
 		runner:          runner,
 		poster:          poster,
 		logf:            cfg.Logf,
@@ -159,6 +205,118 @@ func (m *Manager) log(format string, args ...any) {
 	if m != nil && m.logf != nil {
 		m.logf(format, args...)
 	}
+}
+
+// runStaticAnalysis executes registered static analyzers for changed languages
+// in fail-open mode so missing toolchains, errors, or timeouts surface as
+// warning notes without aborting the review.
+func (m *Manager) runStaticAnalysis(
+	ctx context.Context,
+	repo, repoDir, baseSHA, headSHA, diffText string,
+	hunks map[string][]DiffHunk,
+) []StaticAnalyzeResult {
+	if m == nil || m.staticAnalyzers == nil {
+		return nil
+	}
+	changedFiles := collectChangedFilesFromDiff(ctx, repoDir, baseSHA, headSHA, hunks)
+	if len(changedFiles) == 0 {
+		return nil
+	}
+	langs := detectDistinctCodeLanguages(changedFiles)
+	if len(langs) == 0 {
+		return nil
+	}
+
+	saTimeout, err := m.cfg.EffectiveStaticAnalysisTimeout()
+	if err != nil {
+		saTimeout = config.DefaultAutoReviewStaticAnalysisTimeout
+	}
+	saCtx, cancel := context.WithTimeout(ctx, saTimeout)
+	defer cancel()
+
+	var results []StaticAnalyzeResult
+	for _, lang := range langs {
+		if len(m.staticAnalyzers.LookupByLanguage(lang)) == 0 {
+			continue
+		}
+		if saCtx.Err() != nil {
+			results = append(results, StaticAnalyzeResult{
+				Language:   lang,
+				Skipped:    true,
+				SkipReason: fmt.Sprintf("static analysis timed out/canceled: %v", saCtx.Err()),
+			})
+			break
+		}
+		langRes, dErr := m.staticAnalyzers.DispatchByLanguage(saCtx, StaticAnalyzeRequest{
+			Repo:         repo,
+			RepoDir:      repoDir,
+			BaseSHA:      baseSHA,
+			HeadSHA:      headSHA,
+			Language:     lang,
+			ChangedFiles: changedFiles,
+			DiffHunks:    hunks,
+			Diff:         diffText,
+		})
+		if len(langRes) > 0 {
+			results = append(results, langRes...)
+		}
+		if dErr != nil {
+			m.log("autoreview: static analysis warning for %s@%s (%s): %v", repo, shortSHA(headSHA), lang, dErr)
+			results = append(results, StaticAnalyzeResult{
+				Language:   lang,
+				Skipped:    true,
+				SkipReason: dErr.Error(),
+			})
+		}
+	}
+	return results
+}
+
+func collectChangedFilesFromDiff(ctx context.Context, repoDir, baseSHA, headSHA string, hunks map[string][]DiffHunk) []string {
+	seen := make(map[string]struct{}, len(hunks))
+	if out, err := runGitCommand(ctx, repoDir, "diff", "--name-only", "--merge-base", baseSHA, headSHA, "--"); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			clean, ok := validateCitedPath(line)
+			if ok {
+				seen[clean] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		for f := range hunks {
+			clean, ok := validateCitedPath(f)
+			if ok {
+				seen[clean] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	files := make([]string, 0, len(seen))
+	for f := range seen {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	return files
+}
+
+func detectDistinctCodeLanguages(files []string) []string {
+	seen := make(map[string]struct{})
+	for _, f := range files {
+		if lang := codeLanguageFromPath(f); lang != "" {
+			seen[lang] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	langs := make([]string, 0, len(seen))
+	for lang := range seen {
+		langs = append(langs, lang)
+	}
+	sort.Strings(langs)
+	return langs
 }
 
 // Start launches the bounded worker pool consuming submitted PR candidates.
@@ -583,33 +741,68 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		return handleStepErr(err, ReviewOutput{}, nil, "")
 	}
 
+	var staticResults []StaticAnalyzeResult
+	if m.cfg.StaticAnalysisEnabled && m.staticAnalyzers != nil {
+		staticResults = m.runStaticAnalysis(ctx, normRepo, repoDir, reviewBase, headNorm, diffText, hunks)
+		if cErr := ctx.Err(); cErr != nil {
+			return releaseCanceledClaim(cErr)
+		}
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 
-	out, err := m.runner.Review(runCtx, ReviewRequest{
-		Repo:          normRepo,
-		RepoDir:       repoDir,
-		PRNumber:      cand.PRNumber,
-		BaseSHA:       reviewBase,
-		HeadSHA:       headNorm,
-		PRTitle:       cand.PRTitle,
-		PRBody:        cand.PRBody,
-		PRAuthor:      cand.PRAuthor,
-		PRURL:         cand.PRURL,
-		Diff:          diffText,
-		DiffTruncated: truncated,
-		DiffHunks:     hunks,
-		MCPURL:        m.mcpBaseURL,
-		MCPProfile:    profile,
-		MinSeverity:   minSev,
-		Timeout:       m.timeout,
-	})
+	runReq := ReviewRequest{
+		Repo:           normRepo,
+		RepoDir:        repoDir,
+		PRNumber:       cand.PRNumber,
+		BaseSHA:        reviewBase,
+		HeadSHA:        headNorm,
+		PRTitle:        cand.PRTitle,
+		PRBody:         cand.PRBody,
+		PRAuthor:       cand.PRAuthor,
+		PRURL:          cand.PRURL,
+		Diff:           diffText,
+		DiffTruncated:  truncated,
+		DiffHunks:      hunks,
+		StaticAnalysis: staticResults,
+		MCPURL:         m.mcpBaseURL,
+		MCPProfile:     profile,
+		MinSeverity:    minSev,
+		Timeout:        m.timeout,
+	}
+
+	var (
+		out      ReviewOutput
+		reportV2 *ReviewReportV2
+	)
+	if v2Runner, ok := m.runner.(reviewV2Runner); ok {
+		r2, o, rErr := v2Runner.ReviewV2(runCtx, runReq)
+		out, err = o, rErr
+		if err == nil {
+			reportV2 = &r2
+		}
+	} else {
+		out, err = m.runner.Review(runCtx, runReq)
+	}
 	if err != nil {
 		return handleStepErr(err, out, nil, "")
 	}
 
 	// Enforce citation grounding against head_sha regardless of which Runner was used.
-	verified, dropped, err := VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
+	var (
+		verified []ReviewFinding
+		dropped  int
+	)
+	if reportV2 != nil {
+		var evNotes []string
+		verified, dropped, evNotes, err = VerifyFindingCitationsWithNotes(ctx, repoDir, headNorm, out.Findings, hunks)
+		if err == nil {
+			appendUniqueNotes(&reportV2.DiagnosticNotes, evNotes)
+		}
+	} else {
+		verified, dropped, err = VerifyFindingCitations(ctx, repoDir, headNorm, out.Findings, hunks)
+	}
 	if err != nil {
 		return handleStepErr(err, out, nil, "")
 	}
@@ -618,6 +811,16 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 	}
 
 	filtered := FilterFindingsBySeverity(verified, minSev)
+	if reportV2 != nil {
+		var droppedBoundary int
+		filtered, droppedBoundary = capMissingBoundaryTests(filtered, MaxMissingBoundaryTestFindings)
+		if droppedBoundary > 0 {
+			appendUniqueNotes(&reportV2.DiagnosticNotes, []string{
+				fmt.Sprintf("capped %d missing_boundary_test finding(s) to max %d", droppedBoundary, MaxMissingBoundaryTestFindings),
+			})
+		}
+		reportV2.Findings = filtered
+	}
 	effRunner := strings.TrimSpace(out.Runner)
 	if effRunner == "" {
 		effRunner = runnerName
@@ -639,6 +842,7 @@ func (m *Manager) RunOnce(ctx context.Context, cand PRCandidate) (ReviewRecord, 
 		Summary:     out.Summary,
 		Findings:    filtered,
 		DiffHunks:   hunks,
+		ReportV2:    reportV2,
 	})
 	if err != nil {
 		return handleStepErr(err, out, filtered, postRes.ReportMarkdown)
@@ -688,6 +892,10 @@ const (
 	maxClaimHeartbeatInterval = 30 * time.Second
 	maxPendingReleaseEntries  = 64
 )
+
+type reviewV2Runner interface {
+	ReviewV2(ctx context.Context, req ReviewRequest) (ReviewReportV2, ReviewOutput, error)
+}
 
 // claimLeasePolicy derives a compatible store claim lease timeout and heartbeat
 // interval from the configured runner timeout so the heartbeat interval is
