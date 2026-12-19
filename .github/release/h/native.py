@@ -246,10 +246,13 @@ def exercise(executable, scratch, version):
                     and call[-1] == "--resume" and "codex-" + sid in call[-2]
                     and PEER_BODY not in call[-2] and not (state / "arm").exists(),
                     "unexpected queued turn or arm state")
-            inbox.message(0x1002)
-            inbox.message(0x1003)
             until(lambda: seen(fresh), "fresh event was not persisted as seen")
-            # The consumed arm may have already stopped the idle watcher.
+            # A consumed idle arm can stop its watcher. Resume the real session
+            # before sending a replay and a sentinel on the same stream.
+            hook("SessionStart")
+            inbox.message(0x1002)
+            sentinel = inbox.message(0x1003)
+            until(lambda: seen(sentinel), "post-wake direct event was not processed")
             no_wake(queue_file, lines)
             tests["single-armed-direct"] = "pass"
             run(executable, "setup", "--client", "codex", "--remove-codex-bridge")

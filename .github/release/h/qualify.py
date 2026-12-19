@@ -207,14 +207,14 @@ def isolated_daemon(executable, flags, endpoint, env, log):
                 yield
                 require(daemon.poll() is None, "daemon exited during symbol search")
             finally:
-                if daemon.poll() is None:
-                    os.killpg(daemon.pid, signal.SIGTERM)
-                    try:
-                        require(daemon.wait(timeout=20) == 0, "daemon shutdown failed")
-                    except subprocess.TimeoutExpired:
-                        os.killpg(daemon.pid, signal.SIGKILL)
-                        daemon.wait()
-                        raise
+                require(daemon.poll() is None, "daemon exited before shutdown")
+                os.killpg(daemon.pid, signal.SIGTERM)
+                try:
+                    require(daemon.wait(timeout=20) == 0, "daemon shutdown failed")
+                except subprocess.TimeoutExpired:
+                    os.killpg(daemon.pid, signal.SIGKILL)
+                    daemon.wait()
+                    raise
 
 
 def persistent_search(work, env, out):
