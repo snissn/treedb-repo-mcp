@@ -177,6 +177,15 @@ export class ReviewCoverage {
       return { kind: "passthrough" };
     }
     const batch = input.paths !== undefined;
+    if (boundRanges && rawMaxBytes !== undefined) {
+      const topIncompat = INCOMPATIBLE_MODES.find((name) => input[name] !== undefined);
+      if (topIncompat) {
+        return {
+          kind: "block",
+          reason: `Invalid get_file_context: max_bytes cannot be combined with "${topIncompat}" (omit "${topIncompat}" and pass explicit start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
+        };
+      }
+    }
     if (boundRanges && batch) {
       const topBatchMode = findBatchOnlySingleMode(input);
       if (topBatchMode) {
@@ -203,6 +212,15 @@ export class ReviewCoverage {
       const item = record(rawPaths[index]);
       if (!item) {
         return { kind: "passthrough" };
+      }
+      if (boundRanges && rawMaxBytes !== undefined) {
+        const itemIncompat = INCOMPATIBLE_MODES.find((name) => item[name] !== undefined);
+        if (itemIncompat) {
+          return {
+            kind: "block",
+            reason: `Invalid get_file_context at path index ${index}: max_bytes cannot be combined with "${itemIncompat}" (omit "${itemIncompat}" and pass explicit start_line and end_line, e.g. ${RANGE_EXAMPLE}).`,
+          };
+        }
       }
       if (boundRanges && batch) {
         const itemBatchMode = findBatchOnlySingleMode(item);
