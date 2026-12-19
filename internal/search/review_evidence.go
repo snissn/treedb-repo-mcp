@@ -590,20 +590,26 @@ func (e *Engine) boundedLookupCallers(
 			return res, err
 		}
 		consumeOverlay(ovNonTest)
-		if includeTests && !res.truncated && b.remainingEdges() > 0 {
-			if err := eqc.nativeView.ScanTestCallers(lowerBare, eqc.maskedIDs, nativeCB); err != nil {
-				if ctx.Err() != nil {
-					return res, ctx.Err()
-				}
+		if includeTests && !res.truncated {
+			if b.remainingEdges() == 0 {
+				b.markExhausted("edge_budget")
 				res.truncated = true
-				res.truncReason = "backend_error"
-				res.partialError = err
-				return res, nil
+				res.truncReason = "edge_budget"
+			} else {
+				if err := eqc.nativeView.ScanTestCallers(lowerBare, eqc.maskedIDs, nativeCB); err != nil {
+					if ctx.Err() != nil {
+						return res, ctx.Err()
+					}
+					res.truncated = true
+					res.truncReason = "backend_error"
+					res.partialError = err
+					return res, nil
+				}
+				if err := ctx.Err(); err != nil {
+					return res, err
+				}
+				consumeOverlay(ovTest)
 			}
-			if err := ctx.Err(); err != nil {
-				return res, err
-			}
-			consumeOverlay(ovTest)
 		}
 	} else if eqc != nil && eqc.packedV2 && e.store != nil && e.store.RepoEdges != nil && eqc.view != nil {
 		// 2. Packed V2 secondary index: strictly bounded ID lookup + bounded doc fetch/decode.
@@ -794,11 +800,17 @@ func (e *Engine) boundedLookupCallers(
 			return res, err
 		}
 		consumeOverlay(ovNonTest)
-		if includeTests && b.remainingEdges() > 0 && b.remainingDocs() > 0 && res.truncReason != "backend_error" {
-			if err := consumePackedIDs(testIDs); err != nil {
-				return res, err
+		if includeTests && !res.truncated && res.truncReason != "backend_error" {
+			if b.remainingEdges() == 0 {
+				b.markExhausted("edge_budget")
+				res.truncated = true
+				res.truncReason = "edge_budget"
+			} else if b.remainingDocs() > 0 {
+				if err := consumePackedIDs(testIDs); err != nil {
+					return res, err
+				}
+				consumeOverlay(ovTest)
 			}
-			consumeOverlay(ovTest)
 		}
 	} else if eqc != nil && e.store != nil && e.store.RepoEdges != nil && eqc.view != nil {
 		// 3. Legacy V1 RepoEdges index: strictly bounded FindByIndexValueLimit + bounded doc fetch/decode.

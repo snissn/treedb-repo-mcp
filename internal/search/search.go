@@ -2682,9 +2682,10 @@ func (e *Engine) PhraseSearch(ctx context.Context, opts PhraseOptions) (Response
 	}
 
 	resp := Response{Query: opts.Phrase, Mode: "phrase", Snapshot: e.currentSnapshot(), Hits: []Hit{}}
+	allowUnderscore := e.store != nil && e.store.TextAnalyzerFor(col).Analyzer == collections.TextAnalyzerSimple
 	hasIndexableToken := false
 	for _, r := range opts.Phrase {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || (allowUnderscore && r == '_') {
 			hasIndexableToken = true
 			break
 		}
