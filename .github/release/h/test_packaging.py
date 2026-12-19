@@ -3,13 +3,15 @@ import json
 from pathlib import Path
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from packaging import (
     ARCHIVE_FILES, BINARY, BRIDGE_FILES, NATIVE_TESTS, check_archive, check_build_info, check_native, digest,
     name, native_identity,
 )
-from qualify import TESTS, required_passes
+from qualify import TESTS, combine, required_passes
 
 
 class Archives(unittest.TestCase):
@@ -98,3 +100,13 @@ class Evidence(unittest.TestCase):
             log.write_text("".join(json.dumps(event) + "\n" for event in events))
             with self.assertRaisesRegex(ValueError, "server-json"):
                 required_passes([log])
+
+    def test_packaging_refuses_a_missing_target(self):
+        with tempfile.TemporaryDirectory() as scratch, patch("qualify.validate_contract"):
+            builds = Path(scratch)
+            for target in ("linux-amd64", "linux-arm64", "darwin-amd64"):
+                (builds / name("v0.23.10", target)).touch()
+                (builds / f"build-{target}.json").touch()
+            args = SimpleNamespace(engine=None, artifacts=builds)
+            with self.assertRaisesRegex(ValueError, "archive matrix is incomplete"):
+                combine(args, self.request)

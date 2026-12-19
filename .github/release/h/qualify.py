@@ -129,44 +129,44 @@ def module_origin(record, request):
 @contextmanager
 def module_checkout(source, engine, request, mode):
     validate_contract(request, engine)
-    with tempfile.TemporaryDirectory(prefix="treedb-mcp-qualify-") as temp:
+    # Keep the Unix sockets created by go test within sockaddr_un's path limit.
+    with tempfile.TemporaryDirectory(prefix="hm-", dir="/tmp") as temp:
         work = Path(temp) / "mcp"
         scratch = Path(temp) / "tmp"
         scratch.mkdir()
-        git(source, "worktree", "add", "--quiet", "--detach", str(work), request["consumer_shas"]["mcp"])
-        try:
-            env = environment()
-            env["TMPDIR"] = str(scratch)
-            original = json.loads(command(["go", "mod", "edit", "-json"], work, env, 60))
-            require(not original.get("Replace"), "pinned MCP source has Go module replacements")
-            if mode == "candidate":
-                command(["go", "mod", "edit", f"-replace={MODULE}={engine}"], work, env, 60)
-                command(["go", "mod", "tidy"], work, env, 180)
-            else:
-                version = request["module_versions"]["engine"]
-                require(VERSION.fullmatch(version) and re.fullmatch(r"v\d+\.\d+\.\d+", version),
-                        "released mode requires a stable public engine version")
-                tag = f"refs/tags/{version}"
-                listing = git(source, "ls-remote", "--exit-code", ENGINE + ".git", tag, tag + "^{}")
-                refs = dict((ref, sha) for sha, ref in (line.split("\t") for line in listing.splitlines()))
-                require(tag in refs and refs.get(tag + "^{}", refs[tag]) == request["engine_sha"],
-                        "public engine tag differs from request")
-                command(["go", "mod", "tidy", "-diff"], work, env, 180)
-                record = json.loads(command(["go", "mod", "download", "-json", f"{MODULE}@{version}"], work, env, 180))
-                module_origin(record, request)
-            env["GOFLAGS"] = (env.get("GOFLAGS", "").strip() + " -mod=readonly").strip()
-            selected = json.loads(command(["go", "list", "-m", "-json", MODULE], work, env, 180))
-            require(selected.get("Path") == MODULE, "TreeDB module is missing")
-            if mode == "candidate":
-                replacement = selected.get("Replace", {})
-                require(replacement.get("Dir") and Path(replacement["Dir"]).resolve() == engine
-                        and not replacement.get("Version"), "candidate module does not use pinned local engine")
-            else:
-                require(not selected.get("Replace") and selected.get("Version") == version,
-                        "released TreeDB dependency selection differs from the engine version")
-            yield work, env
-        finally:
-            git(source, "worktree", "remove", "--force", str(work))
+        # Go embeds the source revision only when the checkout has a .git directory.
+        git(source, "clone", "--quiet", "--local", "--no-checkout", "--no-tags", str(source), str(work))
+        git(work, "checkout", "--quiet", "--detach", request["consumer_shas"]["mcp"])
+        env = environment()
+        env["TMPDIR"] = str(scratch)
+        original = json.loads(command(["go", "mod", "edit", "-json"], work, env, 60))
+        require(not original.get("Replace"), "pinned MCP source has Go module replacements")
+        if mode == "candidate":
+            command(["go", "mod", "edit", f"-replace={MODULE}={engine}"], work, env, 60)
+            command(["go", "mod", "tidy"], work, env, 180)
+        else:
+            version = request["module_versions"]["engine"]
+            require(VERSION.fullmatch(version) and re.fullmatch(r"v\d+\.\d+\.\d+", version),
+                    "released mode requires a stable public engine version")
+            tag = f"refs/tags/{version}"
+            listing = git(source, "ls-remote", "--exit-code", ENGINE + ".git", tag, tag + "^{}")
+            refs = dict((ref, sha) for sha, ref in (line.split("\t") for line in listing.splitlines()))
+            require(tag in refs and refs.get(tag + "^{}", refs[tag]) == request["engine_sha"],
+                    "public engine tag differs from request")
+            command(["go", "mod", "tidy", "-diff"], work, env, 180)
+            record = json.loads(command(["go", "mod", "download", "-json", f"{MODULE}@{version}"], work, env, 180))
+            module_origin(record, request)
+        env["GOFLAGS"] = (env.get("GOFLAGS", "").strip() + " -mod=readonly").strip()
+        selected = json.loads(command(["go", "list", "-m", "-json", MODULE], work, env, 180))
+        require(selected.get("Path") == MODULE, "TreeDB module is missing")
+        if mode == "candidate":
+            replacement = selected.get("Replace", {})
+            require(replacement.get("Dir") and Path(replacement["Dir"]).resolve() == engine
+                    and not replacement.get("Version"), "candidate module does not use pinned local engine")
+        else:
+            require(not selected.get("Replace") and selected.get("Version") == version,
+                    "released TreeDB dependency selection differs from the engine version")
+        yield work, env
 
 
 def required_passes(logs):
@@ -241,7 +241,10 @@ def persistent_search(work, env, out):
             hits = {}
             with isolated_daemon(executable, flags, endpoint, env, out / f"reopen-{phase}.log"):
                 for symbol in symbols:
-                    query = [executable, "query", *flags, "--target", "symbol", "--defs-only", symbol]
+                    payload = json.dumps({"target": "symbol", "query": symbol, "defs_only": True})
+                    query = ["curl", "--fail", "--silent", "--show-error", "--unix-socket", endpoint,
+                             "--header", "Content-Type: application/json", "--data-binary", payload,
+                             "http://localhost/cli/query"]
                     response = json.loads(command(query, sandbox, env, 20))
                     hits[symbol] = [
                         {key: hit[key] for key in ("name", "kind", "path", "start_line", "end_line")}
