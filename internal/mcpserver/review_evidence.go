@@ -753,6 +753,12 @@ func packReviewEvidencePage(
 		}
 	}
 
+	type sigKey struct {
+		path string
+		line int
+	}
+	sigCache := make(map[sigKey]string)
+
 	buildPage := func(end int, useCore bool) (reviewEvidencePage, []int) {
 		wins, r2w := coalesceEvidenceWindows(candidates, spans, start, end, useCore, fullRelToWin)
 		files := make([]reviewEvidenceFile, len(wins))
@@ -921,15 +927,11 @@ func packReviewEvidencePage(
 		}
 
 		// Fetch enclosing function signature lines when EnclosingStartLine falls
-		// outside the relation's fetched source window (bounded to maxEvidenceFilesPerPage).
-		type sigKey struct {
-			path string
-			line int
-		}
-		sigByKey := make(map[sigKey]string)
+		// outside the relation's fetched source window (cached across layout retries
+		// and bounded to maxEvidenceFilesPerPage).
 		if fetchFn != nil {
 			var sigReqs []search.FileContextRequest
-			sigSeen := make(map[sigKey]struct{})
+			sigQueued := make(map[sigKey]struct{})
 			for i := range rels {
 				fi := rels[i].FileIndex
 				encLine := candidates[start+i].EnclosingStartLine
@@ -943,25 +945,35 @@ func packReviewEvidencePage(
 					continue
 				}
 				sk := sigKey{path: rels[i].Path, line: encLine}
-				if _, dup := sigSeen[sk]; dup {
+				if _, cached := sigCache[sk]; cached {
+					continue
+				}
+				if _, dup := sigQueued[sk]; dup {
 					continue
 				}
 				if len(sigReqs) >= maxEvidenceFilesPerPage {
 					break
 				}
-				sigSeen[sk] = struct{}{}
+				sigQueued[sk] = struct{}{}
 				sigReqs = append(sigReqs, search.FileContextRequest{
-					Path:      sk.path,
-					StartLine: sk.line,
-					EndLine:   sk.line,
+					Path:        sk.path,
+					StartLine:   sk.line,
+					EndLine:     sk.line,
+					ExactSource: true,
 				})
 			}
 			if len(sigReqs) > 0 {
+				for _, req := range sigReqs {
+					sigCache[sigKey{path: req.Path, line: req.StartLine}] = ""
+				}
 				if sigBatch, sigErr := fetchFn(ctx, headSHA, sigReqs); sigErr == nil && sigBatch.Snapshot != nil &&
 					strings.EqualFold(strings.TrimSpace(sigBatch.Snapshot.VerifiedCommit), headSHA) &&
 					(sigBatch.Snapshot.Drift == nil || !*sigBatch.Snapshot.Drift) {
 					for idx, item := range sigBatch.Files {
 						if idx >= len(sigReqs) || item.Status != "indexed" || item.Content == "" {
+							continue
+						}
+						if item.StartLine != sigReqs[idx].StartLine || item.EndLine != sigReqs[idx].EndLine {
 							continue
 						}
 						sigLine := strings.TrimSpace(strings.SplitN(item.Content, "\n", 2)[0])
@@ -973,7 +985,7 @@ func packReviewEvidencePage(
 							sigLine = sigLine[:cut]
 						}
 						if sigLine != "" {
-							sigByKey[sigKey{path: sigReqs[idx].Path, line: sigReqs[idx].StartLine}] = sigLine
+							sigCache[sigKey{path: sigReqs[idx].Path, line: sigReqs[idx].StartLine}] = sigLine
 						}
 					}
 				}
@@ -983,7 +995,7 @@ func packReviewEvidencePage(
 				if encLine <= 0 && len(candidates[start+i].Route) > 0 {
 					encLine = candidates[start+i].Route[0].EnclosingStartLine
 				}
-				if sig, ok := sigByKey[sigKey{path: rels[i].Path, line: encLine}]; ok {
+				if sig := sigCache[sigKey{path: rels[i].Path, line: encLine}]; sig != "" {
 					rels[i].EnclosingSignature = sig
 				}
 			}

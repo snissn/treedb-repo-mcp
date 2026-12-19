@@ -1513,41 +1513,33 @@ func (e *Engine) computeReviewEvidence(
 					break
 				}
 
-				callBudget := budget
-				var localBudget evidenceBudget
+				origMaxEdges := budget.maxInspectedEdges
+				origExhausted := budget.exhausted
+				origExhaustReason := budget.exhaustReason
 				if len(allSeeds) > 1 {
-					localBudget = *budget
 					seedRem := perSeedEdgeCap - st.edgesUsed
 					if seedRem < 0 {
 						seedRem = 0
 					}
-					localLimit := budget.edgesInspected + seedRem
-					if localLimit < localBudget.maxInspectedEdges {
-						localBudget.maxInspectedEdges = localLimit
+					if budget.edgesInspected+seedRem < budget.maxInspectedEdges {
+						budget.maxInspectedEdges = budget.edgesInspected + seedRem
 					}
-					localBudget.exhausted = false
-					localBudget.exhaustReason = ""
-					callBudget = &localBudget
 				}
-				prevEdges := callBudget.edgesInspected
-				callRes, err := e.boundedLookupCallers(ctx, cur.symbol, includeTests, eqc, callBudget)
+				prevEdges := budget.edgesInspected
+				callRes, err := e.boundedLookupCallers(ctx, cur.symbol, includeTests, eqc, budget)
+				budget.maxInspectedEdges = origMaxEdges
 				if err != nil {
 					return nil, err
 				}
 				if len(allSeeds) > 1 {
-					deltaEdges := localBudget.edgesInspected - prevEdges
-					if deltaEdges > 0 {
+					if deltaEdges := budget.edgesInspected - prevEdges; deltaEdges > 0 {
 						st.edgesUsed += deltaEdges
 					}
-					budget.edgesInspected = localBudget.edgesInspected
-					budget.docsFetched = localBudget.docsFetched
-					budget.docBytesDecoded = localBudget.docBytesDecoded
-					budget.overlayPathsPrepared = localBudget.overlayPathsPrepared
-					budget.sortedOverlayPaths = localBudget.sortedOverlayPaths
-					if budget.edgesInspected >= budget.maxInspectedEdges {
-						budget.markExhausted("edge_budget")
-					} else if localBudget.exhausted && localBudget.exhaustReason != "edge_budget" {
-						budget.markExhausted(localBudget.exhaustReason)
+					if budget.exhausted && !origExhausted && budget.exhaustReason == "edge_budget" &&
+						budget.edgesInspected < budget.maxInspectedEdges &&
+						budget.overlayEdgesScanned < budget.maxOverlayEdgesScan {
+						budget.exhausted = false
+						budget.exhaustReason = origExhaustReason
 					}
 				}
 				if callRes.truncated {

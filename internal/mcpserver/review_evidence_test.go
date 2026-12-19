@@ -1001,6 +1001,7 @@ func TestReviewEvidenceDistantEnclosingSignatureAttached(t *testing.T) {
 			PageSize:        64,
 		},
 	}
+	var sigFetchCalls int
 	fetchFn := func(ctx context.Context, ref string, reqs []search.FileContextRequest) (search.BatchFileContextResponse, error) {
 		drift := false
 		lines := make([]string, 70)
@@ -1011,6 +1012,12 @@ func TestReviewEvidenceDistantEnclosingSignatureAttached(t *testing.T) {
 		lines[49] = "\treturn Target(ctx, false)"
 		items := make([]search.FileContextItem, len(reqs))
 		for i, req := range reqs {
+			if req.StartLine == 10 && req.EndLine == 10 {
+				sigFetchCalls++
+				if !req.ExactSource {
+					t.Errorf("expected ExactSource=true on signature fetch, got false")
+				}
+			}
 			items[i] = search.FileContextItem{
 				Path: req.Path, Status: "indexed", StartLine: req.StartLine, EndLine: req.EndLine, TotalLines: len(lines),
 				Content: strings.Join(lines[req.StartLine-1:req.EndLine], "\n"),
@@ -1021,6 +1028,9 @@ func TestReviewEvidenceDistantEnclosingSignatureAttached(t *testing.T) {
 	got := packReviewEvidencePage(context.Background(), resp, reviewContextParams{View: "evidence", BaseRef: baseSHA, Ref: headSHA}, fetchFn, nil)
 	if got.IsError {
 		t.Fatalf("unexpected error: %s", got.Content[0].Text)
+	}
+	if sigFetchCalls != 1 {
+		t.Fatalf("expected exactly 1 signature fetch call, got %d", sigFetchCalls)
 	}
 	var page struct {
 		Relations []reviewEvidenceRelation `json:"relations"`
