@@ -127,6 +127,19 @@ class ReleaseAssetsTest(TestCase):
         return release.build_plan(inventory or self.inventory(), json.dumps(self.pack).encode(), stem,
                                   files, checksum, pins, reclaim, NOW, reserved)
 
+    def test_starter_replacement_uses_the_existing_slot(self):
+        self.pack = manifest(NEXT, 2)
+        starter = archive(NEXT)
+        self.add(starter, -1, b"")
+        self.assets[starter] = replace(self.assets[starter], state="starter", digest=None)
+        while len(self.assets) < 995:
+            self.add(f"unmanaged-{len(self.assets)}", -13)
+        plan = self.plan(reclaim=False, reserved={release.rollback_name(NEXT): 256})
+        self.assertEqual(plan["new_count"], 5)
+        self.assertEqual(plan["peak_count"], 1000)
+        self.assertIn(starter, plan["upload"])
+        self.assertEqual(plan["delete"], [])
+
     def test_near_capacity_prunes_only_expired_proven_orphans(self):
         self.near_capacity()
         fake = FakeGitHub(self.inventory())

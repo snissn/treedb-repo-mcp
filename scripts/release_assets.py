@@ -251,7 +251,7 @@ def build_plan(inventory, raw, stem, files, checksum, pins, reclaim, now, reserv
     metadata.update(reserved or {})
     for name, size in metadata.items():
         required_size(size, name)
-    additions = len(upload) + sum(name not in inventory.assets for name in metadata)
+    additions = sum(name not in inventory.assets for name in [*upload, *metadata])
     before = len(inventory.assets)
     deletions = []
     if reclaim and inventory.manifest is not None and before + additions > ASSET_LIMIT:
@@ -366,6 +366,8 @@ class Transaction:
             backup, record = rollback_record(api, receipt)
             if record["manifest_sha256"] != digest(manifest):
                 raise UnsafeRelease(f"rollback record belongs to different publication bytes: {self.name}")
+            if receipt.label == COMMITTED and previous != manifest:
+                raise UnsafeRelease(f"committed generation is no longer current: {self.name}")
             self.previous = record["previous_manifest"].encode() if record["previous_manifest"] is not None else None
             self.previous_checksum = record["previous_checksum"].encode() if record["previous_checksum"] is not None else None
             if previous not in (None, self.previous, manifest) or prior_checksum not in (None, self.previous_checksum, checksum):
@@ -499,6 +501,8 @@ class Transaction:
             if after.manifest != self.manifest or self.api.read_asset(after.assets[CHECKSUM], 64 << 10) != self.checksum:
                 raise UnsafeRelease("public metadata did not match the promoted generation")
         except (ValueError, OSError, RequestError) as err:
+            if before.manifest == self.manifest:
+                raise UnsafeRelease(f"promotion readback failed; current generation preserved: {err}") from err
             try:
                 self.restore()
             except (ValueError, OSError, RequestError) as rollback_err:

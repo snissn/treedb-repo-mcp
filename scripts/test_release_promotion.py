@@ -200,6 +200,25 @@ class PublisherTest(TestCase):
         self.assertEqual(self.api.contents[release.MANIFEST], self.candidate)
         self.assertEqual(self.api.events.count(("upload", archive(NEXT))), 1)
 
+    def test_committed_rerun_readback_failure_preserves_live_publication(self):
+        self.publish()
+        transaction, plan, files = self.transaction()
+        transaction.inventory = release.prune(self.api, transaction.inventory, plan)
+        before = self.api.assets.copy()
+        read_asset = self.api.read_asset
+
+        def fail_readback(asset, limit):
+            if asset.name == release.CHECKSUM:
+                reader.side_effect = read_asset
+                raise RequestError("checksum readback", 503, 1)
+            return read_asset(asset, limit)
+
+        with mock.patch.object(self.api, "read_asset", side_effect=fail_readback) as reader:
+            with self.assertRaisesRegex(release.UnsafeRelease, "current generation preserved"):
+                transaction.publish(self.dir, files, tuple, 3)
+        self.assertEqual(self.api.contents[release.MANIFEST], self.candidate)
+        self.assertEqual(self.api.assets, before)
+
     def test_secondary_rate_limit_ambiguous_success_and_empty_starter_converge(self):
         new_archive = archive(NEXT)
         sidecar = new_archive + ".sha256"
