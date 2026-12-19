@@ -998,29 +998,38 @@ func runDaemon(args []string) error {
 		_ = st.Close()
 		return err
 	}
-	defer d.Close()
-
-	waitBG := d.StartBackgroundSync(ctx)
-	var waitInit func()
-	srv := mcpserver.New(st, d)
-	if err := srv.SetProfile(profile); err != nil {
-		return err
-	}
-	waitSweeper := srv.StartComputeWaitlistSweeper(ctx, coord.ComputeWaitlistSweeperConfig{
-		Logf: log.Printf,
-	})
-	serveErr := d.ServeWithReady(ctx, srv, func() {
-		if !*skipInitialSync {
-			waitInit = d.StartInitialSync(ctx)
+	return serveAndCloseDaemon(d.Close, func() error {
+		waitBG := d.StartBackgroundSync(ctx)
+		var waitInit func()
+		srv := mcpserver.New(st, d)
+		if err := srv.SetProfile(profile); err != nil {
+			return err
 		}
+		waitSweeper := srv.StartComputeWaitlistSweeper(ctx, coord.ComputeWaitlistSweeperConfig{
+			Logf: log.Printf,
+		})
+		serveErr := d.ServeWithReady(ctx, srv, func() {
+			if !*skipInitialSync {
+				waitInit = d.StartInitialSync(ctx)
+			}
+		})
+		cancel()
+		if waitInit != nil {
+			waitInit()
+		}
+		waitSweeper()
+		waitBG()
+		return serveErr
 	})
-	cancel()
-	if waitInit != nil {
-		waitInit()
-	}
-	waitSweeper()
-	waitBG()
-	return serveErr
+}
+
+func serveAndCloseDaemon(closeDaemon func() error, serve func() error) (err error) {
+	defer func() {
+		if closeErr := closeDaemon(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close daemon: %w", closeErr))
+		}
+	}()
+	return serve()
 }
 
 func runMCP(args []string) error {
