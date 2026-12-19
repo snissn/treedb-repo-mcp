@@ -140,6 +140,23 @@ class ReleaseAssetsTest(TestCase):
         self.assertIn(starter, plan["upload"])
         self.assertEqual(plan["delete"], [])
 
+    def test_republishing_live_historical_generation_counts_checksum_once(self):
+        self.pack = self.current
+        _, _, raw_checksum = release.immutable_files(self.current, True)
+        sidecar = archive(CURRENT) + ".sha256"
+        del self.assets[sidecar]
+        while len(self.assets) < 998:
+            self.add(f"unmanaged-{len(self.assets)}", -13)
+        reserved = {sidecar: len(raw_checksum), release.rollback_name(CURRENT): 256}
+
+        plan = self.plan(reserved=reserved)
+
+        self.assertEqual(plan["upload"], [sidecar])
+        self.assertEqual(plan["new_count"], 2)
+        self.assertEqual(plan["peak_count"], 1000)
+        self.assertEqual(plan["delete"], [])
+        self.assertEqual(plan["upload_bytes"], len(self.raw) + 2 * len(raw_checksum) + 256)
+
     def test_near_capacity_prunes_only_expired_proven_orphans(self):
         self.near_capacity()
         fake = FakeGitHub(self.inventory())

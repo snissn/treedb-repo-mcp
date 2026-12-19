@@ -256,7 +256,9 @@ def build_plan(inventory, raw, stem, files, checksum, pins, reclaim, now, reserv
     metadata.update(reserved or {})
     for name, size in metadata.items():
         required_size(size, name)
-    additions = sum(name not in inventory.assets for name in [*upload, *metadata])
+    upload_sizes = {name: files[name].bytes for name in upload}
+    upload_sizes.update(metadata)
+    additions = sum(name not in inventory.assets for name in upload_sizes)
     before = len(inventory.assets)
     deletions = []
     if reclaim and inventory.manifest is not None and before + additions > ASSET_LIMIT:
@@ -279,7 +281,7 @@ def build_plan(inventory, raw, stem, files, checksum, pins, reclaim, now, reserv
         "unpruned_peak_count": before + additions,
         "peak_count": max(before, peak),
         "count_after_prune_and_upload": peak,
-        "upload_bytes": sum(files[name].bytes for name in upload) + sum(metadata.values()),
+        "upload_bytes": sum(upload_sizes.values()),
         "manifest_sha256": digest(raw),
         "reader_pins": sorted(pins),
     }
