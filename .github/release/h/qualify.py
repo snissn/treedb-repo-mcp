@@ -210,7 +210,7 @@ def isolated_daemon(executable, flags, endpoint, env, log):
                 if daemon.poll() is None:
                     os.killpg(daemon.pid, signal.SIGTERM)
                     try:
-                        daemon.wait(timeout=20)
+                        require(daemon.wait(timeout=20) == 0, "daemon shutdown failed")
                     except subprocess.TimeoutExpired:
                         os.killpg(daemon.pid, signal.SIGKILL)
                         daemon.wait()

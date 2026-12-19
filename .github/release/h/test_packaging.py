@@ -110,3 +110,16 @@ class Evidence(unittest.TestCase):
             args = SimpleNamespace(engine=None, artifacts=builds)
             with self.assertRaisesRegex(ValueError, "archive matrix is incomplete"):
                 combine(args, self.request)
+
+
+class Shutdown(unittest.TestCase):
+    def test_failed_shutdown(self):
+        from qualify import isolated_daemon
+        with tempfile.TemporaryDirectory() as tmp, patch("qualify.subprocess.Popen") as popen, \
+                patch("qualify.socket.socket"), patch("qualify.os.killpg"):
+            daemon = popen.return_value.__enter__.return_value
+            daemon.poll.return_value = None
+            daemon.wait.return_value = 42
+            with self.assertRaisesRegex(ValueError, "shutdown"):
+                with isolated_daemon("fixture", [], Path(tmp)/"socket", {}, Path(tmp)/"log"):
+                    pass

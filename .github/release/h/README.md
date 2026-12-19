@@ -32,3 +32,8 @@ removal while checking that unrelated hooks survive. The PR check runs the
 same native fixture with the branch's pinned dependency and a fixture version.
 Run the portable tests with
 `python3 -B -m unittest discover -s .github/release/h -p 'test_*.py'`.
+
+Publication must consume the bytes in the verified mcp-packaging artifact.
+Rebuilding or re-tarring on a tag can change the archive hashes. Keep
+publication disabled until the #583 publisher verifies this receipt and
+uploads those same bytes. Reject a mismatched existing asset on recovery.
