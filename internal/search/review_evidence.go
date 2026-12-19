@@ -800,7 +800,7 @@ func (e *Engine) boundedLookupCallers(
 			return res, err
 		}
 		consumeOverlay(ovNonTest)
-		if includeTests && !res.truncated && res.truncReason != "backend_error" {
+		if includeTests && res.truncReason != "backend_error" {
 			if b.remainingEdges() == 0 {
 				b.markExhausted("edge_budget")
 				res.truncated = true
