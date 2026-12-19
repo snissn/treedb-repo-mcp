@@ -14,8 +14,9 @@ main-only environments. Require approval for release-publisher.
   tags. The separate release workflow can upload assets at an existing tag.
 * QUALIFICATION_READ_TOKEN needs Actions and contents read across the four
   repositories and MCP issues and variables read. TREEDB_RECONCILE_TOKEN
-  dispatches the engine coordinator. Callback failure is recoverable on
-  the daily sweep. Set FIRST_STABLE for the first stable MCP version.
+  dispatches the engine coordinator. When no release is outstanding, the daily sweep repeats
+  the callback for the latest verified completion. The engine also sweeps
+  older tracking issues independently. Set FIRST_STABLE for the first stable MCP version.
   Subsequent releases increment MCP's patch version.
 
 Before enabling, run `python3 -B -m unittest discover -s .github/release/l`

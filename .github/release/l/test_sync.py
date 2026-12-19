@@ -81,3 +81,10 @@ class Authorization(unittest.TestCase):
         for field, value in (("run_attempt",2), ("head_branch","topic"), ("head_sha",B), ("event","push")):
             with self.assertRaises(ValueError):
                 sync.match_run(dict(run, **{field:value}), sync.pin(12,1), "sync-treedb.yml", A, sync.SYNC_EVENTS)
+
+    def test_daily_callback_replays_latest_verified_completion(self):
+        completed = {"v0.1.10": {}, "v0.1.9": {}}
+        self.assertEqual("v0.1.10", sync.callback_tag("", completed))
+        self.assertEqual("v0.1.9", sync.callback_tag("v0.1.9", completed))
+        self.assertIsNone(sync.callback_tag("v0.1.8", completed))
+        self.assertIsNone(sync.callback_tag("", {}))

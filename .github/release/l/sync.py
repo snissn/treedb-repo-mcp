@@ -580,6 +580,12 @@ def output(**values):
             print(f"{key}={value}", file=stream)
 
 
+def callback_tag(requested, complete):
+    if requested:
+        return requested if requested in complete else None
+    return max(complete, key=stable, default=None)
+
+
 def prepare(folder):
     sha = live_main()
     current = local_pin()
@@ -603,9 +609,10 @@ def prepare(folder):
                  if all(f["name"] != "publication.json" for f in release["assets"])}
     engine = upstream_next(requested, current, complete, resumable)
     if not engine:
-        if requested and requested in complete:
-            report_result(complete[requested])
-            output(completed=requested)
+        completed = callback_tag(requested, complete)
+        if completed:
+            report_result(complete[completed])
+            output(completed=completed)
         print("No outstanding qualified engine release", flush=True)
         return
 
