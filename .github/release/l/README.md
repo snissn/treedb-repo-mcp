@@ -28,7 +28,16 @@ main-only environments. Require approval for release-publisher.
   older tracking issues independently. Set FIRST_STABLE for the first stable MCP version.
   Subsequent releases increment MCP's patch version.
 
-Before enabling, run `python3 -B -m unittest discover -s .github/release/l`
+Before enabling, dispatch the engine's `reconcile-release.yml` with
+`check_access=true`. Require successful repository variable, workflow and
+commit reads for all four repositories. The installed reader reports
+`actions_variables`. The v2 token action parses `permission-actions-variables`
+as that grant even though its input metadata warns about the name.
+Repeat the [live access check](https://github.com/tree-db/treedb/actions/runs/50452951715)
+when changing the token action or installation grants. A warning alone
+cannot establish that the owner hold is readable.
+
+Run `python3 -B -m unittest discover -s .github/release/l`
 and verify the controls in a private rehearsal. Check all owner holds,
 including #556 and the CLI shutdown investigation #593. Stop publication
 by setting TREEDB_RELEASE_ENABLED=false. If packages/pi-treedb changed,
