@@ -861,11 +861,14 @@ func decodeGHReleasePayload(raw []byte) (ghReleasePayload, error) {
 					return nil
 				}
 				var a ghReleaseAsset
+				var starter bool
 				if err := jsoncodec.DecodeObject(elem, func(ak, av []byte, adt jsonparser.ValueType) error {
 					var aErr error
 					switch string(ak) {
 					case "name":
 						a.Name, aErr = jsoncodec.String(av, adt, &scratch)
+					case "state":
+						starter = adt == jsonparser.String && string(av) == "starter"
 					case "url":
 						a.URL, aErr = jsoncodec.String(av, adt, &scratch)
 					case "browser_download_url":
@@ -875,7 +878,10 @@ func decodeGHReleasePayload(raw []byte) (ghReleasePayload, error) {
 				}); err != nil {
 					return err
 				}
-				out.Assets = append(out.Assets, a)
+				// A failed upload can leave a visible, unusable asset slot.
+				if !starter {
+					out.Assets = append(out.Assets, a)
+				}
 				return nil
 			})
 		}

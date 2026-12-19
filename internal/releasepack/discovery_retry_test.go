@@ -74,3 +74,21 @@ func TestManifestDiscoveryPermanentAbsenceRespectsDeadline(t *testing.T) {
 		t.Fatal("legacy-only release should not trigger retries")
 	}
 }
+
+func TestReleaseDiscoveryIgnoresStarterSidecar(t *testing.T) {
+	rel, err := decodeGHReleasePayload([]byte(`{
+		"assets": [
+			{"name": "treedb-index-abcdef.tar.zst.sha256", "state": "starter", "url": "https://example.com/starter"},
+			{"name": "treedb-index.sha256", "state": "uploaded", "url": "https://example.com/alias"}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rel.assetURL("treedb-index-abcdef.tar.zst.sha256", "token"); got != "" {
+		t.Fatalf("starter sidecar should be absent from discovery, got %q", got)
+	}
+	if got := rel.assetURL(ChecksumFileName, "token"); got != "https://example.com/alias" {
+		t.Fatalf("expected the usable checksum alias, got %q", got)
+	}
+}
