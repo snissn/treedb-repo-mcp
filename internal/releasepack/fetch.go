@@ -256,19 +256,16 @@ func Fetch(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 		}
 	}
 
-	manifestURL := rel.assetURL(ManifestFileName, token)
-	if manifestURL == "" {
-		return FetchResult{}, fmt.Errorf("%w: asset %s missing from release %s@%s", ErrPackNotFound, ManifestFileName, target.Repo, target.Tag)
-	}
-
 	ifNoneMatch := ""
 	if cachedOK {
 		ifNoneMatch = strings.TrimSpace(cachedPtr.ManifestETag)
 	}
-	manifestRaw, newETag, notModified, err := fetchManifestAsset(ctx, client, apiBase, manifestURL, token, ifNoneMatch)
+	discovered, err := discoverReleaseManifest(ctx, client, apiBase, target, rel, token, ifNoneMatch)
 	if err != nil {
 		return FetchResult{}, err
 	}
+	rel = discovered.release
+	manifestRaw, newETag, notModified := discovered.raw, discovered.etag, discovered.notModified
 	if notModified && cachedOK {
 		if err := checkEmbedFingerprint(cachedManifest, opts.ExpectedEmbedFingerprint, opts.ExpectedEmbedding, opts.AllowFingerprintMismatch); err != nil {
 			return FetchResult{}, err
@@ -470,14 +467,12 @@ func FetchIntoDir(ctx context.Context, opts FetchOptions, destDataDir string) (F
 		}
 	}
 
-	manifestURL := rel.assetURL(ManifestFileName, token)
-	if manifestURL == "" {
-		return FetchResult{}, fmt.Errorf("%w: asset %s missing from release %s@%s", ErrPackNotFound, ManifestFileName, target.Repo, target.Tag)
-	}
-	manifestRaw, _, _, err := fetchManifestAsset(ctx, client, apiBase, manifestURL, token, "")
+	discovered, err := discoverReleaseManifest(ctx, client, apiBase, target, rel, token, "")
 	if err != nil {
 		return FetchResult{}, err
 	}
+	rel = discovered.release
+	manifestRaw := discovered.raw
 
 	outerManifest, err := parseAndValidateFetchedManifest(manifestRaw)
 	if err != nil {
@@ -915,6 +910,9 @@ func fetchManifestAsset(ctx context.Context, client *http.Client, apiBase, asset
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, "", false, fmt.Errorf("%w: manifest asset returned HTTP 404", ErrPackNotFound)
+	}
 	if resp.StatusCode == http.StatusNotModified {
 		return nil, strings.TrimSpace(resp.Header.Get("ETag")), true, nil
 	}
