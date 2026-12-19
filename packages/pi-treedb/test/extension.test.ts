@@ -4307,4 +4307,29 @@ test("phase C: batch paths validation reports all bad indices with rename hints 
   });
   assert.equal(itemFullMax.toolCallResult?.block, true);
   assert.match(itemFullMax.toolCallResult?.reason ?? "", /path index 1.*max_bytes cannot be combined with "full"/i);
+
+  // 5. Explicitly disabled modes (full:false, outline:false, start_page:0) with max_bytes pass through,
+  // while chunk_ordinal:0 is still blocked.
+  const disabledModes = await h.call({
+    path: "pkg/a.go",
+    start_line: 1,
+    end_line: 40,
+    full: false,
+    outline: false,
+    include_image: false,
+    start_page: 0,
+    end_page: 0,
+    max_bytes: 16384,
+  });
+  assert.equal(disabledModes.toolCallResult, undefined);
+
+  const chunkZeroMax = await h.call({
+    path: "pkg/a.go",
+    start_line: 1,
+    end_line: 40,
+    chunk_ordinal: 0,
+    max_bytes: 16384,
+  });
+  assert.equal(chunkZeroMax.toolCallResult?.block, true);
+  assert.match(chunkZeroMax.toolCallResult?.reason ?? "", /max_bytes cannot be combined with "chunk_ordinal"/i);
 });

@@ -111,8 +111,24 @@ function suggestedRangeKey(typoKey: string): string {
   return "end_line";
 }
 
+function isActiveIncompatibleMode(name: string, value: unknown): boolean {
+  if (value === undefined) return false;
+  if (name === "full" || name === "outline" || name === "include_image") {
+    return value !== false;
+  }
+  if (name === "start_page" || name === "end_page") {
+    return value !== 0;
+  }
+  // chunk_ordinal (including 0) is always active when present.
+  return true;
+}
+
+function findActiveIncompatibleMode(obj: Row): string | undefined {
+  return INCOMPATIBLE_MODES.find((name) => isActiveIncompatibleMode(name, obj[name]));
+}
+
 function findBatchOnlySingleMode(obj: Row): string | undefined {
-  return BATCH_ONLY_SINGLE_MODES.find((name) => obj[name] !== undefined);
+  return BATCH_ONLY_SINGLE_MODES.find((name) => isActiveIncompatibleMode(name, obj[name]));
 }
 
 function findLineRangeTypoKey(obj: Row): string | undefined {
@@ -178,7 +194,7 @@ export class ReviewCoverage {
     }
     const batch = input.paths !== undefined;
     if (boundRanges && rawMaxBytes !== undefined) {
-      const topIncompat = INCOMPATIBLE_MODES.find((name) => input[name] !== undefined);
+      const topIncompat = findActiveIncompatibleMode(input);
       if (topIncompat) {
         return {
           kind: "block",
@@ -214,7 +230,7 @@ export class ReviewCoverage {
         return { kind: "passthrough" };
       }
       if (boundRanges && rawMaxBytes !== undefined) {
-        const itemIncompat = INCOMPATIBLE_MODES.find((name) => item[name] !== undefined);
+        const itemIncompat = findActiveIncompatibleMode(item);
         if (itemIncompat) {
           return {
             kind: "block",
