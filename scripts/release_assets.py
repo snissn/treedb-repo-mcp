@@ -138,6 +138,10 @@ class Asset:
         return asset
 
 
+def needs_upload(asset):
+    return asset is None or (asset.state, asset.size) == ("starter", 0)
+
+
 @dataclass(frozen=True)
 class Inventory:
     release_id: int
@@ -181,7 +185,7 @@ def snapshot(api):
         raise UnsafeRelease("asset pagination did not terminate")
     manifest_asset = assets.get(MANIFEST)
     raw = None
-    if manifest_asset and (manifest_asset.state, manifest_asset.size) != ("starter", 0):
+    if not needs_upload(manifest_asset):
         raw = api.read_asset(manifest_asset, MANIFEST_LIMIT)
     return Inventory(release_id, assets, raw, release.get("upload_url", ""))
 
@@ -231,9 +235,10 @@ def build_plan(inventory, raw, stem, files, checksum, pins, reclaim, now, reserv
         # Some historical publishers only exposed the convenience checksum.
         versioned_checksum = live["archive_name"] + ".sha256"
         for name, spec in references.items():
-            if name == versioned_checksum and name not in inventory.assets:
-                name = CHECKSUM
             asset = inventory.assets.get(name)
+            if name == versioned_checksum and needs_upload(asset):
+                name = CHECKSUM
+                asset = inventory.assets.get(name)
             if not asset or asset.state != "uploaded" or asset.size != spec.bytes:
                 raise UnsafeRelease(f"live manifest asset missing or incomplete: {name}")
             if (asset.digest or verify_asset is not None) and not matches_asset(asset, spec, verify_asset):
@@ -242,7 +247,7 @@ def build_plan(inventory, raw, stem, files, checksum, pins, reclaim, now, reserv
     upload = []
     for name, spec in files.items():
         asset = inventory.assets.get(name)
-        if not asset or (asset.state, asset.size) == ("starter", 0):
+        if needs_upload(asset):
             upload.append(name)
         elif not matches_asset(asset, spec, verify_asset):
             raise UnsafeRelease(f"immutable asset collision cannot be verified: {name}")
@@ -359,10 +364,10 @@ class Transaction:
         previous = inventory.manifest
         prior_asset = inventory.assets.get(CHECKSUM)
         prior_checksum = None
-        if prior_asset and (prior_asset.state, prior_asset.size) != ("starter", 0):
+        if not needs_upload(prior_asset):
             prior_checksum = api.read_asset(prior_asset, 64 << 10)
         receipt = inventory.assets.get(self.name)
-        if receipt and (receipt.state, receipt.size) != ("starter", 0):
+        if not needs_upload(receipt):
             backup, record = rollback_record(api, receipt)
             if record["manifest_sha256"] != digest(manifest):
                 raise UnsafeRelease(f"rollback record belongs to different publication bytes: {self.name}")
@@ -391,7 +396,7 @@ class Transaction:
         if self.previous:
             old = parse_manifest(self.previous)
             sidecar = old["archive_name"] + ".sha256"
-            if sidecar not in inventory.assets:
+            if needs_upload(inventory.assets.get(sidecar)):
                 _, _, prior_expected = immutable_files(old, bool(old.get("remote_index_archive_name")))
                 if self.previous_checksum != prior_expected:
                     raise UnsafeRelease("prior generation requires a valid versioned checksum before promotion")
@@ -415,7 +420,7 @@ class Transaction:
     def ensure(self, name, source, spec, label=None):
         for attempt in range(3):
             existing = self.assets.get(name)
-            if existing and (existing.state, existing.size) == ("starter", 0):
+            if existing is not None and needs_upload(existing):
                 self.api.delete(existing)
                 del self.assets[name]
                 existing = None
@@ -464,7 +469,7 @@ class Transaction:
         if state.release_id != self.inventory.release_id or state.manifest not in (None, self.manifest, self.previous):
             raise UnsafeRelease("public manifest changed during promotion; rollback is unsafe")
         alias = state.assets.get(CHECKSUM)
-        if alias and (alias.state, alias.size) != ("starter", 0):
+        if not needs_upload(alias):
             raw = self.api.read_asset(alias, 64 << 10)
             if raw not in (self.checksum, self.previous_checksum):
                 raise UnsafeRelease("public checksum changed during promotion; rollback is unsafe")

@@ -234,6 +234,19 @@ class PublisherTest(TestCase):
         self.assertEqual(self.api.events.count(("delete", meta)), 1)
         self.assertEqual(self.api.contents[release.MANIFEST], self.candidate)
 
+    def test_rerun_repairs_a_starter_prior_checksum_using_the_live_alias(self):
+        old_sidecar = archive(CURRENT) + ".sha256"
+        self.api.fail_once[old_sidecar] = (RequestError("upload interrupted", 400), "starter")
+        with self.assertRaises(RequestError):
+            self.publish()
+        self.assert_previous_readable()
+        self.assertEqual(self.api.assets[old_sidecar].state, "starter")
+        old_alias = self.api.contents[release.CHECKSUM]
+        self.publish()
+        self.assertEqual(self.api.contents[old_sidecar], old_alias)
+        self.assertEqual(self.api.events.count(("delete", old_sidecar)), 1)
+        self.assertEqual(self.api.contents[release.MANIFEST], self.candidate)
+
     def test_checksum_mismatch_and_stale_second_writer_never_change_manifest(self):
         sidecar = archive(NEXT) + ".sha256"
         self.api.corrupt = sidecar
