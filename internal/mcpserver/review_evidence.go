@@ -758,6 +758,7 @@ func packReviewEvidencePage(
 		line int
 	}
 	sigCache := make(map[sigKey]string)
+	sigBudgetRemaining := maxEvidenceFilesPerPage
 
 	buildPage := func(end int, useCore bool) (reviewEvidencePage, []int) {
 		wins, r2w := coalesceEvidenceWindows(candidates, spans, start, end, useCore, fullRelToWin)
@@ -948,10 +949,27 @@ func packReviewEvidencePage(
 				if _, cached := sigCache[sk]; cached {
 					continue
 				}
+				// Reuse line from already-resolved contextual source window if available.
+				if srcIdx := fullRelToWin[i]; srcIdx >= 0 && srcIdx < len(resolved) {
+					rsrc := resolved[srcIdx]
+					if rsrc.status == "indexed" && encLine >= rsrc.startLine && encLine <= rsrc.endLine {
+						lineTxt, _, _ := sliceVerifiedLines(rsrc.content, rsrc.startLine, rsrc.endLine, encLine, encLine)
+						sigLine := strings.TrimSpace(strings.SplitN(lineTxt, "\n", 2)[0])
+						if len(sigLine) > 200 {
+							cut := 200
+							for cut > 0 && !utf8.RuneStart(sigLine[cut]) {
+								cut--
+							}
+							sigLine = sigLine[:cut]
+						}
+						sigCache[sk] = sigLine
+						continue
+					}
+				}
 				if _, dup := sigQueued[sk]; dup {
 					continue
 				}
-				if len(sigReqs) >= maxEvidenceFilesPerPage {
+				if len(sigReqs) >= sigBudgetRemaining {
 					break
 				}
 				sigQueued[sk] = struct{}{}
@@ -963,6 +981,7 @@ func packReviewEvidencePage(
 				})
 			}
 			if len(sigReqs) > 0 {
+				sigBudgetRemaining -= len(sigReqs)
 				for _, req := range sigReqs {
 					sigCache[sigKey{path: req.Path, line: req.StartLine}] = ""
 				}

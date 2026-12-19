@@ -1430,16 +1430,6 @@ func (e *Engine) computeReviewEvidence(
 		se          seedEntry
 		visitedNode map[string]struct{}
 		frontier    []bfsNode
-		edgesUsed   int
-	}
-
-	perSeedEdgeCap := opts.maxInspectedEdges
-	if len(allSeeds) > 1 {
-		if opts.maxInspectedEdges >= 32 {
-			perSeedEdgeCap = max(16, opts.maxInspectedEdges/4)
-		} else {
-			perSeedEdgeCap = max(1, opts.maxInspectedEdges/2)
-		}
 	}
 
 	seedStates := make([]seedBFSState, 0, len(allSeeds))
@@ -1511,42 +1501,29 @@ func (e *Engine) computeReviewEvidence(
 					break
 				}
 
-				if len(allSeeds) > 1 && st.edgesUsed >= perSeedEdgeCap {
-					ev.Truncated = true
-					for _, rem := range frontier[idx:] {
-						addFrontier(ReviewEvidenceFrontierEntry{
-							Symbol: rem.symbol,
-							Path:   rem.path,
-							Line:   rem.line,
-							Hop:    hop,
-							Reason: "edge_budget",
-						})
-					}
-					break
-				}
-
 				origMaxEdges := budget.maxInspectedEdges
 				origExhausted := budget.exhausted
 				origExhaustReason := budget.exhaustReason
-				if len(allSeeds) > 1 {
-					seedRem := perSeedEdgeCap - st.edgesUsed
-					if seedRem < 0 {
-						seedRem = 0
+				if len(seedStates) > 1 {
+					remSeeds := 0
+					for sj := si; sj < len(seedStates); sj++ {
+						if len(seedStates[sj].frontier) > 0 {
+							remSeeds++
+						}
 					}
-					if budget.edgesInspected+seedRem < budget.maxInspectedEdges {
-						budget.maxInspectedEdges = budget.edgesInspected + seedRem
+					if remSeeds > 1 {
+						fairShare := max(1, budget.remainingEdges()/remSeeds)
+						if budget.edgesInspected+fairShare < budget.maxInspectedEdges {
+							budget.maxInspectedEdges = budget.edgesInspected + fairShare
+						}
 					}
 				}
-				prevEdges := budget.edgesInspected
 				callRes, err := e.boundedLookupCallers(ctx, cur.symbol, includeTests, eqc, budget)
 				budget.maxInspectedEdges = origMaxEdges
 				if err != nil {
 					return nil, err
 				}
-				if len(allSeeds) > 1 {
-					if deltaEdges := budget.edgesInspected - prevEdges; deltaEdges > 0 {
-						st.edgesUsed += deltaEdges
-					}
+				if len(seedStates) > 1 {
 					if budget.exhausted && !origExhausted && budget.exhaustReason == "edge_budget" &&
 						budget.edgesInspected < budget.maxInspectedEdges &&
 						budget.overlayEdgesScanned < budget.maxOverlayEdgesScan {
